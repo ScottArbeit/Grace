@@ -5408,10 +5408,25 @@ module Watch =
     /// Exposes SignalR JSON protocol configuration to Watch tests without opening a connection.
     let internal configureGraceSignalRJsonProtocolForWatchTests options = configureGraceSignalRJsonProtocol options
 
-    /// Opens the SignalR connection Grace Watch uses to receive server-side notifications.
-    let private createSignalRConnection (signalRUrl: Uri) =
+    /// Keep SignalR's initial delays, then retry once a minute until Watch stops.
+    let private signalRRetryPolicy (cancellationToken: CancellationToken) =
+        { new IRetryPolicy with
+            member _.NextRetryDelay context =
+                if cancellationToken.IsCancellationRequested then
+                    Nullable<TimeSpan>()
+                else
+                    match context.PreviousRetryCount with
+                    | 0L -> Nullable TimeSpan.Zero
+                    | 1L -> Nullable(TimeSpan.FromSeconds(2.0))
+                    | 2L -> Nullable(TimeSpan.FromSeconds(10.0))
+                    | 3L -> Nullable(TimeSpan.FromSeconds(30.0))
+                    | _ -> Nullable(TimeSpan.FromMinutes(1.0))
+        }
+
+    /// Configures the SignalR connection Grace Watch uses to receive server-side notifications.
+    let internal signalRConnectionBuilder (signalRUrl: Uri) cancellationToken =
         HubConnectionBuilder()
-            .WithAutomaticReconnect()
+            .WithAutomaticReconnect(signalRRetryPolicy cancellationToken)
             .WithUrl(
                 signalRUrl,
                 fun options ->
@@ -5428,7 +5443,6 @@ module Watch =
                             })
             )
             .AddJsonProtocol(configureGraceSignalRJsonProtocol)
-            .Build()
 
     /// Describes a closed SignalR connection. SignalR passes a null exception when it closes without an error.
     let internal signalRConnectionClosedMessage (ex: exn) =
@@ -6263,45 +6277,6 @@ module Watch =
             then
                 invalidOp $"Remote materialization root identity did not match accepted Reference payload for {payload.DirectoryId}."
 
-    /// Verifies every local object-cache file required by the exact file writes is already present and hash-valid.
-    let private verifyCurrentBranchMaterializationObjectCache (plan: CurrentBranchRemoteMaterializationPlan) =
-        task {
-            let invalidObjectCacheFiles = HashSet<string>(materializationStringComparer ())
-
-            for fileVersion in plan.FileWrites do
-                let objectCachePath = getLocalObjectCachePathForFileVersion fileVersion.ToFileVersion
-
-                if not (File.Exists objectCachePath) then
-                    invalidObjectCacheFiles.Add($"{fileVersion.RelativePath}") |> ignore
-                else
-                    try
-                        let actualSize = FileInfo(objectCachePath).Length
-                        use stream = File.Open(objectCachePath, fileStreamOptionsRead)
-                        let! sha256Hash = computeSha256ForFile stream fileVersion.RelativePath
-                        stream.Position <- 0L
-                        let! blake3Hash = computeBlake3ForFile stream
-
-                        if
-                            not (
-                                currentBranchMaterializationFileIdentityMatchesForWatchTests
-                                    fileVersion.Size
-                                    fileVersion.Sha256Hash
-                                    fileVersion.Blake3Hash
-                                    actualSize
-                                    sha256Hash
-                                    (Blake3Hash $"{blake3Hash}")
-                            )
-                        then
-                            invalidObjectCacheFiles.Add($"{fileVersion.RelativePath}") |> ignore
-                    with _ ->
-                        invalidObjectCacheFiles.Add($"{fileVersion.RelativePath}") |> ignore
-
-            if invalidObjectCacheFiles.Count > 0 then
-                let invalidPaths = invalidObjectCacheFiles |> String.concat ", "
-
-                invalidOp $"Remote materialization cannot start because object-cache content is missing or corrupt for: {invalidPaths}."
-        }
-
     /// Verifies remote binary flags against the accepted cache or retained working-tree bytes before clean status replacement.
     let private verifyCurrentBranchMaterializationBinaryClassifications (plan: CurrentBranchRemoteMaterializationPlan) =
         task {
@@ -6400,7 +6375,10 @@ module Watch =
         |> WorkingDirectoryUpdateContracts.PreparedManifest.create
 
     /// Resolves and applies one exact cursor-backed current-Reference through the shared WDU transaction.
-    let private applyCurrentBranchReferenceThroughWorkingDirectoryUpdate
+    let internal applyCurrentBranchReferenceWithClients
+        (getDirectories: GetParameters -> Task<GraceResult<IEnumerable<Grace.Types.DirectoryVersion.DirectoryVersionDto>>>)
+        manifestDownload
+        wholeFileDownload
         (payload: CurrentBranchReferenceNotification)
         acceptedStatus
         eventCursor
@@ -6437,9 +6415,9 @@ module Watch =
                 && acceptedLocalStatus.RootDirectorySha256Hash = payload.Sha256Hash
                 && acceptedLocalStatus.RootDirectoryBlake3Hash = payload.Blake3Hash
 
-            let! targetStatus, objectMetadata =
+            let! targetStatus, remoteDirectories =
                 if sameRoot then
-                    Task.FromResult(acceptedLocalStatus, acceptedLocalStatus.Index.Values |> Seq.toArray)
+                    Task.FromResult(acceptedLocalStatus, Array.empty<DirectoryVersion>)
                 else
                     task {
                         let parameters =
@@ -6454,7 +6432,7 @@ module Watch =
                                 CorrelationId = payload.CorrelationId
                             )
 
-                        match! DirectoryVersion.GetDirectoryVersionsRecursive parameters with
+                        match! getDirectories parameters with
                         | Error error ->
                             requestGraceWatchExplicitResync $"Watch WDU metadata fetch failed before preparation: {error.Error}"
                             return raise (InvalidOperationException(error.Error))
@@ -6470,7 +6448,7 @@ module Watch =
                                 validateCurrentBranchMaterializationPathRepresentability remoteDirectoryVersions
                                 validateCurrentBranchMaterializationRootIdentity payload remoteDirectoryVersions
                                 let targetStatus = createRemoteGraceStatus acceptedLocalStatus remoteDirectoryVersions
-                                return targetStatus, targetStatus.Index.Values |> Seq.toArray
+                                return targetStatus, remoteDirectoryVersions
                             with ex ->
                                 requestGraceWatchExplicitResync $"Watch WDU target metadata was invalid before preparation: {ex.Message}"
                                 return raise ex
@@ -6481,7 +6459,35 @@ module Watch =
             try
                 do! verifyCurrentBranchMaterializationTargetsUnchanged acceptedLocalStatus plan
                 do! verifyCurrentBranchMaterializationRetainedFiles plan
-                do! verifyCurrentBranchMaterializationObjectCache plan
+
+                if plan.FileWrites.Length > 0 then
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    // LocalFileVersion drops the manifest. Select the original FileVersions from the validated response.
+                    let writes = HashSet<RelativePath>(plan.FileWrites |> Seq.map (fun file -> file.RelativePath))
+
+                    let downloads =
+                        remoteDirectories
+                        |> Seq.collect (fun directory -> directory.Files)
+                        |> Seq.filter (fun file -> writes.Contains file.RelativePath)
+                        |> Seq.map objectStorageDownloadFileFromFileVersion
+
+                    let parameters =
+                        GetDownloadUriParameters(
+                            OwnerId = string current.OwnerId,
+                            OwnerName = current.OwnerName,
+                            OrganizationId = string current.OrganizationId,
+                            OrganizationName = current.OrganizationName,
+                            RepositoryId = string current.RepositoryId,
+                            RepositoryName = current.RepositoryName,
+                            ReferenceId = payload.ReferenceId,
+                            CorrelationId = payload.CorrelationId
+                        )
+
+                    match! downloadFilesFromObjectStorageCore true manifestDownload wholeFileDownload parameters downloads payload.CorrelationId with
+                    | Error error -> invalidOp error
+                    | Ok() -> cancellationToken.ThrowIfCancellationRequested()
+
                 do! verifyCurrentBranchMaterializationBinaryClassifications plan
             with ex ->
                 requestGraceWatchExplicitResync $"Watch WDU preparation validation failed: {ex.Message}"
@@ -6505,7 +6511,7 @@ module Watch =
                 WorkingDirectoryUpdate.Watch.runAtRevision
                     acceptedLocalStatus
                     targetStatus
-                    objectMetadata
+                    (targetStatus.Index.Values |> Seq.toArray)
                     preparedContent
                     eventCursor
                     (string payload.CorrelationId)
@@ -6526,6 +6532,17 @@ module Watch =
                 requestGraceWatchExplicitResync $"Watch WDU did not reach terminal local completion: {reason}"
                 invalidOp reason
         }
+
+    /// Fetch metadata and file content before starting the working directory update.
+    let private applyCurrentBranchReferenceThroughWorkingDirectoryUpdate payload acceptedStatus eventCursor cancellationToken =
+        applyCurrentBranchReferenceWithClients
+            DirectoryVersion.GetDirectoryVersionsRecursive
+            ManifestDownload.downloadFile
+            Storage.GetFileFromObjectStorage
+            payload
+            acceptedStatus
+            eventCursor
+            cancellationToken
 
     /// Exercises the production Watch-to-WDU adapter without server replay orchestration.
     let internal applyCurrentBranchReferenceThroughWorkingDirectoryUpdateForWatchTests payload acceptedStatus eventCursor cancellationToken =
@@ -10154,7 +10171,7 @@ module Watch =
                     | Error message -> raise (InvalidOperationException(message))
                     | Ok _ -> ()
 
-                    use signalRConnection = createSignalRConnection signalRUrl
+                    use signalRConnection = (signalRConnectionBuilder signalRUrl cancellationToken).Build()
 
                     let libraryRegistration =
                         LibraryWatch.Registration(

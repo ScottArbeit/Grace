@@ -41,7 +41,7 @@ module DoctorCliTests =
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
             setAnsiConsoleOutput standardOutWriter
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)
@@ -93,8 +93,8 @@ module DoctorCliTests =
             if Directory.Exists(tempDir) then
                 try
                     Directory.Delete(tempDir, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
 
     /// Runs the supplied action with env applied.
     let private withEnv (name: string) (value: string option) (action: unit -> unit) =
@@ -121,12 +121,15 @@ module DoctorCliTests =
     /// Runs the supplied action with a new home directory whose .grace directory is the user's Grace directory.
     let private withIsolatedHome (root: string) (action: string -> unit) =
         let home = Path.Combine(root, "home")
+        let userDirectory = Path.Combine(home, Constants.GraceConfigDirectory)
+
+        TestUserDirectory.verify (Some userDirectory) |> ignore
+
         Directory.CreateDirectory(home) |> ignore
 
         withEnv "USERPROFILE" (Some home) (fun () ->
             withEnv "HOME" (Some home) (fun () ->
-                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
-                    TestUserDirectory.using (Path.Combine(home, Constants.GraceConfigDirectory)) (fun () -> action home))))
+                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () -> TestUserDirectory.using userDirectory (fun () -> action home))))
 
     /// Writes grace config needed by the test scenario.
     let private writeGraceConfig root serverUri =
@@ -184,8 +187,7 @@ module DoctorCliTests =
 
     /// Builds one exact Reference repair fixture, optionally leaving its pending completion for a concurrent producer.
     let private seedPendingReferenceRepair root bytes persistInitially =
-        writeGraceConfig root "http://127.0.0.1:5000"
-        |> ignore
+        writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
         Configuration.resetConfiguration ()
         let configuration = Configuration.Current()
@@ -268,7 +270,8 @@ module DoctorCliTests =
             |> fun pending -> pending.GetAwaiter().GetResult()
             |> ignore
 
-        if persistInitially then persistPending ()
+        if persistInitially then
+            persistPending ()
 
         let selectedPath = Path.Combine(root, string relativePath)
         File.WriteAllBytes(selectedPath, bytes)
@@ -282,8 +285,7 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 let repositoryRoot = Path.Combine(root, "repository")
 
-                Directory.CreateDirectory(repositoryRoot)
-                |> ignore
+                Directory.CreateDirectory(repositoryRoot) |> ignore
 
                 Environment.CurrentDirectory <- repositoryRoot
                 let bytes = Encoding.UTF8.GetBytes("doctor pending Reference completion")
@@ -292,28 +294,20 @@ module DoctorCliTests =
                 let selectedPath = Path.Combine(repositoryRoot, "selected.txt")
 
                 try
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--repair-local-state" |]
+                    let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--repair-local-state" |]
 
                     exitCode |> should equal 0
                     standardError |> should equal String.Empty
 
-                    standardOut
-                    |> should contain "Completed pending Reference finalization"
+                    standardOut |> should contain "Completed pending Reference finalization"
 
                     Configuration.resetConfiguration ()
 
-                    Configuration.Current().BranchId
-                    |> should equal selectedBranchId
+                    Configuration.Current().BranchId |> should equal selectedBranchId
 
-                    File.ReadAllBytes(selectedPath)
-                    |> should equal bytes
+                    File.ReadAllBytes(selectedPath) |> should equal bytes
 
-                    File.GetLastWriteTimeUtc(selectedPath)
-                    |> should equal expectedLastWriteTimeUtc
+                    File.GetLastWriteTimeUtc(selectedPath) |> should equal expectedLastWriteTimeUtc
 
                     LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
                     |> fun completion -> completion.GetAwaiter().GetResult()
@@ -329,8 +323,7 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 let repositoryRoot = Path.Combine(root, "repository")
 
-                Directory.CreateDirectory(repositoryRoot)
-                |> ignore
+                Directory.CreateDirectory(repositoryRoot) |> ignore
 
                 Environment.CurrentDirectory <- repositoryRoot
                 let expectedBytes = Encoding.UTF8.GetBytes("doctor expected Reference bytes")
@@ -343,29 +336,21 @@ module DoctorCliTests =
                 File.WriteAllBytes(selectedPath, changedBytes)
                 File.SetLastWriteTimeUtc(selectedPath, expectedLastWriteTimeUtc)
 
-                File.GetLastWriteTimeUtc(selectedPath)
-                |> should equal expectedLastWriteTimeUtc
+                File.GetLastWriteTimeUtc(selectedPath) |> should equal expectedLastWriteTimeUtc
 
                 try
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--repair-local-state" |]
+                    let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--repair-local-state" |]
 
                     exitCode |> should equal -1
                     standardError |> should equal String.Empty
 
-                    standardOut
-                    |> should contain "working-tree bytes or paths do not match"
+                    standardOut |> should contain "working-tree bytes or paths do not match"
 
                     Configuration.resetConfiguration ()
 
-                    Configuration.Current().BranchId
-                    |> should equal previousBranchId
+                    Configuration.Current().BranchId |> should equal previousBranchId
 
-                    File.ReadAllBytes(selectedPath)
-                    |> should equal changedBytes
+                    File.ReadAllBytes(selectedPath) |> should equal changedBytes
 
                     LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
                     |> fun completion -> completion.GetAwaiter().GetResult()
@@ -381,8 +366,7 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 let repositoryRoot = Path.Combine(root, "repository")
 
-                Directory.CreateDirectory(repositoryRoot)
-                |> ignore
+                Directory.CreateDirectory(repositoryRoot) |> ignore
 
                 Environment.CurrentDirectory <- repositoryRoot
                 let bytes = Encoding.UTF8.GetBytes("doctor lease-held pending Reference")
@@ -410,8 +394,7 @@ module DoctorCliTests =
 
                     Configuration.resetConfiguration ()
 
-                    Configuration.Current().BranchId
-                    |> should equal previousBranchId
+                    Configuration.Current().BranchId |> should equal previousBranchId
 
                     LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
                     |> fun completion -> completion.GetAwaiter().GetResult()
@@ -425,19 +408,19 @@ module DoctorCliTests =
                     leaseDisposed <- true
 
                     match repair.GetAwaiter().GetResult() with
-                    | Some (WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                    | Some(WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
                     | outcome -> Assert.Fail($"Expected lease-held pending Reference completion, received {outcome}.")
 
                     Configuration.resetConfiguration ()
 
-                    Configuration.Current().BranchId
-                    |> should equal selectedBranchId
+                    Configuration.Current().BranchId |> should equal selectedBranchId
 
                     LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
                     |> fun completion -> completion.GetAwaiter().GetResult()
                     |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Terminal)
                 finally
-                    if not leaseDisposed then WorkingDirectoryUpdateCoordination.Lease.dispose lease
+                    if not leaseDisposed then
+                        WorkingDirectoryUpdateCoordination.Lease.dispose lease
 
                     Services.parseResult <- originalParseResult
                     Configuration.resetConfiguration ()
@@ -463,7 +446,9 @@ module DoctorCliTests =
             let skipBody length =
                 task {
                     let! read = reader.ReadBlockAsync(Memory(Array.zeroCreate<char> length), cancellationToken)
-                    if read < length then invalidOp "The request ended early."
+
+                    if read < length then
+                        invalidOp "The request ended early."
                 }
 
             if headers.ContainsKey "Transfer-Encoding" then
@@ -482,9 +467,7 @@ module DoctorCliTests =
         }
 
     /// The write time of both files that `withExactRepair` creates. It doesn't fall on a 10 ms step, which would make every scan hash the files.
-    let private exactRepairWriteTime =
-        DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
-            .AddTicks 1_234_567L
+    let private exactRepairWriteTime = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc).AddTicks 1_234_567L
 
     /// Runs repair in a working directory with `edited.txt` and `unchanged.txt`, against a loopback server that knows exactly that tree. Then
     /// runs the action with the working directory, the exit code and the output.
@@ -493,16 +476,11 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 let repositoryRoot = Path.Combine(root, "repository")
 
-                Directory.CreateDirectory(repositoryRoot)
-                |> ignore
+                Directory.CreateDirectory(repositoryRoot) |> ignore
 
                 Environment.CurrentDirectory <- repositoryRoot
 
-                for name, content in
-                    [
-                        "edited.txt", "first"
-                        "unchanged.txt", "unchanged"
-                    ] do
+                for name, content in [ "edited.txt", "first"; "unchanged.txt", "unchanged" ] do
                     let path = Path.Combine(repositoryRoot, name)
                     File.WriteAllText(path, content)
                     File.SetLastWriteTimeUtc(path, exactRepairWriteTime)
@@ -519,8 +497,7 @@ module DoctorCliTests =
                     (Services.createNewGraceStatusFile GraceStatus.Default (GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)))
                         .GetAwaiter()
                         .GetResult()
-                        .Index
-                        .Values
+                        .Index.Values
                     |> Seq.exactlyOne
                     |> fun directory -> directory.ToDirectoryVersion
 
@@ -556,7 +533,10 @@ module DoctorCliTests =
                     | "/branch/getreferences" -> envelope [| reference |]
                     | "/branch/resolvereferenceeventboundary" -> envelope boundary
                     | "/directory/getdirectoryversionsrecursive" ->
-                        envelope [| { DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = serverRoot } |]
+                        envelope
+                            [|
+                                { DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = serverRoot }
+                            |]
                     | _ -> HttpStatusCode.NotFound, Array.empty
 
                 let server =
@@ -577,8 +557,8 @@ module DoctorCliTests =
 
                                         do! stream.WriteAsync(ReadOnlyMemory(Encoding.ASCII.GetBytes head))
                                         do! stream.WriteAsync(ReadOnlyMemory body)
-                            with
-                            | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                            with :? OperationCanceledException when stop.IsCancellationRequested ->
+                                ()
                         finally
                             // If the server fails, repair gets a refused connection instead of waiting for an answer.
                             listener.Stop()
@@ -588,11 +568,7 @@ module DoctorCliTests =
 
                 try
                     withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
-                        let exitCode, standardOut, _ =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--repair-local-state" |]
+                        let exitCode, standardOut, _ = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--repair-local-state" |]
 
                         action repositoryRoot exitCode standardOut)
                 finally
@@ -611,10 +587,7 @@ module DoctorCliTests =
             let scan () =
                 let configuration = Configuration.Current()
 
-                let status =
-                    (Services.readGraceStatusFile ())
-                        .GetAwaiter()
-                        .GetResult()
+                let status = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
 
                 let scanInput: Services.WorkingTreeScanInput =
                     {
@@ -626,10 +599,7 @@ module DoctorCliTests =
                         Libraries = Array.empty
                     }
 
-                match (Services.scanWorkingTreeForDifferencesReadOnly scanInput status)
-                    .GetAwaiter()
-                    .GetResult()
-                    with
+                match (Services.scanWorkingTreeForDifferencesReadOnly scanInput status).GetAwaiter().GetResult() with
                 | Ok differences ->
                     differences
                     |> Seq.map (fun difference -> string difference.RelativePath)
@@ -685,27 +655,19 @@ module DoctorCliTests =
                 Doctor.setBeforeRepairFirstServerReadForTests (fun () -> serverReadCalls <- serverReadCalls + 1)
 
                 try
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--repair-local-state" |]
+                    let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--repair-local-state" |]
 
                     exitCode |> should equal -1
                     standardError |> should equal String.Empty
 
                     use document = JsonDocument.Parse(standardOut)
 
-                    document
-                        .RootElement
-                        .GetProperty("Error")
-                        .GetString()
+                    document.RootElement.GetProperty("Error").GetString()
                     |> should contain "cached and persisted repository configuration do not match"
 
                     serverReadCalls |> should equal 0
 
-                    File.Exists(localStateDbPath root)
-                    |> should equal false
+                    File.Exists(localStateDbPath root) |> should equal false
                 finally
                     Doctor.resetAfterRepairCachedConfigurationForTests ()
                     Doctor.resetBeforeRepairFirstServerReadForTests ()))
@@ -721,13 +683,9 @@ module DoctorCliTests =
 
     /// Builds ensure valid local state db test data used to exercise CLI doctor behavior.
     let private ensureValidLocalStateDb root =
-        writeGraceConfig root "http://127.0.0.1:5000"
-        |> ignore
+        writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
-        LocalStateDb
-            .ensureDbInitialized(localStateDbPath root)
-            .GetAwaiter()
-            .GetResult()
+        LocalStateDb.ensureDbInitialized(localStateDbPath root).GetAwaiter().GetResult()
 
     /// Builds sha256 hex test data used to exercise CLI doctor behavior.
     let private sha256Hex (text: string) =
@@ -743,11 +701,7 @@ module DoctorCliTests =
         let bytes = Encoding.UTF8.GetBytes(content)
         use stream = new MemoryStream(bytes)
 
-        let blake3Hash =
-            Services
-                .computeBlake3ForFile(stream)
-                .GetAwaiter()
-                .GetResult()
+        let blake3Hash = Services.computeBlake3ForFile(stream).GetAwaiter().GetResult()
 
         LocalFileVersion.CreateWithHashes
             relativePath
@@ -761,8 +715,7 @@ module DoctorCliTests =
 
     /// Builds seed working tree snapshot test data used to exercise CLI doctor behavior.
     let private seedWorkingTreeSnapshot root =
-        writeGraceConfig root "http://127.0.0.1:5000"
-        |> ignore
+        writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
         let dbPath = localStateDbPath root
 
@@ -868,8 +821,7 @@ module DoctorCliTests =
 
     /// Builds seed schema version only test data used to exercise CLI doctor behavior.
     let private seedSchemaVersionOnly (dbPath: string) (schemaVersion: string) =
-        Directory.CreateDirectory(Path.GetDirectoryName(dbPath))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath)) |> ignore
 
         use connection = openRawConnection dbPath
         executeNonQuery connection "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
@@ -915,9 +867,7 @@ module DoctorCliTests =
 
     /// Parses json output for test assertions.
     let private parseJsonOutput (output: string) =
-        output
-            .TrimStart()
-            .StartsWith("{", StringComparison.Ordinal)
+        output.TrimStart().StartsWith("{", StringComparison.Ordinal)
         |> should equal true
 
         JsonDocument.Parse(output)
@@ -927,22 +877,16 @@ module DoctorCliTests =
         standardError |> should equal String.Empty
         standardOut |> should not' (contain "Elapsed:")
 
-        standardOut
-        |> should not' (contain "Grace Version Control System")
+        standardOut |> should not' (contain "Grace Version Control System")
 
-        standardOut
-        |> should not' (contain "Doctor checks")
+        standardOut |> should not' (contain "Doctor checks")
 
         parseJsonOutput standardOut
 
     /// Finds check by id used by the test scenario.
     let private findCheckById (checks: JsonElement) checkId =
         checks.EnumerateArray()
-        |> Seq.find (fun check ->
-            check
-                .GetProperty("Id")
-                .GetString()
-                .Equals(checkId, StringComparison.Ordinal))
+        |> Seq.find (fun check -> check.GetProperty("Id").GetString().Equals(checkId, StringComparison.Ordinal))
 
     /// Asserts that does not contain secrets matches the expected contract.
     let private assertDoesNotContainSecrets (secrets: string list) (standardOut: string) (standardError: string) =
@@ -1023,9 +967,7 @@ module DoctorCliTests =
     let ``doctor help works without config and shows v1 options`` () =
         withTempDir (fun root ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "doctor"
-                                                  "--help" |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "doctor"; "--help" |]
 
             exitCode |> should equal 0
             standardError |> should equal String.Empty
@@ -1035,19 +977,15 @@ module DoctorCliTests =
             standardOut |> should contain "--check"
             standardOut |> should contain "--strict"
 
-            standardOut
-            |> should contain "--repair-local-state"
+            standardOut |> should contain "--repair-local-state"
 
-            Directory.Exists(Path.Combine(root, ".grace"))
-            |> should equal false)
+            Directory.Exists(Path.Combine(root, ".grace")) |> should equal false)
 
     /// Verifies that explicit repair without repository configuration fails without creating local state.
     [<Test>]
     let ``doctor repair without configuration is non destructive`` () =
         withTempDir (fun root ->
-            let exitCode, _, _ =
-                runWithCapturedStdoutAndStderr [| "doctor"
-                                                  "--repair-local-state" |]
+            let exitCode, _, _ = runWithCapturedStdoutAndStderr [| "doctor"; "--repair-local-state" |]
 
             exitCode |> should not' (equal 0)
 
@@ -1059,78 +997,52 @@ module DoctorCliTests =
     let ``doctor list checks emits clean json envelope without config`` () =
         withTempDir (fun root ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "doctor"
-                                                  "--list-checks" |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--list-checks" |]
 
             exitCode |> should equal 0
 
             use document = assertCleanJsonOutput standardOut standardError
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            returnValue
-                .GetProperty("ReportVersion")
-                .GetString()
+            returnValue.GetProperty("ReportVersion").GetString()
             |> should equal "doctor-report-v1"
 
-            returnValue.GetProperty("Status").GetString()
-            |> should equal "Ok"
+            returnValue.GetProperty("Status").GetString() |> should equal "Ok"
 
-            returnValue.GetProperty("Checks").GetArrayLength()
-            |> should equal 26
+            returnValue.GetProperty("Checks").GetArrayLength() |> should equal 26
 
-            returnValue
-                .GetProperty("Catalog")
-                .GetArrayLength()
-            |> should equal 26
+            returnValue.GetProperty("Catalog").GetArrayLength() |> should equal 26
 
             let catalogIds =
-                returnValue
-                    .GetProperty("Catalog")
-                    .EnumerateArray()
+                returnValue.GetProperty("Catalog").EnumerateArray()
                 |> Seq.map (fun check -> check.GetProperty("Id").GetString())
                 |> Set.ofSeq
 
-            catalogIds
-            |> should contain "auth.source.detected"
+            catalogIds |> should contain "auth.source.detected"
 
-            catalogIds
-            |> should contain "auth.env-token.valid"
+            catalogIds |> should contain "auth.env-token.valid"
 
-            catalogIds
-            |> should contain "auth.token-file.unsupported"
+            catalogIds |> should contain "auth.token-file.unsupported"
 
-            catalogIds
-            |> should contain "auth.oidc.configuration"
+            catalogIds |> should contain "auth.oidc.configuration"
 
-            catalogIds
-            |> should contain "state.db.file-present"
+            catalogIds |> should contain "state.db.file-present"
 
-            catalogIds
-            |> should contain "state.db.read-only-open"
+            catalogIds |> should contain "state.db.read-only-open"
 
-            catalogIds
-            |> should contain "state.db.schema-version"
+            catalogIds |> should contain "state.db.schema-version"
 
-            catalogIds
-            |> should contain "state.db.required-tables"
+            catalogIds |> should contain "state.db.required-tables"
 
-            catalogIds
-            |> should contain "state.db.required-indexes"
+            catalogIds |> should contain "state.db.required-indexes"
 
-            catalogIds
-            |> should contain "state.db.integrity-check"
+            catalogIds |> should contain "state.db.integrity-check"
 
-            catalogIds
-            |> should contain "state.db.foreign-key-check"
+            catalogIds |> should contain "state.db.foreign-key-check"
 
-            catalogIds
-            |> should contain "state.db.watch-journal"
+            catalogIds |> should contain "state.db.watch-journal"
 
-            catalogIds
-            |> should contain "object-cache.index-readable"
+            catalogIds |> should contain "object-cache.index-readable"
 
             catalogIds |> should contain "working-tree.scan"
 
@@ -1139,19 +1051,15 @@ module DoctorCliTests =
             for checkId in serverCheckIds do
                 catalogIds |> should contain checkId
 
-            catalogIds
-            |> should contain "user-config.file.discover"
+            catalogIds |> should contain "user-config.file.discover"
 
-            catalogIds
-            |> should contain "ignore.entries.parse"
+            catalogIds |> should contain "ignore.entries.parse"
 
             let firstCheck = returnValue.GetProperty("Checks")[0]
 
-            firstCheck.GetProperty("Id").GetString()
-            |> should not' (equal String.Empty)
+            firstCheck.GetProperty("Id").GetString() |> should not' (equal String.Empty)
 
-            Directory.Exists(Path.Combine(root, ".grace"))
-            |> should equal false)
+            Directory.Exists(Path.Combine(root, ".grace")) |> should equal false)
 
     /// Verifies that doctor list checks offline keeps full catalog without probing.
     [<Test>]
@@ -1165,23 +1073,14 @@ module DoctorCliTests =
                     Task.FromResult noLifecycleProbe)
                 (fun () ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--list-checks"
-                                                          "--offline" |]
+                    let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--list-checks"; "--offline" |]
 
                     exitCode |> should equal 0
 
                     use document = assertCleanJsonOutput standardOut standardError
 
                     let catalogIds =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Catalog")
-                            .EnumerateArray()
+                        document.RootElement.GetProperty("ReturnValue").GetProperty("Catalog").EnumerateArray()
                         |> Seq.map (fun check -> check.GetProperty("Id").GetString())
                         |> Set.ofSeq
 
@@ -1189,29 +1088,21 @@ module DoctorCliTests =
 
                     catalogIds |> should contain "config.file.parse"
 
-                    catalogIds
-                    |> should contain "ignore.entries.parse"
+                    catalogIds |> should contain "ignore.entries.parse"
 
-                    catalogIds
-                    |> should contain "auth.source.detected"
+                    catalogIds |> should contain "auth.source.detected"
 
-                    catalogIds
-                    |> should contain "auth.env-token.valid"
+                    catalogIds |> should contain "auth.env-token.valid"
 
-                    catalogIds
-                    |> should contain "auth.token-file.unsupported"
+                    catalogIds |> should contain "auth.token-file.unsupported"
 
-                    catalogIds
-                    |> should contain "auth.oidc.configuration"
+                    catalogIds |> should contain "auth.oidc.configuration"
 
-                    catalogIds
-                    |> should contain "state.db.file-present"
+                    catalogIds |> should contain "state.db.file-present"
 
-                    catalogIds
-                    |> should contain "state.db.watch-journal"
+                    catalogIds |> should contain "state.db.watch-journal"
 
-                    catalogIds
-                    |> should contain "object-cache.index-readable"
+                    catalogIds |> should contain "object-cache.index-readable"
 
                     for checkId in serverCheckIds do
                         catalogIds |> should contain checkId
@@ -1223,8 +1114,7 @@ module DoctorCliTests =
     let ``doctor server healthz reachable warns when lifecycle status is deprecated`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://configured.example.test/base"
-                |> ignore
+                writeGraceConfig root "http://configured.example.test/base" |> ignore
 
                 let requests = ResizeArray<Doctor.ServerProbeRequest>()
 
@@ -1245,36 +1135,31 @@ module DoctorCliTests =
                     (fun () ->
                         /// Verifies that the CLI doctor scenario exits with the expected process status.
                         let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "server.healthz.reachable"
-                                                              "--check"
-                                                              "server.lifecycle.headers" |]
+                            runWithCapturedStdoutAndStderr
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "doctor"
+                                    "--check"
+                                    "server.healthz.reachable"
+                                    "--check"
+                                    "server.lifecycle.headers"
+                                |]
 
                         exitCode |> should equal 0
 
                         use document = assertCleanJsonOutput standardOut standardError
 
-                        let checks =
-                            document
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Checks")
+                        let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                        (findCheckById checks "server.healthz.reachable")
-                            .GetProperty("Status")
-                            .GetString()
+                        (findCheckById checks "server.healthz.reachable").GetProperty("Status").GetString()
                         |> should equal "Ok"
 
                         let lifecycle = findCheckById checks "server.lifecycle.headers"
 
-                        lifecycle.GetProperty("Status").GetString()
-                        |> should equal "Warning"
+                        lifecycle.GetProperty("Status").GetString() |> should equal "Warning"
 
-                        lifecycle.GetProperty("Summary").GetString()
-                        |> should contain "deprecated"
+                        lifecycle.GetProperty("Summary").GetString() |> should contain "deprecated"
 
                         requests.Count |> should equal 1
 
@@ -1289,8 +1174,7 @@ module DoctorCliTests =
     let ``doctor exact lifecycle headers fails when healthz returns non-success without lifecycle headers`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://example.test"
-                |> ignore
+                writeGraceConfig root "http://example.test" |> ignore
 
                 let requests = ResizeArray<Doctor.ServerProbeRequest>()
 
@@ -1305,11 +1189,7 @@ module DoctorCliTests =
                     (fun () ->
                         /// Verifies that the CLI doctor scenario exits with the expected process status.
                         let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "server.lifecycle.headers" |]
+                            runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.lifecycle.headers" |]
 
                         exitCode |> should equal 1
 
@@ -1317,8 +1197,7 @@ module DoctorCliTests =
 
                         let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-                        returnValue.GetProperty("Status").GetString()
-                        |> should equal "Failed"
+                        returnValue.GetProperty("Status").GetString() |> should equal "Failed"
 
                         let checks = returnValue.GetProperty("Checks")
 
@@ -1329,8 +1208,7 @@ module DoctorCliTests =
                         lifecycle.GetProperty("Id").GetString()
                         |> should equal "server.lifecycle.headers"
 
-                        lifecycle.GetProperty("Status").GetString()
-                        |> should equal "Failed"
+                        lifecycle.GetProperty("Status").GetString() |> should equal "Failed"
 
                         lifecycle.GetProperty("Summary").GetString()
                         |> should contain "HTTP 500 Internal Server Error"
@@ -1344,8 +1222,7 @@ module DoctorCliTests =
     let ``doctor server healthz uses GRACE_SERVER_URI over config and reports mismatch separately`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://configured.example.test"
-                |> ignore
+                writeGraceConfig root "http://configured.example.test" |> ignore
 
                 let requests = ResizeArray<Doctor.ServerProbeRequest>()
 
@@ -1357,32 +1234,27 @@ module DoctorCliTests =
                         (fun () ->
                             /// Verifies that the CLI doctor scenario exits with the expected process status.
                             let exitCode, standardOut, standardError =
-                                runWithCapturedStdoutAndStderr [| "--output"
-                                                                  "Json"
-                                                                  "doctor"
-                                                                  "--check"
-                                                                  "server-uri.consistency"
-                                                                  "--check"
-                                                                  "server.healthz.reachable" |]
+                                runWithCapturedStdoutAndStderr
+                                    [|
+                                        "--output"
+                                        "Json"
+                                        "doctor"
+                                        "--check"
+                                        "server-uri.consistency"
+                                        "--check"
+                                        "server.healthz.reachable"
+                                    |]
 
                             exitCode |> should equal 0
 
                             use document = assertCleanJsonOutput standardOut standardError
 
-                            let checks =
-                                document
-                                    .RootElement
-                                    .GetProperty("ReturnValue")
-                                    .GetProperty("Checks")
+                            let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                            (findCheckById checks "server-uri.consistency")
-                                .GetProperty("Status")
-                                .GetString()
+                            (findCheckById checks "server-uri.consistency").GetProperty("Status").GetString()
                             |> should equal "Warning"
 
-                            (findCheckById checks "server.healthz.reachable")
-                                .GetProperty("Status")
-                                .GetString()
+                            (findCheckById checks "server.healthz.reachable").GetProperty("Status").GetString()
                             |> should equal "Ok"
 
                             requests.Count |> should equal 1
@@ -1404,35 +1276,22 @@ module DoctorCliTests =
                         Doctor.ServerProbeTlsFailed "TLS negotiation failed while probing https://example.test/healthz: certificate error", "TLS"
                         Doctor.ServerProbeConnectionFailed "Could not connect to http://example.test/healthz: connection refused", "connect"
                     ] do
-                    writeGraceConfig root "http://example.test"
-                    |> ignore
+                    writeGraceConfig root "http://example.test" |> ignore
 
-                    withDoctorServerProbeFactory
-                        (fun _ -> Task.FromResult probeResult)
-                        (fun () ->
-                            /// Verifies that the CLI doctor scenario exits with the expected process status.
-                            let exitCode, standardOut, standardError =
-                                runWithCapturedStdoutAndStderr [| "--output"
-                                                                  "Json"
-                                                                  "doctor"
-                                                                  "--check"
-                                                                  "server.healthz.reachable" |]
+                    withDoctorServerProbeFactory (fun _ -> Task.FromResult probeResult) (fun () ->
+                        /// Verifies that the CLI doctor scenario exits with the expected process status.
+                        let exitCode, standardOut, standardError =
+                            runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.healthz.reachable" |]
 
-                            exitCode |> should equal 1
+                        exitCode |> should equal 1
 
-                            use document = assertCleanJsonOutput standardOut standardError
+                        use document = assertCleanJsonOutput standardOut standardError
 
-                            let check =
-                                document
-                                    .RootElement
-                                    .GetProperty("ReturnValue")
-                                    .GetProperty("Checks")[0]
+                        let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                            check.GetProperty("Status").GetString()
-                            |> should equal "Failed"
+                        check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                            check.GetProperty("Summary").GetString()
-                            |> should contain expectedText)
+                        check.GetProperty("Summary").GetString() |> should contain expectedText)
 
                 let lifecycleRejectionDiagnostics =
                     lifecycleDiagnostics
@@ -1453,39 +1312,26 @@ module DoctorCliTests =
                             Body = ""
                         }
 
-                withDoctorServerProbeFactory
-                    (fun _ -> Task.FromResult lifecycleRejection)
-                    (fun () ->
-                        /// Verifies that the CLI doctor scenario exits with the expected process status.
-                        let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "server.healthz.reachable" |]
+                withDoctorServerProbeFactory (fun _ -> Task.FromResult lifecycleRejection) (fun () ->
+                    /// Verifies that the CLI doctor scenario exits with the expected process status.
+                    let exitCode, standardOut, standardError =
+                        runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.healthz.reachable" |]
 
-                        exitCode |> should equal 1
+                    exitCode |> should equal 1
 
-                        use document = assertCleanJsonOutput standardOut standardError
+                    use document = assertCleanJsonOutput standardOut standardError
 
-                        let check =
-                            document
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Checks")[0]
+                    let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                        check.GetProperty("Status").GetString()
-                        |> should equal "Failed"
+                    check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                        let summary = check.GetProperty("Summary").GetString()
+                    let summary = check.GetProperty("Summary").GetString()
 
-                        summary |> should contain "unsupported"
+                    summary |> should contain "unsupported"
 
-                        summary
-                        |> should contain "Update the Grace CLI/SDK"
+                    summary |> should contain "Update the Grace CLI/SDK"
 
-                        summary
-                        |> should not' (contain "check server health and GRACE_SERVER_URI"))
+                    summary |> should not' (contain "check server health and GRACE_SERVER_URI"))
 
                 writeGraceConfig root "not-a-uri" |> ignore
 
@@ -1498,27 +1344,17 @@ module DoctorCliTests =
                     (fun () ->
                         /// Verifies that the CLI doctor scenario exits with the expected process status.
                         let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "server.healthz.reachable" |]
+                            runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.healthz.reachable" |]
 
                         exitCode |> should equal 1
 
                         use document = assertCleanJsonOutput standardOut standardError
 
-                        let check =
-                            document
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Checks")[0]
+                        let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                        check.GetProperty("Status").GetString()
-                        |> should equal "Failed"
+                        check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                        check.GetProperty("Summary").GetString()
-                        |> should contain "not an absolute URI"
+                        check.GetProperty("Summary").GetString() |> should contain "not an absolute URI"
 
                         !requestCount |> should equal 0)))
 
@@ -1527,54 +1363,39 @@ module DoctorCliTests =
     let ``doctor server lifecycle malformed date and non https update url warn cleanly`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://example.test"
-                |> ignore
+                writeGraceConfig root "http://example.test" |> ignore
 
                 let diagnostics =
                     lifecycleDiagnostics (Some "unsupported") (Some "not-a-date") (Some "0.1.0") None (Some "http://example.test/update") (Some false) true
 
-                withDoctorServerProbeFactory
-                    (fun _ -> Task.FromResult(successfulProbeWithLifecycle diagnostics))
-                    (fun () ->
-                        /// Verifies that the CLI doctor scenario exits with the expected process status.
-                        let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "server.lifecycle.headers" |]
+                withDoctorServerProbeFactory (fun _ -> Task.FromResult(successfulProbeWithLifecycle diagnostics)) (fun () ->
+                    /// Verifies that the CLI doctor scenario exits with the expected process status.
+                    let exitCode, standardOut, standardError =
+                        runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.lifecycle.headers" |]
 
-                        exitCode |> should equal 0
+                    exitCode |> should equal 0
 
-                        use document = assertCleanJsonOutput standardOut standardError
+                    use document = assertCleanJsonOutput standardOut standardError
 
-                        let check =
-                            document
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Checks")[0]
+                    let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                        check.GetProperty("Status").GetString()
-                        |> should equal "Warning"
+                    check.GetProperty("Status").GetString() |> should equal "Warning"
 
-                        check.GetProperty("Summary").GetString()
-                        |> should contain "not-a-date"
+                    check.GetProperty("Summary").GetString() |> should contain "not-a-date"
 
-                        let summary = check.GetProperty("Summary").GetString()
+                    let summary = check.GetProperty("Summary").GetString()
 
-                        summary
-                        |> should contain "updateUrl=<suppressed because server value was not HTTPS>"
+                    summary
+                    |> should contain "updateUrl=<suppressed because server value was not HTTPS>"
 
-                        summary
-                        |> should not' (contain "http://example.test/update"))))
+                    summary |> should not' (contain "http://example.test/update"))))
 
     /// Verifies that doctor server explicit checks offline skip without network calls.
     [<Test>]
     let ``doctor server explicit checks offline skip without network calls`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://example.test"
-                |> ignore
+                writeGraceConfig root "http://example.test" |> ignore
 
                 let requestCount = ref 0
 
@@ -1585,35 +1406,32 @@ module DoctorCliTests =
                     (fun () ->
                         /// Verifies that the CLI doctor scenario exits with the expected process status.
                         let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--offline"
-                                                              "--check"
-                                                              "server.healthz.reachable"
-                                                              "--check"
-                                                              "server.lifecycle.headers"
-                                                              "--check"
-                                                              "server.auth-principal.available" |]
+                            runWithCapturedStdoutAndStderr
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "doctor"
+                                    "--offline"
+                                    "--check"
+                                    "server.healthz.reachable"
+                                    "--check"
+                                    "server.lifecycle.headers"
+                                    "--check"
+                                    "server.auth-principal.available"
+                                |]
 
                         exitCode |> should equal 0
 
                         use document = assertCleanJsonOutput standardOut standardError
 
-                        let checks =
-                            document
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Checks")
+                        let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                         checks.GetArrayLength() |> should equal 3
 
                         for check in checks.EnumerateArray() do
-                            check.GetProperty("Status").GetString()
-                            |> should equal "Skipped"
+                            check.GetProperty("Status").GetString() |> should equal "Skipped"
 
-                            check.GetProperty("Summary").GetString()
-                            |> should contain "--offline"
+                            check.GetProperty("Summary").GetString() |> should contain "--offline"
 
                         !requestCount |> should equal 0)))
 
@@ -1622,8 +1440,7 @@ module DoctorCliTests =
     let ``doctor server principal skips without valid PAT and runs with non refreshing PAT only`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://example.test"
-                |> ignore
+                writeGraceConfig root "http://example.test" |> ignore
 
                 let requestCount = ref 0
 
@@ -1634,24 +1451,15 @@ module DoctorCliTests =
                     (fun () ->
                         /// Verifies that the CLI doctor scenario exits with the expected process status.
                         let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "server.auth-principal.available" |]
+                            runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.auth-principal.available" |]
 
                         exitCode |> should equal 0
 
                         use document = assertCleanJsonOutput standardOut standardError
 
-                        let check =
-                            document
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Checks")[0]
+                        let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                        check.GetProperty("Status").GetString()
-                        |> should equal "Skipped"
+                        check.GetProperty("Status").GetString() |> should equal "Skipped"
 
                         check.GetProperty("Summary").GetString()
                         |> should contain "no valid non-refreshing"
@@ -1666,23 +1474,14 @@ module DoctorCliTests =
                         (fun () ->
                             /// Verifies that the CLI doctor scenario exits with the expected process status.
                             let exitCode, standardOut, standardError =
-                                runWithCapturedStdoutAndStderr [| "--output"
-                                                                  "Json"
-                                                                  "doctor"
-                                                                  "--check"
-                                                                  "server.auth-principal.available" |]
+                                runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.auth-principal.available" |]
 
                             exitCode |> should equal 0
                             use document = assertCleanJsonOutput standardOut standardError
 
-                            let check =
-                                document
-                                    .RootElement
-                                    .GetProperty("ReturnValue")
-                                    .GetProperty("Checks")[0]
+                            let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                            check.GetProperty("Status").GetString()
-                            |> should equal "Skipped"
+                            check.GetProperty("Status").GetString() |> should equal "Skipped"
 
                             !requestCount |> should equal 0))
 
@@ -1697,84 +1496,67 @@ module DoctorCliTests =
                         (fun () ->
                             /// Verifies that the CLI doctor scenario exits with the expected process status.
                             let exitCode, standardOut, standardError =
-                                runWithCapturedStdoutAndStderr [| "--output"
-                                                                  "Json"
-                                                                  "doctor"
-                                                                  "--check"
-                                                                  "server.auth-principal.available" |]
+                                runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.auth-principal.available" |]
 
                             exitCode |> should equal 0
                             assertDoesNotContainSecrets [ token ] standardOut standardError
 
                             use document = assertCleanJsonOutput standardOut standardError
 
-                            let check =
-                                document
-                                    .RootElement
-                                    .GetProperty("ReturnValue")
-                                    .GetProperty("Checks")[0]
+                            let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                            check.GetProperty("Status").GetString()
-                            |> should equal "Ok"
+                            check.GetProperty("Status").GetString() |> should equal "Ok"
 
                             principalRequests.Count |> should equal 1
 
-                            principalRequests[0].RelativePath
-                            |> should equal "authenticate/me"
+                            principalRequests[0].RelativePath |> should equal "authenticate/me"
 
-                            principalRequests[0].BearerToken
-                            |> should equal (Some token)))))
+                            principalRequests[0].BearerToken |> should equal (Some token)))))
 
     /// Verifies that doctor server output modes and select stay clean.
     [<Test>]
     let ``doctor server output modes and select stay clean`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://example.test"
-                |> ignore
+                writeGraceConfig root "http://example.test" |> ignore
 
-                withDoctorServerProbeFactory
-                    (fun _ -> Task.FromResult noLifecycleProbe)
-                    (fun () ->
-                        for output in [ "Silent"; "Minimal" ] do
-                            /// Verifies that the CLI doctor scenario exits with the expected process status.
-                            let exitCode, standardOut, standardError =
-                                runWithCapturedStdoutAndStderr [| "--output"
-                                                                  output
-                                                                  "doctor"
-                                                                  "--check"
-                                                                  "server.healthz.reachable" |]
-
-                            exitCode |> should equal 0
-                            standardOut |> should equal String.Empty
-                            standardError |> should equal String.Empty
-
+                withDoctorServerProbeFactory (fun _ -> Task.FromResult noLifecycleProbe) (fun () ->
+                    for output in [ "Silent"; "Minimal" ] do
                         /// Verifies that the CLI doctor scenario exits with the expected process status.
                         let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Verbose"
-                                                              "doctor"
-                                                              "--check"
-                                                              "server.healthz.reachable"
-                                                              "--select"
-                                                              "Status" |]
+                            runWithCapturedStdoutAndStderr [| "--output"; output; "doctor"; "--check"; "server.healthz.reachable" |]
 
                         exitCode |> should equal 0
+                        standardOut |> should equal String.Empty
                         standardError |> should equal String.Empty
-                        standardOut.Trim() |> should equal "\"Ok\""
 
-                        standardOut
-                        |> should not' (contain "Grace doctor")
+                    /// Verifies that the CLI doctor scenario exits with the expected process status.
+                    let exitCode, standardOut, standardError =
+                        runWithCapturedStdoutAndStderr
+                            [|
+                                "--output"
+                                "Verbose"
+                                "doctor"
+                                "--check"
+                                "server.healthz.reachable"
+                                "--select"
+                                "Status"
+                            |]
 
-                        standardOut |> should not' (contain "healthz"))))
+                    exitCode |> should equal 0
+                    standardError |> should equal String.Empty
+                    standardOut.Trim() |> should equal "\"Ok\""
+
+                    standardOut |> should not' (contain "Grace doctor")
+
+                    standardOut |> should not' (contain "healthz"))))
 
     /// Verifies that doctor server selected output is clean for failure warning offline and principal cases.
     [<Test>]
     let ``doctor server selected output is clean for failure warning offline and principal cases`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://example.test"
-                |> ignore
+                writeGraceConfig root "http://example.test" |> ignore
 
                 /// Asserts that selected status matches the expected contract.
                 let assertSelectedStatus expectedExitCode expectedStatus args probeResult token =
@@ -1793,12 +1575,12 @@ module DoctorCliTests =
                                 standardError |> should equal String.Empty
                                 standardOut.Trim() |> should equal expectedStatus
 
-                                standardOut
-                                |> should not' (contain "Grace doctor")
+                                standardOut |> should not' (contain "Grace doctor")
 
                                 standardOut |> should not' (contain "EventTime")
 
-                                if Array.contains "--offline" args then !requestCount |> should equal 0))
+                                if Array.contains "--offline" args then
+                                    !requestCount |> should equal 0))
 
                 assertSelectedStatus
                     1
@@ -1887,26 +1669,24 @@ module DoctorCliTests =
         withTempDir (fun _ ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
             let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "doctor"
-                                                  "--check"
-                                                  "CLI.CATALOG"
-                                                  "--check"
-                                                  "configuration" |]
+                runWithCapturedStdoutAndStderr
+                    [|
+                        "--output"
+                        "Json"
+                        "doctor"
+                        "--check"
+                        "CLI.CATALOG"
+                        "--check"
+                        "configuration"
+                    |]
 
             exitCode |> should equal 0
 
             use document = assertCleanJsonOutput standardOut standardError
 
-            let checks =
-                document
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("Checks")
+            let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-            checks.GetArrayLength()
-            |> should be (greaterThanOrEqualTo 5))
+            checks.GetArrayLength() |> should be (greaterThanOrEqualTo 5))
 
     /// Verifies that doctor explicit check includes non default catalog entry without full.
     [<Test>]
@@ -1914,26 +1694,25 @@ module DoctorCliTests =
         withTempDir (fun _ ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
             let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "doctor"
-                                                  "--offline"
-                                                  "--check"
-                                                  "server.healthz.reachable" |]
+                runWithCapturedStdoutAndStderr
+                    [|
+                        "--output"
+                        "Json"
+                        "doctor"
+                        "--offline"
+                        "--check"
+                        "server.healthz.reachable"
+                    |]
 
             exitCode |> should equal 0
 
             use document = assertCleanJsonOutput standardOut standardError
 
-            let checks =
-                document
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("Checks")
+            let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
             checks.GetArrayLength() |> should equal 1
 
-            checks[ 0 ].GetProperty("Id").GetString()
+            checks[0].GetProperty("Id").GetString()
             |> should equal "server.healthz.reachable")
 
     /// Verifies that doctor auth detects valid grace token without printing raw value.
@@ -1945,35 +1724,30 @@ module DoctorCliTests =
             withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "auth.source.detected"
-                                                      "--check"
-                                                      "auth.env-token.valid" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "auth.source.detected"
+                            "--check"
+                            "auth.env-token.valid"
+                        |]
 
                 exitCode |> should equal 0
                 assertDoesNotContainSecrets [ token ] standardOut standardError
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                 checks.GetArrayLength() |> should equal 2
 
-                (findCheckById checks "auth.source.detected")
-                    .GetProperty("Summary")
-                    .GetString()
+                (findCheckById checks "auth.source.detected").GetProperty("Summary").GetString()
                 |> should contain "GRACE_TOKEN PAT"
 
-                (findCheckById checks "auth.env-token.valid")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "auth.env-token.valid").GetProperty("Status").GetString()
                 |> should equal "Ok"))
 
     /// Verifies that doctor auth accepts bearer grace token without printing raw value.
@@ -1986,33 +1760,28 @@ module DoctorCliTests =
             withEnv Constants.EnvironmentVariables.GraceToken (Some bearerToken) (fun () ->
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "auth.source.detected"
-                                                      "--check"
-                                                      "auth.env-token.valid" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "auth.source.detected"
+                            "--check"
+                            "auth.env-token.valid"
+                        |]
 
                 exitCode |> should equal 0
                 assertDoesNotContainSecrets [ token; bearerToken ] standardOut standardError
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                (findCheckById checks "auth.source.detected")
-                    .GetProperty("Summary")
-                    .GetString()
+                (findCheckById checks "auth.source.detected").GetProperty("Summary").GetString()
                 |> should contain "GRACE_TOKEN PAT"
 
-                (findCheckById checks "auth.env-token.valid")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "auth.env-token.valid").GetProperty("Status").GetString()
                 |> should equal "Ok"))
 
     /// Verifies that doctor auth rejects invalid grace token safely.
@@ -2023,11 +1792,7 @@ module DoctorCliTests =
             withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "auth.env-token.valid" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "auth.env-token.valid" |]
 
                 exitCode |> should equal 1
 
@@ -2036,17 +1801,11 @@ module DoctorCliTests =
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                check.GetProperty("Summary").GetString()
-                |> should contain "GRACE_TOKEN"))
+                check.GetProperty("Summary").GetString() |> should contain "GRACE_TOKEN"))
 
     /// Verifies that doctor auth treats blank grace token as unset and continues oidc inspection.
     [<TestCase("")>]
@@ -2060,40 +1819,33 @@ module DoctorCliTests =
                             withEnv Constants.EnvironmentVariables.GraceAuthOidcM2mClientSecret (Some "m2m-client-secret") (fun () ->
                                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                                 let exitCode, standardOut, standardError =
-                                    runWithCapturedStdoutAndStderr [| "--output"
-                                                                      "Json"
-                                                                      "doctor"
-                                                                      "--check"
-                                                                      "auth.source.detected"
-                                                                      "--check"
-                                                                      "auth.env-token.valid"
-                                                                      "--check"
-                                                                      "auth.oidc.configuration" |]
+                                    runWithCapturedStdoutAndStderr
+                                        [|
+                                            "--output"
+                                            "Json"
+                                            "doctor"
+                                            "--check"
+                                            "auth.source.detected"
+                                            "--check"
+                                            "auth.env-token.valid"
+                                            "--check"
+                                            "auth.oidc.configuration"
+                                        |]
 
                                 exitCode |> should equal 0
                                 assertDoesNotContainSecrets [ "m2m-client-secret" ] standardOut standardError
 
                                 use document = assertCleanJsonOutput standardOut standardError
 
-                                let checks =
-                                    document
-                                        .RootElement
-                                        .GetProperty("ReturnValue")
-                                        .GetProperty("Checks")
+                                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                                (findCheckById checks "auth.source.detected")
-                                    .GetProperty("Summary")
-                                    .GetString()
+                                (findCheckById checks "auth.source.detected").GetProperty("Summary").GetString()
                                 |> should contain "OIDC M2M environment"
 
-                                (findCheckById checks "auth.env-token.valid")
-                                    .GetProperty("Status")
-                                    .GetString()
+                                (findCheckById checks "auth.env-token.valid").GetProperty("Status").GetString()
                                 |> should equal "Skipped"
 
-                                (findCheckById checks "auth.oidc.configuration")
-                                    .GetProperty("Status")
-                                    .GetString()
+                                (findCheckById checks "auth.oidc.configuration").GetProperty("Status").GetString()
                                 |> should equal "Ok"))))))
 
     /// Verifies that doctor auth reports unsupported grace token file with grace token remediation.
@@ -2105,28 +1857,18 @@ module DoctorCliTests =
             withEnv Constants.EnvironmentVariables.GraceTokenFile (Some tokenFilePath) (fun () ->
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "auth.token-file.unsupported" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "auth.token-file.unsupported" |]
 
                 exitCode |> should equal 1
                 assertDoesNotContainSecrets [ tokenFilePath ] standardOut standardError
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                check.GetProperty("Summary").GetString()
-                |> should contain "GRACE_TOKEN"))
+                check.GetProperty("Summary").GetString() |> should contain "GRACE_TOKEN"))
 
     /// Verifies that doctor auth treats blank grace token file as unset for explicit checks.
     [<TestCase("")>]
@@ -2136,24 +1878,15 @@ module DoctorCliTests =
             withEnv Constants.EnvironmentVariables.GraceTokenFile (Some tokenFileValue) (fun () ->
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "auth.token-file.unsupported" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "auth.token-file.unsupported" |]
 
                 exitCode |> should equal 0
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Ok"
+                check.GetProperty("Status").GetString() |> should equal "Ok"
 
                 check.GetProperty("Summary").GetString()
                 |> should contain "GRACE_TOKEN_FILE is not set."))
@@ -2165,24 +1898,15 @@ module DoctorCliTests =
         withTempDir (fun _ ->
             withEnv Constants.EnvironmentVariables.GraceTokenFile (Some tokenFileValue) (fun () ->
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor" |]
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor" |]
 
                 exitCode |> should equal 0
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                (findCheckById checks "auth.token-file.unsupported")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "auth.token-file.unsupported").GetProperty("Status").GetString()
                 |> should equal "Ok"))
 
     /// Verifies that doctor auth missing environment warns and skips token validation.
@@ -2191,39 +1915,32 @@ module DoctorCliTests =
         withTempDir (fun _ ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
             let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "doctor"
-                                                  "--check"
-                                                  "auth.source.detected"
-                                                  "--check"
-                                                  "auth.env-token.valid"
-                                                  "--check"
-                                                  "auth.oidc.configuration" |]
+                runWithCapturedStdoutAndStderr
+                    [|
+                        "--output"
+                        "Json"
+                        "doctor"
+                        "--check"
+                        "auth.source.detected"
+                        "--check"
+                        "auth.env-token.valid"
+                        "--check"
+                        "auth.oidc.configuration"
+                    |]
 
             exitCode |> should equal 0
 
             use document = assertCleanJsonOutput standardOut standardError
 
-            let checks =
-                document
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("Checks")
+            let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-            (findCheckById checks "auth.source.detected")
-                .GetProperty("Status")
-                .GetString()
+            (findCheckById checks "auth.source.detected").GetProperty("Status").GetString()
             |> should equal "Warning"
 
-            (findCheckById checks "auth.env-token.valid")
-                .GetProperty("Status")
-                .GetString()
+            (findCheckById checks "auth.env-token.valid").GetProperty("Status").GetString()
             |> should equal "Skipped"
 
-            (findCheckById checks "auth.oidc.configuration")
-                .GetProperty("Status")
-                .GetString()
+            (findCheckById checks "auth.oidc.configuration").GetProperty("Status").GetString()
             |> should equal "Skipped")
 
     /// Verifies that doctor auth reports partial oidc m2 m and cli configuration without secret values.
@@ -2239,28 +1956,18 @@ module DoctorCliTests =
                     withEnv Constants.EnvironmentVariables.GraceAuthOidcCliClientId (Some cliClientId) (fun () ->
                         /// Verifies that the CLI doctor scenario exits with the expected process status.
                         let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "auth.oidc.configuration" |]
+                            runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "auth.oidc.configuration" |]
 
                         exitCode |> should equal 0
                         assertDoesNotContainSecrets [ authority; m2mSecret; cliClientId ] standardOut standardError
 
                         use document = assertCleanJsonOutput standardOut standardError
 
-                        let check =
-                            document
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Checks")[0]
+                        let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                        check.GetProperty("Status").GetString()
-                        |> should equal "Warning"
+                        check.GetProperty("Status").GetString() |> should equal "Warning"
 
-                        check.GetProperty("Summary").GetString()
-                        |> should contain "partial"))))
+                        check.GetProperty("Summary").GetString() |> should contain "partial"))))
 
     /// Verifies that doctor auth treats blank oidc required values as missing.
     [<Test>]
@@ -2272,25 +1979,16 @@ module DoctorCliTests =
                         withEnv Constants.EnvironmentVariables.GraceAuthOidcM2mClientSecret (Some "m2m-client-secret") (fun () ->
                             /// Verifies that the CLI doctor scenario exits with the expected process status.
                             let exitCode, standardOut, standardError =
-                                runWithCapturedStdoutAndStderr [| "--output"
-                                                                  "Json"
-                                                                  "doctor"
-                                                                  "--check"
-                                                                  "auth.oidc.configuration" |]
+                                runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "auth.oidc.configuration" |]
 
                             exitCode |> should equal 0
                             assertDoesNotContainSecrets [ "m2m-client-secret" ] standardOut standardError
 
                             use document = assertCleanJsonOutput standardOut standardError
 
-                            let check =
-                                document
-                                    .RootElement
-                                    .GetProperty("ReturnValue")
-                                    .GetProperty("Checks")[0]
+                            let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                            check.GetProperty("Status").GetString()
-                            |> should equal "Warning"
+                            check.GetProperty("Status").GetString() |> should equal "Warning"
 
                             check.GetProperty("Summary").GetString()
                             |> should contain Constants.EnvironmentVariables.GraceAuthOidcAuthority)))))
@@ -2300,21 +1998,20 @@ module DoctorCliTests =
     [<TestCase("Verbose")>]
     let ``doctor auth select output is clean for valid and invalid auth states`` output =
         withTempDir (fun _ ->
-            for token, expectedStatus in
-                [
-                    validPat (), "\"Ok\""
-                    "not-a-pat", "\"Failed\""
-                ] do
+            for token, expectedStatus in [ validPat (), "\"Ok\""; "not-a-pat", "\"Failed\"" ] do
                 withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
                     let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          output
-                                                          "doctor"
-                                                          "--check"
-                                                          "auth.env-token.valid"
-                                                          "--select"
-                                                          "Status" |]
+                        runWithCapturedStdoutAndStderr
+                            [|
+                                "--output"
+                                output
+                                "doctor"
+                                "--check"
+                                "auth.env-token.valid"
+                                "--select"
+                                "Status"
+                            |]
 
                     if expectedStatus = "\"Ok\"" then
                         exitCode |> should equal 0
@@ -2325,8 +2022,7 @@ module DoctorCliTests =
                     standardOut.Trim() |> should equal expectedStatus
                     assertDoesNotContainSecrets [ token ] standardOut standardError
 
-                    standardOut
-                    |> should not' (contain "Grace doctor")
+                    standardOut |> should not' (contain "Grace doctor")
 
                     standardOut |> should not' (contain "EventTime")))
 
@@ -2335,11 +2031,7 @@ module DoctorCliTests =
     let ``doctor list checks includes local-state and object-cache catalog ids`` () =
         withTempDir (fun _ ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "doctor"
-                                                  "--list-checks"
-                                                  "--select"
-                                                  "Catalog" |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "doctor"; "--list-checks"; "--select"; "Catalog" |]
 
             exitCode |> should equal 0
             standardError |> should equal String.Empty
@@ -2363,12 +2055,7 @@ module DoctorCliTests =
                 let beforeRoot = snapshotFiles root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--select"
-                                                      "Checks" |]
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--select"; "Checks" |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
@@ -2377,8 +2064,7 @@ module DoctorCliTests =
                 let checks = document.RootElement
                 let workingTree = findCheckById checks "working-tree.scan"
 
-                workingTree.GetProperty("Status").GetString()
-                |> should equal "Skipped"
+                workingTree.GetProperty("Status").GetString() |> should equal "Skipped"
 
                 workingTree.GetProperty("Summary").GetString()
                 |> should contain "Skipped in the default profile"
@@ -2398,13 +2084,7 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--full"
-                                                      "--offline"
-                                                      "--select"
-                                                      "Checks" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--full"; "--offline"; "--select"; "Checks" |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
@@ -2412,8 +2092,7 @@ module DoctorCliTests =
 
                 let workingTree = findCheckById document.RootElement "working-tree.scan"
 
-                workingTree.GetProperty("Status").GetString()
-                |> should equal "Warning"
+                workingTree.GetProperty("Status").GetString() |> should equal "Warning"
 
                 let summary = workingTree.GetProperty("Summary").GetString()
 
@@ -2423,8 +2102,7 @@ module DoctorCliTests =
                 summary |> should contain "1 deleted"
                 summary |> should contain "grace maintenance scan"
 
-                summary
-                |> should contain "grace maintenance update-index"
+                summary |> should contain "grace maintenance update-index"
 
                 summary |> should not' (contain "mtime-only.txt")
 
@@ -2443,25 +2121,26 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "working-tree.scan"
-                                                      "--select"
-                                                      "Checks" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "working-tree.scan"
+                            "--select"
+                            "Checks"
+                        |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
                 use document = JsonDocument.Parse(standardOut)
 
-                document.RootElement.GetArrayLength()
-                |> should equal 1
+                document.RootElement.GetArrayLength() |> should equal 1
 
                 let workingTree = findCheckById document.RootElement "working-tree.scan"
 
-                workingTree.GetProperty("Status").GetString()
-                |> should equal "Warning"
+                workingTree.GetProperty("Status").GetString() |> should equal "Warning"
 
                 let summary = workingTree.GetProperty("Summary").GetString()
 
@@ -2488,8 +2167,7 @@ module DoctorCliTests =
                     |]
 
                 for ignoredPath in ignoredPaths do
-                    Directory.CreateDirectory(Path.GetDirectoryName(ignoredPath))
-                    |> ignore
+                    Directory.CreateDirectory(Path.GetDirectoryName(ignoredPath)) |> ignore
 
                     File.WriteAllText(ignoredPath, "ignored generated content")
 
@@ -2497,25 +2175,26 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "working-tree.scan"
-                                                      "--select"
-                                                      "Checks" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "working-tree.scan"
+                            "--select"
+                            "Checks"
+                        |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
                 use document = JsonDocument.Parse(standardOut)
 
-                document.RootElement.GetArrayLength()
-                |> should equal 1
+                document.RootElement.GetArrayLength() |> should equal 1
 
                 let workingTree = findCheckById document.RootElement "working-tree.scan"
 
-                workingTree.GetProperty("Status").GetString()
-                |> should equal "Warning"
+                workingTree.GetProperty("Status").GetString() |> should equal "Warning"
 
                 let summary = workingTree.GetProperty("Summary").GetString()
 
@@ -2537,8 +2216,7 @@ module DoctorCliTests =
 
                 let buildOutput = Path.Combine(root, "build", "generated.txt")
 
-                Directory.CreateDirectory(Path.GetDirectoryName(buildOutput))
-                |> ignore
+                Directory.CreateDirectory(Path.GetDirectoryName(buildOutput)) |> ignore
 
                 File.WriteAllText(buildOutput, "generated content that should be detected")
 
@@ -2546,25 +2224,26 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "working-tree.scan"
-                                                      "--select"
-                                                      "Checks" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "working-tree.scan"
+                            "--select"
+                            "Checks"
+                        |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
                 use document = JsonDocument.Parse(standardOut)
 
-                document.RootElement.GetArrayLength()
-                |> should equal 1
+                document.RootElement.GetArrayLength() |> should equal 1
 
                 let workingTree = findCheckById document.RootElement "working-tree.scan"
 
-                workingTree.GetProperty("Status").GetString()
-                |> should equal "Warning"
+                workingTree.GetProperty("Status").GetString() |> should equal "Warning"
 
                 let summary = workingTree.GetProperty("Summary").GetString()
 
@@ -2582,37 +2261,35 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 seedWorkingTreeSnapshot root |> ignore
 
-                withWorkingTreeScanner
-                    (fun _ _ -> Task.FromResult(Error "simulated read-only scan failure"))
-                    (fun () ->
-                        /// Verifies that the CLI doctor scenario exits with the expected process status.
-                        let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "working-tree.scan"
-                                                              "--strict"
-                                                              "--select"
-                                                              "Checks" |]
+                withWorkingTreeScanner (fun _ _ -> Task.FromResult(Error "simulated read-only scan failure")) (fun () ->
+                    /// Verifies that the CLI doctor scenario exits with the expected process status.
+                    let exitCode, standardOut, standardError =
+                        runWithCapturedStdoutAndStderr
+                            [|
+                                "--output"
+                                "Json"
+                                "doctor"
+                                "--check"
+                                "working-tree.scan"
+                                "--strict"
+                                "--select"
+                                "Checks"
+                            |]
 
-                        exitCode |> should equal 1
-                        standardError |> should equal String.Empty
-                        use document = JsonDocument.Parse(standardOut)
+                    exitCode |> should equal 1
+                    standardError |> should equal String.Empty
+                    use document = JsonDocument.Parse(standardOut)
 
-                        document.RootElement.GetArrayLength()
-                        |> should equal 1
+                    document.RootElement.GetArrayLength() |> should equal 1
 
-                        let workingTree = findCheckById document.RootElement "working-tree.scan"
+                    let workingTree = findCheckById document.RootElement "working-tree.scan"
 
-                        workingTree.GetProperty("Status").GetString()
-                        |> should equal "Failed"
+                    workingTree.GetProperty("Status").GetString() |> should equal "Failed"
 
-                        workingTree.GetProperty("Severity").GetString()
-                        |> should equal "Error"
+                    workingTree.GetProperty("Severity").GetString() |> should equal "Error"
 
-                        workingTree.GetProperty("Summary").GetString()
-                        |> should contain "Working-tree scan failed without updating local state: simulated read-only scan failure")))
+                    workingTree.GetProperty("Summary").GetString()
+                    |> should contain "Working-tree scan failed without updating local state: simulated read-only scan failure")))
 
     /// Verifies that doctor working tree category selector runs scan.
     [<Test>]
@@ -2623,25 +2300,26 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "working-tree"
-                                                      "--select"
-                                                      "Checks" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "working-tree"
+                            "--select"
+                            "Checks"
+                        |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
                 use document = JsonDocument.Parse(standardOut)
 
-                document.RootElement.GetArrayLength()
-                |> should equal 1
+                document.RootElement.GetArrayLength() |> should equal 1
 
                 let workingTree = findCheckById document.RootElement "working-tree.scan"
 
-                workingTree.GetProperty("Status").GetString()
-                |> should equal "Warning"))
+                workingTree.GetProperty("Status").GetString() |> should equal "Warning"))
 
     /// Verifies that doctor working tree default quiet modes emit no successful diagnostic output.
     [<TestCase("Silent")>]
@@ -2658,12 +2336,7 @@ module DoctorCliTests =
                 File.Delete(Path.Combine(root, "added.txt"))
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      output
-                                                      "doctor"
-                                                      "--check"
-                                                      "working-tree.scan" |]
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; output; "doctor"; "--check"; "working-tree.scan" |]
 
                 exitCode |> should equal 0
                 standardOut |> should equal String.Empty
@@ -2678,52 +2351,53 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Verbose"
-                                                      "doctor"
-                                                      "--full"
-                                                      "--offline"
-                                                      "--select"
-                                                      "Status" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Verbose"
+                            "doctor"
+                            "--full"
+                            "--offline"
+                            "--select"
+                            "Status"
+                        |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
                 standardOut.Trim() |> should equal "\"Warning\""
 
-                standardOut
-                |> should not' (contain "Grace doctor")
+                standardOut |> should not' (contain "Grace doctor")
 
-                standardOut
-                |> should not' (contain "scanForDifferences")
+                standardOut |> should not' (contain "scanForDifferences")
 
-                standardOut
-                |> should not' (contain "Working tree differs")))
+                standardOut |> should not' (contain "Working tree differs")))
 
     /// Verifies that doctor working tree scan skips unreadable snapshot inside report without creating database.
     [<Test>]
     let ``doctor working-tree scan skips unreadable snapshot inside report without creating database`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 let dbPath = localStateDbPath root
 
-                Directory.CreateDirectory(Path.GetDirectoryName(dbPath))
-                |> ignore
+                Directory.CreateDirectory(Path.GetDirectoryName(dbPath)) |> ignore
 
                 File.WriteAllText(dbPath, "not a sqlite database")
                 let beforeRoot = snapshotFiles root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "working-tree.scan"
-                                                      "--select"
-                                                      "Checks" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "working-tree.scan"
+                            "--select"
+                            "Checks"
+                        |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
@@ -2731,8 +2405,7 @@ module DoctorCliTests =
 
                 let workingTree = findCheckById document.RootElement "working-tree.scan"
 
-                workingTree.GetProperty("Status").GetString()
-                |> should equal "Skipped"
+                workingTree.GetProperty("Status").GetString() |> should equal "Skipped"
 
                 workingTree.GetProperty("Summary").GetString()
                 |> should contain "Skipped because"
@@ -2744,8 +2417,7 @@ module DoctorCliTests =
     let ``doctor selected non-local check does not open local-state database`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 let dbPath = localStateDbPath root
                 File.WriteAllText(dbPath, "not a sqlite database")
@@ -2754,29 +2426,19 @@ module DoctorCliTests =
                 withLocalStateDbOpenTrace root (fun tracePath ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
                     let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--check"
-                                                          "config.file.parse" |]
+                        runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "config.file.parse" |]
 
                     exitCode |> should equal 0
 
                     use document = assertCleanJsonOutput standardOut standardError
 
-                    let checks =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")
+                    let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                     checks.GetArrayLength() |> should equal 1
 
-                    checks[ 0 ].GetProperty("Id").GetString()
-                    |> should equal "config.file.parse"
+                    checks[0].GetProperty("Id").GetString() |> should equal "config.file.parse"
 
-                    checks[ 0 ].GetProperty("Status").GetString()
-                    |> should equal "Ok"
+                    checks[0].GetProperty("Status").GetString() |> should equal "Ok"
 
                     readTrace tracePath |> should equal String.Empty
                     snapshotFile dbPath |> should equal dbBefore)))
@@ -2791,29 +2453,19 @@ module DoctorCliTests =
                 withLocalStateDbOpenTrace root (fun tracePath ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
                     let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--check"
-                                                          "state.db.schema-version" |]
+                        runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.schema-version" |]
 
                     exitCode |> should equal 0
 
                     use document = assertCleanJsonOutput standardOut standardError
 
-                    let checks =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")
+                    let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                     checks.GetArrayLength() |> should equal 1
 
-                    checks[ 0 ].GetProperty("Status").GetString()
-                    |> should equal "Ok"
+                    checks[0].GetProperty("Status").GetString() |> should equal "Ok"
 
-                    readTrace tracePath
-                    |> should contain "openReadOnlyConnection starting")))
+                    readTrace tracePath |> should contain "openReadOnlyConnection starting")))
 
     /// Verifies that doctor local state checks inspect checkpointed wal database without creating missing sidecars.
     [<Test>]
@@ -2828,7 +2480,8 @@ module DoctorCliTests =
                 let shmPath = dbPath + "-shm"
 
                 for sidecar in [| walPath; shmPath |] do
-                    if File.Exists(sidecar) then File.Delete(sidecar)
+                    if File.Exists(sidecar) then
+                        File.Delete(sidecar)
 
                 File.Exists(walPath) |> should equal false
                 File.Exists(shmPath) |> should equal false
@@ -2838,27 +2491,26 @@ module DoctorCliTests =
                 withLocalStateDbOpenTrace root (fun tracePath ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
                     let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--check"
-                                                          "state.db.read-only-open"
-                                                          "--check"
-                                                          "state.db.schema-version"
-                                                          "--check"
-                                                          "state.db.integrity-check"
-                                                          "--check"
-                                                          "object-cache.index-readable" |]
+                        runWithCapturedStdoutAndStderr
+                            [|
+                                "--output"
+                                "Json"
+                                "doctor"
+                                "--check"
+                                "state.db.read-only-open"
+                                "--check"
+                                "state.db.schema-version"
+                                "--check"
+                                "state.db.integrity-check"
+                                "--check"
+                                "object-cache.index-readable"
+                            |]
 
                     exitCode |> should equal 0
 
                     use document = assertCleanJsonOutput standardOut standardError
 
-                    let checks =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")
+                    let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                     for checkId in
                         [|
@@ -2867,13 +2519,10 @@ module DoctorCliTests =
                             "state.db.integrity-check"
                             "object-cache.index-readable"
                         |] do
-                        (findCheckById checks checkId)
-                            .GetProperty("Status")
-                            .GetString()
+                        (findCheckById checks checkId).GetProperty("Status").GetString()
                         |> should equal "Ok"
 
-                    readTrace tracePath
-                    |> should contain "openReadOnlyConnection starting"
+                    readTrace tracePath |> should contain "openReadOnlyConnection starting"
 
                     snapshotFile dbPath |> should equal dbBefore
                     File.Exists(walPath) |> should equal false
@@ -2888,29 +2537,19 @@ module DoctorCliTests =
 
                 withLocalStateDbOpenTrace root (fun tracePath ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor" |]
+                    let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor" |]
 
                     exitCode |> should equal 0
 
                     use document = assertCleanJsonOutput standardOut standardError
 
-                    let checks =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")
+                    let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                     for checkId in localStateCheckIds do
-                        (findCheckById checks checkId)
-                            .GetProperty("Id")
-                            .GetString()
+                        (findCheckById checks checkId).GetProperty("Id").GetString()
                         |> should equal checkId
 
-                    readTrace tracePath
-                    |> should contain "openReadOnlyConnection starting")))
+                    readTrace tracePath |> should contain "openReadOnlyConnection starting")))
 
     /// Verifies that doctor local state valid database reports read only metadata checks.
     [<Test>]
@@ -2937,29 +2576,19 @@ module DoctorCliTests =
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                checks.GetArrayLength()
-                |> should equal localStateCheckIds.Length
+                checks.GetArrayLength() |> should equal localStateCheckIds.Length
 
                 for checkId in localStateCheckIds do
                     let check = findCheckById checks checkId
 
-                    check.GetProperty("Status").GetString()
-                    |> should equal "Ok"
+                    check.GetProperty("Status").GetString() |> should equal "Ok"
 
-                (findCheckById checks "state.db.schema-version")
-                    .GetProperty("Summary")
-                    .GetString()
+                (findCheckById checks "state.db.schema-version").GetProperty("Summary").GetString()
                 |> should contain $"schema_version is {LocalStateDb.SchemaVersion}"
 
-                (findCheckById checks "object-cache.index-readable")
-                    .GetProperty("Summary")
-                    .GetString()
+                (findCheckById checks "object-cache.index-readable").GetProperty("Summary").GetString()
                 |> should contain "without mutation"))
 
     /// Verifies that doctor reports malformed Watch journal table shape without repairing local state.
@@ -2980,24 +2609,15 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.watch-journal" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.watch-journal" |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
                 check.GetProperty("Summary").GetString()
                 |> should contain "Watch journal table shape is invalid"
@@ -3026,24 +2646,15 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.watch-journal" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.watch-journal" |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
                 check.GetProperty("Summary").GetString()
                 |> should contain "applied-through metadata is missing"
@@ -3068,27 +2679,17 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.watch-journal" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.watch-journal" |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                check.GetProperty("Summary").GetString()
-                |> should contain "malformed"
+                check.GetProperty("Summary").GetString() |> should contain "malformed"
 
                 snapshotFiles root |> should equal beforeRoot))
 
@@ -3115,27 +2716,17 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.watch-journal" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.watch-journal" |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                check.GetProperty("Summary").GetString()
-                |> should contain "malformed"
+                check.GetProperty("Summary").GetString() |> should contain "malformed"
 
                 snapshotFiles root |> should equal beforeRoot))
 
@@ -3160,27 +2751,17 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.watch-journal" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.watch-journal" |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                check.GetProperty("Summary").GetString()
-                |> should contain "malformed"
+                check.GetProperty("Summary").GetString() |> should contain "malformed"
 
                 snapshotFiles root |> should equal beforeRoot))
 
@@ -3211,27 +2792,17 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.watch-journal" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.watch-journal" |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
-                check.GetProperty("Summary").GetString()
-                |> should contain "malformed"
+                check.GetProperty("Summary").GetString() |> should contain "malformed"
 
                 snapshotFiles root |> should equal beforeRoot))
 
@@ -3261,24 +2832,15 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.watch-journal" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.watch-journal" |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Failed"
+                check.GetProperty("Status").GetString() |> should equal "Failed"
 
                 check.GetProperty("Summary").GetString()
                 |> should contain "applied-through metadata is missing"
@@ -3293,32 +2855,27 @@ module DoctorCliTests =
 
             /// Verifies that the CLI doctor scenario exits with the expected process status.
             let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "doctor"
-                                                  "--check"
-                                                  "state.db.file-present"
-                                                  "--check"
-                                                  "state.db.read-only-open" |]
+                runWithCapturedStdoutAndStderr
+                    [|
+                        "--output"
+                        "Json"
+                        "doctor"
+                        "--check"
+                        "state.db.file-present"
+                        "--check"
+                        "state.db.read-only-open"
+                    |]
 
             exitCode |> should equal 0
 
             use document = assertCleanJsonOutput standardOut standardError
 
-            let checks =
-                document
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("Checks")
+            let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-            (findCheckById checks "state.db.file-present")
-                .GetProperty("Status")
-                .GetString()
+            (findCheckById checks "state.db.file-present").GetProperty("Status").GetString()
             |> should equal "Warning"
 
-            (findCheckById checks "state.db.read-only-open")
-                .GetProperty("Status")
-                .GetString()
+            (findCheckById checks "state.db.read-only-open").GetProperty("Status").GetString()
             |> should equal "Skipped"
 
             Directory.Exists(Path.Combine(root, Constants.GraceConfigDirectory))
@@ -3331,8 +2888,7 @@ module DoctorCliTests =
     let ``doctor missing local-state database warns without creating database`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 let dbPath = localStateDbPath root
                 File.Exists(dbPath) |> should equal false
@@ -3340,32 +2896,27 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.file-present"
-                                                      "--check"
-                                                      "state.db.schema-version" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "state.db.file-present"
+                            "--check"
+                            "state.db.schema-version"
+                        |]
 
                 exitCode |> should equal 0
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                (findCheckById checks "state.db.file-present")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "state.db.file-present").GetProperty("Status").GetString()
                 |> should equal "Warning"
 
-                (findCheckById checks "state.db.schema-version")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "state.db.schema-version").GetProperty("Status").GetString()
                 |> should equal "Skipped"
 
                 File.Exists(dbPath) |> should equal false
@@ -3393,28 +2944,19 @@ module DoctorCliTests =
                     withLocalStateDbOpenTrace root (fun tracePath ->
                         /// Verifies that the CLI doctor scenario exits with the expected process status.
                         let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr [| "--output"
-                                                              "Json"
-                                                              "doctor"
-                                                              "--check"
-                                                              "state.db.schema-version" |]
+                            runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "state.db.schema-version" |]
 
                         exitCode |> should equal 0
 
                         use document = assertCleanJsonOutput standardOut standardError
 
-                        let checks =
-                            document
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Checks")
+                        let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                         checks.GetArrayLength() |> should equal 1
 
-                        checks[ 0 ].GetProperty("Status").GetString()
-                        |> should equal "Ok"
+                        checks[0].GetProperty("Status").GetString() |> should equal "Ok"
 
-                        checks[ 0 ].GetProperty("Summary").GetString()
+                        checks[0].GetProperty("Summary").GetString()
                         |> should contain $"schema_version is {LocalStateDb.SchemaVersion}"
 
                         let trace = readTrace tracePath
@@ -3423,8 +2965,7 @@ module DoctorCliTests =
 
                         File.Exists(cwdDbPath) |> should equal false
 
-                        Directory.Exists(Path.GetDirectoryName(cwdDbPath))
-                        |> should equal false)
+                        Directory.Exists(Path.GetDirectoryName(cwdDbPath)) |> should equal false)
                 finally
                     Environment.CurrentDirectory <- originalDir))
 
@@ -3433,8 +2974,7 @@ module DoctorCliTests =
     let ``doctor local-state database path occupied by directory reports failure without mutation`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 let dbPath = localStateDbPath root
                 Directory.CreateDirectory(dbPath) |> ignore
@@ -3442,32 +2982,27 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.file-present"
-                                                      "--check"
-                                                      "state.db.read-only-open" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "state.db.file-present"
+                            "--check"
+                            "state.db.read-only-open"
+                        |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                (findCheckById checks "state.db.file-present")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "state.db.file-present").GetProperty("Status").GetString()
                 |> should equal "Failed"
 
-                (findCheckById checks "state.db.read-only-open")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "state.db.read-only-open").GetProperty("Status").GetString()
                 |> should equal "Failed"
 
                 Directory.Exists(dbPath) |> should equal true
@@ -3478,8 +3013,7 @@ module DoctorCliTests =
     let ``doctor corrupt local-state database reports failure without moving bytes or sidecars`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 let dbPath = localStateDbPath root
                 let bytes = Encoding.UTF8.GetBytes("not a sqlite database")
@@ -3487,9 +3021,7 @@ module DoctorCliTests =
 
                 let oldTime = DateTime.UtcNow.AddDays(-3.0)
 
-                let sidecars =
-                    [| "-journal"; "-wal"; "-shm" |]
-                    |> Array.map (fun suffix -> dbPath + suffix)
+                let sidecars = [| "-journal"; "-wal"; "-shm" |] |> Array.map (fun suffix -> dbPath + suffix)
 
                 for sidecar in sidecars do
                     File.WriteAllText(sidecar, "sentinel")
@@ -3501,29 +3033,28 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Verbose"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.read-only-open"
-                                                      "--select"
-                                                      "Status" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Verbose"
+                            "doctor"
+                            "--check"
+                            "state.db.read-only-open"
+                            "--select"
+                            "Status"
+                        |]
 
                 exitCode |> should equal 1
                 standardError |> should equal String.Empty
                 standardOut.Trim() |> should equal "\"Failed\""
 
-                standardOut
-                |> should not' (contain "Grace doctor")
+                standardOut |> should not' (contain "Grace doctor")
 
-                standardOut
-                |> should not' (contain "not a sqlite database")
+                standardOut |> should not' (contain "not a sqlite database")
 
                 snapshotFile dbPath |> should equal dbBefore
 
-                sidecars
-                |> Array.map snapshotFile
-                |> should equal sidecarsBefore
+                sidecars |> Array.map snapshotFile |> should equal sidecarsBefore
 
                 let corruptAfter = getCorruptBackups root |> Array.length
                 corruptAfter |> should equal corruptBefore))
@@ -3533,8 +3064,7 @@ module DoctorCliTests =
     let ``doctor schema mismatch fails without corrupt backup`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 let dbPath = localStateDbPath root
                 seedSchemaVersionOnly dbPath "0"
@@ -3543,39 +3073,32 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.schema-version"
-                                                      "--check"
-                                                      "state.db.required-tables"
-                                                      "--check"
-                                                      "object-cache.index-readable" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "state.db.schema-version"
+                            "--check"
+                            "state.db.required-tables"
+                            "--check"
+                            "object-cache.index-readable"
+                        |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
-                (findCheckById checks "state.db.schema-version")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "state.db.schema-version").GetProperty("Status").GetString()
                 |> should equal "Failed"
 
-                (findCheckById checks "state.db.required-tables")
-                    .GetProperty("Summary")
-                    .GetString()
+                (findCheckById checks "state.db.required-tables").GetProperty("Summary").GetString()
                 |> should contain "status_meta"
 
-                (findCheckById checks "object-cache.index-readable")
-                    .GetProperty("Status")
-                    .GetString()
+                (findCheckById checks "object-cache.index-readable").GetProperty("Status").GetString()
                 |> should equal "Failed"
 
                 snapshotFile dbPath |> should equal dbBefore
@@ -3592,27 +3115,17 @@ module DoctorCliTests =
 
                 for checkId in localStateCheckIds do
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--check"
-                                                          checkId |]
+                    let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; checkId |]
 
                     exitCode |> should equal 0
 
                     use document = assertCleanJsonOutput standardOut standardError
 
-                    let checks =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")
+                    let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                     checks.GetArrayLength() |> should equal 1
 
-                    checks[ 0 ].GetProperty("Id").GetString()
-                    |> should equal checkId))
+                    checks[0].GetProperty("Id").GetString() |> should equal checkId))
 
     /// Verifies that doctor local state successful diagnostics emit no output for quiet output modes.
     [<TestCase("Silent")>]
@@ -3624,11 +3137,7 @@ module DoctorCliTests =
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      output
-                                                      "doctor"
-                                                      "--check"
-                                                      "state.db.schema-version" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; output; "doctor"; "--check"; "state.db.schema-version" |]
 
                 exitCode |> should equal 0
                 standardOut |> should equal String.Empty
@@ -3639,25 +3148,26 @@ module DoctorCliTests =
     let ``doctor verbose select returns clean scalar for passing config check`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Verbose"
-                                                      "doctor"
-                                                      "--check"
-                                                      "config.file.parse"
-                                                      "--select"
-                                                      "Status" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Verbose"
+                            "doctor"
+                            "--check"
+                            "config.file.parse"
+                            "--select"
+                            "Status"
+                        |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
                 standardOut.Trim() |> should equal "\"Ok\""
 
-                standardOut
-                |> should not' (contain "Grace doctor")
+                standardOut |> should not' (contain "Grace doctor")
 
                 standardOut |> should not' (contain "EventTime")))
 
@@ -3666,8 +3176,7 @@ module DoctorCliTests =
     let ``doctor reports config server uri mismatch and ignore counts without mutating files`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun home ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 File.WriteAllText(
                     Path.Combine(root, Constants.GraceIgnoreFileName),
@@ -3687,38 +3196,35 @@ notes.txt # inline comment
                 withEnv Constants.EnvironmentVariables.GraceServerUri (Some "http://127.0.0.1:6000") (fun () ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
                     let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--check"
-                                                          "config.file.parse"
-                                                          "--check"
-                                                          "server-uri.consistency"
-                                                          "--check"
-                                                          "ignore.entries.parse" |]
+                        runWithCapturedStdoutAndStderr
+                            [|
+                                "--output"
+                                "Json"
+                                "doctor"
+                                "--check"
+                                "config.file.parse"
+                                "--check"
+                                "server-uri.consistency"
+                                "--check"
+                                "ignore.entries.parse"
+                            |]
 
                     exitCode |> should equal 0
 
                     use document = assertCleanJsonOutput standardOut standardError
 
-                    let checks =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")
+                    let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                     checks.GetArrayLength() |> should equal 3
 
-                    checks[ 0 ].GetProperty("Status").GetString()
-                    |> should equal "Ok"
+                    checks[0].GetProperty("Status").GetString() |> should equal "Ok"
 
-                    checks[ 1 ].GetProperty("Status").GetString()
-                    |> should equal "Warning"
+                    checks[1].GetProperty("Status").GetString() |> should equal "Warning"
 
-                    checks[ 2 ].GetProperty("Summary").GetString()
+                    checks[2].GetProperty("Summary").GetString()
                     |> should contain "4 active entries"
 
-                    checks[ 2 ].GetProperty("Summary").GetString()
+                    checks[2].GetProperty("Summary").GetString()
                     |> should contain "2 file patterns and 2 directory patterns"
 
                     snapshotFiles root |> should equal beforeRoot
@@ -3741,26 +3247,26 @@ notes.txt # inline comment
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Verbose"
-                                                      "doctor"
-                                                      "--check"
-                                                      "config.file.parse"
-                                                      "--check"
-                                                      "ignore.entries.parse"
-                                                      "--select"
-                                                      "Checks" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Verbose"
+                            "doctor"
+                            "--check"
+                            "config.file.parse"
+                            "--check"
+                            "ignore.entries.parse"
+                            "--select"
+                            "Checks"
+                        |]
 
                 exitCode |> should equal 1
                 standardError |> should equal String.Empty
 
-                standardOut
-                    .TrimStart()
-                    .StartsWith("[", StringComparison.Ordinal)
+                standardOut.TrimStart().StartsWith("[", StringComparison.Ordinal)
                 |> should equal true
 
-                standardOut
-                |> should not' (contain "Grace doctor")
+                standardOut |> should not' (contain "Grace doctor")
 
                 standardOut |> should not' (contain "EventTime")
 
@@ -3769,11 +3275,9 @@ notes.txt # inline comment
 
                 checks.GetArrayLength() |> should equal 2
 
-                checks[ 0 ].GetProperty("Status").GetString()
-                |> should equal "Failed"
+                checks[0].GetProperty("Status").GetString() |> should equal "Failed"
 
-                checks[ 1 ].GetProperty("Status").GetString()
-                |> should equal "Skipped"
+                checks[1].GetProperty("Status").GetString() |> should equal "Skipped"
 
                 snapshotFiles root |> should equal beforeRoot
                 snapshotFiles home |> should equal beforeHome))
@@ -3789,51 +3293,44 @@ notes.txt # inline comment
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "config.file.discover"
-                                                      "--check"
-                                                      "config.file.parse" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "config.file.discover"
+                            "--check"
+                            "config.file.parse"
+                        |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                 checks.GetArrayLength() |> should equal 2
 
-                checks[ 0 ].GetProperty("Id").GetString()
-                |> should equal "config.file.discover"
+                checks[0].GetProperty("Id").GetString() |> should equal "config.file.discover"
 
-                checks[ 0 ].GetProperty("Status").GetString()
-                |> should equal "Ok"
+                checks[0].GetProperty("Status").GetString() |> should equal "Ok"
 
-                checks[ 0 ].GetProperty("Summary").GetString()
+                checks[0].GetProperty("Summary").GetString()
                 |> should contain "parsing is reported"
 
-                checks[ 1 ].GetProperty("Id").GetString()
-                |> should equal "config.file.parse"
+                checks[1].GetProperty("Id").GetString() |> should equal "config.file.parse"
 
-                checks[ 1 ].GetProperty("Status").GetString()
-                |> should equal "Failed"
+                checks[1].GetProperty("Status").GetString() |> should equal "Failed"
 
-                checks[ 1 ].GetProperty("Summary").GetString()
-                |> should contain "Could not parse"))
+                checks[1].GetProperty("Summary").GetString() |> should contain "Could not parse"))
 
     /// Verifies that doctor carries unreadable graceignore into ignore parse result without affecting config parse.
     [<Test>]
     let ``doctor carries unreadable graceignore into ignore parse result without affecting config parse`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 let graceIgnorePath = Path.Combine(root, Constants.GraceIgnoreFileName)
                 File.WriteAllText(graceIgnorePath, "bin/")
@@ -3842,40 +3339,34 @@ notes.txt # inline comment
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "config.file.parse"
-                                                      "--check"
-                                                      "ignore.entries.parse" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--check"
+                            "config.file.parse"
+                            "--check"
+                            "ignore.entries.parse"
+                        |]
 
                 exitCode |> should equal 1
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let checks =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")
+                let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
 
                 checks.GetArrayLength() |> should equal 2
 
-                checks[ 0 ].GetProperty("Id").GetString()
-                |> should equal "config.file.parse"
+                checks[0].GetProperty("Id").GetString() |> should equal "config.file.parse"
 
-                checks[ 0 ].GetProperty("Status").GetString()
-                |> should equal "Ok"
+                checks[0].GetProperty("Status").GetString() |> should equal "Ok"
 
-                checks[ 1 ].GetProperty("Id").GetString()
-                |> should equal "ignore.entries.parse"
+                checks[1].GetProperty("Id").GetString() |> should equal "ignore.entries.parse"
 
-                checks[ 1 ].GetProperty("Status").GetString()
-                |> should equal "Failed"
+                checks[1].GetProperty("Status").GetString() |> should equal "Failed"
 
-                checks[ 1 ].GetProperty("Summary").GetString()
-                |> should contain "Could not parse"))
+                checks[1].GetProperty("Summary").GetString() |> should contain "Could not parse"))
 
     /// Verifies that doctor missing user config reports warning without creating user grace directory.
     [<Test>]
@@ -3888,32 +3379,21 @@ notes.txt # inline comment
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "doctor"
-                                                      "--check"
-                                                      "user-config.file.discover" |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "user-config.file.discover" |]
 
                 exitCode |> should equal 0
 
                 use document = assertCleanJsonOutput standardOut standardError
 
-                let check =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("Checks")[0]
+                let check = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")[0]
 
-                check.GetProperty("Status").GetString()
-                |> should equal "Warning"
+                check.GetProperty("Status").GetString() |> should equal "Warning"
 
-                check.GetProperty("Summary").GetString()
-                |> should contain "no file was created"
+                check.GetProperty("Summary").GetString() |> should contain "no file was created"
 
                 snapshotFiles home |> should equal beforeHome
 
-                File.Exists(userConfigPath)
-                |> should equal beforeUserConfigExists
+                File.Exists(userConfigPath) |> should equal beforeUserConfigExists
 
                 Directory.Exists(Path.Combine(home, Constants.GraceConfigDirectory))
                 |> should equal false))
@@ -3924,11 +3404,14 @@ notes.txt # inline comment
         withTempDir (fun _ ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
             let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "doctor"
-                                                  "--check"
-                                                  "unknown, configuration, also-unknown" |]
+                runWithCapturedStdoutAndStderr
+                    [|
+                        "--output"
+                        "Json"
+                        "doctor"
+                        "--check"
+                        "unknown, configuration, also-unknown"
+                    |]
 
             exitCode |> should equal -1
             standardError |> should equal String.Empty
@@ -3942,20 +3425,14 @@ notes.txt # inline comment
             /// Tracks return Value changes so this scenario can assert the resulting side effect explicitly.
             let mutable returnValue = Unchecked.defaultof<JsonElement>
 
-            rootElement.TryGetProperty("ReturnValue", &returnValue)
-            |> should equal false)
+            rootElement.TryGetProperty("ReturnValue", &returnValue) |> should equal false)
 
     /// Verifies that doctor check followed by option shaped token emits grace error.
     [<Test>]
     let ``doctor check followed by option-shaped token emits GraceError`` () =
         withTempDir (fun _ ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "doctor"
-                                                  "--check"
-                                                  "--strict" |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "--strict" |]
 
             exitCode |> should equal -1
             standardError |> should equal String.Empty
@@ -3969,8 +3446,7 @@ notes.txt # inline comment
             /// Tracks return Value changes so this scenario can assert the resulting side effect explicitly.
             let mutable returnValue = Unchecked.defaultof<JsonElement>
 
-            rootElement.TryGetProperty("ReturnValue", &returnValue)
-            |> should equal false)
+            rootElement.TryGetProperty("ReturnValue", &returnValue) |> should equal false)
 
     /// Verifies that doctor schema and examples work without config.
     [<Test>]
@@ -3980,18 +3456,8 @@ notes.txt # inline comment
                 [
                     [| "doctor"; "--schema" |], "schema"
                     [| "doctor"; "--examples" |], "examples"
-                    [|
-                        "doctor"
-                        "--repair-local-state"
-                        "--schema"
-                    |],
-                    "schema"
-                    [|
-                        "doctor"
-                        "--repair-local-state"
-                        "--examples"
-                    |],
-                    "examples"
+                    [| "doctor"; "--repair-local-state"; "--schema" |], "schema"
+                    [| "doctor"; "--repair-local-state"; "--examples" |], "examples"
                 ] do
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr args
@@ -4002,17 +3468,12 @@ notes.txt # inline comment
                 use document = parseJsonOutput standardOut
                 let rootElement = document.RootElement
 
-                rootElement.GetProperty("Kind").GetString()
-                |> should equal expectedKind
+                rootElement.GetProperty("Kind").GetString() |> should equal expectedKind
 
-                rootElement
-                    .GetProperty("Command")
-                    .GetProperty("Id")
-                    .GetString()
+                rootElement.GetProperty("Command").GetProperty("Id").GetString()
                 |> should equal "doctor"
 
-            Directory.Exists(Path.Combine(root, ".grace"))
-            |> should equal false)
+            Directory.Exists(Path.Combine(root, ".grace")) |> should equal false)
 
     /// Verifies that doctor suppresses successful human output for quiet output modes.
     [<TestCase("Silent")>]
@@ -4020,16 +3481,10 @@ notes.txt # inline comment
     let ``doctor suppresses successful human output for quiet output modes`` output =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://127.0.0.1:5000"
-                |> ignore
+                writeGraceConfig root "http://127.0.0.1:5000" |> ignore
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      output
-                                                      "doctor"
-                                                      "--check"
-                                                      "config.file.parse" |]
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; output; "doctor"; "--check"; "config.file.parse" |]
 
                 exitCode |> should equal 0
                 standardOut |> should equal String.Empty
@@ -4044,67 +3499,47 @@ notes.txt # inline comment
     let ``doctor select projects return value property without config`` output =
         withTempDir (fun root ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  output
-                                                  "doctor"
-                                                  "--select"
-                                                  "Status" |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; output; "doctor"; "--select"; "Status" |]
 
             exitCode |> should equal 0
             standardError |> should equal String.Empty
             standardOut.Trim() |> should equal "\"Warning\""
 
-            Directory.Exists(Path.Combine(root, ".grace"))
-            |> should equal false)
+            Directory.Exists(Path.Combine(root, ".grace")) |> should equal false)
 
     /// Verifies that doctor select missing property returns projection failure exit code.
     [<Test>]
     let ``doctor select missing property returns projection failure exit code`` () =
         withTempDir (fun root ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "doctor"
-                                                  "--select"
-                                                  "NoSuchProperty" |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "doctor"; "--select"; "NoSuchProperty" |]
 
             exitCode |> should equal -1
             standardError |> should equal String.Empty
 
             use document = parseJsonOutput standardOut
 
-            document
-                .RootElement
-                .GetProperty("Error")
-                .GetString()
+            document.RootElement.GetProperty("Error").GetString()
             |> should contain "NoSuchProperty"
 
-            Directory.Exists(Path.Combine(root, ".grace"))
-            |> should equal false)
+            Directory.Exists(Path.Combine(root, ".grace")) |> should equal false)
 
     /// Verifies that doctor select rejects envelope qualified path before config.
     [<Test>]
     let ``doctor select rejects envelope-qualified path before config`` () =
         withTempDir (fun root ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "doctor"
-                                                  "--select"
-                                                  "ReturnValue.Status" |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "doctor"; "--select"; "ReturnValue.Status" |]
 
             exitCode |> should equal -1
             standardError |> should equal String.Empty
 
             use document = parseJsonOutput standardOut
 
-            document
-                .RootElement
-                .GetProperty("Error")
-                .GetString()
+            document.RootElement.GetProperty("Error").GetString()
             |> should contain "cannot project 'ReturnValue'"
 
-            Directory.Exists(Path.Combine(root, ".grace"))
-            |> should equal false)
+            Directory.Exists(Path.Combine(root, ".grace")) |> should equal false)
 
     /// Verifies that doctor diagnostic exit codes map warning and failure reports.
     [<Test>]
@@ -4113,13 +3548,10 @@ notes.txt # inline comment
             Doctor.createReportForChecks false true false Doctor.catalog
             |> Doctor.withStatus "Warning"
 
-        Doctor.diagnosticExitCode false warningReport
-        |> should equal 0
+        Doctor.diagnosticExitCode false warningReport |> should equal 0
 
-        Doctor.diagnosticExitCode true warningReport
-        |> should equal 1
+        Doctor.diagnosticExitCode true warningReport |> should equal 1
 
         let failedReport = warningReport |> Doctor.withStatus "Failed"
 
-        Doctor.diagnosticExitCode false failedReport
-        |> should equal 1
+        Doctor.diagnosticExitCode false failedReport |> should equal 1
