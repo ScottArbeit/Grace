@@ -207,8 +207,8 @@ module Services =
     let private tryFindSymbolResultByName (parseResult: ParseResult) (name: string) =
         try
             ValueSome(parseResult.GetResult(name))
-        with
-        | :? ArgumentException -> ValueNone
+        with :? ArgumentException ->
+            ValueNone
 
     /// Gets the parse result for a symbol by name, or null when it wasn't supplied or isn't declared in the built tree.
     let getResultByName (parseResult: ParseResult) (name: string) : SymbolResult =
