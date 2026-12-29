@@ -5802,6 +5802,72 @@ module LocalStateDbTests =
                 exists |> should equal false
             })
 
+    /// A failed replacement restores the original parent. A retry can mix cached and later children and repeat an edge.
+    [<Test>]
+    let ``upsertObjectCache retries a parent with cached and later children and keeps the last ordinal`` () =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let lastWrite = DateTime(2022, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let parentId, cachedId, laterId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+                let cached = createDirectoryVersion configuration cachedId "src/old" "cached" [||] [||] 0L lastWrite
+                let file = createFileVersion "src/old.txt" "old" false 1L (Instant.FromUnixTimeTicks(9000L)) lastWrite
+                let original = createDirectoryVersion configuration parentId "src" "original" [| cachedId |] [| file |] file.Size lastWrite
+                do! LocalStateDb.upsertObjectCache path [ cached; original ]
+                let before = readAllRows path
+                let replacement = createDirectoryVersion configuration parentId "src" "replacement" [| cachedId; laterId; cachedId |] [||] 0L lastWrite
+
+                /// Attempt the update before the second child is available.
+                let replace () : Task = LocalStateDb.upsertObjectCache path [ replacement ]
+
+                let! error = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(replace))
+
+                error.Message
+                |> should equal $"Cannot upsert object cache because child DirectoryVersionId {laterId} is missing. Parent DirectoryVersionId: {parentId}."
+
+                Assert.That(readAllRows path, Is.EqualTo<string array>(before))
+
+                let later = createDirectoryVersion configuration laterId "src/new" "later" [||] [||] 0L lastWrite
+                do! LocalStateDb.upsertObjectCache path [ replacement; later ]
+                use connection = openRawConnection path
+
+                /// Read the persisted order for this parent's child.
+                let ordinal childId =
+                    executeScalarInt
+                        connection
+                        $"SELECT ordinal FROM object_cache_directory_children WHERE parent_directory_version_id = '{parentId}' AND child_directory_version_id = '{childId}';"
+
+                ordinal laterId |> should equal 1
+                ordinal cachedId |> should equal 2
+
+                executeScalarInt connection $"SELECT COUNT(*) FROM object_cache_directory_files WHERE directory_version_id = '{parentId}';"
+                |> should equal 0
+            })
+
+    /// A case-only match passes Grace's ID check, leaving SQLite to reject the mismatched foreign key.
+    [<Test>]
+    let ``upsertObjectCache preserves the SQLite error for a child ID stored in uppercase`` () =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let childId = Guid.Parse("abcdef12-abcd-4abc-8def-0123456789ab")
+                let parent = createDirectoryVersion configuration (Guid.NewGuid()) "src" "parent" [| childId |] [||] 0L DateTime.UtcNow
+                do! LocalStateDb.upsertObjectCache path Seq.empty
+
+                do
+                    use connection = openRawConnection path
+                    seedObjectCacheDirectory connection (childId.ToString().ToUpperInvariant()) "src/child" "child" "child-blake3"
+
+                let before = readAllRows path
+
+                /// Write the edge using the normal Guid spelling against the uppercase row.
+                let write () : Task = LocalStateDb.upsertObjectCache path [ parent ]
+
+                let! error = Assert.ThrowsAsync<SqliteException>(Func<Task>(write))
+                error.SqliteExtendedErrorCode |> should equal 787 // SQLITE_CONSTRAINT_FOREIGNKEY
+                Assert.That(readAllRows path, Is.EqualTo<string array>(before))
+            })
+
     /// Verifies that upsert object cache supports parent before child order.
     [<Test>]
     let ``upsertObjectCache supports parent before child order`` () =
