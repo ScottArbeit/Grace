@@ -1542,6 +1542,75 @@ type EndpointAuthorizationTests() =
             Assert.That(allowedSet.StatusCode, Is.EqualTo(HttpStatusCode.OK))
         }
 
+    /// A caller who can't see an Organization gets one answer from the three Organization admin routes, whether the request
+    /// names its Owner, another Owner, or an Organization that doesn't exist. An admin of the other Owner gets it too (#1704).
+    [<Test>]
+    member _.OrganizationAdminRoutesDontRevealTheOrganizationOrItsOwner() =
+        task {
+            let otherOwner = Parameters.Owner.CreateOwnerParameters()
+            otherOwner.OwnerId <- $"{Guid.NewGuid()}"
+            otherOwner.OwnerName <- $"Owner{Guid.NewGuid():N}"
+            otherOwner.CorrelationId <- generateCorrelationId ()
+            use! created = Client.PostAsync("/owner/create", createJsonContent otherOwner)
+            Assert.That(created.StatusCode, Is.EqualTo HttpStatusCode.OK)
+
+            let otherAdmin = $"{Guid.NewGuid()}"
+            use! granted = grantRoleAsync Client "owner" otherOwner.OwnerId "" "" "" otherAdmin "OwnerAdmin"
+            Assert.That(granted.StatusCode, Is.EqualTo HttpStatusCode.OK)
+
+            // Every request in this test shares one correlation ID, so only the time can differ between two answers.
+            let correlationId = generateCorrelationId ()
+
+            /// The body one route takes for the Organization under the Owner.
+            let parametersFor (route: string) (requestOwnerId: string) (requestOrganizationId: string) : obj =
+                let parameters: Parameters.Organization.OrganizationParameters =
+                    match route with
+                    | "/organization/setName" -> Parameters.Organization.SetOrganizationNameParameters(NewName = $"Org{Guid.NewGuid():N}")
+                    | "/organization/delete" -> Parameters.Organization.DeleteOrganizationParameters(DeleteReason = "Issue #1704 test")
+                    | _ -> Parameters.Organization.UndeleteOrganizationParameters()
+
+                parameters.OwnerId <- requestOwnerId
+                parameters.OrganizationId <- requestOrganizationId
+                parameters.CorrelationId <- correlationId
+                parameters
+
+            /// Sends one request, and returns its status and its body without the time.
+            let answerAsync (client: HttpClient) (route: string) (requestOwnerId: string) (requestOrganizationId: string) =
+                task {
+                    use! response = client.PostAsync(route, createJsonContent (parametersFor route requestOwnerId requestOrganizationId))
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    let body =
+                        match body.StartsWith '{' with
+                        | true ->
+                            let answer = System.Text.Json.Nodes.JsonNode.Parse(body).AsObject()
+
+                            answer.Remove "EventTime" |> ignore
+                            answer.ToJsonString()
+                        | false -> body
+
+                    return response.StatusCode, body
+                }
+
+            use noRole = createClientWithUserId $"{Guid.NewGuid()}"
+            noRole.DefaultRequestHeaders.Add("X-Correlation-Id", correlationId)
+            use otherOwnerAdmin = createClientWithUserId otherAdmin
+            otherOwnerAdmin.DefaultRequestHeaders.Add("X-Correlation-Id", correlationId)
+
+            for route in [ "/organization/setName"; "/organization/delete"; "/organization/undelete" ] do
+                let! missingStatus, missingBody = answerAsync noRole route ownerId $"{Guid.NewGuid()}"
+                Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{route} for a missing Organization: {missingBody}")
+
+                for situation, client, requestOwnerId in
+                    [
+                        "no role, recorded Owner", noRole, ownerId
+                        "no role, another Owner", noRole, otherOwner.OwnerId
+                        "admin of another Owner", otherOwnerAdmin, otherOwner.OwnerId
+                    ] do
+                    let! status, body = answerAsync client route requestOwnerId organizationId
+                    Assert.That((status, body), Is.EqualTo((missingStatus, missingBody)), $"{route}: {situation}")
+        }
+
     /// Verifies the repository endpoints require authorization scenario.
     [<Test>]
     member _.RepositoryEndpointsRequireAuthorization() =

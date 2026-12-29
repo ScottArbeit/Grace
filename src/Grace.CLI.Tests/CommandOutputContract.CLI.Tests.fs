@@ -196,13 +196,33 @@ module CommandOutputContractRegistryTests =
 
         Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo($"{group}.{command}"))
 
-    /// Only the absent setting is optional. Bad input and other required options still block introspection.
+    /// Reading a Diff contract does not require a version or Tag to compare.
+    [<SetUICulture("es-ES")>]
+    [<TestCase("directoryid", "schema")>]
+    [<TestCase("directoryid", "examples")>]
+    [<TestCase("sha", "schema")>]
+    [<TestCase("sha", "examples")>]
+    [<TestCase("tag", "schema")>]
+    [<TestCase("tag", "examples")>]
+    let ``diff introspection needs no comparison options`` (command: string, kind: string) =
+        let exitCode, output = introspect [| "diff"; command; $"--{kind}" |]
+        Assert.That(exitCode, Is.Zero, output)
+        use document = parseJsonDocument output
+        let root = document.RootElement
+        Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
+        Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo($"diff.{command}"))
+
+    /// Bad input and unrelated required options still block introspection.
+    [<TestCase("diff", "directoryid", "--schema", "--directory-version-id-1=invalid", "invalid")>]
+    [<TestCase("diff", "sha", "--examples", "--sha256-hash-1", "--sha256-hash-1")>]
+    [<TestCase("diff", "tag", "--schema", "--tag", "--tag")>]
+    [<TestCase("diff", "tag", "--examples", "--unknown", "--unknown")>]
     [<TestCase("branch", "enable-save", "--schema", "--enabled=invalid", "invalid")>]
     [<TestCase("repository", "set-record-saves", "--examples", "--record-saves=invalid", "invalid")>]
     [<TestCase("repository", "set-anonymous-access", "--schema", "--anonymous-access", "--anonymous-access")>]
     [<TestCase("branch", "enable-save", "--examples", "--unknown", "--unknown")>]
     [<TestCase("repository", "set-visibility", "--schema", "", "--visibility")>]
-    let ``setting introspection reports other parse errors`` (group: string, command: string, mode: string, extra: string, expected: string) =
+    let ``introspection reports other parse errors`` (group: string, command: string, mode: string, extra: string, expected: string) =
         let args =
             [|
                 group

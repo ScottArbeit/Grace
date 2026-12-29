@@ -31,7 +31,6 @@ open Microsoft.AspNetCore.Authorization
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Hosting
 open Microsoft.AspNetCore.Http
-open Microsoft.AspNetCore.HttpLogging
 open Microsoft.AspNetCore.Mvc
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.Configuration
@@ -507,12 +506,17 @@ module Application =
 
         /// Requires OrganizationAdmin on the organization the request names. ValidateIds resolves an organization by its ID without checking its owner, and inherited permissions come from
         /// the owner the request names, so this wrapper first confirms that owner is the one Grace recorded for the
-        /// organization. That costs one Organization actor read per request.
+        /// organization. That costs one Organization actor read per request. An organization doesn't exist under any other
+        /// owner, so a request that names one gets the not-found answer (#1704).
         let requireOrganizationAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.OrganizationAdmin organizationResourceFromContext (fun context resource ->
-                AuthorizationMiddleware.organizationRecordedUnderRequestOwner
-                    (fun organizationId -> Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context))
-                    resource)
+            AuthorizationMiddleware.requiresPermissionOnRecordedScope
+                Operation.OrganizationAdmin
+                organizationResourceFromContext
+                EntityVisibility.Hidden
+                (fun context resource ->
+                    AuthorizationMiddleware.organizationRecordedUnderRequestOwner
+                        (fun organizationId -> Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context))
+                        resource)
 
         /// Handles the Grace Server require organization write or admin request.
         let requireOrganizationWriteOrAdmin: HttpHandler =
@@ -2373,7 +2377,6 @@ module Application =
                 .AddHostedService<Notification.Subscriber.GraceEventSubscriptionService>()
                 .AddSingleton<WebhookDispatch.IOutboundWebhookTransport, WebhookDispatch.HttpOutboundWebhookTransport>()
                 .AddHostedService<WebhookRetryHostedService>()
-                .AddHttpLogging()
                 .AddOrleans(fun siloBuilder ->
                     siloBuilder.Services.AddSerializer(fun serializerBuilder -> serializerBuilder.AddNodaTimeSerializers() |> ignore)
                     |> ignore)

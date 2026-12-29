@@ -410,7 +410,7 @@ module BranchReferenceListHandlerChild =
         let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
         JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
 
-    /// Hash lookups use Saves with distinct roots.
+    /// Hash lookups include several Saves of the same root.
     let storedRootRow = storedReferenceRow ReferenceType.Save "Issue 1237 handler witness"
 
     /// Reference-list cases share one root.
@@ -608,7 +608,8 @@ module BranchReferenceListHandlerChild =
                             RepositoryId = parameters.RepositoryId
                             BranchId = parameters.BranchId
                             CorrelationId = correlationId
-                            Sha256Hash = selector
+                            Sha256Hash = if selector.StartsWith("blake3:") then String.Empty else selector
+                            Blake3Hash = if selector.StartsWith("blake3:") then selector.Substring(7) else String.Empty
                         |}
                 | _ -> box parameters
 
@@ -722,9 +723,16 @@ module BranchReferenceListHandlerChild =
 
                     let publicRows =
                         [|
-                            visible AmbiguousPrefix tenth newer (boundarySecond.PlusNanoseconds 1L) "1" true
-                            visible AmbiguousPrefix half whole boundarySecond "2" false
-                            visible VisibleAndHiddenPrefix visibleSharedRoot (Guid.NewGuid()) boundarySecond "4" false
+                            visible AmbiguousPrefix tenth (Guid.NewGuid()) (boundarySecond.PlusNanoseconds 1L) "1" true
+                            visible AmbiguousPrefix half (Guid.NewGuid()) boundarySecond "2" false
+                            visible VisibleAndHiddenPrefix visibleSharedRoot whole boundarySecond "4" false
+                            let hash = VisibleAndHiddenPrefix + String.replicate 52 "4"
+                            visibleSharedRoot, hash, box (storedRootRow visibleSharedRoot hash (Dictionary()) newer boundarySecond)
+
+                            visibleSharedRoot,
+                            hash,
+                            box (storedRootRow visibleSharedRoot hash (Dictionary()) half (boundarySecond.Minus(Duration.FromSeconds 1L)))
+
                             owning olderOwningRoot (boundarySecond.Minus(Duration.FromSeconds 2L)) "6"
                             owning newerOwningRoot (boundarySecond.Minus(Duration.FromSeconds 1L)) "7"
                         |]
@@ -732,6 +740,8 @@ module BranchReferenceListHandlerChild =
                     let hiddenRows =
                         [|
                             hidden HiddenPrefix (Guid.NewGuid()) (Guid.NewGuid()) boundarySecond "3" false
+                            let hash = VisibleAndHiddenPrefix + String.replicate 52 "4"
+                            visibleSharedRoot, hash, box (storedRootRow visibleSharedRoot hash (hiddenProperties ()) tenth (boundarySecond.PlusNanoseconds 1L))
                             hidden VisibleAndHiddenPrefix hiddenSharedRoot (Guid.NewGuid()) boundarySecond "5" false
                         |]
 
@@ -754,7 +764,7 @@ module BranchReferenceListHandlerChild =
                             |> Seq.choose (fun struct (name, value) -> if name = parameterName then Some $"{value}" else None)
                             |> Seq.toArray
 
-                        let hashPrefixes = valuesOf "@sha256Hash"
+                        let hashPrefixes = Array.append (valuesOf "@sha256Hash") (valuesOf "@blake3Hash")
                         let rootIds = valuesOf "@directoryVersionId"
 
                         let isStored id =
@@ -1186,6 +1196,45 @@ type BranchReferenceListHandlerTests() =
                     string BranchReferenceListHandlerChild.branchId
                 |]
             )
+        )
+
+    /// Both hash selectors use the higher ReferenceId on a tie, skipping a newer hidden Reference and an older, higher ID.
+    [<TestCase("")>]
+    [<TestCase("blake3:")>]
+    member _.GetVersionReturnsNewestVisibleOwnerOfRoot(prefix: string) =
+        let selector = prefix + BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+
+        use outcome = runWithSelector "/branch/getVersion" 2 BranchReferenceListHandlerChild.DecidedChecks selector
+        let response = outcome.RootElement
+        let body = response.GetProperty("Body").GetString()
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 200, body)
+        use result = JsonDocument.Parse(body)
+        let ids = result.RootElement.GetProperty("ReturnValue")
+        Assert.That(ids[0].GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.visibleSharedRoot)
+        let properties = result.RootElement.GetProperty("Properties")
+        Assert.That(properties.GetProperty("ReferenceId").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.whole)
+        Assert.That(response.GetProperty("Queries").GetArrayLength(), Is.EqualTo 2)
+
+    /// A missing root leaves the list empty and supplies no Reference for downloads.
+    [<TestCase("")>]
+    [<TestCase("blake3:")>]
+    member _.MissingVersionHasNoDownloadReference(prefix: string) =
+        let selector = prefix + BranchReferenceListHandlerChild.MissingPrefix
+
+        use outcome = runWithSelector "/branch/getVersion" 2 BranchReferenceListHandlerChild.DecidedChecks selector
+        let response = outcome.RootElement
+        let body = response.GetProperty("Body").GetString()
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 200, body)
+        use result = JsonDocument.Parse(body)
+
+        Assert.That(result.RootElement.GetProperty("ReturnValue").GetArrayLength(), Is.Zero)
+
+        let properties = result.RootElement.GetProperty("Properties")
+
+        Assert.That(
+            properties.EnumerateObject()
+            |> Seq.exists (fun property -> property.Name = "ReferenceId"),
+            Is.False
         )
 
     /// A recursive listing failure cannot turn two visible matching roots into one.
