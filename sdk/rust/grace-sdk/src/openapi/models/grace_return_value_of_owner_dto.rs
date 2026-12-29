@@ -11,27 +11,25 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// CacheArtifactGrantValidationKeyReturnValue : Grace response envelope containing the current Server process validation key.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CacheArtifactGrantValidationKeyReturnValue {
+pub struct GraceReturnValueOfOwnerDto {
     #[serde(rename = "ReturnValue")]
-    pub return_value: Box<models::CacheArtifactGrantValidationKey>,
-    #[serde(rename = "EventTime", skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
-    #[serde(rename = "Properties", skip_serializing_if = "Option::is_none")]
-    pub properties: Option<std::collections::HashMap<String, String>>,
+    pub return_value: Box<models::OwnerDto>,
+    #[serde(rename = "EventTime")]
+    pub event_time: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(rename = "CorrelationId")]
+    pub correlation_id: String,
+    #[serde(rename = "Properties")]
+    pub properties: std::collections::HashMap<String, serde_json::Value>,
 }
 
-impl CacheArtifactGrantValidationKeyReturnValue {
-    /// Grace response envelope containing the current Server process validation key.
-    pub fn new(return_value: models::CacheArtifactGrantValidationKey) -> CacheArtifactGrantValidationKeyReturnValue {
-        CacheArtifactGrantValidationKeyReturnValue {
+impl GraceReturnValueOfOwnerDto {
+    pub fn new(return_value: models::OwnerDto, event_time: chrono::DateTime<chrono::FixedOffset>, correlation_id: String, properties: std::collections::HashMap<String, serde_json::Value>) -> GraceReturnValueOfOwnerDto {
+        GraceReturnValueOfOwnerDto {
             return_value: Box::new(return_value),
-            event_time: None,
-            correlation_id: None,
-            properties: None,
+            event_time,
+            correlation_id,
+            properties,
         }
     }
 }
