@@ -121,9 +121,11 @@ module QueueCommand =
     let private tryParseGuid (value: string) (error: QueueError) (parseResult: ParseResult) =
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace(value)
-           || Guid.TryParse(value, &parsed) = false
-           || parsed = Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace(value)
+            || Guid.TryParse(value, &parsed) = false
+            || parsed = Guid.Empty
+        then
             Error(GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId parseResult))
         else
             Ok parsed
@@ -134,10 +136,7 @@ module QueueCommand =
 
         if String.IsNullOrWhiteSpace(value) then
             Ok String.Empty
-        elif
-            Guid.TryParse(value, &parsedGuid)
-            && parsedGuid <> Guid.Empty
-        then
+        elif Guid.TryParse(value, &parsedGuid) && parsedGuid <> Guid.Empty then
             Ok(parsedGuid.ToString())
         else
             let mutable parsedNumber = 0L
@@ -181,10 +180,7 @@ module QueueCommand =
             if not (String.IsNullOrWhiteSpace branchRaw) then
                 let mutable parsed = Guid.Empty
 
-                if
-                    Guid.TryParse(branchRaw, &parsed)
-                    && parsed <> Guid.Empty
-                then
+                if Guid.TryParse(branchRaw, &parsed) && parsed <> Guid.Empty then
                     return Ok parsed
                 else
                     return! resolveBranchByName parseResult graceIds branchRaw
@@ -229,17 +225,12 @@ module QueueCommand =
 
     /// Writes queue status data through the CLI output contract.
     let private writeQueueStatus (parseResult: ParseResult) (queue: PromotionQueue) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
 
-            table.AddColumn(TableColumn("[bold]Field[/]").LeftAligned())
-            |> ignore
+            table.AddColumn(TableColumn("[bold]Field[/]").LeftAligned()) |> ignore
 
-            table.AddColumn(TableColumn("[bold]Value[/]").LeftAligned())
-            |> ignore
+            table.AddColumn(TableColumn("[bold]Value[/]").LeftAligned()) |> ignore
 
             table.AddRow("Target branch", Markup.Escape(queue.TargetBranchId.ToString()))
             |> ignore
@@ -254,9 +245,7 @@ module QueueCommand =
             | Some promotionSetId ->
                 table.AddRow("Running promotion set", Markup.Escape(promotionSetId.ToString()))
                 |> ignore
-            | None ->
-                table.AddRow("Running promotion set", "-")
-                |> ignore
+            | None -> table.AddRow("Running promotion set", "-") |> ignore
 
             AnsiConsole.Write(table)
 
@@ -264,7 +253,9 @@ module QueueCommand =
     let private statusHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let! targetBranchIdResult = resolveTargetBranchId parseResult graceIds
@@ -291,8 +282,8 @@ module QueueCommand =
                         writeQueueStatus parseResult returnValue.ReturnValue
                         return Ok returnValue
                     | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the status command by binding ParseResult values to the SDK request and CLI output contract.
@@ -309,11 +300,7 @@ module QueueCommand =
     /// Prints a queue action's success line, unless the server rejected the request or the output is JSON or Silent.
     let private writeActionResult (parseResult: ParseResult) (successMarkup: string) (result: GraceResult<string>) =
         match result with
-        | Ok _ when
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-            ->
-            AnsiConsole.MarkupLine(successMarkup)
+        | Ok _ when not (parseResult |> json) && not (parseResult |> silent) -> AnsiConsole.MarkupLine(successMarkup)
         | _ -> ()
 
     /// A skipped pause, resume or enqueue succeeds without storing an event. When the event type is absent,
@@ -328,7 +315,9 @@ module QueueCommand =
     let internal pauseHandler (send: Parameters.Queue.QueueActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let! targetBranchIdResult = resolveTargetBranchId parseResult graceIds
@@ -353,8 +342,8 @@ module QueueCommand =
                     writeQueueActivityResult parseResult "[green]Queue paused.[/]" result
 
                     return result
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the pause command by binding ParseResult values to the SDK request and CLI output contract.
@@ -372,7 +361,9 @@ module QueueCommand =
     let internal resumeHandler (send: Parameters.Queue.QueueActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let! targetBranchIdResult = resolveTargetBranchId parseResult graceIds
@@ -397,8 +388,8 @@ module QueueCommand =
                     writeQueueActivityResult parseResult "[green]Queue resumed.[/]" result
 
                     return result
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the resume command by binding ParseResult values to the SDK request and CLI output contract.
@@ -431,7 +422,8 @@ module QueueCommand =
     /// Routes the enqueue handler command from parsed options through validation, the supplied enqueue request, and result rendering.
     let private enqueueHandlerImpl (send: Parameters.Queue.EnqueueParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
-            if parseResult |> verbose then printParseResult parseResult
+            if parseResult |> verbose then
+                printParseResult parseResult
 
             let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
 
@@ -471,8 +463,8 @@ module QueueCommand =
         task {
             try
                 return! enqueueHandlerImpl send parseResult
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the enqueue command by binding ParseResult values to the SDK request and CLI output contract.
@@ -490,7 +482,9 @@ module QueueCommand =
     let internal dequeueHandler (send: Parameters.Queue.PromotionSetActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
@@ -521,8 +515,8 @@ module QueueCommand =
                         writeActionResult parseResult $"[green]Dequeued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
 
                         return result
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the dequeue command by binding ParseResult values to the SDK request and CLI output contract.

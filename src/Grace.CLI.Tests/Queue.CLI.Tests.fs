@@ -35,22 +35,22 @@ module QueueCommandTests =
             |]
 
     /// Runs the supplied action with ids and silent applied.
-    let private withIdsAndSilent (args: string array) =
-        args
-        |> Array.append [| "--output"; "Silent" |]
-        |> withIds
+    let private withIdsAndSilent (args: string array) = args |> Array.append [| "--output"; "Silent" |] |> withIds
 
     /// Verifies that queue enqueue rejects invalid promotion set id.
     [<Test>]
     let ``queue enqueue rejects invalid promotion set id`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "queue"
-                                    "enqueue"
-                                    "--branch-id"
-                                    branchId.ToString()
-                                    "--promotion-set"
-                                    "not-a-guid" |]
+                withIdsAndSilent
+                    [|
+                        "queue"
+                        "enqueue"
+                        "--branch-id"
+                        branchId.ToString()
+                        "--promotion-set"
+                        "not-a-guid"
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -61,14 +61,17 @@ module QueueCommandTests =
     let ``queue enqueue rejects invalid work item id`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "queue"
-                                    "enqueue"
-                                    "--branch-id"
-                                    branchId.ToString()
-                                    "--promotion-set"
-                                    Guid.NewGuid().ToString()
-                                    "--work"
-                                    "not-a-guid" |]
+                withIdsAndSilent
+                    [|
+                        "queue"
+                        "enqueue"
+                        "--branch-id"
+                        branchId.ToString()
+                        "--promotion-set"
+                        Guid.NewGuid().ToString()
+                        "--work"
+                        "not-a-guid"
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -79,12 +82,15 @@ module QueueCommandTests =
     let ``queue dequeue rejects invalid promotion set id`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "queue"
-                                    "dequeue"
-                                    "--branch-id"
-                                    branchId.ToString()
-                                    "--promotion-set"
-                                    "not-a-guid" |]
+                withIdsAndSilent
+                    [|
+                        "queue"
+                        "dequeue"
+                        "--branch-id"
+                        branchId.ToString()
+                        "--promotion-set"
+                        "not-a-guid"
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -96,16 +102,13 @@ module QueueCommandTests =
     let private applied eventType : GraceResult<string> =
         Ok(
             (GraceReturnValue.Create "Promotion queue command succeeded." "queue-output")
-                .enhance (nameof PromotionQueueEventType, getDiscriminatedUnionFullName eventType)
+                .enhance(nameof PromotionQueueEventType, getDiscriminatedUnionFullName eventType)
         )
 
     /// Builds the server's answer when it skips a queue action without storing an event.
     let private skipped (command: string) : GraceResult<string> =
         if command = "enqueue" then
-            Ok(
-                (GraceReturnValue.Create "The PromotionSet is already queued." "queue-output")
-                    .enhance (nameof BranchId, branchId)
-            )
+            Ok((GraceReturnValue.Create "The PromotionSet is already queued." "queue-output").enhance(nameof BranchId, branchId))
         else
             let commandName = if command = "resume" then "Resume" else "Pause"
             Ok(GraceReturnValue.Create $"{commandName} skipped because no caller-visible queue work exists." "queue-output")
@@ -126,7 +129,7 @@ module QueueCommandTests =
         // A successful answer passes through Grace's JSON, as it does on its way from the server.
         let answer =
             answer
-            |> Result.map (fun value -> deserialize<GraceReturnValue<string>> (serialize value))
+            |> Result.map (fun value -> deserialize<GraceReturnValue<string>>(serialize value))
 
         let commandArguments =
             [|
@@ -140,14 +143,12 @@ module QueueCommandTests =
             |]
 
         let parseResult =
-            Array.concat [ outputArguments
-                           [|
-                               "queue"
-                               command
-                               "--branch-id"
-                               branchId.ToString()
-                           |]
-                           commandArguments ]
+            Array.concat
+                [
+                    outputArguments
+                    [| "queue"; command; "--branch-id"; branchId.ToString() |]
+                    commandArguments
+                ]
             |> withIds
             |> GraceCommand.fullRootCommand.Value.Parse
 
@@ -179,9 +180,7 @@ module QueueCommandTests =
                 | "enqueue" -> QueueCommand.enqueueHandler send parseResult
                 | _ -> QueueCommand.dequeueHandler send parseResult
 
-            let exitCode =
-                result.GetAwaiter().GetResult()
-                |> Common.renderOutput parseResult
+            let exitCode = result.GetAwaiter().GetResult() |> Common.renderOutput parseResult
 
             requests |> should equal 1
             exitCode, writer.ToString()
@@ -200,8 +199,7 @@ module QueueCommandTests =
         =
         let exitCode, stdout = run command [| "--output"; output |] rejected
 
-        lines stdout
-        |> should equal [| "The server said no." |]
+        lines stdout |> should equal [| "The server said no." |]
 
         exitCode |> should equal -1
 
@@ -226,9 +224,7 @@ module QueueCommandTests =
         let exitCode, stdout = run command [| "--output"; output |] answer
 
         match answer with
-        | Ok value ->
-            lines stdout
-            |> should equal [| value.ReturnValue |]
+        | Ok value -> lines stdout |> should equal [| value.ReturnValue |]
         | Error error -> Assert.Fail(error.Error)
 
         exitCode |> should equal 0
@@ -236,17 +232,12 @@ module QueueCommandTests =
     /// Dequeue rejects a missing entry. Only pause, resume and enqueue can succeed without storing an event.
     let private queueOutcomes =
         [
-            for command in
-                [
-                    "pause"
-                    "resume"
-                    "enqueue"
-                    "dequeue"
-                ] do
+            for command in [ "pause"; "resume"; "enqueue"; "dequeue" ] do
                 yield TestCaseData(command, "applied")
                 yield TestCaseData(command, "rejected")
 
-                if command <> "dequeue" then yield TestCaseData(command, "skipped")
+                if command <> "dequeue" then
+                    yield TestCaseData(command, "skipped")
         ]
 
     /// Verifies the Verbose message and exit code, clean JSON and select output, and empty Silent output.
@@ -281,10 +272,7 @@ module QueueCommandTests =
         jsonExitCode |> should equal expectedExitCode
         use json = JsonDocument.Parse(jsonStdout)
 
-        json
-            .RootElement
-            .GetProperty(propertyName)
-            .GetString()
+        json.RootElement.GetProperty(propertyName).GetString()
         |> should equal expectedText
 
         // A successful action returns plain text with no Status property. Rejections keep their original error.
@@ -292,5 +280,4 @@ module QueueCommandTests =
         selectExitCode |> should equal -1
         use selected = JsonDocument.Parse(selectStdout)
 
-        selected.RootElement.ValueKind
-        |> should equal JsonValueKind.Object
+        selected.RootElement.ValueKind |> should equal JsonValueKind.Object
