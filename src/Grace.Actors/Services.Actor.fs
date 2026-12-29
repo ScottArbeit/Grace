@@ -141,9 +141,6 @@ module Services =
         /// Stores the reminder payload returned from reminder lookup storage.
         member val public Reminder: ReminderDto = ReminderDto.Default with get, set
 
-    /// Dictionary for caching blob container clients
-    let containerClients = new ConcurrentDictionary<string, BlobContainerClient>()
-
     /// Shared key credential for Azure Storage when available.
     let private sharedKeyCredential =
         lazy
