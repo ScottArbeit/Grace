@@ -277,5 +277,33 @@ module ManifestDownload =
             DownloadContentBlock = fun contentBlockAddress uri -> Storage.DownloadContentBlockFromObjectStorage contentBlockAddress uri correlationId
         }
 
-    /// Downloads a FileVersion with the default server-backed manifest download client.
-    let downloadFile request = downloadFileWithClient (serverClient request.CorrelationId) request
+    /// Downloads a FileVersion with the server client, reusing consecutive ContentBlocks only within this file.
+    let downloadFile request =
+        let client = serverClient request.CorrelationId
+        let mutable previousBlock = None
+
+        /// The loop checks a fresh grant and URI before each call and advances only after verifying and writing the block.
+        /// Reuse the encoded bytes so each write still gets its own decoded buffer.
+        let downloadBlock address uri =
+            task {
+                match previousBlock with
+                | Some(previousAddress, payload) when previousAddress = address -> return Ok payload
+                | _ ->
+                    previousBlock <- None
+
+                    match! client.DownloadContentBlock address uri with
+                    | Error error -> return Error error
+                    | Ok payload ->
+                        previousBlock <- Some(address, payload)
+                        return Ok payload
+            }
+
+        let download = downloadFileWithClient { client with DownloadContentBlock = downloadBlock } request
+
+        task {
+            try
+                return! download
+            finally
+                // A caller can hold on to the completed task. Release the encoded bytes on every exit.
+                previousBlock <- None
+        }
