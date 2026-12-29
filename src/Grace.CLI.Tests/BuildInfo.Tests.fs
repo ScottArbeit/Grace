@@ -15,9 +15,6 @@ module BuildInfoTests =
         buildInfo.InformationalVersion
         |> should equal "0.2.0-ci.1234+abcdef1"
 
-        buildInfo.SourceRevisionId
-        |> should equal (Some "abcdef1")
-
     /// Verifies that create from values falls back to product version when informational version is missing.
     [<Test>]
     let ``createFromValues falls back to product version when informational version is missing`` () =

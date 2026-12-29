@@ -24,15 +24,6 @@ module Auth =
     /// Represents auth info used by Grace Server APIs and background services.
     type AuthInfo = { GraceUserId: string; Claims: string list; RawClaims: (string * string) list }
 
-    /// Determines whether testing.
-    let private isTesting () =
-        match Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTesting) with
-        | null -> false
-        | value ->
-            value.Equals("1", StringComparison.OrdinalIgnoreCase)
-            || value.Equals("true", StringComparison.OrdinalIgnoreCase)
-            || value.Equals("yes", StringComparison.OrdinalIgnoreCase)
-
     /// Gets try get query value data needed by the server flow.
     let private tryGetQueryValue (context: HttpContext) (name: string) =
         let values = context.Request.Query[name]

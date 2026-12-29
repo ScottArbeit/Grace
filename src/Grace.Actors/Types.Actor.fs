@@ -15,32 +15,6 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for types keys, proxies, state, or workflow transitions.
 module Types =
 
-    /// Wraps timing flag records exchanged by actor queries or projections.
-    type TimingFlag =
-        | Initial
-        | BeforeRetrieveState
-        | AfterRetrieveState
-        | BeforeSaveState
-        | AfterSaveState
-        | BeforeStorageQuery
-        | AfterStorageQuery
-        | BeforeGettingCorrelationIdFromMemoryCache
-        | AfterGettingCorrelationIdFromMemoryCache
-        | BeforeSettingCorrelationIdInMemoryCache
-        | AfterSettingCorrelationIdInMemoryCache
-        | Final
-
-    /// Wraps timing records exchanged by actor queries or projections.
-    type Timing =
-        {
-            Time: Instant
-            ActorStateName: string
-            Flag: TimingFlag
-        }
-
-        /// Captures the timing flag, actor state name, and timestamp for a timing entry.
-        static member Create (flag: TimingFlag) actorStateName = { Time = getCurrentInstant (); ActorStateName = actorStateName; Flag = flag }
-
     /// Writes an event-sourced actor's state after it appended an event (#1162). If the write fails, the activation
     /// retires before the failure propagates, so the next message reloads durable history instead of deciding from an
     /// event that may never have been stored. Same approach as RepositoryStorageMeter's RetireActivation.
@@ -66,7 +40,7 @@ module Types =
     type DeletionEvent =
         /// A logical deletion, with the correlation ID its physical-deletion reminder carries.
         | LogicalDeletion of CorrelationId
-        /// An undelete or a physical deletion: no logical deletion is current after it.
+        /// An undelete, or a physical deletion that started or finished: no logical deletion is current after it.
         | DeletionEnded
 
     /// Decides whether a physical-deletion reminder may erase an owner, organization, or repository (#1162). A reminder
@@ -118,6 +92,7 @@ module Types =
             match repositoryEvent.Event with
             | global.Grace.Types.Repository.RepositoryEventType.LogicalDeleted _ -> Some(LogicalDeletion repositoryEvent.Metadata.CorrelationId)
             | global.Grace.Types.Repository.RepositoryEventType.Undeleted
+            | global.Grace.Types.Repository.RepositoryEventType.PhysicalDeletionStarted
             | global.Grace.Types.Repository.RepositoryEventType.PhysicalDeleted -> Some DeletionEnded
             | _ -> None
 

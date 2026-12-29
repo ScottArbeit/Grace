@@ -62,11 +62,7 @@ type PubSubStartupTests() =
         try
             Console.SetOut writer
 
-            ApplicationContext.setConfiguration (
-                ConfigurationBuilder()
-                    .AddEnvironmentVariables()
-                    .Build()
-            )
+            ApplicationContext.setConfiguration (ConfigurationBuilder().AddEnvironmentVariables().Build())
 
             let settings = ApplicationContext.loadPubSubSettings ()
             writer.ToString(), settings
@@ -99,8 +95,8 @@ type PubSubStartupTests() =
     let attempt (describe: unit -> string) =
         try
             Ok(describe ())
-        with
-        | error -> Error(error.GetType().Name)
+        with error ->
+            Error(error.GetType().Name)
 
     /// Hosts that parse as a URI but that the IDN mapping rejects when the host is read, each carrying the marker:
     /// U+FF20 FULLWIDTH COMMERCIAL AT, U+FE6B SMALL COMMERCIAL AT, U+FF0F FULLWIDTH SOLIDUS, and U+2100 ACCOUNT OF.
@@ -166,12 +162,7 @@ type PubSubStartupTests() =
             }
 
         // Checked first, so a failing equality below never prints the synthetic connection string.
-        Assert.That(
-            (describeServiceBus serviceBus)
-                .Contains(syntheticMarker),
-            Is.False,
-            "The summary shows the marker."
-        )
+        Assert.That((describeServiceBus serviceBus).Contains(syntheticMarker), Is.False, "The summary shows the marker.")
 
         Assert.That(
             describeServiceBus serviceBus,
@@ -419,12 +410,7 @@ type PubSubStartupTests() =
             match attempt (fun () -> describeServiceBus serviceBus) with
             | Error errorType -> Assert.Fail($"Case {index}: the summary threw {errorType}.")
             | Ok shown ->
-                Assert.That(
-                    shown.IndexOf(m, StringComparison.OrdinalIgnoreCase)
-                    >= 0,
-                    Is.False,
-                    $"Case {index}: the summary shows the marker."
-                )
+                Assert.That(shown.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0, Is.False, $"Case {index}: the summary shows the marker.")
 
                 Assert.That(
                     shown,
@@ -479,18 +465,10 @@ type PubSubStartupTests() =
                     if serviceBus.UseManagedIdentity then
                         [ "summary", summary ]
                     else
-                        [
-                            "summary", summary
-                            "startup step output", output
-                        ]
+                        [ "summary", summary; "startup step output", output ]
 
                 for name, text in texts do
-                    Assert.That(
-                        text.IndexOf(m, StringComparison.OrdinalIgnoreCase)
-                        >= 0,
-                        Is.False,
-                        $"The {name} shows the marker."
-                    )
+                    Assert.That(text.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0, Is.False, $"The {name} shows the marker.")
 
                 Assert.That(summary.Contains(safeHost), Is.False, "The summary shows the SDK's Endpoint host.")
 
@@ -500,6 +478,26 @@ type PubSubStartupTests() =
                         $"Grace pub-sub: provider AzureServiceBus; namespace {namespaceNotShown}; topic graceeventstream; subscription grace-server; authentication connection string."
                     )
                 ))
+
+    /// Verifies the pub-sub startup step returns and logs UnknownPubSubProvider, without Service Bus settings, when no
+    /// provider is set.
+    [<Test>]
+    member _.StartupUsesUnknownPubSubProviderWhenTheProviderIsUnset() =
+        withServiceBusSettings [] (fun () ->
+            let output, settings = captureStartupStepOutput ()
+
+            Assert.That(settings, Is.EqualTo(GracePubSubSettings.Empty))
+            Assert.That(output, Does.Contain("Grace pub-sub: provider UnknownPubSubProvider.")))
+
+    /// Verifies a provider name Grace doesn't recognize has the same result as an unset provider.
+    [<TestCase("")>]
+    [<TestCase("SyntheticProvider")>]
+    member _.StartupUsesUnknownPubSubProviderWhenTheProviderIsNotRecognized(provider: string) =
+        withServiceBusSettings [ Constants.EnvironmentVariables.GracePubSubSystem, provider ] (fun () ->
+            let output, settings = captureStartupStepOutput ()
+
+            Assert.That(settings, Is.EqualTo(GracePubSubSettings.Empty))
+            Assert.That(output, Does.Contain("Grace pub-sub: provider UnknownPubSubProvider.")))
 
     /// Verifies Grace Server accepts Service Bus with only the Grace event topic and subscription configured.
     [<Test>]
@@ -551,4 +549,4 @@ type PubSubStartupTests() =
 
         Assert.That(servicesSource, Does.Contain("CreateSender(pubSubSettings.AzureServiceBus.Value.TopicName)"))
         Assert.That(servicesSource, Does.Contain("message.Subject <- \"GraceEvent\""))
-        Assert.That(servicesSource, Does.Contain("message.ApplicationProperties[ \"graceEventType\" ] <- getDiscriminatedUnionFullName graceEvent"))
+        Assert.That(servicesSource, Does.Match(@"message\.ApplicationProperties\[\s*""graceEventType""\s*\] <- getDiscriminatedUnionFullName graceEvent\b"))

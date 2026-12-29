@@ -1806,9 +1806,7 @@ type LibraryActorTests() =
 
     /// #1134: checks every Unicode scalar value that makes a valid one-character name, not a sample. Two such names share
     /// a slot key exactly when the pinned table gives them the same identity. The rule maps one code point at a time, so
-    /// longer names follow. The test also lists every group of names that the host's OrdinalIgnoreCase, the comparison
-    /// slot keys used before, judges differently from the pinned rule. That list depends on the host's ICU; the keys
-    /// don't.
+    /// longer names follow.
     [<Test>]
     member _.EveryOneCharacterNameSharesAKeyExactlyWithTheNamesThePinnedRuleCallsEqual() =
         let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
@@ -1829,10 +1827,7 @@ type LibraryActorTests() =
         let media = rootParent "Media"
         let keyByIdentity = Dictionary<string, string>(StringComparer.Ordinal)
         let identityByKey = Dictionary<string, string>(StringComparer.Ordinal)
-        let firstByOrdinalIgnoreCase = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        let firstByIdentity = Dictionary<string, string>(StringComparer.Ordinal)
         let mismatches = List<string>()
-        let oldRuleDisagreements = List<string>()
         let mutable checkedNames = 0
 
         // Normalization throws, rather than returning an error, for some code points such as noncharacters. Those can't
@@ -1842,11 +1837,6 @@ type LibraryActorTests() =
                 Library.normalizeName text
             with
             | :? ArgumentException as ex -> Error ex.Message
-
-        let codePoints (name: string) =
-            name.EnumerateRunes()
-            |> Seq.map (fun rune -> $"U+{rune.Value:X4}")
-            |> String.concat " "
 
         for scalar in 0..0x10FFFF do
             if Rune.IsValid scalar then
@@ -1865,24 +1855,7 @@ type LibraryActorTests() =
                     | true, other when other <> identity -> mismatches.Add($"U+{scalar:X4} shares a key with a name the table calls different.")
                     | true, _ -> ()
                     | false, _ -> identityByKey[key] <- identity
-
-                    match firstByOrdinalIgnoreCase.TryGetValue name with
-                    | true, first when pinnedIdentity first <> identity ->
-                        oldRuleDisagreements.Add($"{codePoints first} = {codePoints name} to OrdinalIgnoreCase, different to the rule")
-                    | true, _ -> ()
-                    | false, _ -> firstByOrdinalIgnoreCase[name] <- name
-
-                    match firstByIdentity.TryGetValue identity with
-                    | true, first when not (String.Equals(first, name, StringComparison.OrdinalIgnoreCase)) ->
-                        oldRuleDisagreements.Add($"{codePoints first} = {codePoints name} to the rule, different to OrdinalIgnoreCase")
-                    | true, _ -> ()
-                    | false, _ -> firstByIdentity[identity] <- name
                 | Error _ -> ()
-
-        TestContext.Out.WriteLine($"{oldRuleDisagreements.Count} groups where this host's OrdinalIgnoreCase and the pinned rule disagree:")
-
-        for disagreement in oldRuleDisagreements do
-            TestContext.Out.WriteLine(disagreement)
 
         Assert.Multiple(
             Action (fun () ->
