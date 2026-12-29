@@ -19,30 +19,11 @@ module Selectors =
     let private secondId = Guid.NewGuid()
     let private newestTag = [| "tag"; "--tag"; "v2" |]
 
-    let private twoHashes =
-        [|
-            "sha"
-            "--sha256-hash-1"
-            firstHash
-            "--sha256-hash-2"
-            secondHash
-        |]
+    let private twoHashes = [| "sha"; "--sha256-hash-1"; firstHash; "--sha256-hash-2"; secondHash |]
 
-    let private twoBlake3Hashes =
-        [|
-            "blake3"
-            "--blake3-hash-1"
-            firstHash
-            "--blake3-hash-2"
-            secondHash
-        |]
+    let private twoBlake3Hashes = [| "blake3"; "--blake3-hash-1"; firstHash; "--blake3-hash-2"; secondHash |]
 
-    let private oneId =
-        [|
-            "directoryid"
-            "--directory-version-id-1"
-            string firstId
-        |]
+    let private oneId = [| "directoryid"; "--directory-version-id-1"; string firstId |]
 
     let private twoIds =
         [|
@@ -76,11 +57,7 @@ module Selectors =
             // The stand-in writes JSON through Spectre. Keep it from wrapping inside an error string.
             AnsiConsole.Profile.Width <- 4096
 
-            let code =
-                action
-                    .InvokeAsync(parsed, CancellationToken.None)
-                    .GetAwaiter()
-                    .GetResult()
+            let code = action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult()
 
             code, output.ToString()
         finally
@@ -137,22 +114,21 @@ module Selectors =
 
             Assert.That(
                 requests.ToArray(),
-                Is.EqualTo [| ReadSave
-                              UploadFiles
-                              UploadDirectories
-                              CreateSave rootId
-                              ById(recordedRootId, rootId) |],
+                Is.EqualTo
+                    [|
+                        ReadSave
+                        UploadFiles
+                        UploadDirectories
+                        CreateSave rootId
+                        ById(recordedRootId, rootId)
+                    |],
                 output
             )
 
             let again, unchanged = run false [| "save" |]
             Assert.That(again, Is.Zero, unchanged)
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| ReadSave
-                              ById(rootId, rootId) |]
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| ReadSave; ById(rootId, rootId) |])
 
             Assert.That(unchanged, Does.Contain "No differences found."))
 
@@ -163,11 +139,7 @@ module Selectors =
             let code, output = run false [| "save" |]
             Assert.That(code, Is.Zero, output)
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| ReadSave
-                              ById(recordedRootId, recordedRootId) |]
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| ReadSave; ById(recordedRootId, recordedRootId) |])
 
             Assert.That(output, Does.Contain "No differences found."))
 
@@ -187,13 +159,7 @@ module Selectors =
             let code, output = run false [| verb |]
             Assert.That(code, Is.Zero, output)
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| UploadFiles
-                              UploadDirectories
-                              CreateSave rootId
-                              ById(expected, rootId) |]
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId; ById(expected, rootId) |])
 
             Assert.That(output, Does.Contain "Change from-diff.txt"))
 
@@ -205,19 +171,16 @@ module Selectors =
     let ``diff save stops at the first failure`` (step: string, message: string) =
         withoutWatch true (fun () ->
             rejectLookup <- step = "lookup"
-            if step = "empty" then latestSave <- None
+
+            if step = "empty" then
+                latestSave <- None
+
             rejectSave <- step = "save"
             let code, output = runWithOutput true (step = "diff") [| "save" |]
             Assert.That(code, Is.EqualTo(-1), output)
             use document = System.Text.Json.JsonDocument.Parse output
 
-            Assert.That(
-                document
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString(),
-                Does.Contain message
-            )
+            Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain message)
 
             let expected =
                 [|
@@ -226,7 +189,8 @@ module Selectors =
                         UploadFiles
                         UploadDirectories
                         CreateSave rootId
-                    if step = "diff" then ById(recordedRootId, rootId)
+                    if step = "diff" then
+                        ById(recordedRootId, rootId)
                 |]
 
             Assert.That(requests.ToArray(), Is.EqualTo expected))
@@ -241,13 +205,7 @@ module Selectors =
         Assert.That(code, Is.Zero, output)
         use document = System.Text.Json.JsonDocument.Parse output
 
-        Assert.That(
-            document
-                .RootElement
-                .GetProperty("ReturnValue")
-                .GetRawText(),
-            Does.Contain "from-diff.txt"
-        )
+        Assert.That(document.RootElement.GetProperty("ReturnValue").GetRawText(), Does.Contain "from-diff.txt")
 
     /// A prefix cannot select a Tag or submit a comparison.
     [<Test>]
@@ -258,13 +216,7 @@ module Selectors =
         Assert.That(code, Is.EqualTo(-1), output)
         use document = System.Text.Json.JsonDocument.Parse output
 
-        Assert.That(
-            document
-                .RootElement
-                .GetProperty("Error")
-                .GetString(),
-            Does.Contain "No Tag named 'V'"
-        )
+        Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain "No Tag named 'V'")
 
     /// A success must send precisely one comparison and print the reply from that comparison.
     let private expectDiff arguments (expected: Request) =
@@ -333,14 +285,12 @@ module Selectors =
             if arguments[0] = "tag" then
                 Assert.That(tagRequests.ToArray(), Is.EqualTo [| ("V1", 1) |])
 
-            if arguments = twoIds then Assert.That(workingTreeAccesses, Is.Zero)
+            if arguments = twoIds then
+                Assert.That(workingTreeAccesses, Is.Zero)
 
-            if mode = "Silent" then
-                Assert.That(output, Is.Empty)
-            elif reject then
-                Assert.That(output.Trim(), Is.EqualTo "comparison rejected")
-            else
-                Assert.That(output, Does.Contain "Change from-diff.txt")
+            if mode = "Silent" then Assert.That(output, Is.Empty)
+            elif reject then Assert.That(output.Trim(), Is.EqualTo "comparison rejected")
+            else Assert.That(output, Does.Contain "Change from-diff.txt")
 
     /// An unknown Tag must not fall back to the newest Tag.
     [<TestCase("Minimal")>]
@@ -416,14 +366,7 @@ module Selectors =
 
     /// Only an omitted second hash selects the current root.
     [<Test>]
-    let ``one SHA-256 hash compares with the current root`` () =
-        expectDiff
-            [|
-                "sha"
-                "--sha256-hash-1"
-                firstHash
-            |]
-            (BySha(firstHash, rootHash))
+    let ``one SHA-256 hash compares with the current root`` () = expectDiff [| "sha"; "--sha256-hash-1"; firstHash |] (BySha(firstHash, rootHash))
 
     /// The hashes must stay in the order the caller supplied.
     [<Test>]
@@ -471,14 +414,7 @@ module Selectors =
             let code, output = run false oneId
             Assert.That(code, Is.Zero, output)
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| UploadFiles
-                              UploadDirectories
-                              CreateSave rootId
-                              ById(firstId, rootId) |],
-                output
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId; ById(firstId, rootId) |], output)
 
             Assert.That(output, Does.Contain "Change from-diff.txt")
             Assert.That(statusRoot, Is.EqualTo rootId)
@@ -502,12 +438,7 @@ module Selectors =
             rejectSave <- true
             let code, output = run false oneId
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| UploadFiles
-                              UploadDirectories
-                              CreateSave rootId |]
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId |])
 
             Assert.That(code, Is.Not.Zero, output)
             Assert.That(output, Does.Contain "Save refused")

@@ -64,13 +64,17 @@ module Synthetic =
 
         match request with
         | _ when rejectDiff -> Task.FromResult(Error(GraceError.Create "comparison rejected" "selectors"))
-        | ById (left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
-        | BySha (left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
+        | ById(left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
+        | BySha(left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
         | _ ->
             let diff =
                 { DiffDto.Default with
                     HasDifferences = true
-                    Differences = List [ FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-diff.txt" ]
+                    Differences =
+                        List
+                            [
+                                FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-diff.txt"
+                            ]
                 }
 
             Task.FromResult(Ok(GraceReturnValue.Create diff "selectors"))
@@ -205,31 +209,29 @@ module Services =
     /// Supply an in-memory status only when Watch is stopped.
     let readGraceStatusFile () =
         recordWorkingTreeAccess ()
-        if watchRunning then unexpected ()
+
+        if watchRunning then
+            unexpected ()
+
         Task.FromResult { GraceStatus.Default with RootDirectoryId = statusRoot }
 
     /// Report one pending edit until Grace Status records the new root.
     let scanForDifferences _ =
-        if watchRunning then unexpected ()
+        if watchRunning then
+            unexpected ()
 
         if rejectRead then
-            fileErrors
-            |> Option.iter (fun errors -> errors.Enqueue "Unreadable edit")
+            fileErrors |> Option.iter (fun errors -> errors.Enqueue "Unreadable edit")
 
         Task.FromResult(Option.defaultWith unexpected editPending)
 
     /// Supply a changed file without using an object cache.
     let copyUpdatedFilesToObjectCache _ _ changed =
-        Task.FromResult [| if changed then
-                               LocalFileVersion.CreateWithHashes
-                                   "from-diff.txt"
-                                   rootHash
-                                   rootHash
-                                   false
-                                   1L
-                                   NodaTime.Instant.MinValue
-                                   false
-                                   System.DateTime.MinValue |]
+        Task.FromResult
+            [|
+                if changed then
+                    LocalFileVersion.CreateWithHashes "from-diff.txt" rootHash rootHash false 1L NodaTime.Instant.MinValue false System.DateTime.MinValue
+            |]
 
     /// Rebuild only the root containing the edit.
     let getNewGraceStatusAndDirectoryVersions status changed =
@@ -240,7 +242,9 @@ module Services =
 
     /// Record only uploads with a payload.
     let uploadFilesToObjectStorage (parameters: Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters) : Task<GraceResult<unit>> =
-        if parameters.FileVersions.Length > 0 then requests.Add UploadFiles
+        if parameters.FileVersions.Length > 0 then
+            requests.Add UploadFiles
+
         Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
 
     /// Prepare the in-memory batch.
@@ -320,10 +324,7 @@ module Common =
     /// Keep progress separate from the captured diff.
     let progressColumns: ProgressColumn array = [| TaskDescriptionColumn() |]
 
-    let progress =
-        AnsiConsole
-            .Create(AnsiConsoleSettings(Out = AnsiConsoleOutput System.IO.TextWriter.Null))
-            .Progress(AutoRefresh = false)
+    let progress = AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput System.IO.TextWriter.Null)).Progress(AutoRefresh = false)
 
     /// Discard progress in either output mode.
     let progressForOutput _ = progress
@@ -333,7 +334,8 @@ module Common =
 
     /// Record the envelope handed to the JSON renderer without loading the CLI.
     let renderOutput parsed (result: GraceResult<'T>) =
-        if not (json parsed) then failwith "Unexpected structured output."
+        if not (json parsed) then
+            failwith "Unexpected structured output."
 
         match result with
         | Ok value ->
