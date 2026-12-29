@@ -496,6 +496,33 @@ module CommandOutputContractRegistryTests =
         use document = parseJsonDocument output
         Assert.That(document.RootElement.GetProperty("ReturnValue").GetProperty("HasDifferences").GetBoolean(), Is.True)
 
+        // Check bare Save introspection against the actual rendered payload as well as the example.
+        if verb = "save" then
+            let read (kind: string) =
+                let code, output = introspect [| "diff"; "save"; $"--{kind}" |]
+                Assert.That(code, Is.Zero, output)
+                use document = parseJsonDocument output
+                let root = document.RootElement
+                Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
+                Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo("diff.save"))
+                root.Clone()
+
+            let saveSchema = (read "schema").GetProperty("Schema")
+            let examples = (read "examples").GetProperty("Examples")
+            Assert.That(examples.GetArrayLength(), Is.EqualTo(2))
+            let saveResult = saveSchema.GetProperty("SuccessSchema").GetProperty("properties").GetProperty("ReturnValue")
+            let fields (element: JsonElement) = element.EnumerateObject() |> Seq.map _.Name |> Seq.sort |> Seq.toList
+            let properties = saveResult.GetProperty("properties")
+
+            for envelope in [ examples[0].GetProperty("Document"); document.RootElement ] do
+                let payload = envelope.GetProperty("ReturnValue")
+                fields payload |> should equal (fields properties)
+                payload.GetProperty("HasDifferences").GetBoolean() |> ignore
+                payload.GetProperty("Differences").GetArrayLength() |> ignore
+                payload.GetProperty("FileDiffs").GetArrayLength() |> ignore
+
+            Assert.That(examples[1].GetProperty("Document").GetProperty("Error").GetString(), Is.Not.Empty)
+
         use errorSchema = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.ErrorSchema)
         Assert.That(errorSchema.RootElement.GetProperty("properties").GetProperty("Error").GetProperty("type").GetString(), Is.EqualTo("string"))
         let error = GraceError.Create "Reference lookup failed." "diff-failure"
