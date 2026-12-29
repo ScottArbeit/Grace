@@ -44,8 +44,8 @@ type NotificationServerTests() =
 
     /// Marks an event fixture as private at creation time.
     let markPrivateContributorOwned (metadata: EventMetadata) =
-        metadata.Properties[ "Visibility" ] <- $"{ResourceVisibility.Private}"
-        metadata.Properties[ "Ownership" ] <- $"{ResourceOwnership.ContributorOwned}"
+        metadata.Properties["Visibility"] <- $"{ResourceVisibility.Private}"
+        metadata.Properties["Ownership"] <- $"{ResourceOwnership.ContributorOwned}"
         metadata
 
     /// Creates a fake permission evaluator that records the requested authorization resource.
@@ -138,22 +138,12 @@ type NotificationServerTests() =
         }
 
     /// A server-authenticated Watch identity for current-branch delivery tests.
-    let watchPrincipal (userId: string) =
-        ClaimsPrincipal(
-            ClaimsIdentity(
-                [|
-                    Claim(PrincipalMapper.GraceUserIdClaim, userId)
-                |],
-                "test"
-            )
-        )
+    let watchPrincipal (userId: string) = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, userId) |], "test"))
 
     /// One role assignment naming a Watch user, as an AccessControl actor returns it.
     let assignmentFor (userId: string) (roleId: string) (scope: Scope) =
         {
-            Principal =
-                PrincipalMapper.getPrincipals (watchPrincipal userId)
-                |> List.head
+            Principal = PrincipalMapper.getPrincipals (watchPrincipal userId) |> List.head
             Scope = scope
             RoleId = roleId
             Source = "test"
@@ -311,15 +301,7 @@ type NotificationServerTests() =
     let otherRepositoryScope = Scope.Repository(subscriberOwnerId, subscriberOrganizationId, otherRepositoryId)
 
     /// A signed-in caller, as the hub sees it.
-    let signedInSubscriber =
-        ClaimsPrincipal(
-            ClaimsIdentity(
-                [|
-                    Claim(PrincipalMapper.GraceUserIdClaim, "notification-subscriber")
-                |],
-                "test"
-            )
-        )
+    let signedInSubscriber = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, "notification-subscriber") |], "test"))
 
     /// The real permission evaluator over an assignment loader that grants `RepositoryReader` at `readerScopes` and
     /// records each scope it is asked about. With `loaderFails`, every lookup times out.
@@ -370,8 +352,8 @@ type NotificationServerTests() =
             try
                 do! registration ()
                 return None
-            with
-            | :? HubException as ex -> return Some ex.Message
+            with :? HubException as ex ->
+                return Some ex.Message
         }
 
     /// Creates fake hub caller clients that record the group each hub publisher sends to.
@@ -440,10 +422,7 @@ type NotificationServerTests() =
                         CreatedAt = if step = 0 then createdAt.Minus(Duration.FromMinutes(1L)) else createdAt
                     })
 
-            let byId =
-                promotions
-                |> Array.map (fun p -> p.ReferenceId, p)
-                |> dict
+            let byId = promotions |> Array.map (fun p -> p.ReferenceId, p) |> dict
 
             let files =
                 promotions
@@ -467,7 +446,8 @@ type NotificationServerTests() =
                 let links =
                     [
                         ReferenceLinkType.IncludedInPromotionSet promotionSetId
-                        if step = stepCount then ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        if step = stepCount then
+                            ReferenceLinkType.PromotionSetTerminal promotionSetId
                         ReferenceLinkType.BasedOn promotions[step - 1].ReferenceId
                     ]
 
@@ -497,23 +477,9 @@ type NotificationServerTests() =
 
             do! Subscriber.preparePromotionDiff noRead noDiff (Guid.NewGuid()) []
 
-            do!
-                Subscriber.preparePromotionDiff
-                    noRead
-                    noDiff
-                    (Guid.NewGuid())
-                    [
-                        ReferenceLinkType.IncludedInPromotionSet(Guid.NewGuid())
-                    ]
+            do! Subscriber.preparePromotionDiff noRead noDiff (Guid.NewGuid()) [ ReferenceLinkType.IncludedInPromotionSet(Guid.NewGuid()) ]
 
-            do!
-                Subscriber.preparePromotionDiff
-                    noRead
-                    noDiff
-                    (Guid.NewGuid())
-                    [
-                        ReferenceLinkType.BasedOn ReferenceId.Empty
-                    ]
+            do! Subscriber.preparePromotionDiff noRead noDiff (Guid.NewGuid()) [ ReferenceLinkType.BasedOn ReferenceId.Empty ]
         }
 
     /// Assign has an earlier Promotion but no BasedOn link. A later Promote can still name the assigned Promotion as its base.
@@ -666,7 +632,7 @@ type NotificationServerTests() =
         let repositoryId = Guid.NewGuid()
         let promotionSetId = Guid.NewGuid()
         let eventMetadata = metadata "corr-promotion-set-applied" repositoryId
-        eventMetadata.Properties[ "ActorId" ] <- $"{promotionSetId}"
+        eventMetadata.Properties["ActorId"] <- $"{promotionSetId}"
 
         let promotionSetEvent: PromotionSet.PromotionSetEvent = { Event = PromotionSet.PromotionSetEventType.Applied(Guid.NewGuid()); Metadata = eventMetadata }
 
@@ -707,7 +673,7 @@ type NotificationServerTests() =
 
         let deletedPromotionSet = { livePromotionSet with DeletedAt = Some(Instant.FromUtc(2026, 12, 19, 10, 0)) }
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Subscriber.promotionSetDtoAllowsPublicProjection livePromotionSet, Is.True)
             Assert.That(Subscriber.promotionSetDtoAllowsPublicProjection deletedPromotionSet, Is.False))
 
@@ -730,15 +696,15 @@ type NotificationServerTests() =
             }
 
         let stampedMetadata = metadata "corr-finding-stamped" repositoryId
-        stampedMetadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetId}"
+        stampedMetadata.Properties[nameof PromotionSetId] <- $"{promotionSetId}"
 
         let actorOnlyMetadata = metadata "corr-finding-actor-only" repositoryId
-        actorOnlyMetadata.Properties[ "ActorId" ] <- $"{promotionSetId}"
+        actorOnlyMetadata.Properties["ActorId"] <- $"{promotionSetId}"
 
         let stamped = GraceEvent.ReviewEvent(findingResolved stampedMetadata)
         let actorOnly = GraceEvent.ReviewEvent(findingResolved actorOnlyMetadata)
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Subscriber.tryGetPromotionSetProjectionId stamped, Is.EqualTo(Some promotionSetId))
             Assert.That(Subscriber.tryGetPromotionSetProjectionId actorOnly, Is.EqualTo(Option<PromotionSetId>.None))
             Assert.That(Subscriber.classifyPublicProjectionSource actorOnly, Is.EqualTo(Subscriber.UnestablishedPromotionSet)))
@@ -752,10 +718,10 @@ type NotificationServerTests() =
 
         let artifactEvent artifactType (stamp: bool) : Grace.Types.Artifact.ArtifactEvent =
             let eventMetadata = metadata $"corr-artifact-{Guid.NewGuid():N}" repositoryId
-            eventMetadata.Properties[ "ActorId" ] <- $"{promotionSetId}"
+            eventMetadata.Properties["ActorId"] <- $"{promotionSetId}"
 
             if stamp then
-                eventMetadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetId}"
+                eventMetadata.Properties[nameof PromotionSetId] <- $"{promotionSetId}"
 
             Grace.Types.Artifact.ArtifactEvent.FromMetadata(
                 Grace.Types.Artifact.ArtifactEventNames.Created,
@@ -767,7 +733,7 @@ type NotificationServerTests() =
         let unstampedConflictReport = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.ConflictReport false)
         let unstampedAgentSummary = GraceEvent.ArtifactEvent(artifactEvent Grace.Types.Artifact.ArtifactType.AgentSummary false)
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Subscriber.classifyPublicProjectionSource stampedConflictReport, Is.EqualTo(Subscriber.OwningPromotionSet promotionSetId))
 
             Assert.That(Subscriber.tryGetPromotionSetProjectionId unstampedConflictReport, Is.EqualTo(Option<PromotionSetId>.None))
@@ -802,7 +768,7 @@ type NotificationServerTests() =
             GraceEvent.QueueEvent
                 { Event = PromotionQueueEventType.PromotionSetEnqueued promotionSetId; Metadata = metadata "corr-queue-enqueued" repositoryId }
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Subscriber.classifyPublicProjectionSource (validationResult None), Is.EqualTo(Subscriber.RepositoryValidation))
 
             Assert.That(
@@ -824,7 +790,7 @@ type NotificationServerTests() =
 
         let deleted = { live with Visibility = ResourceVisibility.Public; DeletedAt = Some(Instant.FromUtc(2026, 12, 19, 10, 0)) }
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Subscriber.currentBranchReferenceIsLive live, Is.True)
             Assert.That(Subscriber.currentBranchReferenceIsLive deleted, Is.False)
             Assert.That(Subscriber.currentBranchReferenceIsLive ReferenceDto.Default, Is.False)
@@ -847,7 +813,7 @@ type NotificationServerTests() =
             ]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(repositoryGroupKey sharedId, Is.EqualTo("repository:11111111111111111111111111111111"))
                 Assert.That(parentBranchGroupKey sharedId, Is.EqualTo("parent-branch:11111111111111111111111111111111"))
                 Assert.That(libraryGroupKey sharedId, Is.EqualTo("library:11111111111111111111111111111111"))
@@ -880,7 +846,7 @@ type NotificationServerTests() =
             let! delivered = notifyLibraryContentAvailableClients (libraryWakeHubContext false observedGroups observedPayloads) payload
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(delivered, Is.True)
                     Assert.That(observedGroups, Has.Count.EqualTo(1))
                     Assert.That(observedGroups[0], Is.EqualTo(libraryGroupKey repositoryId))
@@ -914,7 +880,7 @@ type NotificationServerTests() =
             let! allowed = canRegisterLibraryContentSubscription evaluator principal repositoryId repositoryDto
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(allowed, Is.EqualTo SubscriptionPermission.Permitted)
                     Assert.That(observed, Has.Count.EqualTo(1))
 
@@ -938,7 +904,7 @@ type NotificationServerTests() =
             let! allowed = canRegisterLibraryContentSubscription evaluator (System.Security.Claims.ClaimsPrincipal()) repositoryId repositoryDto
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Has.Count.EqualTo(1))
                     let operation, _ = observed[0]
@@ -960,7 +926,7 @@ type NotificationServerTests() =
             let! allowed = canRegisterLibraryContentSubscription evaluator (System.Security.Claims.ClaimsPrincipal()) repositoryId repositoryDto
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Is.Empty))
             )
@@ -1000,7 +966,7 @@ type NotificationServerTests() =
             do! replaceCurrentBranchGroupMembership groups "connection-1" items repositoryId newBranchId CancellationToken.None
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(operations, Has.Count.EqualTo(3))
                     Assert.That(operations[0], Is.EqualTo(("add", currentBranchGroupKey repositoryId oldBranchId)))
                     Assert.That(operations[1], Is.EqualTo(("remove", currentBranchGroupKey repositoryId oldBranchId)))
@@ -1022,7 +988,7 @@ type NotificationServerTests() =
             do! replaceCurrentBranchGroupMembership groups "connection-1" items repositoryId branchId CancellationToken.None
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(operations, Has.Count.EqualTo(2))
                     Assert.That(operations[0], Is.EqualTo(("add", currentBranchGroupKey repositoryId branchId)))
                     Assert.That(operations[1], Is.EqualTo(("add", currentBranchGroupKey repositoryId branchId))))
@@ -1045,7 +1011,7 @@ type NotificationServerTests() =
             let clearedAgain = clearCurrentBranchGroupMembershipState items
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(cleared, Is.True)
                     Assert.That(clearedAgain, Is.False)
                     Assert.That(items, Is.Empty)
@@ -1065,22 +1031,14 @@ type NotificationServerTests() =
             let observed = ResizeArray<Operation * Resource>()
             let evaluator = evaluatorReturning (Allowed "allowed") observed
 
-            let principal =
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [|
-                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
-                        |],
-                        "test"
-                    )
-                )
+            let principal = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, "watch-user") |], "test"))
 
             let branchDto = subscriptionBranch ownerId organizationId repositoryId branchId
 
             let! allowed = canRegisterCurrentBranchSubscription evaluator principal repositoryId branchId branchDto
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(allowed, Is.EqualTo SubscriptionPermission.Permitted)
                     Assert.That(observed, Has.Count.EqualTo(1))
 
@@ -1099,22 +1057,14 @@ type NotificationServerTests() =
             let observed = ResizeArray<Operation * Resource>()
             let evaluator = evaluatorReturning (Denied "denied") observed
 
-            let principal =
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [|
-                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
-                        |],
-                        "test"
-                    )
-                )
+            let principal = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, "watch-user") |], "test"))
 
             let branchDto = subscriptionBranch (Guid.NewGuid()) (Guid.NewGuid()) repositoryId branchId
 
             let! allowed = canRegisterCurrentBranchSubscription evaluator principal repositoryId branchId branchDto
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Has.Count.EqualTo(1)))
             )
@@ -1129,22 +1079,14 @@ type NotificationServerTests() =
             let observed = ResizeArray<Operation * Resource>()
             let evaluator = evaluatorReturning (Allowed "allowed") observed
 
-            let principal =
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [|
-                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
-                        |],
-                        "test"
-                    )
-                )
+            let principal = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, "watch-user") |], "test"))
 
             let branchDto = subscriptionBranch (Guid.NewGuid()) (Guid.NewGuid()) repositoryId (Guid.NewGuid())
 
             let! allowed = canRegisterCurrentBranchSubscription evaluator principal repositoryId branchId branchDto
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Has.Count.EqualTo(0)))
             )
@@ -1161,19 +1103,9 @@ type NotificationServerTests() =
             let repositoryId = Guid.NewGuid()
             let branchId = Guid.NewGuid()
 
-            let principal =
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [|
-                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
-                        |],
-                        "test"
-                    )
-                )
+            let principal = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, "watch-user") |], "test"))
 
-            let callerPrincipal =
-                PrincipalMapper.getPrincipals principal
-                |> List.head
+            let callerPrincipal = PrincipalMapper.getPrincipals principal |> List.head
 
             let branch visibility ownership (creator: string) =
                 { subscriptionBranch ownerId organizationId repositoryId branchId with Visibility = visibility; Ownership = ownership; UserId = creator }
@@ -1198,14 +1130,12 @@ type NotificationServerTests() =
                     let roleReader =
                         { new IBranchScopeRoleReader with
                             member _.ReadCandidatesAsync(_, _, _) =
-                                Interlocked.Increment(&roleReads.contents)
-                                |> ignore
+                                Interlocked.Increment(&roleReads.contents) |> ignore
 
                                 Task.FromResult(if holdsRole then Set.singleton branchId else Set.empty)
 
                             member _.ReadAssignmentsAsync(scope, _) =
-                                Interlocked.Increment(&roleReads.contents)
-                                |> ignore
+                                Interlocked.Increment(&roleReads.contents) |> ignore
 
                                 Task.FromResult(
                                     if holdsRole then
@@ -1225,8 +1155,11 @@ type NotificationServerTests() =
                         }
 
                     let services =
-                        servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator
-                                     typeof<IBranchScopeRoleReader>, box roleReader ]
+                        servicesOf
+                            [
+                                typeof<IGracePermissionEvaluator>, box evaluator
+                                typeof<IBranchScopeRoleReader>, box roleReader
+                            ]
 
                     let! permission = canObserveCurrentBranchForSubscription services principal "watch-registration-test" branchDto
                     return permission, observed.Count, roleReads.Value
@@ -1239,7 +1172,7 @@ type NotificationServerTests() =
             let! roleHolder = decideAsync false true (branch ResourceVisibility.Private ResourceOwnership.ContributorOwned "someone-else")
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(publicBranch, Is.EqualTo((SubscriptionPermission.Permitted, 0, 0)))
                     Assert.That(repositoryOwned, Is.EqualTo((SubscriptionPermission.Permitted, 0, 0)))
                     Assert.That(creator, Is.EqualTo((SubscriptionPermission.Permitted, 0, 0)))
@@ -1253,15 +1186,7 @@ type NotificationServerTests() =
     [<Test>]
     member _.CurrentBranchSubscriptionAudienceReadThatCannotRunIsUnavailable() =
         task {
-            let principal =
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [|
-                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
-                        |],
-                        "test"
-                    )
-                )
+            let principal = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, "watch-user") |], "test"))
 
             let evaluator =
                 { new IGracePermissionEvaluator with
@@ -1293,12 +1218,7 @@ type NotificationServerTests() =
     /// Verifies that current-branch Reference notifications are restricted to materializable branch history events.
     [<Test>]
     member _.CurrentBranchReferenceEligibilityExcludesPromotionTagExternalAndRebase() =
-        let eligible =
-            [|
-                ReferenceType.Commit
-                ReferenceType.Checkpoint
-                ReferenceType.Save
-            |]
+        let eligible = [| ReferenceType.Commit; ReferenceType.Checkpoint; ReferenceType.Save |]
 
         let ineligible =
             [|
@@ -1309,7 +1229,7 @@ type NotificationServerTests() =
             |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for referenceType in eligible do
                     Assert.That(Subscriber.shouldNotifyCurrentBranchReference referenceType, Is.True, $"Expected {referenceType} current-branch emission.")
 
@@ -1347,7 +1267,7 @@ type NotificationServerTests() =
                 "corr-current"
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(payload.ReferenceId, Is.EqualTo(referenceId))
                 Assert.That(payload.OwnerId, Is.EqualTo(ownerId))
                 Assert.That(payload.OrganizationId, Is.EqualTo(organizationId))
@@ -1364,7 +1284,7 @@ type NotificationServerTests() =
     [<Test>]
     member _.NotificationHubDoesNotExposeCurrentBranchBroadcastAsClientInvokableMethod() =
         let hubMethodNames =
-            typeof<NotificationHub>.GetMethods ()
+            typeof<NotificationHub>.GetMethods()
             |> Array.map (fun methodInfo -> methodInfo.Name)
             |> Set.ofArray
 
@@ -1383,7 +1303,7 @@ type NotificationServerTests() =
             let change: Grace.Types.Branch.BranchEvent =
                 { Event = Grace.Types.Branch.BranchEventType.ParentBranchUpdated parentB; Metadata = metadata "parent-change" repositoryId }
 
-            change.Metadata.Properties[ nameof BranchId ] <- string branchC
+            change.Metadata.Properties[nameof BranchId] <- string branchC
             let sends = ResizeArray<string * string * string array>()
             let payloads = ResizeArray<RepositoryId * BranchId>()
             let hub = recordingHubContext sends payloads (fun _ -> Task.CompletedTask)
@@ -1404,14 +1324,7 @@ type NotificationServerTests() =
                 do! Subscriber.notifyParentBranchUpdated hub services load change
                 Assert.That(payloads.ToArray(), Is.EqualTo([| repositoryId, branchC |]))
 
-                Assert.That(
-                    sends.ToArray(),
-                    Is.EqualTo(
-                        [|
-                            "Clients", String.Empty, [| reader |]
-                        |]
-                    )
-                )
+                Assert.That(sends.ToArray(), Is.EqualTo([| "Clients", String.Empty, [| reader |] |]))
 
                 Assert.That(reads.ToArray(), Is.EqualTo([| branchC, repositoryId |]))
             finally
@@ -1451,7 +1364,7 @@ type NotificationServerTests() =
                 |> List.sort
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(reached, Is.EqualTo(Array.sort [| first; second |]))
                     Assert.That(groupSends, Is.EqualTo(0))
                     Assert.That(result.Registered, Is.EqualTo(3))
@@ -1488,10 +1401,7 @@ type NotificationServerTests() =
                 | Scope.Repository _ ->
                     assignmentFor "admin-user" "RepositoryAdmin" scope
                     :: repositoryReaders [ "creator-user"; "outsider-user" ] scope
-                | Scope.Branch (_, _, _, scopeBranchId) when scopeBranchId = branchId ->
-                    [
-                        assignmentFor branchRoleUser.Value "BranchReader" scope
-                    ]
+                | Scope.Branch(_, _, _, scopeBranchId) when scopeBranchId = branchId -> [ assignmentFor branchRoleUser.Value "BranchReader" scope ]
                 | _ -> []
 
             let reads = ConcurrentQueue<Scope>()
@@ -1504,25 +1414,24 @@ type NotificationServerTests() =
             let roleReader =
                 { new IBranchScopeRoleReader with
                     member _.ReadCandidatesAsync(_, principals, _) =
-                        Interlocked.Increment(&cosmosQueries.contents)
-                        |> ignore
+                        Interlocked.Increment(&cosmosQueries.contents) |> ignore
 
-                        let holder =
-                            PrincipalMapper.getPrincipals (watchPrincipal branchRoleUser.Value)
-                            |> List.head
+                        let holder = PrincipalMapper.getPrincipals (watchPrincipal branchRoleUser.Value) |> List.head
 
                         Task.FromResult(if List.contains holder principals then Set.singleton branchId else Set.empty)
 
                     member _.ReadAssignmentsAsync(scope, _) =
-                        Interlocked.Increment(&branchScopeReads.contents)
-                        |> ignore
+                        Interlocked.Increment(&branchScopeReads.contents) |> ignore
 
                         Task.FromResult(grants scope)
                 }
 
             let services =
-                servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator
-                             typeof<IBranchScopeRoleReader>, box roleReader ]
+                servicesOf
+                    [
+                        typeof<IGracePermissionEvaluator>, box evaluator
+                        typeof<IBranchScopeRoleReader>, box roleReader
+                    ]
 
             let branchDto, referenceDto =
                 deliverySource repositoryId branchId (Guid.NewGuid()) ResourceVisibility.Private ResourceOwnership.ContributorOwned "creator-user"
@@ -1535,9 +1444,7 @@ type NotificationServerTests() =
             branchRoleUser.Value <- "outsider-user"
             let! second, secondReached, _ = deliverSaveAsync services branchDto referenceDto
 
-            let readsForSecond =
-                reads.Count + branchScopeReads.Value
-                - readsAfterFirst
+            let readsForSecond = reads.Count + branchScopeReads.Value - readsAfterFirst
 
             for connectionId in [ creator; admin; roleHolder; outsider ] do
                 unregisterCurrentBranchRecipient connectionId
@@ -1547,27 +1454,12 @@ type NotificationServerTests() =
             )
 
             Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(
-                        firstReached,
-                        Is.EqualTo(
-                            Array.sort [| creator
-                                          admin
-                                          roleHolder |]
-                        )
-                    )
+                Action(fun () ->
+                    Assert.That(firstReached, Is.EqualTo(Array.sort [| creator; admin; roleHolder |]))
 
                     Assert.That(first.Withheld, Is.EqualTo(1), "The reader outside the private Branch's audience is withheld.")
 
-                    Assert.That(
-                        secondReached,
-                        Is.EqualTo(
-                            Array.sort [| creator
-                                          admin
-                                          outsider |]
-                        ),
-                        "The next delivery reflects the moved Branch grant."
-                    )
+                    Assert.That(secondReached, Is.EqualTo(Array.sort [| creator; admin; outsider |]), "The next delivery reflects the moved Branch grant.")
 
                     Assert.That(second.Withheld, Is.EqualTo(1))
                     Assert.That(cosmosQueries.Value, Is.EqualTo(0), "Delivery runs no Cosmos DB query for the caller's Branches.")
@@ -1612,7 +1504,7 @@ type NotificationServerTests() =
             unregisterCurrentBranchRecipient second
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(failedReached, Is.Empty)
                     Assert.That(failed.Delivered, Is.EqualTo(0))
                     Assert.That(failed.Unavailable, Is.EqualTo(2))
@@ -1643,7 +1535,11 @@ type NotificationServerTests() =
             prepareWatchPublicationSource sourceProcessId repositoryId branchId referenceId
             |> ignore
 
-            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue())) ]
+            let services =
+                servicesOf
+                    [
+                        typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue()))
+                    ]
 
             let branchDto, referenceDto =
                 deliverySource repositoryId branchId referenceId ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch-user"
@@ -1656,17 +1552,11 @@ type NotificationServerTests() =
                 unregisterWatchSourceSubscription connectionId
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(firstReached, Is.EqualTo([| peerConnectionId |]))
                     Assert.That(first.SourceExcluded, Is.True)
 
-                    Assert.That(
-                        secondReached,
-                        Is.EqualTo(
-                            Array.sort [| sourceConnectionId
-                                          peerConnectionId |]
-                        )
-                    )
+                    Assert.That(secondReached, Is.EqualTo(Array.sort [| sourceConnectionId; peerConnectionId |]))
 
                     Assert.That(second.SourceExcluded, Is.False))
             )
@@ -1744,7 +1634,7 @@ type NotificationServerTests() =
                                         raise (TimeoutException "after notification")
                                 }
                         Complete =
-                            publication.CompleteAfter (fun _ ->
+                            publication.CompleteAfter(fun _ ->
                                 settlements.Add "complete"
 
                                 if count = 1 && failure = "complete" then
@@ -1765,12 +1655,7 @@ type NotificationServerTests() =
                     CancellationToken.None
 
             try
-                for connection, user in
-                    [
-                        publisher, "watch"
-                        peer, "watch"
-                        other, "other"
-                    ] do
+                for connection, user in [ publisher, "watch"; peer, "watch"; other, "other" ] do
                     registerCurrentBranchRecipient connection (watchPrincipal user) repositoryId branchId
 
                 registerWatchSourceSubscription publisher processId repositoryId branchId
@@ -1781,8 +1666,7 @@ type NotificationServerTests() =
                 try
                     do! attempt 1
                     Assert.That(failure, Is.Not.EqualTo("complete"))
-                with
-                | :? Subscriber.GraceEventSettlementFailureException as ex ->
+                with :? Subscriber.GraceEventSettlementFailureException as ex ->
                     Assert.That(failure, Is.EqualTo("complete"))
                     Assert.That(ex.Operation, Is.EqualTo("complete"))
 
@@ -1861,7 +1745,12 @@ type NotificationServerTests() =
             let publishedBranchId = Guid.NewGuid()
             let connectionId = $"source-{Guid.NewGuid():N}"
             registerWatchSourceSubscription connectionId sourceProcessId repositoryId subscribedBranchId
-            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue())) ]
+
+            let services =
+                servicesOf
+                    [
+                        typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue()))
+                    ]
 
             let cases =
                 [|
@@ -1899,7 +1788,12 @@ type NotificationServerTests() =
             let currentBranchId = Guid.NewGuid()
             let original = $"original-{Guid.NewGuid():N}"
             let replacement = $"replacement-{Guid.NewGuid():N}"
-            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue())) ]
+
+            let services =
+                servicesOf
+                    [
+                        typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "watch-user" ]) (ConcurrentQueue()))
+                    ]
 
             let deliverToAsync branchId =
                 let branchDto, referenceDto =
@@ -1923,7 +1817,7 @@ type NotificationServerTests() =
             unregisterCurrentBranchRecipient replacement
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(previousAfterSwitch, Is.Empty)
                     Assert.That(currentAfterSwitch, Is.EqualTo([| original |]))
                     Assert.That(afterDisconnect, Is.Empty)
@@ -1999,11 +1893,11 @@ type NotificationServerTests() =
     member this.CurrentBranchDeliverySkipsConnectionThatSwitchedBranchesDuringEvaluation() =
         task {
             let! changing, staying, heldResult, heldReached, nextReached, previousAgainReached =
-                this.HeldDeliveryAsync (fun connectionId repositoryId _ nextBranchId ->
+                this.HeldDeliveryAsync(fun connectionId repositoryId _ nextBranchId ->
                     registerCurrentBranchRecipient connectionId (watchPrincipal "changing-user") repositoryId nextBranchId)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(heldReached, Is.EqualTo([| staying |]), "The previous Branch notification must not reach the switched connection.")
                     Assert.That(heldResult.Delivered, Is.EqualTo(1))
                     Assert.That(heldResult.Superseded, Is.EqualTo(1))
@@ -2021,7 +1915,7 @@ type NotificationServerTests() =
                 this.HeldDeliveryAsync(fun connectionId _ _ _ -> unregisterCurrentBranchRecipient connectionId)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(heldReached, Is.EqualTo([| staying |]), "A disconnected connection must not be sent to.")
                     Assert.That(heldResult.Delivered, Is.EqualTo(1))
                     Assert.That(heldResult.Superseded, Is.EqualTo(1))
@@ -2037,11 +1931,11 @@ type NotificationServerTests() =
     member this.CurrentBranchDeliverySupersedesSameBranchRegistrationDuringEvaluation() =
         task {
             let! changing, staying, heldResult, heldReached, nextReached, previousAgainReached =
-                this.HeldDeliveryAsync (fun connectionId repositoryId previousBranchId _ ->
+                this.HeldDeliveryAsync(fun connectionId repositoryId previousBranchId _ ->
                     registerCurrentBranchRecipient connectionId (watchPrincipal "changing-user") repositoryId previousBranchId)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(heldReached, Is.EqualTo([| staying |]))
                     Assert.That(heldResult.Delivered, Is.EqualTo(1))
                     Assert.That(heldResult.Superseded, Is.EqualTo(1))
@@ -2095,7 +1989,7 @@ type NotificationServerTests() =
             )
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((none.Registered, reachedNone, readsForNone), Is.EqualTo((0, 0, 0)))
                     Assert.That((one.Registered, one.Delivered, reachedOne), Is.EqualTo((1, 1, 1)))
                     Assert.That((many.Registered, many.Delivered, reachedMany), Is.EqualTo((100, 100, 100)))
@@ -2181,19 +2075,14 @@ type NotificationServerTests() =
             let! checkpoint = checkAsync ReferenceType.Checkpoint []
             let! commit = checkAsync ReferenceType.Commit []
 
-            let! promotion =
-                checkAsync
-                    ReferenceType.Promotion
-                    [
-                        ReferenceLinkType.PromotionSetTerminal promotionSetId
-                    ]
+            let! promotion = checkAsync ReferenceType.Promotion [ ReferenceLinkType.PromotionSetTerminal promotionSetId ]
 
             TestContext.Out.WriteLine(
                 $"Final source check Reference reads: Save {fst save}, Checkpoint {fst checkpoint}, Commit {fst commit}, terminal Promotion {fst promotion}."
             )
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(save, Is.EqualTo((0, false)), "Save")
                     Assert.That(checkpoint, Is.EqualTo((0, false)), "Checkpoint")
                     Assert.That(commit, Is.EqualTo((0, false)), "Commit")
@@ -2211,7 +2100,7 @@ type NotificationServerTests() =
 
             let graceEvent =
                 let eventMetadata = metadata "corr-promotion-set-source" repositoryId
-                eventMetadata.Properties[ "ActorId" ] <- $"{promotionSetId}"
+                eventMetadata.Properties["ActorId"] <- $"{promotionSetId}"
                 GraceEvent.PromotionSetEvent { Event = PromotionSet.PromotionSetEventType.Applied(Guid.NewGuid()); Metadata = eventMetadata }
 
             let live =
@@ -2240,7 +2129,7 @@ type NotificationServerTests() =
             let oneGet = [| "PromotionSet.Get" |]
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(publicLive, Is.EqualTo((Some true, oneGet)), "public and live")
                     Assert.That(deleted, Is.EqualTo((Some false, oneGet)), "deleted")
                     Assert.That(hidden, Is.EqualTo((Some false, oneGet)), "private")
@@ -2254,20 +2143,16 @@ type NotificationServerTests() =
         let processId = Guid.NewGuid()
         let validContext = DefaultHttpContext()
 
-        validContext.Request.Headers[
-            Grace.Shared.Constants.WatchProcessIdHeaderKey
-        ] <- processId.ToString("N")
+        validContext.Request.Headers[Grace.Shared.Constants.WatchProcessIdHeaderKey] <- processId.ToString("N")
 
         let malformedContext = DefaultHttpContext()
 
-        malformedContext.Request.Headers[
-            Grace.Shared.Constants.WatchProcessIdHeaderKey
-        ] <- "not-a-process-id"
+        malformedContext.Request.Headers[Grace.Shared.Constants.WatchProcessIdHeaderKey] <- "not-a-process-id"
 
         let absentContext = DefaultHttpContext()
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(tryGetWatchProcessId validContext, Is.EqualTo(Some processId))
                 Assert.That(tryGetWatchProcessId malformedContext, Is.EqualTo(None))
                 Assert.That(tryGetWatchProcessId absentContext, Is.EqualTo(None)))
@@ -2288,8 +2173,7 @@ type NotificationServerTests() =
 
         let failedBinding = prepareWatchPublicationSourceAt now sourceProcessId repositoryId branchId failedReferenceId
 
-        failedBinding
-        |> Option.iter removeWatchPublicationSource
+        failedBinding |> Option.iter removeWatchPublicationSource
 
         prepareWatchPublicationSourceAt now sourceProcessId repositoryId branchId expiredReferenceId
         |> ignore
@@ -2301,7 +2185,7 @@ type NotificationServerTests() =
         |> ignore
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(WatchPublicationAttempt().SourceConnectionAt now repositoryId branchId failedReferenceId, Is.EqualTo(None))
                 Assert.That(WatchPublicationAttempt().SourceConnectionAt now repositoryId branchId replacedByMissingReferenceId, Is.EqualTo(None))
 
@@ -2335,7 +2219,7 @@ type NotificationServerTests() =
         let parentNotificationIndex = commitBranch.IndexOf(".NotifyOnCommit(", StringComparison.Ordinal)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(currentBranchNotificationIndex, Is.GreaterThanOrEqualTo(0), "Notify current Branch watchers of the Commit.")
                 Assert.That(zipIndex, Is.GreaterThan(currentBranchNotificationIndex), "Notify current Branch watchers before requesting the ZIP.")
                 Assert.That(commitLookupIndex, Is.GreaterThan(zipIndex), "Look up the latest Commits after requesting the ZIP.")
@@ -2367,7 +2251,7 @@ type NotificationServerTests() =
             checkpointBranch.IndexOf("let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId", StringComparison.Ordinal)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(parentNotificationIndex, Is.GreaterThanOrEqualTo(0), "Checkpoint handling must preserve parent notification.")
                 Assert.That(checkpointDiffIndex, Is.GreaterThanOrEqualTo(0), "Checkpoint diff work should remain in the checkpoint branch.")
                 Assert.That(commitDiffIndex, Is.GreaterThan(checkpointDiffIndex), "Commit comparison work should remain after checkpoint diff setup.")
@@ -2409,7 +2293,7 @@ type NotificationServerTests() =
             saveBranch.IndexOf("let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId", StringComparison.Ordinal)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(parentNotificationIndex, Is.GreaterThanOrEqualTo(0), "Save handling must preserve parent notification.")
                 Assert.That(saveDiffIndex, Is.GreaterThanOrEqualTo(0), "Save-to-save diff work should remain in the Save branch.")
                 Assert.That(commitDiffIndex, Is.GreaterThan(saveDiffIndex), "Save-to-commit diff work should remain after save diff setup.")
@@ -2433,14 +2317,7 @@ type NotificationServerTests() =
         let parentGuardPattern = "if\\s+branchDto\\.ParentBranchId\\s*<>\\s*Constants\\.DefaultParentBranchId\\s+then"
 
         Assert.That(
-            Text
-                .RegularExpressions
-                .Regex
-                .Matches(
-                    notificationSource,
-                    parentGuardPattern
-                )
-                .Count,
+            Text.RegularExpressions.Regex.Matches(notificationSource, parentGuardPattern).Count,
             Is.EqualTo(3),
             "Commit, Checkpoint, and Save notification paths must each skip default-parent lookup and parent delivery."
         )
@@ -2465,15 +2342,7 @@ type NotificationServerTests() =
                     member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
                 }
 
-            let principal =
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [|
-                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
-                        |],
-                        "test"
-                    )
-                )
+            let principal = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, "watch-user") |], "test"))
 
             let repositoryDto =
                 { Grace.Types.Repository.RepositoryDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
@@ -2484,7 +2353,7 @@ type NotificationServerTests() =
                 canRegisterCurrentBranchSubscription evaluator principal repositoryId branchId (subscriptionBranch ownerId organizationId repositoryId branchId)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(library, Is.EqualTo(SubscriptionPermission.PermissionUnavailable failure))
                     Assert.That(branch, Is.EqualTo(SubscriptionPermission.PermissionUnavailable failure))
                     Assert.That(subscriptionPermissionUnavailableMessage, Does.Contain(PermissionEvaluation.UnavailableMessage))
@@ -2511,7 +2380,7 @@ type NotificationServerTests() =
                         storedSubscriberRepository)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(refusal, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
                     Assert.That(operations, Is.Empty))
             )
@@ -2536,17 +2405,10 @@ type NotificationServerTests() =
                         storedSubscriberRepository)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(refusal, Is.EqualTo(None))
 
-                    Assert.That(
-                        operations,
-                        Is.EqualTo(
-                            [
-                                ("add", $"repository:{subscriberRepositoryId:N}")
-                            ]
-                        )
-                    )
+                    Assert.That(operations, Is.EqualTo([ ("add", $"repository:{subscriberRepositoryId:N}") ]))
 
                     Assert.That(requestedScopes, Does.Contain subscriberScope))
             )
@@ -2560,14 +2422,7 @@ type NotificationServerTests() =
             let operations = ResizeArray<string * string>()
             let requestedScopes = ResizeArray<Scope>()
 
-            let evaluator =
-                subscriptionEvaluator
-                    [
-                        subscriberScope
-                        otherRepositoryScope
-                    ]
-                    false
-                    requestedScopes
+            let evaluator = subscriptionEvaluator [ subscriberScope; otherRepositoryScope ] false requestedScopes
 
             let groups = recordingGroupManager operations
 
@@ -2596,7 +2451,7 @@ type NotificationServerTests() =
                         storedSubscriberRepository)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(mismatched, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
                     Assert.That(missing, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
                     Assert.That(missing, Is.EqualTo hidden)
@@ -2628,7 +2483,7 @@ type NotificationServerTests() =
                         (fun _ -> Task.FromResult storedParent))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(refusal, Is.EqualTo(Some parentBranchSubscriptionRefusedMessage))
                     Assert.That(operations, Is.Empty))
             )
@@ -2662,17 +2517,10 @@ type NotificationServerTests() =
                             Task.FromResult storedParent))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(refusal, Is.EqualTo(None))
 
-                    Assert.That(
-                        operations,
-                        Is.EqualTo(
-                            [
-                                ("add", $"parent-branch:{subscriberParentBranchId:N}")
-                            ]
-                        )
-                    )
+                    Assert.That(operations, Is.EqualTo([ ("add", $"parent-branch:{subscriberParentBranchId:N}") ]))
 
                     Assert.That(loadedFrom, Is.EqualTo([ subscriberRepositoryId ]))
                     Assert.That(requestedScopes, Does.Contain subscriberScope))
@@ -2725,14 +2573,7 @@ type NotificationServerTests() =
             let requestedScopes = ResizeArray<Scope>()
             let loadedFrom = ResizeArray<RepositoryId>()
 
-            let evaluator =
-                subscriptionEvaluator
-                    [
-                        subscriberScope
-                        otherRepositoryScope
-                    ]
-                    false
-                    requestedScopes
+            let evaluator = subscriptionEvaluator [ subscriberScope; otherRepositoryScope ] false requestedScopes
 
             let groups = recordingGroupManager operations
             let! items = connectionWithCurrentBranch subscriberRepositoryId subscriberBranchId
@@ -2760,27 +2601,13 @@ type NotificationServerTests() =
             let! noCurrentBranch = register (Dictionary<obj, obj>()) subscriberBranchId storedParent
 
             Assert.Multiple(
-                Action (fun () ->
-                    for refusal in
-                        [
-                            otherRepository
-                            missingParent
-                            notCurrentBranch
-                            noCurrentBranch
-                        ] do
+                Action(fun () ->
+                    for refusal in [ otherRepository; missingParent; notCurrentBranch; noCurrentBranch ] do
                         Assert.That(refusal, Is.EqualTo(Some parentBranchSubscriptionRefusedMessage))
 
                     Assert.That(operations, Is.Empty)
 
-                    Assert.That(
-                        loadedFrom,
-                        Is.EqualTo(
-                            [
-                                subscriberRepositoryId
-                                subscriberRepositoryId
-                            ]
-                        )
-                    )
+                    Assert.That(loadedFrom, Is.EqualTo([ subscriberRepositoryId; subscriberRepositoryId ]))
 
                     Assert.That(requestedScopes, Is.Empty))
             )
@@ -2842,7 +2669,7 @@ type NotificationServerTests() =
                         (fun _ -> Task.FromResult Grace.Types.Branch.BranchDto.Default))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(repositoryPermission.IsPermissionUnavailable, Is.True, $"{repositoryPermission}")
                     Assert.That(parentPermission.IsPermissionUnavailable, Is.True, $"{parentPermission}")
                     Assert.That(repository, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
@@ -2904,7 +2731,7 @@ type NotificationServerTests() =
         let notificationSource = File.ReadAllText notificationServerPath
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(inlineGroupNames """hubContext.Clients.Group($"{repositoryId}")""", Has.Length.EqualTo(1))
                 Assert.That(inlineGroupNames """groups.AddToGroupAsync(connectionId, $"{parentBranchId}")""", Has.Length.EqualTo(1))
                 Assert.That(inlineGroupNames "hubContext.Clients.Group(repositoryGroupKey repositoryId)", Is.Empty)
