@@ -45,14 +45,10 @@ module Storage =
 
     /// Extracts a named value from a URI fragment without treating query-string values as storage placement data.
     let private tryGetFragmentValue name (uri: Uri) =
-        if isNull uri
-           || String.IsNullOrWhiteSpace uri.Fragment then
+        if isNull uri || String.IsNullOrWhiteSpace uri.Fragment then
             None
         else
-            uri
-                .Fragment
-                .TrimStart('#')
-                .Split([| '&' |], StringSplitOptions.RemoveEmptyEntries)
+            uri.Fragment.TrimStart('#').Split([| '&' |], StringSplitOptions.RemoveEmptyEntries)
             |> Array.tryPick (fun part ->
                 let index = part.IndexOf('=')
 
@@ -69,10 +65,7 @@ module Storage =
     /// Derives storage account, container, object key, and ETag from a ContentBlock SAS URI.
     let internal contentBlockPlacementFromUriUsingConfiguredEndpoint (configuredBlobEndpoint: Uri) configuredAccountName (blobUriWithSasToken: Uri) etag =
         let pathSegments =
-            blobUriWithSasToken
-                .AbsolutePath
-                .Trim('/')
-                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
+            blobUriWithSasToken.AbsolutePath.Trim('/').Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
             |> Array.map Uri.UnescapeDataString
 
         let host = blobUriWithSasToken.Host
@@ -95,13 +88,11 @@ module Storage =
         let fragmentMatchesPathStyleAccount =
             hasFragmentAccountName
             && pathSegments.Length >= 3
-            && pathSegments[0]
-                .Equals(fragmentAccountName.Value, StringComparison.OrdinalIgnoreCase)
+            && pathSegments[0].Equals(fragmentAccountName.Value, StringComparison.OrdinalIgnoreCase)
 
         let usePathStyleParsing =
             isPathStyleAzurite
-            && (not hasFragmentAccountName
-                || fragmentMatchesPathStyleAccount)
+            && (not hasFragmentAccountName || fragmentMatchesPathStyleAccount)
 
         let accountName =
             if hasFragmentAccountName then
@@ -178,8 +169,7 @@ module Storage =
             if response.StatusCode = HttpStatusCode.ServiceUnavailable then
                 let! error = ResponseErrors.fromResponse correlationId response.RequestMessage.RequestUri.AbsolutePath response
 
-                error.enhance ("StatusCode", string response.StatusCode)
-                |> ignore
+                error.enhance ("StatusCode", string response.StatusCode) |> ignore
 
                 return ClientIdentity.errorWithLifecycleDiagnostics response error
             else
@@ -241,8 +231,7 @@ module Storage =
 
                         let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, objectFileName)
 
-                        Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath))
-                        |> ignore
+                        Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath)) |> ignore
 
                         // Every later command trusts a file that has its final name in the object cache. So the file gets that name only
                         // when it is complete and its content hash is right, even if this process is killed.
@@ -266,24 +255,18 @@ module Storage =
 
                                     return
                                         GraceReturnValue.Create "Retrieved all files from object storage." correlationId
-                                        |> fun value ->
-                                            value.enhance downloadUriReturnValue.Properties
-                                            |> Ok
+                                        |> fun value -> value.enhance downloadUriReturnValue.Properties |> Ok
                                 | false ->
                                     let error = GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId
 
-                                    return
-                                        error.enhance downloadUriReturnValue.Properties
-                                        |> Error
+                                    return error.enhance downloadUriReturnValue.Properties |> Error
                             else
                                 let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
 
                                 error.Properties.Add("StatusCode", $"HTTP {azureResponse.Status}")
                                 error.Properties.Add("ReasonPhrase", $"Reason: {azureResponse.ReasonPhrase}")
 
-                                return
-                                    error.enhance downloadUriReturnValue.Properties
-                                    |> Error
+                                return error.enhance downloadUriReturnValue.Properties |> Error
                         finally
                             deleteTemporaryFile downloadPath
                             deleteTemporaryFile decompressedPath
@@ -291,8 +274,7 @@ module Storage =
                 | AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
-            with
-            | ex ->
+            with ex ->
                 logToConsole $"Exception downloading file: {ex.Message}"
                 return Error(GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
         }
@@ -307,10 +289,7 @@ module Storage =
             let correlationId = parameters.CorrelationId
 
             try
-                if
-                    parameters.FileVersions
-                    |> Array.exists (hasValidFileBlake3 >> not)
-                then
+                if parameters.FileVersions |> Array.exists (hasValidFileBlake3 >> not) then
                     return Error(GraceError.Create "A valid FileVersion BLAKE3 hash is required." correlationId)
                 elif parameters.FileVersions.Length > 0 then
                     match Current().ObjectStorageProvider with
@@ -333,8 +312,7 @@ module Storage =
                             let fileVersionList = StringBuilder()
 
                             for fileVersion in parameters.FileVersions do
-                                fileVersionList.Append($"{fileVersion.RelativePath}; ")
-                                |> ignore
+                                fileVersionList.Append($"{fileVersion.RelativePath}; ") |> ignore
 
                             return
                                 Error graceError
@@ -345,8 +323,7 @@ module Storage =
                     | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 else
                     return Error(GraceError.Create (getErrorMessage StorageError.FilesMustNotBeEmpty) correlationId)
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
         }
@@ -486,8 +463,7 @@ module Storage =
                         else
                             let error = (GraceError.Create $"Failed to upload file {normalizedObjectFilePath} to object storage." correlationId)
                             return Error error
-                    with
-                    | ex ->
+                    with ex ->
                         if ex.Message.Contains("The specified blob already exists.") then
                             // If the file already exists in Blob Storage, we don't need to do anything.
                             let returnValue = GraceReturnValue.Create "File already exists in object storage." correlationId
@@ -501,8 +477,7 @@ module Storage =
                             return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
         }
@@ -541,10 +516,7 @@ module Storage =
                     // HttpClient's timeout covers sending the payload. Allow for its size, and still end a dead connection.
                     httpClient.Timeout <-
                         httpClient.Timeout
-                        + TimeSpan.FromSeconds(
-                            float payload.Length
-                            / SlowestContentBlockUploadRate
-                        )
+                        + TimeSpan.FromSeconds(float payload.Length / SlowestContentBlockUploadRate)
 
                     use transport = new HttpClientTransport(httpClient)
 
@@ -594,8 +566,7 @@ module Storage =
                     return Ok(GraceReturnValue.Create (response.Value.Content.ToArray()) correlationId)
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create $"Failed to download ContentBlock {contentBlockAddress}: {exceptionResponse.ToString()}" correlationId)
         }
@@ -616,8 +587,7 @@ module Storage =
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.GoogleCloudStorage ->
                     return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) parameters.CorrelationId)
         }
@@ -638,8 +608,7 @@ module Storage =
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.GoogleCloudStorage ->
                     return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) parameters.CorrelationId)
         }
@@ -661,8 +630,7 @@ module Storage =
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.GoogleCloudStorage ->
                     return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) parameters.CorrelationId)
         }
@@ -683,8 +651,7 @@ module Storage =
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.GoogleCloudStorage ->
                     return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) parameters.CorrelationId)
         }
@@ -711,30 +678,29 @@ module Storage =
                     return
                         GraceError.Create $"Failed to discover ContentBlocks; {errorMessage}" correlationId
                         |> ClientIdentity.errorWithLifecycleDiagnostics response
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
         }
 
     /// Starts a server-side manifest upload session for planned ContentBlock registration and finalization.
     let StartManifestUploadSession (parameters: StartManifestUploadSessionParameters) =
-        Common.postServer<StartManifestUploadSessionParameters, UploadSessionDecision> (
+        Common.postServer<StartManifestUploadSessionParameters, UploadSessionDecision>(
             parameters |> Common.ensureCorrelationIdIsSet,
             "storage/startManifestUploadSession"
         )
 
     /// Sends positive dedupe-candidate hints to the server for upload-session reuse decisions.
     let IssueDedupeDiscovery (parameters: IssueDedupeDiscoveryParameters) =
-        Common.postServer<IssueDedupeDiscoveryParameters, UploadSessionDecision> (parameters |> Common.ensureCorrelationIdIsSet, "storage/issueDedupeDiscovery")
+        Common.postServer<IssueDedupeDiscoveryParameters, UploadSessionDecision>(parameters |> Common.ensureCorrelationIdIsSet, "storage/issueDedupeDiscovery")
 
     /// Claims the reusable ContentBlock ranges accepted for a manifest upload session.
     let ClaimReuseRanges (parameters: ClaimReuseRangesParameters) =
-        Common.postServer<ClaimReuseRangesParameters, UploadSessionDecision> (parameters |> Common.ensureCorrelationIdIsSet, "storage/claimReuseRanges")
+        Common.postServer<ClaimReuseRangesParameters, UploadSessionDecision>(parameters |> Common.ensureCorrelationIdIsSet, "storage/claimReuseRanges")
 
     /// Registers a missing ContentBlock payload before the SDK uploads it to object storage.
     let RegisterContentBlockUpload (parameters: RegisterContentBlockUploadParameters) =
-        Common.postServer<RegisterContentBlockUploadParameters, UploadSessionDecision> (
+        Common.postServer<RegisterContentBlockUploadParameters, UploadSessionDecision>(
             parameters |> Common.ensureCorrelationIdIsSet,
             "storage/registerContentBlockUpload"
         )

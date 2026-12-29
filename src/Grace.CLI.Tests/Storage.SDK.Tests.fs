@@ -26,13 +26,7 @@ type StorageSdkTests() =
     member _.CacheNameRejectsInvalidRecordedBlake3() =
         let file = FileVersion(RelativePath = "a.bin", Sha256Hash = String.replicate 64 "a")
 
-        for hash in
-            [
-                null
-                ""
-                String.replicate 64 "G"
-                "../other"
-            ] do
+        for hash in [ null; ""; String.replicate 64 "G"; "../other" ] do
             file.Blake3Hash <- hash
 
             Assert.Throws<ArgumentException>(fun () -> Storage.getLocalObjectCacheFileName file |> ignore)
@@ -293,16 +287,16 @@ type WholeFileUploadSdkTests() =
                                     }
 
                                 response.StatusCode <- int HttpStatusCode.Created
-                                response.Headers[ "ETag" ] <- "\"loopback\""
-                                response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
-                                response.Headers[ "x-ms-request-server-encrypted" ] <- "true"
+                                response.Headers["ETag"] <- "\"loopback\""
+                                response.Headers["Last-Modified"] <- "Tue, 01 Jan 2030 00:00:00 GMT"
+                                response.Headers["x-ms-request-server-encrypted"] <- "true"
                             else
                                 response.StatusCode <- int HttpStatusCode.NotFound
-                                response.Headers[ "x-ms-error-code" ] <- "BlobNotFound"
+                                response.Headers["x-ms-error-code"] <- "BlobNotFound"
 
                             response.ContentLength64 <- 0L
-                    with
-                    | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                    with :? OperationCanceledException when stop.IsCancellationRequested ->
+                        ()
                 }
 
             let server = serve ()
@@ -341,7 +335,8 @@ type WholeFileUploadSdkTests() =
                     Environment.CurrentDirectory <- previousDirectory
                     resetConfiguration ()
 
-                    if Directory.Exists root then Directory.Delete(root, true)
+                    if Directory.Exists root then
+                        Directory.Delete(root, true)
 
             Assert.That(uploads.Count, Is.EqualTo(1), "The file should be uploaded in one request.")
             return uploads[0]
