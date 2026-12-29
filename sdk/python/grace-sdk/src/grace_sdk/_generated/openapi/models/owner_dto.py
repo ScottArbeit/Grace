@@ -22,7 +22,6 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
-from grace_sdk._generated.openapi.models.branch_dto_updated_at import BranchDtoUpdatedAt
 from grace_sdk._generated.openapi.models.owner_type import OwnerType
 from grace_sdk._generated.openapi.models.search_visibility import SearchVisibility
 from typing import Optional, Set
@@ -31,18 +30,18 @@ from pydantic_core import to_jsonable_python
 
 class OwnerDto(BaseModel):
     """
-    (automatically generated)
+    OwnerDto
     """ # noqa: E501
-    var_class: Optional[StrictStr] = Field(default=None, alias="Class")
-    owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
-    owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
-    owner_type: Optional[OwnerType] = Field(default=None, alias="OwnerType")
-    description: Optional[StrictStr] = Field(default=None, alias="Description")
-    search_visibility: Optional[SearchVisibility] = Field(default=None, alias="SearchVisibility")
-    created_at: Optional[datetime] = Field(default=None, alias="CreatedAt")
-    updated_at: Optional[BranchDtoUpdatedAt] = Field(default=None, alias="UpdatedAt")
-    deleted_at: Optional[BranchDtoUpdatedAt] = Field(default=None, alias="DeletedAt")
-    delete_reason: Optional[StrictStr] = Field(default=None, alias="DeleteReason")
+    var_class: StrictStr = Field(alias="Class")
+    owner_id: UUID = Field(alias="OwnerId")
+    owner_name: StrictStr = Field(alias="OwnerName")
+    owner_type: OwnerType = Field(alias="OwnerType")
+    description: StrictStr = Field(alias="Description")
+    search_visibility: SearchVisibility = Field(alias="SearchVisibility")
+    created_at: datetime = Field(alias="CreatedAt")
+    updated_at: Optional[datetime] = Field(alias="UpdatedAt")
+    deleted_at: Optional[datetime] = Field(alias="DeletedAt")
+    delete_reason: StrictStr = Field(alias="DeleteReason")
     __properties: ClassVar[List[str]] = ["Class", "OwnerId", "OwnerName", "OwnerType", "Description", "SearchVisibility", "CreatedAt", "UpdatedAt", "DeletedAt", "DeleteReason"]
 
     model_config = ConfigDict(
@@ -84,12 +83,16 @@ class OwnerDto(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
-        # override the default output from pydantic by calling `to_dict()` of updated_at
-        if self.updated_at:
-            _dict['UpdatedAt'] = self.updated_at.to_dict()
-        # override the default output from pydantic by calling `to_dict()` of deleted_at
-        if self.deleted_at:
-            _dict['DeletedAt'] = self.deleted_at.to_dict()
+        # set to None if updated_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.updated_at is None and "updated_at" in self.model_fields_set:
+            _dict['UpdatedAt'] = None
+
+        # set to None if deleted_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.deleted_at is None and "deleted_at" in self.model_fields_set:
+            _dict['DeletedAt'] = None
+
         return _dict
 
     @classmethod
@@ -109,8 +112,8 @@ class OwnerDto(BaseModel):
             "Description": obj.get("Description"),
             "SearchVisibility": obj.get("SearchVisibility"),
             "CreatedAt": obj.get("CreatedAt"),
-            "UpdatedAt": BranchDtoUpdatedAt.from_dict(obj["UpdatedAt"]) if obj.get("UpdatedAt") is not None else None,
-            "DeletedAt": BranchDtoUpdatedAt.from_dict(obj["DeletedAt"]) if obj.get("DeletedAt") is not None else None,
+            "UpdatedAt": obj.get("UpdatedAt"),
+            "DeletedAt": obj.get("DeletedAt"),
             "DeleteReason": obj.get("DeleteReason")
         })
         return _obj

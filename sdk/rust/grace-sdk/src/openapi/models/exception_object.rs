@@ -12,26 +12,21 @@ use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OwnerParameters {
-    /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
-    /// The entity on whose behalf the action is being performed.
-    #[serde(rename = "Principal", skip_serializing_if = "Option::is_none")]
-    pub principal: Option<String>,
-    #[serde(rename = "OwnerId", skip_serializing_if = "Option::is_none")]
-    pub owner_id: Option<uuid::Uuid>,
-    #[serde(rename = "OwnerName", skip_serializing_if = "Option::is_none")]
-    pub owner_name: Option<String>,
+pub struct ExceptionObject {
+    #[serde(rename = "Message")]
+    pub message: String,
+    #[serde(rename = "StackTrace")]
+    pub stack_trace: String,
+    #[serde(rename = "InnerException", deserialize_with = "Option::deserialize")]
+    pub inner_exception: Option<Box<models::ExceptionObject>>,
 }
 
-impl OwnerParameters {
-    pub fn new() -> OwnerParameters {
-        OwnerParameters {
-            correlation_id: None,
-            principal: None,
-            owner_id: None,
-            owner_name: None,
+impl ExceptionObject {
+    pub fn new(message: String, stack_trace: String, inner_exception: Option<models::ExceptionObject>) -> ExceptionObject {
+        ExceptionObject {
+            message,
+            stack_trace,
+            inner_exception: if let Some(x) = inner_exception {Some(Box::new(x))} else {None},
         }
     }
 }
