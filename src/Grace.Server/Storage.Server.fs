@@ -645,10 +645,13 @@ module Storage =
             | Error error -> return Error error
         }
 
-    /// Bound a group of reads by the existing Grace Server storage limit.
+    /// Use the Grace Server storage limit across all concurrent finalize requests in this process.
     let private claimedMetadataReadLimit = Constants.ServerStorageParallelOptions.MaxDegreeOfParallelism
 
-    /// Share the same limit across finalize requests, including reads that must run in sequence.
+    /// Keep one request from occupying every slot while its actor reads are pending.
+    let private claimedMetadataReadsPerFinalize = claimedMetadataReadLimit - 1
+
+    /// Count every claimed metadata read, including reads that must run in sequence.
     let private claimedMetadataReadSlots = new System.Threading.SemaphoreSlim(claimedMetadataReadLimit, claimedMetadataReadLimit)
 
     /// Release the slot even if creating the proxy or reloading the actor fails.
@@ -685,7 +688,7 @@ module Storage =
         // Avoid queuing extra reads on a busy server. WaitAsync enforces the limit if another request takes a slot first.
         while reading
               && next < blocks.Length
-              && next - start < claimedMetadataReadLimit
+              && next - start < claimedMetadataReadsPerFinalize
               && claimedMetadataReadSlots.CurrentCount > 0 do
             let block = blocks[next]
 
