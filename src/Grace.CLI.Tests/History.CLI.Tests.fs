@@ -3,10 +3,15 @@ namespace Grace.CLI.Tests
 open FsUnit
 open Grace.CLI
 open Grace.CLI.Command
+open Grace.Shared
 open Grace.Shared.Utilities
 open NodaTime
 open NUnit.Framework
+open Spectre.Console
 open System
+open System.Globalization
+open System.IO
+open System.Text.Json
 
 /// Groups history command coverage for the CLI test project.
 [<TestFixture>]
@@ -33,6 +38,37 @@ module HistoryCommandTests =
             redactions = List.empty
             source = source
         }
+
+    /// Run alone because Common captures the process culture the first time the CLI loads.
+    [<Test; NonParallelizable; Explicit("Requires a fresh test host for CLI language selection")>]
+    let JapaneseHistoryWhen () =
+        TestUserDirectory.requireRedirect ()
+        let path = HistoryStorage.getHistoryFilePath ()
+        let originalCulture = CultureInfo.CurrentCulture
+        let originalConsole = AnsiConsole.Console
+        use writer = new StringWriter()
+        let entry = { createEntry -5.5 None "branch list" with cwd = "demo" }
+        let options = JsonSerializerOptions(Constants.JsonSerializerOptions, WriteIndented = false)
+        let line = JsonSerializer.Serialize(entry, options)
+        use history = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read)
+
+        try
+            history.Write(System.Text.Encoding.UTF8.GetBytes(line))
+            history.Close()
+            CultureInfo.CurrentCulture <- CultureInfo.GetCultureInfo("ja-JP")
+            AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(writer)))
+            AnsiConsole.Profile.Width <- 160
+            let result = TestUserDirectory.runMain [| "history"; "show" |]
+            let output = writer.ToString()
+            TestContext.Out.WriteLine(output)
+            Assert.That(result, Is.EqualTo 0)
+            Assert.That(output, Does.Match @"(?m)^[║|]\s*#\s*[│|]\s*When\s*[│|]")
+            Assert.That(output, Does.Match @"(?m)^[║|]\s*1\s*[│|]\s*5 分前\s*[│|].*branch list")
+        finally
+            CultureInfo.CurrentCulture <- originalCulture
+            AnsiConsole.Console <- originalConsole
+            history.Dispose()
+            File.Delete(path)
 
     /// Verifies that filter entries applies case insensitive source filter.
     [<Test>]
@@ -64,5 +100,4 @@ module HistoryCommandTests =
         filtered.Length |> should equal 1
         filtered[0].source |> should equal (Some "codex")
 
-        filtered[0].commandLine
-        |> should contain "workitem"
+        filtered[0].commandLine |> should contain "workitem"
