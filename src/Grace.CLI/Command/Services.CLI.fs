@@ -2805,26 +2805,35 @@ module Services =
             |> ignore
         | _ -> ()
 
-    /// Rebuilds changed directories leaf-to-root, replacing every same-path child identity before linking the rebuilt child.
-    let rec private processChangedDirectoriesBottomUp
+    /// Rebuilds children before their parents, preserving the order that scan reports for paths at the same depth.
+    let private processChangedDirectoriesBottomUp
         (previousGraceStatus: GraceStatus)
         (newGraceStatus: GraceStatus)
         (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
         =
+        let levels = SortedList<int, HashSet<RelativePath>>()
+        let mutable orderChanged = false
 
-        if changedDirectoryVersions.IsEmpty then
-            ()
-        else
-            let relativePath = changedDirectoryVersions.Keys.OrderByDescending(fun rp -> countSegments rp).First()
+        /// Count segments once per queued path. Negative depths put the deepest level first.
+        let enqueue path =
+            let priority = -(countSegments path)
 
-            let mutable previousDirectoryVersion = LocalDirectoryVersion.Default
+            match levels.TryGetValue priority with
+            | true, paths -> paths.Add(path) |> ignore
+            | _ -> levels.Add(priority, HashSet<RelativePath>([| path |], StringComparer.Ordinal))
+
+            orderChanged <- true
+
+        /// Replace all old links to this path before the parent is hashed, including IDs known only to the previous tree.
+        let rec rebuild relativePath =
+            let mutable previousDirectoryVersion = Unchecked.defaultof<LocalDirectoryVersion>
 
             if changedDirectoryVersions.TryRemove(relativePath, &previousDirectoryVersion) then
                 let newDirectoryVersion = processChangedDirectoryVersion newGraceStatus previousDirectoryVersion
                 newDirectoryVersions.Add(newDirectoryVersion)
 
-                let mutable previous = LocalDirectoryVersion.Default
+                let mutable previous = Unchecked.defaultof<LocalDirectoryVersion>
                 let foundPrevious = newGraceStatus.Index.TryRemove(previousDirectoryVersion.DirectoryVersionId, &previous)
 
                 newGraceStatus.Index.TryAdd(newDirectoryVersion.DirectoryVersionId, newDirectoryVersion)
@@ -2832,41 +2841,58 @@ module Services =
 
                 match getParentPath relativePath with
                 | Some path ->
-                    let dv =
-                        let alreadyChanged = changedDirectoryVersions.Values.FirstOrDefault((fun dv -> dv.RelativePath = path), LocalDirectoryVersion.Default)
+                    let mutable parent = Unchecked.defaultof<LocalDirectoryVersion>
+                    let parentPending = changedDirectoryVersions.TryGetValue(path, &parent)
 
-                        if alreadyChanged.DirectoryVersionId <> Guid.Empty then
-                            alreadyChanged
+                    if not parentPending || parent.DirectoryVersionId = Guid.Empty then
+                        parent <- newGraceStatus.Index.First(fun entry -> entry.Value.RelativePath = path).Value
+
+                    parent.Directories.RemoveAll(fun directoryId ->
+                        if foundPrevious && directoryId = previous.DirectoryVersionId then
+                            true
                         else
-                            newGraceStatus.Index.Values.First(fun dv -> dv.RelativePath = path)
+                            let mutable directoryVersion = Unchecked.defaultof<LocalDirectoryVersion>
 
-                    let replacedDirectoryIds =
-                        dv.Directories
-                        |> Seq.filter (fun directoryId ->
-                            if foundPrevious && directoryId = previous.DirectoryVersionId then
-                                true
-                            else
-                                let mutable directoryVersion = LocalDirectoryVersion.Default
+                            let found =
+                                newGraceStatus.Index.TryGetValue(directoryId, &directoryVersion)
+                                || previousGraceStatus.Index.TryGetValue(directoryId, &directoryVersion)
 
-                                if newGraceStatus.Index.TryGetValue(directoryId, &directoryVersion) then
-                                    directoryVersion.RelativePath = relativePath
-                                elif previousGraceStatus.Index.TryGetValue(directoryId, &directoryVersion) then
-                                    directoryVersion.RelativePath = relativePath
-                                else
-                                    false)
-                        |> Seq.toArray
-
-                    for replacedDirectoryId in replacedDirectoryIds do
-                        dv.Directories.Remove(replacedDirectoryId) |> ignore
-
-                    dv.Directories.Add(newDirectoryVersion.DirectoryVersionId) |> ignore
-
-                    changedDirectoryVersions.AddOrUpdate(path, (fun _ -> dv), (fun _ _ -> dv))
+                            found && directoryVersion.RelativePath = relativePath)
                     |> ignore
 
-                    // Recursively process the parent
-                    processChangedDirectoriesBottomUp previousGraceStatus newGraceStatus changedDirectoryVersions newDirectoryVersions
+                    parent.Directories.Add(newDirectoryVersion.DirectoryVersionId)
+                    changedDirectoryVersions[path] <- parent
+
+                    if not parentPending then
+                        // With no other paths waiting, follow the remaining parents without splitting their paths.
+                        if levels.Count = 0 then rebuild path else enqueue path
                 | None -> ()
+
+        if changedDirectoryVersions.Count = 1 then
+            rebuild (changedDirectoryVersions.First().Key)
+        else
+            for KeyValue(path, _) in changedDirectoryVersions do
+                enqueue path
+
+        while levels.Count > 0 do
+            let deepest = levels.GetValueAtIndex(0)
+
+            if deepest.Count = 1 then
+                levels.RemoveAt(0)
+                rebuild (deepest.First())
+            else
+                // Removals preserve the order of the remaining keys. Adding a parent can resize the dictionary and reorder ties.
+                use entries = changedDirectoryVersions.GetEnumerator()
+                orderChanged <- false
+
+                while not orderChanged && deepest.Count > 0 && entries.MoveNext() do
+                    let path = entries.Current.Key
+
+                    if deepest.Remove(path) then
+                        if deepest.Count = 0 then
+                            levels.RemoveAt(0)
+
+                        rebuild path
 
     /// Normalizes Grace ids for directory difference path by keeping explicit scope values and clearing implicit child scopes.
     let private normalizeDirectoryDifferencePath (relativePath: RelativePath) =
