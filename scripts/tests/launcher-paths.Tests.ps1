@@ -7,16 +7,20 @@ Every checkout, temporary directory and junction belongs to this script. The Win
 stand-in named dotnet.exe. It records its settings and never loads an assembly. Only the success case runs a
 stand-in test launcher that writes a synthetic TRX. The interruption cases use the real launcher and a recorder
 that sends Ctrl+C only on a private console shared with the test's own pwsh.
+The default cases check launcher reporting and direct recorder exit. They do not test delivery to descendants.
+Pass -DetachedChild to run only interrupt with another recorder on a separate console. The test stops
+a surviving recorder and reports failure. Exit 130 alone does not establish descendant cleanup.
 Pass -ScriptsUnderTest to check another revision's launchers.
 Pass -IgnoreCtrlC to run only the interruption cases with a recorder that ignores Ctrl+C. A launcher may
 stop the recorder itself. If it survives ten seconds, the test stops it, verifies its exit and reports failure.
 #>
 [CmdletBinding()]
-param([string]$ScriptsUnderTest = (Split-Path $PSScriptRoot), [switch]$IgnoreCtrlC)
+param([string]$ScriptsUnderTest = (Split-Path $PSScriptRoot), [switch]$IgnoreCtrlC, [switch]$DetachedChild)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'These checks use Windows junctions and the Windows framework compiler.' }
+if ($DetachedChild -and $IgnoreCtrlC) { throw 'Run the interruption probes separately.' }
 $scripts = [IO.Path]::GetFullPath($ScriptsUnderTest)
 $parent = & "$PSScriptRoot/../test-directory.ps1" -Path (Split-Path (Split-Path $PSScriptRoot))
 $work = [IO.Path]::Combine($parent, "synthetic-$([guid]::NewGuid().ToString('N'))")
@@ -102,6 +106,18 @@ public class Recorder {
             Directory.CreateDirectory(@"\\?\" + Path.Combine(temp, name));
             File.AppendAllText(@"\\?\" + record, "created\n");
         }
+        // Wait for the descendant to log its identity before checking the sender console.
+        if (Read("DETACHED_CHILD") == "1") {
+            var start = new System.Diagnostics.ProcessStartInfo(typeof(Recorder).Assembly.Location, "detached");
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            using (var child = System.Diagnostics.Process.Start(start)) {
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                while (!File.Exists(Path.Combine(root, "ready"))) {
+                    if (child.WaitForExit(25) || timer.ElapsedMilliseconds > 10000) return 25;
+                }
+            }
+        }
         uint launcher = uint.Parse(File.ReadAllText(Path.Combine(root, "launcher")));
         uint self = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         uint[] ids = new uint[2];
@@ -128,6 +144,14 @@ public class Recorder {
                 "GRACE_CLI_TESTS_REAL_PROFILE" }) line += "|" + Read(key);
         File.AppendAllText(Path.Combine(root, "dotnet"), line + "|" + Environment.CurrentDirectory + Environment.NewLine);
         if (!Directory.Exists(Read("TMP"))) return 17;
+        // Verify that the sender's console broadcast cannot reach this recorder.
+        if (args[0] == "detached") {
+            uint[] ids = new uint[1];
+            if (GetConsoleProcessList(ids, 1) != 1 || ids[0] != System.Diagnostics.Process.GetCurrentProcess().Id) return 26;
+            File.WriteAllText(Path.Combine(root, "ready"), ids[0].ToString());
+            System.Threading.Thread.Sleep(30000);
+            return 27;
+        }
         if (args[0] == "test") return Interrupt(root);
         if (args[0] == "build") {
             if (args[1].Contains("Grace.Server.Tests")) {
@@ -222,6 +246,7 @@ exit 0
         $info.Environment['PATH'] = $sdk
     }
     $info.Environment['CASE_ROOT'] = $root
+    $info.Environment['DETACHED_CHILD'] = $DetachedChild ? '1' : '0'
     $info.Environment['SCENARIO'] = $Scenario
     $info.Environment['IGNORE_CTRL_C'] = $IgnoreCtrlC ? '1' : '0'
     # Both interruption cases expect the local message with the cleanup records path.
@@ -278,7 +303,6 @@ exit 0
         if ($recorders[-1].Split('|')[0] -ne $ignored) { throw 'The test recorder did not register to ignore Ctrl+C.' }
         Write-Host "$Scenario recorder $ignored ignored Ctrl+C. Exit confirmed."
     }
-    if ($interrupt -and $survivors.Count) { throw "Recorder survived interruption in $Scenario. Cleanup $survivors" }
     $output = $stdout.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
     $log = $output + $stderr.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
     $calls = @(Get-Content -LiteralPath "$root/calls" -ErrorAction Ignore)
@@ -294,6 +318,12 @@ exit 0
             [IO.Directory]::Exists($profilePath) -ne ($Scenario -eq 'interrupt')) { throw "Lost interruption evidence. $log" }
         if ($child.ExitCode -ne 130 -or $stderr.Result -notmatch 'interrupted' -or -not $stderr.Result.Contains($records) -or
             $log -match 'Test user directory cleanup:') { throw "Expected interruption and records path, exit $($child.ExitCode). $log" }
+        if ($DetachedChild) {
+            $descendant = [IO.File]::ReadAllText("$root/ready")
+            if ($recorders.Count -ne 2 -or $recorders[1].Split('|')[0] -ne $descendant) { throw 'Missing detached recorder.' }
+            Write-Host "Launcher exited 130 and retained records. Detached recorder PID $descendant."
+        }
+        if ($survivors.Count) { throw "Recorder survived interruption in $Scenario. Cleanup $survivors" }
         if ($Scenario -eq 'hosted-interrupt' -and ($calls -match 'worktree remove|state=(success|failure)' -or
             @($calls -match 'state=error').Count -ne 1 -or [IO.Directory]::Exists($dotnet[0].Split('|')[1]))) {
             throw "Expected one error status, retained worktree and removed home. $log"
@@ -422,6 +452,7 @@ try {
         'help', 'help-unsafe', 'missing', 'failed', 'interrupt', 'hosted-interrupt'
     if ($arm64) { $cases += 'help-x64', 'help-no-host', 'help-wrong-host', 'help-no-runtime' }
     foreach ($case in $cases) {
+        if ($DetachedChild -and $case -ne 'interrupt') { continue }
         if ($IgnoreCtrlC -and $case -notin 'interrupt', 'hosted-interrupt') { continue }
         try {
             Invoke-Case $case -HelpCheck:($case -like 'help*' -or $case -in 'missing', 'failed')

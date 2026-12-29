@@ -14,13 +14,16 @@ fails before dotnet starts when /tmp is a link or isn't a directory.
 UserDirectoryIsolation.targets then names a throwaway user directory in it for each project, and refuses to start the tests
 without this script. The real HOME and USERPROFILE stay, so dotnet, NuGet and user secrets work as usual.
 
+On Windows, run pwsh -File ./scripts/dotnet-test.ps1 in a separate process to capture dotnet output.
+In-process PowerShell redirection misses the output because dotnet inherits the process handles.
+
 On Windows the directory is removed when dotnet returns, unless a test run kept its user directory there or this script can't tell.
 
 When dotnet returns, this script compares each test process's cleanup record with what is on disk. Locally it prints the
 outcome and reason. On GitHub Actions it reports selection, test host creation and cleanup by run ID and profile number,
 without paths or record details. The lines never change the exit code. If Ctrl+C interrupts the launcher during dotnet test,
 it reports the records location locally or the run ID on GitHub Actions, skips cleanup
-and requests exit code 130 for pwsh -File. A forced process kill can leave records without a message.
+and requests exit code 130 for pwsh -File. On Windows a private job stops the test processes when the launcher closes its handle. A forced process kill can leave records without a message.
 
 .EXAMPLE
 pwsh ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj -c Release --no-build --filter "Name~Watch"
@@ -149,14 +152,147 @@ $settings = @{
     DOTNET_CLI_USE_MSBUILD_SERVER = 'false'
 }
 
+# A compiler server started in the Windows job could accept other builds before the job closes.
+if ($IsWindows) { $settings.UseSharedCompilation = 'false' }
+
 $previous = @{}
 foreach ($name in $settings.Keys) { $previous[$name] = [Environment]::GetEnvironmentVariable($name) }
 $running = $false
 try {
     foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
     $running = $true
-    & dotnet test @arguments
-    $exitCode = $LASTEXITCODE
+    if ($IsWindows) {
+        # Only this invocation owns the unnamed job. Closing its last handle stops even separate-console descendants.
+        if (-not ('GraceTestJob' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+/// <summary>Contains one Windows test invocation before it can start dotnet.</summary>
+public static class GraceTestJob {
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION with its embedded basic limits and IO counters.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Limits {
+        public long ProcessTime, JobTime;
+        public uint Flags;
+        public UIntPtr MinWorkingSet, MaxWorkingSet;
+        public uint ActiveProcesses;
+        public UIntPtr Affinity;
+        public uint Priority, Scheduling;
+        public ulong Reads, Writes, Other, ReadBytes, WrittenBytes, OtherBytes;
+        public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(SafeFileHandle job, int kind, ref Limits limits, int size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(SafeFileHandle job, SafeProcessHandle process);
+
+    /// <summary>Fail before starting dotnet if kill-on-close is unavailable.</summary>
+    public static SafeFileHandle Create() {
+        var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        var limits = new Limits { Flags = 0x2000 }; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if (job.IsInvalid || !SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<Limits>())) {
+            var error = new Win32Exception();
+            job.Dispose();
+            throw error;
+        }
+        return job;
+    }
+
+    // Win32 STARTUPINFO and PROCESS_INFORMATION for a console child using inherited standard handles.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Startup {
+        public int Size;
+        public IntPtr Reserved, Desktop, Title;
+        public int X, Y, Width, Height, Columns, Rows, Fill, Flags;
+        public short Show, ReservedSize;
+        public IntPtr ReservedBytes, Input, Output, Error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Child {
+        public IntPtr Process, Thread;
+        public uint ProcessId, ThreadId;
+    }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessW(string path, System.Text.StringBuilder command, IntPtr processAttributes,
+        IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment, string directory, ref Startup startup, out Child child);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(SafeFileHandle thread);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(SafeProcessHandle process, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool IsProcessInJob(SafeProcessHandle process, SafeFileHandle job, out bool member);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(SafeProcessHandle process, uint timeout);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(SafeProcessHandle process, out int code);
+
+    /// <summary>Quote one Windows argument, doubling backslashes before quotes and the closing quote.</summary>
+    private static string Quote(string value) {
+        return "\"" + System.Text.RegularExpressions.Regex.Replace(value, @"(\\*)(""|\z)",
+            m => m.Groups[1].Value + m.Groups[1].Value + (m.Groups[2].Length == 0 ? "" : "\\\"")) + "\"";
+    }
+
+    /// <summary>Run no application code until Windows confirms membership in this invocation's job.</summary>
+    public static SafeProcessHandle Start(SafeFileHandle job, string path, string directory, string[] arguments) {
+        var command = new System.Text.StringBuilder(Quote(path) + " test");
+        foreach (var argument in arguments) command.Append(' ').Append(Quote(argument));
+        var startup = new Startup { Size = Marshal.SizeOf<Startup>() };
+        if (!CreateProcessW(path, command, IntPtr.Zero, IntPtr.Zero, true, 4 /* CREATE_SUSPENDED */, IntPtr.Zero, directory, ref startup, out var child))
+            throw new Win32Exception();
+        using var thread = new SafeFileHandle(child.Thread, true);
+        var process = new SafeProcessHandle(child.Process, true);
+        try {
+            if (!AssignProcessToJobObject(job, process) || !IsProcessInJob(process, job, out var member))
+                throw new Win32Exception();
+            if (!member) throw new InvalidOperationException("Test process outside its job.");
+            if (ResumeThread(thread) == uint.MaxValue) throw new Win32Exception();
+            return process;
+        } catch {
+            using (process) {
+                if (!TerminateProcess(process, 1) && WaitForSingleObject(process, 0) != 0)
+                    throw new Win32Exception();
+                if (WaitForSingleObject(process, 10000) != 0)
+                    throw new InvalidOperationException("Could not confirm suspended test process exit.");
+            }
+            throw;
+        }
+    }
+
+    /// <summary>Return to PowerShell between waits so Ctrl+C can unwind the launcher.</summary>
+    public static int? Poll(SafeProcessHandle process) {
+        uint result = WaitForSingleObject(process, 100);
+        if (result == 258) return null;
+        if (result != 0 || !GetExitCodeProcess(process, out int code)) throw new Win32Exception();
+        return code;
+    }
+}
+'@
+        }
+        $exe = (Get-Command dotnet -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        $job = [GraceTestJob]::Create()
+        $testProcess = $null
+        try {
+            $testProcess = [GraceTestJob]::Start($job, $exe, $PWD.ProviderPath, $arguments)
+            do {
+                $exitCode = [GraceTestJob]::Poll($testProcess)
+                if ($null -eq $exitCode) { Start-Sleep -Milliseconds 10 }
+            } while ($null -eq $exitCode)
+            # Windows can report STATUS_CONTROL_C_EXIT before PowerShell stops the pipeline.
+            if ($exitCode -eq -1073741510) { exit 130 }
+        } finally {
+            $job.Dispose()
+            if ($testProcess) { $testProcess.Dispose() }
+        }
+    } else {
+        & dotnet test @arguments
+        $exitCode = $LASTEXITCODE
+    }
     $running = $false
 } catch {
     # A launch error reaches catch. Ctrl+C skips it and goes straight to finally.
