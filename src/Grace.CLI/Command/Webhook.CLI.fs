@@ -62,8 +62,6 @@ module WebhookCommand =
 
         let url = new Option<string>("--url", Required = true, Description = "The destination URL.", Arity = ArgumentArity.ExactlyOne)
 
-        let urlOptional = new Option<string>("--url", Required = false, Description = "The destination URL.", Arity = ArgumentArity.ExactlyOne)
-
         let allowUnsafeLocal =
             new Option<bool>(
                 "--allow-unsafe-local-development",

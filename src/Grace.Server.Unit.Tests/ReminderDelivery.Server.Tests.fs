@@ -1103,7 +1103,7 @@ type ReminderDeliveryTests() =
                 fixture.AfterRemind <- requestAgain
                 let! _, _, thirdCalls, afterThird, _ = deliver ()
                 fixture.AfterRemind <- fun () -> Task.CompletedTask
-                let! _, _, fourthCalls, afterFourth, _ = deliver ()
+                let! _, _, fourthCalls, _, _ = deliver ()
 
                 Assert.Multiple(
                     Action (fun () ->
@@ -1126,8 +1126,6 @@ type ReminderDeliveryTests() =
                         Assert.That(position afterThird, Is.EqualTo 0, "A reclaim requested again during a delivery starts the walk over")
                         Assert.That(fourthCalls, Does.Contain "DirectoryVersion.ReceiveReminderAsync (position 0)", "and its next delivery reads from 0"))
                 )
-
-                ignore afterFourth
             })
 
 /// Covers how ReminderService reads `grace__reminder__batch__size` from configuration (#1696), using in-memory values.

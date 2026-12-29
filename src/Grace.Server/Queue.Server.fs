@@ -13,27 +13,19 @@ open Grace.Shared.Parameters.Queue
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Utilities
-open Grace.Types.RequiredAction
 open Grace.Types.Policy
 open Grace.Types.Queue
 open Grace.Types.Common
 open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
-open Microsoft.Extensions.Logging
 open NodaTime
 open System
-open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server queue behavior and supporting helpers.
 module Queue =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> QueueParameters> = 'T -> ValueTask<Result<unit, QueueError>> array
-
-    let log = ApplicationContext.loggerFactory.CreateLogger("Queue.Server")
-
-    let activitySource = new ActivitySource("Queue")
 
     /// Loads a PromotionSet only when the current caller may observe its private workflow state.
     let private tryGetObservablePromotionSet (context: HttpContext) repositoryId correlationId promotionSetId =
@@ -191,196 +183,6 @@ module Queue =
         not queueExists
         && String.IsNullOrEmpty(policySnapshotId)
 
-    /// Coordinates process command processing for Grace Server.
-    let processCommand<'T when 'T :> QueueParameters> (context: HttpContext) (validations: Validations<'T>) (command: 'T -> ValueTask<PromotionQueueCommand>) =
-        task {
-            let commandName = context.Items["Command"] :?> string
-            let graceIds = getGraceIds context
-            let correlationId = getCorrelationId context
-            let parameterDictionary = Dictionary<string, obj>()
-
-            try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
-                let! parameters = context |> parse<'T>
-                parameterDictionary.AddRange(getParametersAsDictionary parameters)
-
-                parameters.OwnerId <- graceIds.OwnerIdString
-                parameters.OrganizationId <- graceIds.OrganizationIdString
-                parameters.RepositoryId <- graceIds.RepositoryIdString
-
-                /// Coordinates handle command processing for Grace Server.
-                let handleCommand targetBranchId cmd =
-                    task {
-                        let actorProxy = PromotionQueue.CreateActorProxy targetBranchId graceIds.RepositoryId correlationId
-                        let metadata = createMetadata context
-
-                        match! actorProxy.Handle cmd metadata with
-                        | Ok graceReturnValue ->
-                            graceReturnValue
-                                .enhance(parameterDictionary)
-                                .enhance(nameof OwnerId, graceIds.OwnerId)
-                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, targetBranchId)
-                                .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
-                            |> ignore
-
-                            return! context |> result200Ok graceReturnValue
-                        | Error graceError ->
-                            graceError
-                                .enhance(parameterDictionary)
-                                .enhance(nameof OwnerId, graceIds.OwnerId)
-                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, targetBranchId)
-                                .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
-                            |> ignore
-
-                            return! context |> result400BadRequest graceError
-                    }
-
-                let validationResults = validations parameters
-                let! validationsPassed = validationResults |> allPass
-
-                if validationsPassed then
-                    let! cmd = command parameters
-                    let targetBranchId = Guid.Parse(parameters.TargetBranchId)
-                    return! handleCommand targetBranchId cmd
-                else
-                    let! error = validationResults |> getFirstError
-                    let errorMessage = QueueError.getErrorMessage error
-
-                    let graceError =
-                        (GraceError.Create errorMessage correlationId)
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance("Command", commandName)
-                            .enhance ("Path", context.Request.Path.Value)
-
-                    return! context |> result400BadRequest graceError
-            with
-            | ex ->
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: Exception in Queue.Server.processCommand. CorrelationId: {correlationId}.",
-                    getCurrentInstantExtended (),
-                    correlationId
-                )
-
-                let graceError =
-                    (GraceError.CreateWithException ex String.Empty correlationId)
-                        .enhance(parameterDictionary)
-                        .enhance(nameof OwnerId, graceIds.OwnerId)
-                        .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                        .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
-
-                return!
-                    context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
-        }
-
-    /// Coordinates process command with parameters processing for Grace Server.
-    let processCommandWithParameters<'T when 'T :> QueueParameters>
-        (context: HttpContext)
-        (parameters: 'T)
-        (validations: Validations<'T>)
-        (command: 'T -> ValueTask<PromotionQueueCommand>)
-        =
-        task {
-            let commandName = context.Items["Command"] :?> string
-            let graceIds = getGraceIds context
-            let correlationId = getCorrelationId context
-            let parameterDictionary = Dictionary<string, obj>()
-
-            try
-                use activity = activitySource.StartActivity("processCommandWithParameters", ActivityKind.Server)
-                parameterDictionary.AddRange(getParametersAsDictionary parameters)
-
-                parameters.OwnerId <- graceIds.OwnerIdString
-                parameters.OrganizationId <- graceIds.OrganizationIdString
-                parameters.RepositoryId <- graceIds.RepositoryIdString
-
-                /// Coordinates handle command processing for Grace Server.
-                let handleCommand targetBranchId cmd =
-                    task {
-                        let actorProxy = PromotionQueue.CreateActorProxy targetBranchId graceIds.RepositoryId correlationId
-                        let metadata = createMetadata context
-
-                        match! actorProxy.Handle cmd metadata with
-                        | Ok graceReturnValue ->
-                            graceReturnValue
-                                .enhance(parameterDictionary)
-                                .enhance(nameof OwnerId, graceIds.OwnerId)
-                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, targetBranchId)
-                                .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
-                            |> ignore
-
-                            return! context |> result200Ok graceReturnValue
-                        | Error graceError ->
-                            graceError
-                                .enhance(parameterDictionary)
-                                .enhance(nameof OwnerId, graceIds.OwnerId)
-                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, targetBranchId)
-                                .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
-                            |> ignore
-
-                            return! context |> result400BadRequest graceError
-                    }
-
-                let validationResults = validations parameters
-                let! validationsPassed = validationResults |> allPass
-
-                if validationsPassed then
-                    let! cmd = command parameters
-                    let targetBranchId = Guid.Parse(parameters.TargetBranchId)
-                    return! handleCommand targetBranchId cmd
-                else
-                    let! error = validationResults |> getFirstError
-                    let errorMessage = QueueError.getErrorMessage error
-
-                    let graceError =
-                        (GraceError.Create errorMessage correlationId)
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance("Command", commandName)
-                            .enhance ("Path", context.Request.Path.Value)
-
-                    return! context |> result400BadRequest graceError
-            with
-            | ex ->
-                log.LogError(
-                    ex,
-                    "{CurrentInstant}: Exception in Queue.Server.processCommandWithParameters. CorrelationId: {correlationId}.",
-                    getCurrentInstantExtended (),
-                    correlationId
-                )
-
-                let graceError =
-                    (GraceError.CreateWithException ex String.Empty correlationId)
-                        .enhance(parameterDictionary)
-                        .enhance(nameof OwnerId, graceIds.OwnerId)
-                        .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                        .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
-
-                return!
-                    context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
-        }
-
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> QueueParameters>
         (context: HttpContext)
@@ -389,7 +191,6 @@ module Queue =
         (query: QueryResult<IPromotionQueueActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -489,7 +290,6 @@ module Queue =
                         return projectObservableQueueStatus queue (observablePromotionSetIds |> Seq.toList) observableRunningPromotionSetId
                     }
 
-                context.Items[ "Command" ] <- "Status"
                 return! processQuery context parameters validations query
             }
 
@@ -509,7 +309,6 @@ module Queue =
                 let! parameters = context |> parse<QueueActionParameters>
                 let validationResults = validations parameters
                 let! validationsPassed = validationResults |> allPass
-                context.Items[ "Command" ] <- nameof Pause
 
                 if validationsPassed then
                     let targetBranchId = Guid.Parse(parameters.TargetBranchId)
@@ -550,7 +349,6 @@ module Queue =
                 let! parameters = context |> parse<QueueActionParameters>
                 let validationResults = validations parameters
                 let! validationsPassed = validationResults |> allPass
-                context.Items[ "Command" ] <- nameof Resume
 
                 if validationsPassed then
                     let targetBranchId = Guid.Parse(parameters.TargetBranchId)
@@ -611,8 +409,6 @@ module Queue =
                     /// Implements run enqueue for the server request pipeline.
                     let runEnqueue () =
                         task {
-                            context.Items[ "Command" ] <- nameof Enqueue
-
                             match! actorProxy.EnqueueForRoute promotionSetId metadata with
                             | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
                             | Error graceError -> return! context |> result400BadRequest graceError
@@ -701,7 +497,6 @@ module Queue =
                 let! parameters = context |> parse<PromotionSetActionParameters>
                 let validationResults = validations parameters
                 let! validationsPassed = validationResults |> allPass
-                context.Items[ "Command" ] <- nameof Dequeue
 
                 if validationsPassed then
                     let targetBranchId = Guid.Parse(parameters.TargetBranchId)

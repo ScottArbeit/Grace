@@ -60,7 +60,7 @@ export interface WebhookRuleParameters {
      * @type {string}
      * @memberof WebhookRuleParameters
      */
-    RepositoryId?: string;
+    RepositoryId: string;
     /**
      *
      * @type {string}
@@ -85,6 +85,7 @@ export interface WebhookRuleParameters {
  * Check if a given object implements the WebhookRuleParameters interface.
  */
 export function instanceOfWebhookRuleParameters(value: object): value is WebhookRuleParameters {
+    if (!('RepositoryId' in value) || value['RepositoryId'] === undefined) return false;
     return true;
 }
 
@@ -104,7 +105,7 @@ export function WebhookRuleParametersFromJSONTyped(json: any, ignoreDiscriminato
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
         'OrganizationId': json['OrganizationId'] == null ? undefined : json['OrganizationId'],
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
-        'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
+        'RepositoryId': json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'TargetBranchId': json['TargetBranchId'] == null ? undefined : json['TargetBranchId'],
         'WebhookRuleId': json['WebhookRuleId'] == null ? undefined : json['WebhookRuleId'],

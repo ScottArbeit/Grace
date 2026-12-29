@@ -62,40 +62,21 @@ type RedisServerVersionTests() =
     member _.MissingOrMeaninglessParsedVersionFails(parsed: string) =
         let version = if parsed = "" then null else Version.Parse parsed
 
-        Assert.That(
-            (RedisServerVersion.check version (infoServer "0.0.0"))
-                .IsError,
-            Is.True
-        )
+        Assert.That((RedisServerVersion.check version (infoServer "0.0.0")).IsError, Is.True)
 
     /// A parsed version the server doesn't report, such as a client default, fails.
     [<Test>]
-    member _.VersionTheServerDoesNotReportFails() =
-        Assert.That(
-            (RedisServerVersion.check (Version(2, 0, 0)) (infoServer "8.12.0"))
-                .IsError,
-            Is.True
-        )
+    member _.VersionTheServerDoesNotReportFails() = Assert.That((RedisServerVersion.check (Version(2, 0, 0)) (infoServer "8.12.0")).IsError, Is.True)
 
     /// A parsed version that differs from the server's report only in its patch number fails.
     [<Test>]
-    member _.PatchOnlyMismatchFails() =
-        Assert.That(
-            (RedisServerVersion.check (Version(8, 12, 0)) (infoServer "8.12.1"))
-                .IsError,
-            Is.True
-        )
+    member _.PatchOnlyMismatchFails() = Assert.That((RedisServerVersion.check (Version(8, 12, 0)) (infoServer "8.12.1")).IsError, Is.True)
 
     /// A reply with no `redis_version`, or one that doesn't parse, fails.
     [<TestCase("")>]
     [<TestCase("# Server\r\nredis_mode:standalone\r\n")>]
     [<TestCase("# Server\r\nredis_version:unknown\r\n")>]
-    member _.MissingOrUnparseableReportedVersionFails(reply: string) =
-        Assert.That(
-            (RedisServerVersion.check (Version(8, 12, 0)) reply)
-                .IsError,
-            Is.True
-        )
+    member _.MissingOrUnparseableReportedVersionFails(reply: string) = Assert.That((RedisServerVersion.check (Version(8, 12, 0)) reply).IsError, Is.True)
 
 /// Keeps the container images a hosted test run resolves from the AppHost in step with what GitHub Validate pre-pulls,
 /// so a hosted run never pulls an image mid-test that CI didn't warm, and local Aspire uses the official Redis tag.
@@ -108,6 +89,8 @@ type AppHostImageTests() =
     /// way `docker pull` takes it. It removes the run folders the AppHost creates while building the model.
     let resolvedImagesAsync () =
         task {
+            // Check before the try, so a refused run never reaches the cleanup in finally.
+            Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
             let runId = $"images-{Guid.NewGuid():N}"
 
             let hostedTestRunProfile =
@@ -147,12 +130,7 @@ type AppHostImageTests() =
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                [
-                    Program.GetTestRunStateRoot runId
-                    Program.GetTestRunLogDirectory runId
-                ]
-                |> List.filter Directory.Exists
-                |> List.iter (fun runFolder -> Directory.Delete(runFolder, true))
+                TestRunFolders.remove runId
         }
 
     /// Reads the image list the Validate workflow pulls before the hosted tests start.
@@ -174,12 +152,7 @@ type AppHostImageTests() =
 
             TestContext.Progress.WriteLine(
                 "Hosted test run images: "
-                + String.Join(
-                    ", ",
-                    images
-                    |> Map.toSeq
-                    |> Seq.map (fun (name, image) -> $"{name}={image}")
-                )
+                + String.Join(", ", images |> Map.toSeq |> Seq.map (fun (name, image) -> $"{name}={image}"))
             )
 
             Assert.That(images |> Map.tryFind "operations-sql", Is.EqualTo(Some "mcr.microsoft.com/mssql/server:2025-latest"))
@@ -193,6 +166,8 @@ type AppHostOperationsTests() =
     [<Test>]
     member _.RetriedSweepUsesOnlyTheRunsOperationsDatabase() =
         task {
+            // Check before the try, so a refused run never reaches the cleanup in finally.
+            Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
             let runId = $"sql-{Guid.NewGuid():N}"
 
             let profile =
@@ -213,9 +188,7 @@ type AppHostOperationsTests() =
 
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
-                let server =
-                    builder.Resources
-                    |> Seq.find (fun r -> r.Name = "grace-server")
+                let server = builder.Resources |> Seq.find (fun r -> r.Name = "grace-server")
 
                 use timeout = new CancellationTokenSource(TimeSpan.FromMinutes 4.0)
                 let ct = timeout.Token
@@ -230,8 +203,7 @@ type AppHostOperationsTests() =
                 let container = Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONTAINER") = "1"
 
                 for resource in builder.Resources do
-                    if resource.Name <> "operations-sql"
-                       && resource.Name <> "operations" then
+                    if resource.Name <> "operations-sql" && resource.Name <> "operations" then
                         resource.Annotations.Add(ExplicitStartupAnnotation())
 
                 use! app = builder.BuildAsync()
@@ -244,47 +216,34 @@ type AppHostOperationsTests() =
                             let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
                             let! expected = app.GetConnectionStringAsync("operations", ct)
 
-                            let! value =
-                                (variables[key] :?> IValueProvider)
-                                    .GetValueAsync(ct)
+                            let! value = (variables[key] :?> IValueProvider).GetValueAsync(ct)
 
-                            Assert.That(
-                                (not (String.IsNullOrWhiteSpace expected)
-                                 && value = expected),
-                                Is.True,
-                                "Wrong CI database"
-                            )
+                            Assert.That((not (String.IsNullOrWhiteSpace expected) && value = expected), Is.True, "Wrong CI database")
 
                             return value
                         else
                             let value = variables[key] :?> string
                             let expected = Environment.GetEnvironmentVariable("GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING")
 
-                            Assert.That(
-                                (not (String.IsNullOrWhiteSpace expected)
-                                 && value = expected),
-                                Is.True,
-                                "Wrong test database"
-                            )
+                            Assert.That((not (String.IsNullOrWhiteSpace expected) && value = expected), Is.True, "Wrong test database")
 
                             return value
                     }
 
                 // CI starts with an empty database. Give both writers the same preprovisioned schema as Workstation.
                 if container then
-                    do!
-                        Grace
-                            .Operations
-                            .Data
-                            .OperationsUsageSchema(actual)
-                            .EnsureCreatedAsync ct
+                    do! Grace.Operations.Data.OperationsUsageSchema(actual).EnsureCreatedAsync ct
 
                 let repo = Guid.NewGuid()
 
                 let change: Grace.Types.RepositoryContentCounter.RepositoryStorageMeterChange =
                     { Revision = 1L; LogicalBytesDelta = 123L; RecordedAt = NodaTime.Instant.FromUtc(2026, 12, 12, 0, 0) }
 
-                let batch = Application.storageChangeJson [ Grace.Actors.RepositoryStorageMeter.changeId ("pool", "manifest") change, change ]
+                let batch =
+                    Application.storageChangeJson
+                        [
+                            Grace.Actors.RepositoryStorageMeter.changeId ("pool", "manifest") change, change
+                        ]
 
                 /// Start a fresh writer for each attempt so no call depends on an earlier in-memory acknowledgement.
                 let write repositoryId =
@@ -305,30 +264,21 @@ type AppHostOperationsTests() =
                     do! write repo
                     do! write other
 
-                    command.CommandText <-
-                        "SELECT COUNT(DISTINCT RepositoryId), COUNT(*), SUM(LogicalBytesDelta)"
-                        + scope
+                    command.CommandText <- "SELECT COUNT(DISTINCT RepositoryId), COUNT(*), SUM(LogicalBytesDelta)" + scope
 
                     use! reader = command.ExecuteReaderAsync ct
                     let! found = reader.ReadAsync ct
                     Assert.That(found, Is.True)
                     Assert.That((reader.GetInt32 0, reader.GetInt32 1, reader.GetInt64 2), Is.EqualTo((2, 2, 246L)))
                 finally
-                    command.CommandText <-
-                        "IF OBJECT_ID(N'ops.RepositoryStorageChange', N'U') IS NOT NULL DELETE"
-                        + scope
+                    command.CommandText <- "IF OBJECT_ID(N'ops.RepositoryStorageChange', N'U') IS NOT NULL DELETE" + scope
 
                     command.ExecuteNonQuery() |> ignore
             finally
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                [
-                    Program.GetTestRunStateRoot runId
-                    Program.GetTestRunLogDirectory runId
-                ]
-                |> List.filter Directory.Exists
-                |> List.iter (fun folder -> Directory.Delete(folder, true))
+                TestRunFolders.remove runId
         }
 
 /// Starts the AppHost's own `redis` resource through Aspire, alone, under the hosted test profile, so the image Aspire
@@ -354,13 +304,7 @@ type AppHostRedisResourceTests() =
 
     /// Lists the names of every container, running or not, whose name contains the run id.
     let containersForRun (runId: string) =
-        let names =
-            docker [ "ps"
-                     "-a"
-                     "--filter"
-                     $"name={runId}"
-                     "--format"
-                     "{{.Names}}" ]
+        let names = docker [ "ps"; "-a"; "--filter"; $"name={runId}"; "--format"; "{{.Names}}" ]
 
         names.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
         |> Set.ofArray
@@ -369,6 +313,8 @@ type AppHostRedisResourceTests() =
     [<Test>]
     member _.AspireStartsTheAppHostRedisResourceOnOfficialLatest() =
         task {
+            // Check before the try, so a refused run never reaches the cleanup in finally.
+            Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
             let runId = AspireTestHost.TestRunResources.newRunId (AspireTestHost.TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
 
             let redisContainer = $"redis-{runId}"
@@ -420,24 +366,11 @@ type AppHostRedisResourceTests() =
                     let server = connection.GetServers() |> Seq.exactlyOne
                     let! infoServer = server.InfoRawAsync("server")
 
-                    let configuredImage =
-                        docker [ "inspect"
-                                 "--format"
-                                 "{{.Config.Image}}"
-                                 redisContainer ]
+                    let configuredImage = docker [ "inspect"; "--format"; "{{.Config.Image}}"; redisContainer ]
 
-                    let runningImageId =
-                        docker [ "inspect"
-                                 "--format"
-                                 "{{.Image}}"
-                                 redisContainer ]
+                    let runningImageId = docker [ "inspect"; "--format"; "{{.Image}}"; redisContainer ]
 
-                    let latestImageId =
-                        docker [ "image"
-                                 "inspect"
-                                 "--format"
-                                 "{{.Id}}"
-                                 "redis:latest" ]
+                    let latestImageId = docker [ "image"; "inspect"; "--format"; "{{.Id}}"; "redis:latest" ]
 
                     let runContainers = containersForRun runId
 
@@ -451,7 +384,7 @@ type AppHostRedisResourceTests() =
                     | Error reason -> Assert.Fail reason
 
                     Assert.Multiple(
-                        Action (fun () ->
+                        Action(fun () ->
                             Assert.That(configuredImage, Is.AnyOf("redis:latest", "docker.io/library/redis:latest"))
                             Assert.That(runningImageId, Is.Not.Empty, "Docker must report the running container's image id.")
                             Assert.That(latestImageId, Is.Not.Empty, "Docker must report the local redis:latest image id.")
@@ -474,10 +407,5 @@ type AppHostRedisResourceTests() =
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                [
-                    Program.GetTestRunStateRoot runId
-                    Program.GetTestRunLogDirectory runId
-                ]
-                |> List.filter Directory.Exists
-                |> List.iter (fun runFolder -> Directory.Delete(runFolder, true))
+                TestRunFolders.remove runId
         }

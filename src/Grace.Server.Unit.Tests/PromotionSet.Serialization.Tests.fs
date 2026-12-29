@@ -27,7 +27,7 @@ type PromotionSetVisibilitySerializationTests() =
     member _.CreatePromotionSetAndDtoPreserveVisibilityAndOwnership() =
         let services = ServiceCollection()
 
-        services.AddSerializer (fun builder ->
+        services.AddSerializer(fun builder ->
             builder.AddAssembly(assembly) |> ignore
             builder.AddNodaTimeSerializers() |> ignore
 
@@ -50,35 +50,19 @@ type PromotionSetVisibilitySerializationTests() =
 
         use scope = Assert.EnterMultipleScope()
 
-        for visibility in
-            [
-                ResourceVisibility.Private
-                ResourceVisibility.Public
-            ] do
-            for ownership in
-                [
-                    ResourceOwnership.RepositoryOwned
-                    ResourceOwnership.ContributorOwned
-                ] do
+        for visibility in [ ResourceVisibility.Private; ResourceVisibility.Public ] do
+            for ownership in [ ResourceOwnership.RepositoryOwned; ResourceOwnership.ContributorOwned ] do
                 use request = createRequest ()
                 request.SetArgument(5, visibility)
                 request.SetArgument(6, ownership)
                 request.SetArgument(8, EventMetadata.New "offline" "contributor")
                 let dto = { PromotionSetDto.Default with Visibility = visibility; Ownership = ownership }
 
-                for path, result in
-                    [
-                        "copy", copier.Copy request
-                        "binary", roundTrip request
-                    ] do
+                for path, result in [ "copy", copier.Copy request; "binary", roundTrip request ] do
                     Assert.That(result.GetArgument(5), Is.EqualTo(visibility), $"CreatePromotionSet {path} visibility")
                     Assert.That(result.GetArgument(6), Is.EqualTo(ownership), $"CreatePromotionSet {path} ownership")
 
-                for path, result in
-                    [
-                        "copy", copier.Copy dto
-                        "binary", roundTrip dto
-                    ] do
+                for path, result in [ "copy", copier.Copy dto; "binary", roundTrip dto ] do
                     Assert.That(result.Visibility, Is.EqualTo(visibility), $"PromotionSetDto {path} visibility")
                     Assert.That(result.Ownership, Is.EqualTo(ownership), $"PromotionSetDto {path} ownership")
 
@@ -208,11 +192,7 @@ type PromotionSetSerializationTests() =
                         Assert.That(current.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
                         Assert.That(current.ComputedAgainstParentTerminalPromotionReferenceId.IsNone, Is.True)
 
-                        Assert.That(
-                            current.Steps
-                            |> List.map (fun step -> step.Order, step.OriginalPromotion),
-                            Is.EqualTo([ 0, p; 1, q ])
-                        )
+                        Assert.That(current.Steps |> List.map (fun step -> step.Order, step.OriginalPromotion), Is.EqualTo([ 0, p; 1, q ]))
 
                         for step in current.Steps do
                             Assert.That(step.StepId, Is.Not.EqualTo(Guid.Empty))
@@ -222,9 +202,7 @@ type PromotionSetSerializationTests() =
                             Assert.That(step.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(Guid.Empty))
                             Assert.That(step.AppliedDirectoryVersionId, Is.EqualTo(Guid.Empty))
 
-                        return
-                            current.Steps
-                            |> List.map (fun step -> step.StepId)
+                        return current.Steps |> List.map (fun step -> step.StepId)
                     }
 
                 let! first = replay ()
@@ -312,32 +290,29 @@ type PromotionSetSerializationTests() =
                 // A binary failure can occur on a different step from the last successful computation.
                 let failedStep = Guid.NewGuid()
 
-                let paths =
-                    [
-                        "images/private.png"
-                        "src/private.fs"
-                    ]
+                let paths = [ "images/private.png"; "src/private.fs" ]
 
                 if blocked then
-                    stored[5] <- { stored[5] with
-                                     BlockedDetails =
-                                         System.Text.Json.Serialization.Skippable.ofOption (
-                                             Some
-                                                 {
-                                                     StepId = failedStep
-                                                     Paths = paths
-                                                     TotalCount = paths.Length
-                                                     Inputs = System.Text.Json.Serialization.Skippable.Skip
-                                                 }
-                                         )
-                                 }
+                    stored[5] <-
+                        { stored[5] with
+                            BlockedDetails =
+                                System.Text.Json.Serialization.Skippable.ofOption (
+                                    Some
+                                        {
+                                            StepId = failedStep
+                                            Paths = paths
+                                            TotalCount = paths.Length
+                                            Inputs = System.Text.Json.Serialization.Skippable.Skip
+                                        }
+                                )
+                        }
 
                 let state =
                     ActorTestHarness.toCosmosGrainDocument stored
                     |> ActorTestHarness.fromCosmosGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>
 
                 let storage =
-                    ActorTestHarness.dispatchProxy<IPersistentState<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>> (fun methodInfo _ ->
+                    ActorTestHarness.dispatchProxy<IPersistentState<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>>(fun methodInfo _ ->
                         match methodInfo.Name with
                         | "get_RecordExists" -> box true
                         | "get_State" -> box state
@@ -387,11 +362,7 @@ type PromotionSetSerializationTests() =
                 let copier = services.GetRequiredService<DeepCopier>()
                 let wire = CounterOrleansSerialization.roundTrip services dto
 
-                for path, result in
-                    [
-                        "copy", copier.Copy dto
-                        "wire", wire
-                    ] do
+                for path, result in [ "copy", copier.Copy dto; "wire", wire ] do
                     Assert.That(result, Is.EqualTo(dto), path)
                     let json = JsonSerializer.Serialize(GraceReturnValue.Create result "get", Constants.JsonSerializerOptions)
                     let response = JsonSerializer.Deserialize<GraceReturnValue<PromotionSetDto>>(json, Constants.JsonSerializerOptions)
@@ -419,18 +390,9 @@ type PromotionSetSerializationTests() =
         let paths =
             match scenario with
             | "three"
-            | "count" ->
-                [
-                    for i in 1..107 -> sprintf "private.%03d" i
-                ]
-            | "escaped" ->
-                [
-                    for i in 1..40 -> sprintf "private.%03d-%s" i (String.replicate 80 "文&")
-                ]
-            | "oversized" ->
-                [
-                    "private." + String.replicate 17000 "x"
-                ]
+            | "count" -> [ for i in 1..107 -> sprintf "private.%03d" i ]
+            | "escaped" -> [ for i in 1..40 -> sprintf "private.%03d-%s" i (String.replicate 80 "文&") ]
+            | "oversized" -> [ "private." + String.replicate 17000 "x" ]
             | "mixed" -> [ "private.bin"; "private.txt" ]
             | "nested" -> [ "nested/private.bin" ]
             | _ -> [ "private.bin" ]
@@ -450,23 +412,11 @@ type PromotionSetSerializationTests() =
         let mutable terminal = receiving
         let equivalentRoot = Guid.NewGuid()
 
-        let input =
-            { promotion () with
-                Links =
-                    [
-                        ReferenceLinkType.BasedOn original.ReferenceId
-                    ]
-            }
+        let input = { promotion () with Links = [ ReferenceLinkType.BasedOn original.ReferenceId ] }
 
         let pointer: PromotionPointer = { BranchId = input.BranchId; ReferenceId = input.ReferenceId; DirectoryVersionId = input.DirectoryId }
 
-        let basedOn (parent: ReferenceDto) =
-            { promotion () with
-                Links =
-                    [
-                        ReferenceLinkType.BasedOn parent.ReferenceId
-                    ]
-            }
+        let basedOn (parent: ReferenceDto) = { promotion () with Links = [ ReferenceLinkType.BasedOn parent.ReferenceId ] }
 
         let first = basedOn receiving
         let second = basedOn first
@@ -474,11 +424,7 @@ type PromotionSetSerializationTests() =
 
         let pointers =
             if scenario = "three" then
-                [
-                    toPointer first
-                    toPointer second
-                    pointer
-                ]
+                [ toPointer first; toPointer second; pointer ]
             else
                 [ pointer ]
 
@@ -507,28 +453,25 @@ type PromotionSetSerializationTests() =
                 elif kind = typeof<IBranchActor> then
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
-                        <| ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ ->
-                            box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = terminal }))
+                        <| ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
+                            if methodInfo.Name = "GetLatestPromotion" then
+                                box (Task.FromResult ReferenceDto.Default)
+                            else
+                                box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = terminal }))
                     )
                 elif kind = typeof<IRepositoryActor> then
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedRepositoryActor> turns grainId
-                        <| ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ ->
+                        <| ActorTestHarness.dispatchProxy<IRepositoryActor>(fun _ _ ->
                             box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with ObjectStorageProvider = ObjectStorageProvider.Unknown }))
                     )
                 elif kind = typeof<IReferenceActor> then
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
-                        <| ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ ->
+                        <| ActorTestHarness.dispatchProxy<IReferenceActor>(fun _ _ ->
                             box (
                                 Task.FromResult(
-                                    [
-                                        input
-                                        original
-                                        first
-                                        second
-                                        receiving
-                                    ]
+                                    [ input; original; first; second; receiving ]
                                     |> List.find (fun r -> r.ReferenceId = key)
                                 )
                             ))
@@ -545,17 +488,11 @@ type PromotionSetSerializationTests() =
                     let hash =
                         String.replicate
                             64
-                            (if root = original.DirectoryId then
-                                 "a"
-                             elif key = first.DirectoryId then
-                                 "d"
-                             elif key = second.DirectoryId then
-                                 "e"
-                             elif root = receiving.DirectoryId
-                                  || root = equivalentRoot then
-                                 "b"
-                             else
-                                 "c")
+                            (if root = original.DirectoryId then "a"
+                             elif key = first.DirectoryId then "d"
+                             elif key = second.DirectoryId then "e"
+                             elif root = receiving.DirectoryId || root = equivalentRoot then "b"
+                             else "c")
 
                     let add path binary =
                         directory.Files.Add(FileVersion(RelativePath = path, IsBinary = binary, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
@@ -581,7 +518,7 @@ type PromotionSetSerializationTests() =
 
                     box (
                         ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId
-                        <| ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
+                        <| ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo _ ->
                             match methodInfo.Name with
                             | "Get" ->
                                 reads <- reads + 1
@@ -596,24 +533,17 @@ type PromotionSetSerializationTests() =
                                 )
                             | "GetRecursiveDirectoryVersions" ->
                                 recursiveReads <- recursiveReads + 1
-                                if inspectOnly then failwith "Inspection called a cache-writing traversal"
+
+                                if inspectOnly then
+                                    failwith "Inspection called a cache-writing traversal"
 
                                 if scenario = "nested" then
                                     let child = DirectoryVersion(RepositoryId = repo, DirectoryVersionId = childIds[key], RelativePath = "nested")
 
-                                    for path in
-                                        [
-                                            "nested/private.bin"
-                                            "NESTED/PRIVATE.BIN"
-                                        ] do
+                                    for path in [ "nested/private.bin"; "NESTED/PRIVATE.BIN" ] do
                                         child.Files.Add(FileVersion(RelativePath = path, IsBinary = true, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
 
-                                    box (
-                                        Task.FromResult(
-                                            Orleans.Concurrency.Immutable [| dto
-                                                                             { dto with DirectoryVersion = child } |]
-                                        )
-                                    )
+                                    box (Task.FromResult(Orleans.Concurrency.Immutable [| dto; { dto with DirectoryVersion = child } |]))
                                 else
                                     box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
                             | other -> failwith other)
@@ -621,7 +551,7 @@ type PromotionSetSerializationTests() =
                 elif kind = typeof<IArtifactActor> then
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedArtifactActor> turns grainId
-                        <| ActorTestHarness.dispatchProxy<IArtifactActor> (fun methodInfo _ ->
+                        <| ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo _ ->
                             if methodInfo.Name = "Get" then
                                 box (Task.FromResult reportMetadata)
                             else
@@ -634,7 +564,7 @@ type PromotionSetSerializationTests() =
         let warnings = ResizeArray<string>()
 
         let logger =
-            ActorTestHarness.dispatchProxy<Microsoft.Extensions.Logging.ILogger> (fun methodInfo args ->
+            ActorTestHarness.dispatchProxy<Microsoft.Extensions.Logging.ILogger>(fun methodInfo args ->
                 match methodInfo.Name with
                 | "IsEnabled" -> box true
                 | "Log" when unbox<Microsoft.Extensions.Logging.LogLevel> args[0] = Microsoft.Extensions.Logging.LogLevel.Warning ->
@@ -642,7 +572,7 @@ type PromotionSetSerializationTests() =
                     null
                 | _ -> null)
 
-        let logs = ActorTestHarness.dispatchProxy<Microsoft.Extensions.Logging.ILoggerFactory> (fun _ _ -> box logger)
+        let logs = ActorTestHarness.dispatchProxy<Microsoft.Extensions.Logging.ILoggerFactory>(fun _ _ -> box logger)
 
         ActorTestHarness.withActorContextLogging factory logs (fun () ->
             task {
@@ -696,9 +626,7 @@ type PromotionSetSerializationTests() =
                     if unreadableText then
                         let failures =
                             warnings
-                            |> Seq.filter (fun warning ->
-                                warning.Contains("conflict report")
-                                && warning.Contains(string id))
+                            |> Seq.filter (fun warning -> warning.Contains("conflict report") && warning.Contains(string id))
                             |> Seq.toArray
 
                         Assert.That(failures.Length, Is.EqualTo(1), "Missing report preparation warning")
@@ -751,7 +679,7 @@ type PromotionSetSerializationTests() =
                         Grace.Server.EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) notification
                         |> Option.get
 
-                    Assert.That(envelope.DataJson, Is.EqualTo(Grace.Shared.Utilities.serialize (state[ 3 ].ToEvent())))
+                    Assert.That(envelope.DataJson, Is.EqualTo(Grace.Shared.Utilities.serialize (state[3].ToEvent())))
                     Assert.That(envelope.DataJson, Does.Not.Contain("TotalCount"))
                     Assert.That(envelope.DataJson, Does.Not.Contain("private."))
                     Assert.That(envelope.DataJson, Does.Not.Contain(string details.StepId))
@@ -866,8 +794,7 @@ type PromotionSetSerializationTests() =
                                             )
 
                                             let decision =
-                                                if allowed
-                                                   && op = Grace.Types.Authorization.Operation.RepositoryRead then
+                                                if allowed && op = Grace.Types.Authorization.Operation.RepositoryRead then
                                                     Grace.Types.Authorization.Allowed "read"
                                                 else
                                                     Grace.Types.Authorization.Denied "no access"
@@ -887,9 +814,9 @@ type PromotionSetSerializationTests() =
                                 context.Request.Method <- "POST"
                                 context.Request.Path <- PathString "/promotion-set/get"
                                 context.Request.ContentType <- "application/json"
-                                context.Items[ Constants.CorrelationId ] <- "inspect"
+                                context.Items[Constants.CorrelationId] <- "inspect"
 
-                                context.Items[ nameof GraceIds ] <-
+                                context.Items[nameof GraceIds] <-
                                     { GraceIds.Default with
                                         OwnerId = current.OwnerId
                                         OrganizationId = current.OrganizationId
@@ -935,10 +862,7 @@ type PromotionSetSerializationTests() =
                         Assert.That(oldPage.Value.Recovery.Value, Does.Not.Contain("Retry"))
                         let json = System.Text.Json.Nodes.JsonNode.Parse raw
 
-                        (json["State"][3])
-                            .AsObject()
-                            .Remove("BlockedDetails")
-                        |> ignore
+                        (json["State"][3]).AsObject().Remove("BlockedDetails") |> ignore
 
                         document.Document <- Some(box (json.ToJsonString()))
                         let! legacy = activate ()
@@ -962,13 +886,9 @@ type PromotionSetSerializationTests() =
                         Assert.That(reads, Is.EqualTo 3)
                         let! tail = restarted.InspectConflicts { request with Offset = page.Value.NextOffset.Value } "next"
 
-                        Assert.That(
-                            (page.Value.Entries @ tail.Value.Entries)
-                            |> List.map (fun e -> e.RelativePath),
-                            Is.EqualTo paths
-                        )
+                        Assert.That((page.Value.Entries @ tail.Value.Entries) |> List.map (fun e -> e.RelativePath), Is.EqualTo paths)
 
-                        let! detail = restarted.InspectConflicts { request with Path = paths[ 105 ].ToUpperInvariant() } "path"
+                        let! detail = restarted.InspectConflicts { request with Path = paths[105].ToUpperInvariant() } "path"
                         Assert.That(detail.Value.Entries.Head.AccumulatedSha256.Value, Is.EqualTo(String.replicate 64 "e"))
                         unavailable <- true
                         let! partial = restarted.InspectConflicts request "missing"
@@ -993,7 +913,8 @@ type PromotionSetSerializationTests() =
                                 "same-content"
                                 "new-reference"
                                 "changed-content"
-                            ] then
+                            ]
+                    then
                         terminal <-
                             match scenario with
                             | "clean" -> { receiving with ReferenceId = Guid.NewGuid(); DirectoryId = input.DirectoryId }
@@ -1015,7 +936,9 @@ type PromotionSetSerializationTests() =
                         let decision = { FilePath = paths.Head; Accepted = true; OverrideContentArtifactId = Option.None }
 
                         let! response =
-                            resolver.Handle (PromotionSetCommand.ResolveConflicts(details.StepId, "retry", [ decision ])) (EventMetadata.New "resolve" "tester")
+                            resolver.Handle
+                                (PromotionSetCommand.ResolveConflicts(details.StepId, "retry", [ decision ]))
+                                (EventMetadata.New "resolve" "tester")
 
                         let latest = document.Activate().State |> Seq.last
 
@@ -1100,7 +1023,6 @@ type PromotionSetSerializationTests() =
             :> Task)
 
 open Grace.Types.Queue
-open Grace.Types.Visibility
 
 /// Supplies Orleans identity for the terminal lookup control.
 type IPromotionLookupBranch =
@@ -1114,8 +1036,7 @@ type PromotionSetQueueRecoveryTests() =
         let document =
             StoredGrainDocument<ResizeArray<'T>>(
                 (ActorTestHarness.toCosmosGrainDocument >> box),
-                (unbox<string>
-                 >> ActorTestHarness.fromCosmosGrainDocument),
+                (unbox<string> >> ActorTestHarness.fromCosmosGrainDocument),
                 fun () -> ResizeArray()
             )
 
@@ -1138,15 +1059,17 @@ type PromotionSetQueueRecoveryTests() =
         let mutable reads = 0
 
         let lookup =
-            ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
-                Assert.That(methodInfo.Name, Is.EqualTo("Get"))
-                reads <- reads + 1
-                box (System.Threading.Tasks.Task.FromResult Grace.Types.Branch.BranchDto.Default))
+            ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
+                if methodInfo.Name = "GetLatestPromotion" then
+                    box (System.Threading.Tasks.Task.FromResult Grace.Types.Reference.ReferenceDto.Default)
+                else
+                    Assert.That(methodInfo.Name, Is.EqualTo("Get"))
+                    reads <- reads + 1
+                    box (System.Threading.Tasks.Task.FromResult Grace.Types.Branch.BranchDto.Default))
 
         let factory =
             ActorTestHarness.grainFactory (fun kind key ->
-                if kind = typeof<IPromotionQueueActor>
-                   && key.Equals branch then
+                if kind = typeof<IPromotionQueueActor> && key.Equals branch then
                     box queue
                 elif kind = typeof<IPromotionSetActor> then
                     let id = unbox<Guid> key
@@ -1164,21 +1087,25 @@ type PromotionSetQueueRecoveryTests() =
 
         ActorTestHarness.withActorContext factory (fun () ->
             task {
+                use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 10.)
                 let metadata id = EventMetadata.New id "tester"
                 let q id event : PromotionQueueEvent = { Event = event; Metadata = metadata id }
 
                 let queues =
-                    stored [ q "init" (Initialized(branch, PromotionQueue.Default.PolicySnapshotId))
-                             q "enqueue" (PromotionSetEnqueued a)
-                             q "apply" (PromotionSetEnqueued b)
-                             q "last" (PromotionSetEnqueued c) ]
+                    stored
+                        [
+                            q "init" (Initialized(branch, PromotionQueue.Default.PolicySnapshotId))
+                            q "enqueue" (PromotionSetEnqueued a)
+                            q "apply" (PromotionSetEnqueued b)
+                            q "last" (PromotionSetEnqueued c)
+                        ]
 
                 let mutable retired = false
 
                 let activateQueue () =
                     task {
                         let qa = Grace.Actors.PromotionQueue.PromotionQueueActor(queues.Activate())
-                        ActorTestHarness.attachGrain qa (GrainId.Create("promotionqueue", string branch)) factory (fun () -> retired <- true)
+                        ActorTestHarness.attachGrain qa (GrainId.Create("promotionqueue", string branch)) factory ignore
                         do! qa.OnActivateAsync CancellationToken.None
                         queue <- qa
                     }
@@ -1192,31 +1119,47 @@ type PromotionSetQueueRecoveryTests() =
                     [
                         for id in [ a; b; c ] ->
                             id,
-                            stored [ e
-                                         "create"
-                                         (Created(
-                                             id,
-                                             Guid.NewGuid(),
-                                             Guid.NewGuid(),
-                                             repository,
-                                             branch,
-                                             ResourceVisibility.Public,
-                                             ResourceOwnership.RepositoryOwned,
-                                             Option.None
-                                         ))
-                                     e "input" (StepsUpdated([], Guid.Empty))
-                                     if id = a then
-                                         e "apply" ApplyStarted
-                                         e "apply" (Applied terminal)
-                                         if status <> "Succeeded" then e "old" (RecomputeStarted terminal)
-                                         if status = "Ready" then e "old" (StepsUpdated([], terminal)) ]
+                            stored
+                                [
+                                    e
+                                        "create"
+                                        (Created(
+                                            id,
+                                            Guid.NewGuid(),
+                                            Guid.NewGuid(),
+                                            repository,
+                                            branch,
+                                            ResourceVisibility.Public,
+                                            ResourceOwnership.RepositoryOwned,
+                                            Option.None
+                                        ))
+                                    e "input" (StepsUpdated([], Guid.Empty))
+                                    if id = a then
+                                        e "apply" ApplyStarted
+                                        e "apply" (Applied terminal)
+
+                                        if status <> "Succeeded" then
+                                            e "old" (RecomputeStarted terminal)
+
+                                        if status = "Ready" then
+                                            e "old" (StepsUpdated([], terminal))
+                                ]
                     ]
 
+                // Recompute schedules RunAdmitted through the activation's Orleans self-reference.
                 for id, document in documents do
-                    let sa = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
-                    ActorTestHarness.attachGrain sa (GrainId.Create("promotionset", string id)) factory ignore
-                    do! sa.OnActivateAsync CancellationToken.None
-                    actors.Add(id, sa)
+                    let actor = silo.GrainFactory.GetGrain<IPromotionSetActor> id
+
+                    let events =
+                        ActorTestHarness.fromCosmosGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(
+                            unbox<string> document.Document.Value
+                        )
+
+                    silo.Storage.Seed(actor.GetGrainId(), events)
+                    actors.Add(id, actor)
+
+                let writes = Collections.Concurrent.ConcurrentQueue<GrainId>()
+                silo.Storage.BeforeWrite <- writes.Enqueue
 
                 let actor = actors[a]
                 let! rejected = queue.Handle (PromotionQueueCommand.Dequeue a) (metadata "apply")
@@ -1224,19 +1167,22 @@ type PromotionSetQueueRecoveryTests() =
                 let! before = queue.Get "before"
                 Assert.That(before.PromotionSetIds, Is.EqualTo([ a; b; c ]))
 
-                if status = "Succeeded" then
-                    let! repeat = actor.Handle (PromotionSetCommand.Apply([], Option.None)) (metadata "repeat")
+                for command in
+                    [
+                        PromotionSetCommand.Apply([], Option.None)
+                        PromotionSetCommand.RecomputeStepsIfStale Option.None
+                    ] do
+                    let! repeat = actor.Handle command (metadata "apply")
 
                     match repeat with
-                    | Error error -> Assert.That(error.Error, Is.EqualTo("PromotionSet has already been applied successfully."))
-                    | Ok _ -> Assert.Fail("Repeat Apply unexpectedly succeeded.")
+                    | Error error -> Assert.Fail(error.Error)
+                    | Ok result ->
+                        Assert.That(result.ReturnValue, Does.Contain("already applied"))
+                        Assert.That(string result.Properties["Status"], Is.EqualTo("Succeeded"))
 
-                if status = "Running" then
-                    let! manual = actor.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "manual" Constants.GraceSystemUser)
-
-                    match manual with
-                    | Error error -> Assert.That(error.Error, Is.EqualTo("PromotionSet steps are already computing."))
-                    | Ok _ -> Assert.Fail("Explicit recompute unexpectedly cleaned the queue.")
+                        match command with
+                        | PromotionSetCommand.Apply _ -> Assert.That(string result.Properties[nameof ReferenceId], Is.EqualTo(string terminal))
+                        | _ -> ()
 
                 Assert.That(queues.Writes, Is.Zero)
 
@@ -1247,11 +1193,16 @@ type PromotionSetQueueRecoveryTests() =
                         $"Target branch advanced to terminal promotion {terminal}."
                         correlation
 
+                /// Fails a save and retires the actor, as RetireOnFailedSaveStorage does in a silo.
+                let failSave message =
+                    retired <- true
+                    failwith message
+
                 if outcome = "Rejected" then
-                    queues.BeforeCommit <- fun _ -> failwith "Rejected dequeue"
+                    queues.BeforeCommit <- fun _ -> failSave "Rejected dequeue"
 
                 if outcome = "LostReply" then
-                    queues.AfterCommit <- fun _ -> failwith "Lost dequeue acknowledgement"
+                    queues.AfterCommit <- fun _ -> failSave "Lost dequeue acknowledgement"
 
                 do! dispatch "notify"
                 Assert.That(dispatched, Is.EqualTo([ a; b; c ]), "Dispatch must continue after A.")
@@ -1260,7 +1211,9 @@ type PromotionSetQueueRecoveryTests() =
                 queues.BeforeCommit <- ignore
                 queues.AfterCommit <- ignore
                 dispatched.Clear()
-                if retired then do! activateQueue ()
+
+                if retired then
+                    do! activateQueue ()
 
                 // Redeliver a rejected command with its original correlation. A later notification
                 // with a new correlation exposes an activation still holding a stale ETag.
@@ -1270,14 +1223,37 @@ type PromotionSetQueueRecoveryTests() =
                 Assert.That(after.PromotionSetIds, Is.EqualTo([ b; c ]), "Live retry must remove A and preserve B/C order.")
                 Assert.That(dispatched, Is.EqualTo(if outcome = "Rejected" then [ a; b; c ] else [ b; c ]))
                 Assert.That(reads, Is.EqualTo(4))
-                Assert.That(retired, Is.EqualTo(outcome <> "Acknowledged"))
                 Assert.That(queues.Writes, Is.EqualTo(1))
                 let! history = queue.GetEvents "history"
                 Assert.That(history.Count, Is.EqualTo(5), "A rejected event must not leak into the next write.")
 
-                for _, document in documents do
-                    Assert.That(document.Writes, Is.Zero)
+                Assert.That(writes, Is.Empty, "Retry must not rewrite any PromotionSet history.")
 
                 let! dto = actor.Get "after"
                 Assert.That(string dto.Status, Is.EqualTo(status))
+
+                // Keep the retiring activation available for inspection after a lost reply. Orleans would
+                // otherwise replace it before GetOutcome could observe the uncertain write.
+                let _, document = documents |> List.find (fun (id, _) -> id = b)
+                let retiring = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
+                ActorTestHarness.attachGrain retiring (actors[b].GetGrainId()) factory ignore
+                do! retiring.OnActivateAsync CancellationToken.None
+                actors[b] <- retiring
+                document.AfterCommit <- fun _ -> failwith "Lost PromotionSet acknowledgement"
+                let! failed = actors[b].Handle (PromotionSetCommand.DeleteLogical(true, "uncertain")) (metadata "uncertain")
+                Assert.That(Result.isError failed, Is.True)
+                Assert.That(document.Writes, Is.EqualTo(1))
+                let! unknown = actors[b].GetOutcome "uncertain"
+                Assert.That(unknown.IsNone, Is.True)
+
+                let! stopped =
+                    task {
+                        try
+                            let! _ = Grace.Actors.Branch.readPromotionSetOutcome repository "unknown" b
+                            return false
+                        with :? InvalidOperationException ->
+                            return true
+                    }
+
+                Assert.That(stopped, Is.True)
             })

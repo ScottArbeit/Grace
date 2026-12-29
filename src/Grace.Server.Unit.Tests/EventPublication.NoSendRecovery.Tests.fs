@@ -150,11 +150,24 @@ type EventPublicationNoSendRecoveryTests() =
                     let metadata = EventMetadata.New correlationId "user:test"
                     let writes = document.Writes
 
+                    // Stop the individual Branch turn at the write, before the coordinator sees a reply.
                     let handled =
-                        (grain :> Grace.Actors.Interfaces.IBranchActor)
-                            .Handle
-                            command
-                            metadata
+                        task {
+                            if Grace.Actors.BranchRelationships.structural command then
+                                RequestContext.Set(nameof RepositoryId, repositoryId)
+
+                                let! result, _ =
+                                    (grain :> Grace.Actors.BranchRelationships.IStep)
+                                        .Apply(repositoryId, stored.Etag, command, metadata, None)
+
+                                return result
+                            else
+                                return!
+                                    (grain :> Grace.Actors.Interfaces.IBranchActor)
+                                        .Handle
+                                        command
+                                        metadata
+                        }
 
                     if processStops then
                         Assert.That(handled.IsCompleted, Is.False, "The grain is still waiting for its save.")

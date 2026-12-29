@@ -88,6 +88,9 @@ module WorkItem =
         | LinkValidationResult of validationResultId: ValidationResultId
         | UnlinkValidationResult of validationResultId: ValidationResultId
         | AddComment of comment: WorkItemComment
+        /// Changes several fields together: every change is saved or none is. It accepts only commands that set the
+        /// title, status, constraints or one of the notes fields.
+        | UpdateFields of commands: WorkItemCommand list
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<WorkItemCommand>()
@@ -244,17 +247,22 @@ module WorkItem =
                             |> List.filter (fun existing -> existing <> userId)
                     }
                 | TagAdded tag ->
-                    { currentWorkItemDto with
-                        Tags =
-                            currentWorkItemDto.Tags
-                            |> List.append [ tag ]
-                            |> List.distinct
-                    }
+                    // Replay keeps the first spelling until removal. A repeated add still moves the tag to the front.
+                    let sameTag existing = String.Equals(existing, tag, StringComparison.OrdinalIgnoreCase)
+
+                    match currentWorkItemDto.Tags |> List.tryFind sameTag with
+                    | Some original ->
+                        { currentWorkItemDto with
+                            Tags =
+                                original
+                                :: List.filter (sameTag >> not) currentWorkItemDto.Tags
+                        }
+                    | None -> { currentWorkItemDto with Tags = tag :: currentWorkItemDto.Tags }
                 | TagRemoved tag ->
                     { currentWorkItemDto with
                         Tags =
                             currentWorkItemDto.Tags
-                            |> List.filter (fun existing -> existing <> tag)
+                            |> List.filter (fun existing -> not (String.Equals(existing, tag, StringComparison.OrdinalIgnoreCase)))
                     }
                 | ConstraintsSet constraints -> { currentWorkItemDto with Constraints = constraints }
                 | NotesSet notes -> { currentWorkItemDto with Notes = notes }
