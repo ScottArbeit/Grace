@@ -1,0 +1,99 @@
+// Decodes the Owner and Cache answers in test-vectors/sdk/owner-cache-answers.json with the generated models. Grace's F#
+// types and JSON options produced that file, and the Python SDK decodes the same file, so neither check depends on a
+// generated serializer. No request is sent.
+
+use crate::openapi::models::{
+    GraceReturnValueOfCacheArtifactGrantValidationKey,
+    GraceReturnValueOfDirectoryVersionZipFillSource,
+    GraceReturnValueOfDirectoryVersionZipPreparation, GraceReturnValueOfOwnerDto,
+    GraceReturnValueOfString, OwnerType, PrepareDirectoryVersionZip403Response, SearchVisibility,
+};
+use std::collections::HashMap;
+
+const ANSWERS_JSON: &str = include_str!("../../../../test-vectors/sdk/owner-cache-answers.json");
+
+/// Reads one named answer as the type the generated client returns for its route.
+fn decode<T: serde::de::DeserializeOwned>(name: &str) -> T {
+    let mut answers: HashMap<String, serde_json::Value> =
+        serde_json::from_str(ANSWERS_JSON).expect("answers file");
+    serde_json::from_value(answers.remove(name).expect(name)).expect(name)
+}
+
+#[test]
+fn owner_dates_decode_as_null_or_a_time() {
+    let noon = chrono::DateTime::parse_from_rfc3339("2026-12-27T12:00:00Z").expect("noon");
+
+    let live = decode::<GraceReturnValueOfOwnerDto>("LiveOwner").return_value;
+    assert_eq!(
+        (live.created_at, live.updated_at, live.deleted_at),
+        (noon, None, None)
+    );
+    assert_eq!(
+        (live.owner_type, live.search_visibility),
+        (OwnerType::Public, SearchVisibility::Visible)
+    );
+
+    let deleted = decode::<GraceReturnValueOfOwnerDto>("DeletedOwner").return_value;
+    assert_eq!(
+        (deleted.updated_at, deleted.deleted_at),
+        (Some(noon), Some(noon))
+    );
+    assert_eq!(deleted.delete_reason, "retired");
+    assert_eq!(
+        (deleted.owner_type, deleted.search_visibility),
+        (OwnerType::Private, SearchVisibility::NotVisible)
+    );
+}
+
+#[test]
+fn owner_text_and_organization_names_decode() {
+    assert_eq!(
+        decode::<GraceReturnValueOfString>("CreateOwner").return_value,
+        "ok"
+    );
+    assert_eq!(
+        decode::<HashMap<String, String>>("ListOrganizations")["6ef63de9-46cd-48cb-9472-dd23f56f7ce6"],
+        "org"
+    );
+}
+
+#[test]
+fn cache_answers_decode_inside_their_wrapper() {
+    let key =
+        decode::<GraceReturnValueOfCacheArtifactGrantValidationKey>("ArtifactGrantValidationKey")
+            .return_value;
+    assert_eq!(
+        (
+            key.key_id.as_str(),
+            key.public_jwk.x.as_str(),
+            key.public_jwk.y.as_str()
+        ),
+        ("k", "x", "y")
+    );
+
+    let prepared =
+        decode::<GraceReturnValueOfDirectoryVersionZipPreparation>("PrepareDirectoryVersionZip")
+            .return_value;
+    assert_eq!(
+        (
+            prepared.artifact_grant.as_str(),
+            prepared.permit.as_str(),
+            prepared.redemption_bytes.as_str()
+        ),
+        ("g", "p", "b")
+    );
+    assert_eq!(prepared.artifact.blake3_hash, "a".repeat(64));
+
+    let source =
+        decode::<GraceReturnValueOfDirectoryVersionZipFillSource>("RedeemDirectoryVersionZipFill")
+            .return_value;
+    assert_eq!(source.source_uri, "https://example.invalid/zip");
+    assert_eq!(source.artifact.blake3_hash, "a".repeat(64));
+
+    let refused =
+        decode::<PrepareDirectoryVersionZip403Response>("PrepareDirectoryVersionZipRefused");
+    assert_eq!(
+        (refused.code.as_str(), refused.detail.as_str()),
+        ("CachePermitRedemptionFailed", "no")
+    );
+}
