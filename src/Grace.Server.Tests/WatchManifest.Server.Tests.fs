@@ -166,7 +166,7 @@ module WatchManifestServerTests =
                     })
 
             Assert.That(Directory.Exists workingCopy, Is.False, "Temporary working copy was not removed.")
-            TestContext.Progress.WriteLine($"Issue #2473 {receipt}. Temporary working copy removed.")
+            logToTestConsole $"Issue #2473 {receipt}. Temporary working copy removed."
         }
 
     /// Returns the latest Save after Watch has published the small edit to the server.
@@ -211,6 +211,13 @@ module WatchManifestServerTests =
                 let! before = saveCountAsync saved
                 let! branch = BranchServerTestHelpers.getBranchAsync (string saved.RepositoryId) (string saved.BranchId)
                 let earlier = branch.LatestSave
+                // Issue #1649 can leave Watch's local boundary stale after Save. Keep Doctor outside the request trace.
+                let! repairCode, _, _ = run saved [ "doctor"; "--repair-local-state" ] false
+                Assert.That(repairCode, Is.Zero)
+                let! repaired, tree = assertLatestSaveTreeIsCompleteAsync saved
+                Assert.That(repaired.RootDirectoryId, Is.EqualTo(original.RootDirectoryId))
+                checkManifest repaired tree reference
+                checkFiles saved bytes
                 let child, output, errors, trace = start saved [ "watch" ] true
                 use watch = child
                 let mutable stopped = false
