@@ -1410,10 +1410,11 @@ module internal LibrarySynchronization =
                         // An older attempt may already have prepared the rename before it
                         // noticed the obstruction. Only displace while the live source remains.
                         let rename = previous |> Option.exists (fun old -> old.Namespace.IsSome)
+                        // Recreating a parent changes its ID without moving the retained tree.
+                        // Match the prefix actually on disk, even below another deleted ancestor.
                         let obstruction =
                             ancestors
-                            |> List.tryLast
-                            |> Option.filter (fun (_, last, source) -> pathsEqual source destination && last.Parent = ns.Parent)
+                            |> List.tryFind (fun (_, _, source) -> pathsEqual source destination)
 
                         let displace =
                             item.ItemKind = ItemKind.File
@@ -1440,7 +1441,7 @@ module internal LibrarySynchronization =
                             let live = itemPath items previous.Value
 
                             match ancestors, pending.Accepted |> Option.bind (fun accepted -> accepted.Item.Namespace) with
-                            | [ _, _, provisional ], Some accepted when
+                            | (_, _, provisional) :: _, Some accepted when
                                 accepted.Parent.ItemId = Some item.ItemId
                                 && not (pathsEqual live provisional)
                                 && not (pathsEqual live destination)
