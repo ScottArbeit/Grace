@@ -24,12 +24,7 @@ open System.Threading.Tasks
 /// Shared ZIP requests for the closed-gate and contributor-owned hosted cases.
 module ZipDownloadTests =
     /// Encodes public-key coordinates and signatures for the Cache contract.
-    let encode (bytes: byte array) =
-        Convert
-            .ToBase64String(bytes)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_')
+    let encode (bytes: byte array) = Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 
     /// Exports the run's public key for preparation.
     let publicJwk (key: ECDsa) : P256PublicJwk =
@@ -78,21 +73,20 @@ module ContributorOwnedWorkGateDiscovery =
 
     /// Every route a request type with those properties binds to. Request types outside this map fail discovery.
     let routesByRequestType =
-        Map.ofList [ nameof Parameters.Branch.CreateBranchParameters, "/branch/create"
-                     nameof Parameters.PromotionSet.CreatePromotionSetParameters, "/promotion-set/create"
-                     nameof Parameters.Repository.SetRepositoryVisibilityParameters, "/repository/setVisibility" ]
+        Map.ofList
+            [
+                nameof Parameters.Branch.CreateBranchParameters, "/branch/create"
+                nameof Parameters.PromotionSet.CreatePromotionSetParameters, "/promotion-set/create"
+                nameof Parameters.Repository.SetRepositoryVisibilityParameters, "/repository/setVisibility"
+            ]
 
     /// Returns the indented block that follows one exact line, up to the next line at the same or lower indent.
     let private blockAfter (lines: string array) (start: int) =
-        let indent =
-            lines[start].Length
-            - lines[start].TrimStart().Length
+        let indent = lines[start].Length - lines[start].TrimStart().Length
 
         lines
         |> Seq.skip (start + 1)
-        |> Seq.takeWhile (fun line ->
-            String.IsNullOrWhiteSpace line
-            || line.Length - line.TrimStart().Length > indent)
+        |> Seq.takeWhile (fun line -> String.IsNullOrWhiteSpace line || line.Length - line.TrimStart().Length > indent)
         |> Seq.toArray
 
     /// Reads, from the bundled OpenAPI document, each POST route whose request schema carries a property in
@@ -124,11 +118,7 @@ module ContributorOwnedWorkGateDiscovery =
             if at < 0 then
                 None
             else
-                Some(
-                    line
-                        .Substring(at + marker.Length)
-                        .Trim('\'', '"', ' ')
-                )
+                Some(line.Substring(at + marker.Length).Trim('\'', '"', ' '))
 
         let rec carried (schemaName: string) =
             match schemas.TryFind schemaName with
@@ -157,10 +147,7 @@ module ContributorOwnedWorkGateDiscovery =
         pathLines
         |> Array.indexed
         |> Array.choose (fun (index, line) ->
-            if
-                line.StartsWith("  /")
-                && line.TrimEnd().EndsWith(":")
-            then
+            if line.StartsWith("  /") && line.TrimEnd().EndsWith(":") then
                 let block = blockAfter pathLines index
 
                 block
@@ -177,7 +164,7 @@ module ContributorOwnedWorkGateDiscovery =
 
     /// Reads every request parameter type in Grace.Shared with a public property in `carriedNames`.
     let fromRequestTypes () =
-        typeof<Parameters.Branch.CreateBranchParameters>.Assembly.GetTypes ()
+        typeof<Parameters.Branch.CreateBranchParameters>.Assembly.GetTypes()
         |> Array.filter (fun requestType ->
             not (isNull requestType.Namespace)
             && requestType.Namespace.StartsWith("Grace.Shared.Parameters", StringComparison.Ordinal))
@@ -321,7 +308,7 @@ type ContributorOwnedWorkGateServer(startupSetting: string) =
             |> Seq.map snd
             |> Set.ofSeq
 
-        for KeyValue (route, names) in openApiRoutes do
+        for KeyValue(route, names) in openApiRoutes do
             Assert.That(knownRoutes.Contains route, Is.True, $"OpenAPI route {route} carries {names} but this fixture doesn't try it.")
 
         Assert.That(openApiRoutes.TryFind "/branch/create", Is.EqualTo(Some(set [ "Ownership"; "Visibility" ])))
@@ -334,11 +321,7 @@ type ContributorOwnedWorkGateServer(startupSetting: string) =
     member private _.BranchCreateRefusesContributorOwnedWorkAsync() =
         task {
             for visibility in [ ""; "Public"; "Private" ] do
-                for ownership in
-                    [
-                        "ContributorOwned"
-                        " contributorowned "
-                    ] do
+                for ownership in [ "ContributorOwned"; " contributorowned " ] do
                     let! branchId, response = createBranchAsync visibility ownership
                     attemptedBranchIds.Add((branchId, false))
                     do! assertBadRequestGraceError refusal response
@@ -372,13 +355,7 @@ type ContributorOwnedWorkGateServer(startupSetting: string) =
                 attemptedPromotionSetIds.Add((promotionSetId, false))
                 do! assertBadRequestGraceError refusal response
 
-            for visibility, ownership in
-                [
-                    "", ""
-                    "Public", ""
-                    "", "RepositoryOwned"
-                    "public", "RepositoryOwned"
-                ] do
+            for visibility, ownership in [ "", ""; "Public", ""; "", "RepositoryOwned"; "public", "RepositoryOwned" ] do
                 let! promotionSetId, response = createPromotionSetAsync visibility ownership
                 attemptedPromotionSetIds.Add((promotionSetId, true))
                 do! assertOk response
@@ -429,22 +406,22 @@ type ContributorOwnedWorkGateServer(startupSetting: string) =
                         saveConfigFile (Path.Combine(config.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) config
 
                         return
-                            runGraceCommandWithCapturedStdout [| "branch"
-                                                                 "create"
-                                                                 "--branch-name"
-                                                                 $"GateCli{Guid.NewGuid():N}"
-                                                                 "--parent-branch-name"
-                                                                 string main.BranchName
-                                                                 "--ownership"
-                                                                 "ContributorOwned"
-                                                                 "--do-not-switch" |]
+                            runGraceCommandWithCapturedStdout
+                                [|
+                                    "branch"
+                                    "create"
+                                    "--branch-name"
+                                    $"GateCli{Guid.NewGuid():N}"
+                                    "--parent-branch-name"
+                                    string main.BranchName
+                                    "--ownership"
+                                    "ContributorOwned"
+                                    "--do-not-switch"
+                                |]
                     })
 
             // The CLI prints the GraceError as JSON, which escapes the apostrophe, and Spectre can wrap a long line.
-            let shown =
-                String
-                    .Join(" ", output.Split((null: char array), StringSplitOptions.RemoveEmptyEntries))
-                    .Replace("\\u0027", "'")
+            let shown = String.Join(" ", output.Split((null: char array), StringSplitOptions.RemoveEmptyEntries)).Replace("\\u0027", "'")
 
             Assert.That(exitCode, Is.Not.Zero, output)
             Assert.That(shown, Does.Contain(refusal), output)
@@ -499,9 +476,7 @@ type ContributorOwnedWorkGateServer(startupSetting: string) =
                 // A PromotionSet that was never created reads back as 200 with an empty PromotionSetId.
                 Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"PromotionSet {promotionSetId}: {body}")
 
-                let promotionSet =
-                    (deserialize<GraceReturnValue<PromotionSet.PromotionSetDto>> body)
-                        .ReturnValue
+                let promotionSet = (deserialize<GraceReturnValue<PromotionSet.PromotionSetDto>> body).ReturnValue
 
                 if shouldExist then
                     Assert.That(string promotionSet.PromotionSetId, Is.EqualTo(promotionSetId))

@@ -44,7 +44,8 @@ type PublishedAnswerCheck(inner: HttpMessageHandler) =
                             $"{request.Method} {path} answered {int response.StatusCode}, and its published description doesn't match:{Environment.NewLine}{found}"
                 finally
                     // The caller never receives a response this check refused.
-                    if not isAccepted then response.Dispose()
+                    if not isAccepted then
+                        response.Dispose()
 
             return response
         }

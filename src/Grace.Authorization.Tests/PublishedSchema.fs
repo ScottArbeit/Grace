@@ -21,21 +21,13 @@ module PublishedSchema =
                 result[(pair.Key :?> YamlScalarNode).Value] <- toJson pair.Value
 
             result
-        | :? YamlSequenceNode as sequence ->
-            sequence.Children
-            |> Seq.map toJson
-            |> Seq.toArray
-            |> JsonArray
-            :> JsonNode
+        | :? YamlSequenceNode as sequence -> sequence.Children |> Seq.map toJson |> Seq.toArray |> JsonArray :> JsonNode
         | _ ->
             let scalar = node :?> YamlScalarNode
 
             match scalar.Value, Int64.TryParse scalar.Value with
             | text, _ when scalar.Style <> ScalarStyle.Plain -> JsonValue.Create text
-            | ("null"
-              | "~"
-              | ""),
-              _ -> null
+            | ("null" | "~" | ""), _ -> null
             | "true", _ -> JsonValue.Create true
             | "false", _ -> JsonValue.Create false
             | _, (true, number) -> JsonValue.Create number
@@ -52,32 +44,32 @@ module PublishedSchema =
     let rec resolve (document: JsonNode) (node: JsonNode) =
         match node with
         | :? JsonObject as schema when schema.ContainsKey "$ref" ->
-            schema["$ref"]
-                .GetValue<string>()
-                .Substring(2)
-                .Split('/')
+            schema["$ref"].GetValue<string>().Substring(2).Split('/')
             |> Array.fold (fun (current: JsonNode) segment -> current[segment.Replace("~1", "/")]) document
             |> resolve document
         | _ -> node
 
     /// The schema keywords this check understands or can ignore. It reports any other.
     let private known =
-        set [ "$ref"
-              "anyOf"
-              "oneOf"
-              "type"
-              "enum"
-              "const"
-              "maxLength"
-              "pattern"
-              "properties"
-              "required"
-              "additionalProperties"
-              "items"
-              // Only the uuid and uri formats are compared.
-              "format"
-              // This says nothing about whether a value is accepted.
-              "description" ]
+        set
+            [
+                "$ref"
+                "anyOf"
+                "oneOf"
+                "type"
+                "enum"
+                "const"
+                "maxLength"
+                "pattern"
+                "properties"
+                "required"
+                "additionalProperties"
+                "items"
+                // Only the uuid and uri formats are compared.
+                "format"
+                // This says nothing about whether a value is accepted.
+                "description"
+            ]
 
     /// The text of a JSON string, or of every item of an array.
     let private texts (node: JsonNode) =
@@ -110,11 +102,7 @@ module PublishedSchema =
 
                 match texts schema["type"] with
                 | [] -> ()
-                | types when
-                    types
-                    |> List.exists (fun name -> List.contains name accepted)
-                    ->
-                    ()
+                | types when types |> List.exists (fun name -> List.contains name accepted) -> ()
                 | types ->
                     let allowed = String.Join(" or ", types)
                     $"{path}: sends {kind}, but the schema says {allowed}"
@@ -141,11 +129,7 @@ module PublishedSchema =
                 | "uri", "string" when not (Uri.IsWellFormedUriString(string json, UriKind.Absolute)) -> $"{path}: '{json}' isn't an absolute URI"
                 | _ -> ()
 
-                for keyword, isRight in
-                    [
-                        "anyOf", (fun fitting -> fitting > 0)
-                        "oneOf", (fun fitting -> fitting = 1)
-                    ] do
+                for keyword, isRight in [ "anyOf", (fun fitting -> fitting > 0); "oneOf", (fun fitting -> fitting = 1) ] do
                     match schema[keyword] with
                     | null -> ()
                     | choices ->
@@ -200,9 +184,6 @@ module PublishedSchema =
                 let content = (resolve document response).Item("content")
 
                 match content[mediaType] with
-                | null ->
-                    [
-                        $"answers {mediaType}, which the description doesn't list"
-                    ]
+                | null -> [ $"answers {mediaType}, which the description doesn't list" ]
                 | described when mediaType = "application/json" -> differences document described["schema"] (JsonNode.Parse body)
                 | _ -> []

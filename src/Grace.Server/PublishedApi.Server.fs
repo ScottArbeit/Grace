@@ -43,12 +43,7 @@ module PublishedApi =
 
     /// Maps routes without starting a host, because Giraffe attaches a route's metadata only when it is mapped.
     let mapRoutes (endpoints: Routers.Endpoint list) =
-        let services =
-            ServiceCollection()
-                .AddLogging()
-                .AddRouting()
-                .AddGiraffe()
-                .BuildServiceProvider()
+        let services = ServiceCollection().AddLogging().AddRouting().AddGiraffe().BuildServiceProvider()
 
         let dataSources = List<EndpointDataSource>()
 
@@ -70,8 +65,10 @@ module PublishedApi =
 
     /// The object under a property, added when it is missing.
     let private child (name: string) (node: JsonObject) =
-        if isNull node[name] then node[name] <- JsonObject()
-        node[ name ].AsObject()
+        if isNull node[name] then
+            node[name] <- JsonObject()
+
+        node[name].AsObject()
 
     /// Adds the generated schemas to the handwritten document. Returns every reason to refuse it instead: a path without a
     /// route, a route without a path, a route that doesn't declare its 200 body, or a handwritten copy of a generated schema.
@@ -82,10 +79,7 @@ module PublishedApi =
 
         /// Sets the JSON schema of a request or answer that must not have one yet.
         let setSchema location (parent: JsonObject) (schema: JsonObject) =
-            let body =
-                parent
-                |> child "content"
-                |> child "application/json"
+            let body = parent |> child "content" |> child "application/json"
 
             if body.ContainsKey "schema" then
                 refusals.Add $"{location} has a handwritten schema."
@@ -106,7 +100,7 @@ module PublishedApi =
             | _, null -> refusals.Add $"{location} doesn't describe its 200 answer."
             | declared, answer -> setSchema $"The 200 answer of {location}" (answer.AsObject()) (schemas.Reference (declared :?> ResponseBody).Type)
 
-        for path in document[ "paths" ].AsObject() do
+        for path in document["paths"].AsObject() do
             if isGenerated path.Key then
                 for operation in path.Value.AsObject() do
                     let method_ = operation.Key.ToUpperInvariant()
@@ -115,10 +109,7 @@ module PublishedApi =
                     routes
                     |> List.tryFind (fun route ->
                         route.RoutePattern.RawText = path.Key
-                        && (route
-                               .Metadata
-                               .GetMetadata<HttpMethodMetadata>()
-                                .HttpMethods
+                        && (route.Metadata.GetMetadata<HttpMethodMetadata>().HttpMethods
                             |> Seq.contains method_))
                     |> function
                         | None -> refusals.Add $"{location} has no route."
@@ -128,11 +119,7 @@ module PublishedApi =
             let path = route.RoutePattern.RawText
 
             if isGenerated path then
-                for method_ in
-                    route
-                        .Metadata
-                        .GetMetadata<HttpMethodMetadata>()
-                        .HttpMethods do
+                for method_ in route.Metadata.GetMetadata<HttpMethodMetadata>().HttpMethods do
                     match document["paths"][path] with
                     | null -> refusals.Add $"{method_} {path} isn't in the description."
                     | operations when isNull operations[method_.ToLowerInvariant()] -> refusals.Add $"{method_} {path} isn't in the description."
@@ -150,13 +137,7 @@ module PublishedApi =
 
     /// Runs `describe` over a JSON document on disk for generate-openapi-projections.ps1. Returns the process exit code.
     let describeFile endpoints (inputPath: string) (outputPath: string) =
-        match
-            describe
-                (mapRoutes endpoints)
-                (JsonNode
-                    .Parse(File.ReadAllText inputPath)
-                    .AsObject())
-            with
+        match describe (mapRoutes endpoints) (JsonNode.Parse(File.ReadAllText inputPath).AsObject()) with
         | Ok document ->
             File.WriteAllText(outputPath, document.ToJsonString(JsonSerializerOptions(WriteIndented = true)))
             0

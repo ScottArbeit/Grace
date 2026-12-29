@@ -170,7 +170,14 @@ type Owner() =
                 |> Seq.map (fun organization -> organization.Name, organization.Value.GetString())
                 |> List.ofSeq
 
-            Assert.That(organizations, Is.EqualTo [ organizationParameters.OrganizationId, organizationParameters.OrganizationName ], listedText)
+            Assert.That(
+                organizations,
+                Is.EqualTo
+                    [
+                        organizationParameters.OrganizationId, organizationParameters.OrganizationName
+                    ],
+                listedText
+            )
 
             let getParameters = Parameters.Owner.GetOwnerParameters()
             getParameters.OwnerId <- createdOwnerId
