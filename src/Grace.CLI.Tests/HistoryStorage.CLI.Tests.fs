@@ -20,7 +20,8 @@ module HistoryStorageTests =
         let backupPath = path + ".testbackup"
         let hadExisting = File.Exists(path)
 
-        if hadExisting then File.Copy(path, backupPath, true)
+        if hadExisting then
+            File.Copy(path, backupPath, true)
 
         try
             action ()
@@ -54,9 +55,7 @@ module HistoryStorageTests =
             /// Builds redacted test data used to exercise CLI history Storage behavior.
             let redacted, _ = HistoryStorage.redactArguments args config.History
 
-            redacted
-            |> Array.exists (fun arg -> arg = value)
-            |> should equal false
+            redacted |> Array.exists (fun arg -> arg = value) |> should equal false
 
     /// Verifies that redacts token=value values.
     [<Test>]
@@ -81,9 +80,7 @@ module HistoryStorageTests =
     [<TestCase("7d", 604800.0)>]
     let ``parses valid durations`` (input: string, expectedSeconds: float) =
         match HistoryStorage.tryParseDuration input with
-        | Ok duration ->
-            duration.TotalSeconds
-            |> should equal expectedSeconds
+        | Ok duration -> duration.TotalSeconds |> should equal expectedSeconds
         | Error error -> Assert.Fail($"Expected Ok, got Error: {error}")
 
     /// Verifies that rejects invalid durations.
@@ -199,10 +196,7 @@ module HistoryStorageTests =
 
     /// Changes the saved history settings, as a user editing their configuration would.
     let private changeHistorySettings (change: UserConfiguration.HistoryConfiguration -> unit) =
-        let configuration =
-            UserConfiguration
-                .loadUserConfiguration()
-                .Configuration
+        let configuration = UserConfiguration.loadUserConfiguration().Configuration
 
         change configuration.History
 
@@ -214,8 +208,7 @@ module HistoryStorageTests =
     let private withHistoryLimits (maxEntries: int) (maxFileBytes: int64) (retentionDays: int) (action: string -> unit) =
         let historyPath = HistoryStorage.getHistoryFilePath ()
 
-        Directory.CreateDirectory(Path.GetDirectoryName(historyPath))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(historyPath)) |> ignore
 
         withFileBackup (UserConfiguration.getUserConfigurationPath ()) (fun () ->
             withFileBackup historyPath (fun () ->
@@ -246,13 +239,7 @@ module HistoryStorageTests =
 
             result.Entries
             |> List.map (fun entry -> entry.commandLine)
-            |> should
-                equal
-                [
-                    "branch first"
-                    "branch second"
-                    "branch third"
-                ]
+            |> should equal [ "branch first"; "branch second"; "branch third" ]
 
             result.CorruptCount |> should equal 1)
 
@@ -267,8 +254,7 @@ module HistoryStorageTests =
             for index in 0..49 do
                 recordCommand [| "branch"; $"command{index}" |] (start.Plus(Duration.FromSeconds(float index)))
 
-                FileInfo(historyPath).Length
-                |> should be (lessThanOrEqualTo maxFileBytes)
+                FileInfo(historyPath).Length |> should be (lessThanOrEqualTo maxFileBytes)
 
             let kept =
                 (HistoryStorage.readHistoryEntries ()).Entries
@@ -277,11 +263,7 @@ module HistoryStorageTests =
             kept.Length |> should be (greaterThan 5)
 
             kept
-            |> should
-                equal
-                [
-                    for index in 50 - kept.Length .. 49 -> $"branch command{index}"
-                ])
+            |> should equal [ for index in 50 - kept.Length .. 49 -> $"branch command{index}" ])
 
     /// Verifies that one entry too large for the size limit is dropped without taking the rest of the history with it.
     [<Test>]
@@ -298,8 +280,7 @@ module HistoryStorageTests =
             |> List.map (fun entry -> entry.commandLine)
             |> should equal [ "branch before"; "branch after" ]
 
-            FileInfo(historyPath).Length
-            |> should be (lessThanOrEqualTo maxFileBytes))
+            FileInfo(historyPath).Length |> should be (lessThanOrEqualTo maxFileBytes))
 
     /// Verifies that entries older than the retention period are removed, even when the file starts with a damaged line.
     [<Test>]
@@ -319,8 +300,7 @@ module HistoryStorageTests =
             |> should equal [ "branch recent"; "branch new" ])
 
     /// Verifies that a command which started long ago but finished recently, so its entry follows newer ones, still expires,
-    /// even when retention was off while it was recorded. Zero also turns retention off, but saving the configuration leaves
-    /// zeros out, so it would be read back as the default.
+    /// even when retention was off while it was recorded.
     [<TestCase(365)>]
     [<TestCase(-1)>]
     let ``an expired entry behind a newer first entry is removed`` (earlierRetentionDays: int) =
@@ -331,8 +311,7 @@ module HistoryStorageTests =
             changeHistorySettings (fun history -> history.RetentionDays <- 7)
             recordCommand [| "branch"; "new" |] now
 
-            recordedCommandLines ()
-            |> should equal [ "branch recent"; "branch new" ])
+            recordedCommandLines () |> should equal [ "branch recent"; "branch new" ])
 
     /// Verifies that the newest entry is kept whenever it fits the size limit by itself, up to filling the file exactly.
     [<TestCase(7372)>]
@@ -348,10 +327,7 @@ module HistoryStorageTests =
 
             recordCommandFrom (Some "s") [| "branch"; "newest" |] start
 
-            let sourceLength =
-                lineBytes
-                - (int (FileInfo(historyPath).Length) - byteOrderMark)
-                + 1
+            let sourceLength = lineBytes - (int (FileInfo(historyPath).Length) - byteOrderMark) + 1
 
             File.WriteAllText(historyPath, String.Empty)
 
@@ -360,12 +336,9 @@ module HistoryStorageTests =
 
             recordCommandFrom (Some(String('s', sourceLength))) [| "branch"; "newest" |] start
 
-            recordedCommandLines ()
-            |> List.last
-            |> should equal "branch newest"
+            recordedCommandLines () |> List.last |> should equal "branch newest"
 
-            FileInfo(historyPath).Length
-            |> should be (lessThanOrEqualTo maxFileBytes)
+            FileInfo(historyPath).Length |> should be (lessThanOrEqualTo maxFileBytes)
 
             FileInfo(historyPath).Length
             |> should be (greaterThanOrEqualTo (int64 (lineBytes + byteOrderMark))))
@@ -382,11 +355,7 @@ module HistoryStorageTests =
             recordCommand [| "branch"; String('x', 10000) |] (start.Plus(Duration.FromMinutes(1.0)))
 
             recordedCommandLines ()
-            |> should
-                equal
-                [
-                    for index in 1..10 -> $"branch command{index}"
-                ])
+            |> should equal [ for index in 1..10 -> $"branch command{index}" ])
 
     /// Verifies that an entry too large for the size limit pushes nothing out of a history that nearly fills its size limit.
     [<Test>]
@@ -404,18 +373,11 @@ module HistoryStorageTests =
             let nearLimit = maxFileBytes * 95L / 100L
             let firstLength = FileInfo(historyPath).Length
 
-            let sourceLength =
-                int (
-                    nearLimit
-                    - firstLength
-                    - (firstLength - byteOrderMark)
-                    + 1L
-                )
+            let sourceLength = int (nearLimit - firstLength - (firstLength - byteOrderMark) + 1L)
 
             recordCommandFrom (Some(String('s', sourceLength))) [| "branch"; "command" |] start
 
-            FileInfo(historyPath).Length
-            |> should equal nearLimit
+            FileInfo(historyPath).Length |> should equal nearLimit
 
             let before = recordedCommandLines ()
             before.Length |> should equal 2
@@ -437,11 +399,7 @@ module HistoryStorageTests =
             recordCommand [| "branch"; "command10" |] (start.Plus(Duration.FromSeconds(10.0)))
 
             recordedCommandLines ()
-            |> should
-                equal
-                [
-                    for index in 1..10 -> $"branch command{index}"
-                ])
+            |> should equal [ for index in 1..10 -> $"branch command{index}" ])
 
     /// Verifies that record invocation trims source metadata.
     [<Test>]
@@ -470,9 +428,7 @@ module HistoryStorageTests =
                 }
 
             match HistoryStorage.recordInvocation input with
-            | Some (entry, _) ->
-                entry.source
-                |> should equal (Some "codex-session")
+            | Some(entry, _) -> entry.source |> should equal (Some "codex-session")
             | None -> Assert.Fail("Expected recordInvocation to return a history entry."))
 
     /// Verifies that record invocation stores informational build identity.
@@ -501,12 +457,10 @@ module HistoryStorageTests =
                 }
 
             match HistoryStorage.recordInvocation input with
-            | Some (entry, _) ->
-                entry.graceVersion
-                |> should equal (BuildInfo.current().InformationalVersion)
+            | Some(entry, _) ->
+                entry.graceVersion |> should equal (BuildInfo.current().InformationalVersion)
 
-                entry.graceVersion
-                |> should not' (equal "0.2.0.0")
+                entry.graceVersion |> should not' (equal "0.2.0.0")
             | None -> Assert.Fail("Expected recordInvocation to return a history entry."))
 
     /// Verifies that should record treats history command with leading source option as history.
@@ -518,20 +472,8 @@ module HistoryStorageTests =
 
         let input: HistoryStorage.RecordInput =
             {
-                argvOriginal =
-                    [|
-                        "--source"
-                        "codex"
-                        "history"
-                        "show"
-                    |]
-                argvNormalized =
-                    [|
-                        "--source"
-                        "codex"
-                        "history"
-                        "show"
-                    |]
+                argvOriginal = [| "--source"; "codex"; "history"; "show" |]
+                argvNormalized = [| "--source"; "codex"; "history"; "show" |]
                 cwd = Environment.CurrentDirectory
                 exitCode = 0
                 durationMs = 5L
@@ -540,8 +482,7 @@ module HistoryStorageTests =
                 source = Some "codex"
             }
 
-        HistoryStorage.shouldRecord input configuration.History
-        |> should equal false
+        HistoryStorage.shouldRecord input configuration.History |> should equal false
 
     /// Builds a minimal recordable invocation for preload tests.
     let private branchStatusInput () : HistoryStorage.RecordInput =
@@ -563,20 +504,11 @@ module HistoryStorageTests =
     let ``shouldRecord skips the select value`` (selector: string, command: string, recordHistory: bool, expected: bool) =
         let settings = UserConfiguration.HistoryConfiguration(Enabled = true, RecordHistoryCommands = recordHistory)
 
-        let tokens =
-            [|
-                "--output"
-                "Json"
-                "--select"
-                selector
-                command
-                "quux-peek"
-            |]
+        let tokens = [| "--output"; "Json"; "--select"; selector; command; "quux-peek" |]
 
         let input = { branchStatusInput () with argvOriginal = tokens; argvNormalized = tokens }
 
-        HistoryStorage.shouldRecord input settings
-        |> should equal expected
+        HistoryStorage.shouldRecord input settings |> should equal expected
 
     /// Saves a user configuration with history recording turned on or off.
     let private saveHistoryEnabled (enabled: bool) =
@@ -600,11 +532,10 @@ module HistoryStorageTests =
         let configPath = UserConfiguration.getUserConfigurationPath ()
 
         withFileBackup configPath (fun () ->
-            if File.Exists(configPath) then File.Delete(configPath)
+            if File.Exists(configPath) then
+                File.Delete(configPath)
 
-            HistoryStorage.preloadUserConfiguration ()
-            |> Option.isNone
-            |> should equal true
+            HistoryStorage.preloadUserConfiguration () |> Option.isNone |> should equal true
 
             File.Exists(configPath) |> should equal false)
 
@@ -661,3 +592,56 @@ module HistoryStorageTests =
             HistoryStorage.recordInvocationWith (Some failedPreload) (branchStatusInput ())
             |> Option.isSome
             |> should equal true)
+
+    /// Runs history show through the CLI and checks what each invocation leaves on disk.
+    [<Test>]
+    let ``history show with a Count selector is saved only when history commands are enabled`` () =
+        withHistoryLimits 100 8192L 7 (fun _ ->
+            let argv = [| "--output"; "Json"; "--select"; "Count"; "history"; "show" |]
+            recordCommand [| "branch"; "status" |] (getCurrentInstant ())
+            changeHistorySettings (fun history -> history.RecordHistoryCommands <- false)
+            TestUserDirectory.runMain argv |> should equal 0
+            recordedCommandLines () |> should equal [ "branch status" ]
+            changeHistorySettings (fun history -> history.RecordHistoryCommands <- true)
+            TestUserDirectory.runMain argv |> should equal 0
+
+            recordedCommandLines ()
+            |> should equal [ "branch status"; "--output Json --select Count history show" ])
+
+    /// Twenty equal lines fit. The next command leaves eighteen, with room for two ordinary appends.
+    [<Test>]
+    let ``size pruning leaves room for appends even after an oversized command`` () =
+        withHistoryLimits 100 1048576L 7 (fun path ->
+            let start = Instant.FromUnixTimeSeconds(getCurrentInstant().ToUnixTimeSeconds())
+            /// Uses fixed width arguments and whole seconds so that each line occupies the same space.
+            let record (index: int) = recordCommand [| "branch"; $"command{index:D2}" |] (start.Plus(Duration.FromSeconds(float index)))
+
+            record 0
+            let lineBytes = FileInfo(path).Length - 3L
+            let limit = 20L * lineBytes + 10L
+            changeHistorySettings (fun history -> history.MaxFileBytes <- limit)
+
+            for index in 1..19 do
+                record index
+
+            FileInfo(path).Length |> should equal (20L * lineBytes + 3L)
+            record 20
+
+            recordedCommandLines ()
+            |> should equal [ for index in 3..20 -> $"branch command{index:D2}" ]
+
+            // A rewrite serializes the JSON again and removes this optional space.
+            let spaced = " " + File.ReadAllText(path)
+            File.WriteAllText(path, spaced, Text.Encoding.UTF8)
+            recordCommand [| "branch"; String('x', int limit) |] (start.Plus(Duration.FromSeconds(21.0)))
+            File.ReadAllText(path) |> should equal spaced
+            record 22
+            record 23
+
+            File.ReadAllText(path).StartsWith(spaced, StringComparison.Ordinal)
+            |> should equal true
+
+            FileInfo(path).Length |> should be (lessThanOrEqualTo limit)
+
+            recordedCommandLines ()
+            |> should equal [ for index in [ 3..20 ] @ [ 22; 23 ] -> $"branch command{index:D2}" ])

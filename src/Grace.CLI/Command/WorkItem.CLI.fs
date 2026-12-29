@@ -122,6 +122,15 @@ module WorkItemCommand =
         let stdin = new Option<bool>("--stdin", Required = false, Description = "Read attachment content from standard input.", Arity = ArgumentArity.ZeroOrOne)
 
         let attachmentType =
+            let types =
+                [|
+                    AttachmentType.Summary
+                    AttachmentType.Prompt
+                    AttachmentType.Notes
+                |]
+
+            let comparer = StringComparer.OrdinalIgnoreCase
+
             let option =
                 new Option<AttachmentType>(
                     "--type",
@@ -132,15 +141,17 @@ module WorkItemCommand =
 
             option.CustomParser <-
                 Func<ArgumentResult, AttachmentType> (fun argumentResult ->
-                    match argumentResult.Tokens[0].Value with
-                    | "summary" -> AttachmentType.Summary
-                    | "prompt" -> AttachmentType.Prompt
-                    | "notes" -> AttachmentType.Notes
-                    | value ->
+                    let value = argumentResult.Tokens[0].Value
+
+                    match types
+                          |> Array.tryFind (fun kind -> comparer.Equals(kind.Label, value))
+                        with
+                    | Some kind -> kind
+                    | None ->
                         argumentResult.AddError($"Argument '{value}' not recognized. Must be one of: summary, prompt, notes.")
                         Unchecked.defaultof<AttachmentType>)
 
-            option.AcceptOnlyFromAmong([| "summary"; "prompt"; "notes" |])
+            option.AcceptOnlyFromAmong(comparer, types |> Array.map (fun kind -> kind.Label))
 
         let latest =
             new Option<bool>(

@@ -389,6 +389,22 @@ module Interfaces =
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
 
+        /// Read the committed projection for command visibility without queuing behind the operation.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member GetForOperation: unit -> Task<PromotionSetDto>
+
+        /// Admit one Recompute, allowing another caller to receive a conflict while it runs.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
+        abstract member Recompute: reason: string option -> metadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Admit one Apply, including time for a stale PromotionSet to recompute.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:07:00")>]
+        abstract member Apply: callerUserId: UserId option -> metadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Run only the admitted operation under ordinary exclusive grain scheduling.
+        [<Orleans.ResponseTimeout("00:07:00")>]
+        abstract member RunAdmitted: attempt: Guid -> Task<GraceResult<string>>
+
         /// Only the live Apply waiting for this Branch turn may supply the matching callback.
         [<Orleans.Concurrency.AlwaysInterleave>]
         abstract member CommitApplied: attempt: Guid * terminal: ReferenceId -> Task<bool>

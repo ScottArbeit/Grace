@@ -37,10 +37,15 @@ module CommandParsingTests =
 
         parseResult.Errors[0].Message |> should contain "Verbose"
 
-    /// Verifies that case-sensitive policy still rejects non-canonical output casing.
+    /// Use a case-sensitive option even on Windows, where the shared root accepts mixed-case output values.
     [<Test>]
     let ``case-sensitive output policy retains exact-case parser behavior`` () =
-        let parseResult = parseWithOutputPolicy false [| "branch"; "get"; "--output"; "verbose" |]
+        let root = System.CommandLine.RootCommand()
+        root.Options.Add(Common.Options.createOutputOption false)
+
+        let parseResult =
+            GraceCommand.normalizeOutputArguments [| "--output"; "verbose" |] false
+            |> root.Parse
 
         parseResult.Errors.Count |> should equal 1
 
@@ -1572,6 +1577,82 @@ module HelpDoesNotReadConfigTests =
         document.RootElement.GetProperty("Error").GetString()
         |> should equal "Limit must be positive."
 
+    /// Turning recording on and off must preserve unlimited history and entries older than the default 90 days.
+    [<Test>]
+    let ``history on and off preserve zero limits and old entries through later commands`` () =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let configPath = UserConfiguration.getUserConfigurationPath ()
+                let historyPath = HistoryStorage.getHistoryFilePath ()
+                configPath |> should equal (Path.Combine(root, "userconfig.json"))
+                historyPath |> should equal (Path.Combine(root, "history.jsonl"))
+
+                HistoryStorage.getHistoryLockPath ()
+                |> should equal (Path.Combine(root, "history.lock"))
+
+                File.WriteAllText(configPath, """{"History":{"Enabled":false,"RetentionDays":0,"MaxEntries":0,"MaxFileBytes":0}}""")
+
+                let old: HistoryStorage.HistoryEntry =
+                    {
+                        id = Guid.NewGuid()
+                        timestampUtc = (getCurrentInstant ()).Minus(NodaTime.Duration.FromDays(120.0))
+                        argvOriginal = [| "branch"; "status" |]
+                        argvNormalized = [| "branch"; "status" |]
+                        commandLine = "branch status"
+                        cwd = root
+                        repoRoot = None
+                        repoName = None
+                        repoBranch = None
+                        graceVersion = "0.1"
+                        exitCode = 0
+                        durationMs = 10L
+                        parseSucceeded = true
+                        redactions = []
+                        source = None
+                    }
+
+                let options = JsonSerializerOptions(Constants.JsonSerializerOptions, WriteIndented = false)
+                File.WriteAllLines(historyPath, [| JsonSerializer.Serialize(old, options) |])
+
+                /// Check the command result and reload the settings from disk after each save.
+                let toggle command enabled =
+                    let exitCode, output = runWithCapturedOutput [| "--output"; "Json"; "history"; command |]
+                    exitCode |> should equal 0
+                    assertGraceEnvelope output |> ignore
+                    let saved = UserConfiguration.loadUserConfiguration ()
+                    saved.WasCorrupt |> should equal false
+                    let history = saved.Configuration.History
+                    history.Enabled |> should equal enabled
+
+                    (history.RetentionDays, history.MaxEntries, history.MaxFileBytes)
+                    |> should equal (0, 0, 0L)
+
+                /// Help runs locally and still goes through invocation recording.
+                let runHelp args =
+                    let exitCode, _ = runWithCapturedOutput args
+                    exitCode |> should equal 0
+
+                /// Read the saved lines directly so missing recordings cannot pass the retention check.
+                let readEntries () =
+                    File.ReadAllLines(historyPath)
+                    |> Array.map (fun line -> JsonSerializer.Deserialize<HistoryStorage.HistoryEntry>(line, options))
+
+                let branchHelp = [| "branch"; "--help" |]
+                let repositoryHelp = [| "repository"; "--help" |]
+                toggle "on" true
+                runHelp branchHelp
+                runHelp repositoryHelp
+                let entries = readEntries ()
+                entries |> Array.map (fun entry -> entry.id) |> should contain old.id
+
+                entries
+                |> Array.map (fun entry -> entry.argvOriginal)
+                |> should equal [| old.argvOriginal; branchHelp; repositoryHelp |]
+
+                toggle "off" false
+                runHelp branchHelp
+                readEntries () |> should equal entries))
+
     /// Verifies that history on off and delete json emit grace envelopes.
     [<Test>]
     let ``history on off and delete json emit Grace envelopes`` () =
@@ -2099,16 +2180,14 @@ module HelpDoesNotReadConfigTests =
         Assert.That(withoutHandler.Action, Is.Null)
         invoke "with-handler" |> should equal 11
 
-    /// Runs the CLI with every command handler replaced by a fake that counts its calls and renders the given result. No
-    /// real handler runs, no request is sent, and no user configuration or history is read. Returns the exit code, stdout,
-    /// stderr, and the number of fake handler calls.
-    let private runWithFakeHandlers (result: GraceResult<'T>) (args: string array) =
+    /// Replaces every leaf handler, keeps history in memory and captures both streams and the number of calls.
+    let private runWithCountingHandler (handler: CommandLine.ParseResult -> int) (args: string array) =
         let mutable handlerCalls = 0
 
-        /// Counts the call and renders the given result.
+        /// Count the call before the fake handler runs so a thrown exception still counts.
         let fakeHandler parseResult =
             handlerCalls <- handlerCalls + 1
-            Common.renderOutput parseResult result
+            handler parseResult
 
         /// Builds the real command tree for the requested top-level command, then replaces its handlers.
         let buildCommands replaceHandlers topLevelToken =
@@ -2127,6 +2206,180 @@ module HelpDoesNotReadConfigTests =
                 captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.runWithCommands (buildCommands replaceHandlers) history args))
 
         exitCode, standardOut, standardError, handlerCalls
+
+    /// Renders the supplied result in place of the command's handler.
+    let private runWithFakeHandlers (result: GraceResult<'T>) (args: string array) =
+        runWithCountingHandler (fun parseResult -> Common.renderOutput parseResult result) args
+
+    /// Only the response file specifies the output format. An unknown option must stop dispatch.
+    [<TestCase("Json")>]
+    [<TestCase("Normal")>]
+    let ``response file output controls parse error streams`` (format: string) =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "output.rsp")
+            let invalidOption = "--unknown-display-option"
+            File.WriteAllLines(responseFile, [| "--output"; format; invalidOption |])
+
+            let exitCode, standardOut, standardError, handlerCalls =
+                runWithFakeHandlers (Ok(GraceReturnValue.Create "unused" "corr-fake-handler")) [| "alias"; "list"; $"@{responseFile}" |]
+
+            handlerCalls |> should equal 0
+
+            if format = "Json" then
+                exitCode |> should equal -1
+
+                assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+                |> should contain invalidOption
+            else
+                exitCode |> should equal 1
+                standardError |> should contain invalidOption
+                standardOut |> should contain "alias list [options]")
+
+    /// Selection requests JSON even if another option fails to parse. A separator ends option parsing.
+    [<TestCase("--select\nCount", true)>]
+    [<TestCase("--select=Count", true)>]
+    [<TestCase("--select:Count", true)>]
+    [<TestCase("--select", true)>]
+    [<TestCase("--\n--select\nCount", false)>]
+    let ``response file selection controls parse error streams`` (contents: string) (expectJson: bool) =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "selection.rsp")
+            File.WriteAllText(responseFile, contents)
+            let invalidOption = "--unknown-display-option"
+
+            let exitCode, standardOut, standardError, handlerCalls =
+                runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; invalidOption; $"@{responseFile}" |]
+
+            handlerCalls |> should equal 0
+
+            if expectJson then
+                assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+                |> should contain invalidOption
+
+                exitCode |> should equal -1
+            else
+                exitCode |> should equal 1
+                standardError |> should contain invalidOption
+                standardOut |> should contain "alias list [options]")
+
+    /// After parsing succeeds, errors outside the command handler must honor the response file's output mode.
+    [<TestCase("--select Count", true)>]
+    [<TestCase("--output Normal", false)>]
+    let ``response file selection controls errors after parsing`` (contents: string) (expectJson: bool) =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "selection.rsp")
+            File.WriteAllText(responseFile, contents)
+            let args = [| "alias"; "list"; $"@{responseFile}" |]
+            let parsed = (GraceCommand.buildRootCommand (Some "alias")).Parse(args)
+            parsed.Errors.Count |> should equal 0
+            GraceCommand.requestsJsonErrors args parsed |> should equal expectJson)
+
+    /// A failure outside dispatch must not add exception details to a response-file selection.
+    [<Test>]
+    let ``response file selection reports an ordinary failure after parsing`` () =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "selection.rsp")
+            File.WriteAllLines(responseFile, [| "--select"; "Count" |])
+            let args = [| "alias"; "list"; $"@{responseFile}"; "--correlation-id"; "corr-selection" |]
+            let parsed = (GraceCommand.buildRootCommand (Some "alias")).Parse(args)
+            parsed.Errors.Count |> should equal 0
+            let failure = InvalidOperationException("Synthetic list failure")
+            let mutable exitCode = 0
+
+            let standardOut, standardError = captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.reportException args parsed failure)
+
+            exitCode |> should equal -1
+            standardError |> should equal String.Empty
+            use document = parseJsonOutput standardOut
+            let error = document.RootElement
+            error.GetProperty("Error").GetString() |> should equal "The command failed."
+            error.GetProperty("CorrelationId").GetString() |> should equal "corr-selection"
+            standardOut |> should not' (contain failure.Message))
+
+    /// A selector that names an unknown field fails validation before dispatch.
+    [<Test>]
+    let ``response file selection reports an unknown field before dispatch`` () =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "selection.rsp")
+            File.WriteAllLines(responseFile, [| "--select"; "MissingField" |])
+
+            let exitCode, standardOut, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; $"@{responseFile}" |]
+
+            handlerCalls |> should equal 0
+            exitCode |> should equal -1
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should contain "--select path 'MissingField' was not found in ReturnValue.")
+
+    /// A successful selection from a response file emits only the selected JSON value.
+    [<Test>]
+    let ``response file selection projects a successful result`` () =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "selection.rsp")
+            File.WriteAllLines(responseFile, [| "--select"; "Count" |])
+            let result: Common.LocalOutputDto.AliasListDto = { Aliases = [||]; Count = 0 }
+
+            let exitCode, standardOut, standardError, handlerCalls =
+                runWithFakeHandlers (Ok(GraceReturnValue.Create result "corr-alias-list")) [| "alias"; "list"; $"@{responseFile}" |]
+
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            standardOut.Trim() |> should equal "0")
+
+    /// Run the same throwing handler with the parser's usual settings for every output mode.
+    [<TestCase("--output", "Json", true, true)>]
+    [<TestCase("--output", "Json", false, true)>]
+    [<TestCase("--select", "Count", true, true)>]
+    [<TestCase("--output", "Normal", true, false)>]
+    [<TestCase("--output", "Minimal", false, false)>]
+    [<TestCase("--output", "Silent", false, false)>]
+    [<TestCase("--output", "Verbose", false, false)>]
+    let ``handler exception follows the parsed output mode`` (optionName: string) (value: string) (response: bool) (expectJson: bool) =
+        withTempDir (fun root ->
+            let args =
+                if response then
+                    let responseFile = Path.Combine(root, "output.rsp")
+                    File.WriteAllLines(responseFile, [| optionName; value |])
+                    [| "alias"; "list"; $"@{responseFile}" |]
+                else
+                    [| "alias"; "list"; optionName; value |]
+
+            let message = "Synthetic list failure"
+            let correlationId = "corr-alias-list"
+            let invocation = Array.append args [| "--correlation-id"; correlationId |]
+            let exitCode, standardOut, standardError, handlerCalls = runWithCountingHandler (fun _ -> invalidOp message) invocation
+            handlerCalls |> should equal 1
+
+            if expectJson then
+                standardError |> should equal String.Empty
+                use document = parseJsonOutput standardOut
+                let error = document.RootElement
+                error.GetProperty("Error").GetString() |> should equal "The command failed."
+                error.GetProperty("CorrelationId").GetString() |> should equal correlationId
+
+                exitCode |> should equal -1
+                standardOut |> should not' (contain message)
+            else
+                exitCode |> should equal 1
+                standardOut |> should equal String.Empty
+                standardError |> should contain message)
+
+    /// System.CommandLine returns 1 without a diagnostic when the handler observes cancellation.
+    [<TestCase("Json")>]
+    [<TestCase("Normal")>]
+    let ``handler cancellation keeps the parser behavior`` (format: string) =
+        withTempDir (fun _ ->
+            /// Cancel before the fake operation produces any output.
+            let cancel _ =
+                CancellationToken(true).ThrowIfCancellationRequested()
+                0
+
+            let exitCode, standardOut, standardError, handlerCalls = runWithCountingHandler cancel [| "alias"; "list"; "--output"; format |]
+            handlerCalls |> should equal 1
+            exitCode |> should equal 1
+            standardOut |> should equal String.Empty
+            standardError |> should equal String.Empty)
 
     /// Verifies that a field missing from the command's declared result is refused before the command's handler runs.
     [<TestCase("branch commit -m x", "NoSuchField")>]
