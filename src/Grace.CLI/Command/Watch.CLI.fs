@@ -1894,15 +1894,33 @@ module Watch =
     let private processedFileRelativePathsPendingStatusSnapshot () =
         lock processedFileRelativePathsPendingStatusLock (fun () -> processedFileRelativePathsPendingStatus.ToList())
 
-    /// Clears only uploaded file generations whose matching status boundary has completed or transferred responsibility.
-    let private clearProcessedFileRelativePathsPendingStatus (processedFiles: seq<ProcessedFileStatusSnapshot>) =
-        lock processedFileRelativePathsPendingStatusLock (fun () ->
-            for processedFile in processedFiles do
-                let normalizedRelativePath = normalizeRelativePath processedFile.RelativePath
+    /// Indexes the completed snapshot once so both cleanup steps match the same generation and normalized path.
+    let private completedFileStatusGenerations (processedFiles: List<ProcessedFileStatusSnapshot>) =
+        let pathComparer = stringComparerForWatchPathComparison watchPathComparison
 
-                processedFileRelativePathsPendingStatus.RemoveAll(fun existing ->
-                    existing.Generation = processedFile.Generation
-                    && String.Equals(normalizeRelativePath existing.RelativePath, normalizedRelativePath, watchPathComparison))
+        // Watch assigns a new generation to each observation. Only normalize paths when generations match.
+        let comparer =
+            { new IEqualityComparer<struct (int64 * string)> with
+                member _.Equals(struct (generation, path), struct (otherGeneration, otherPath)) =
+                    generation = otherGeneration
+                    && pathComparer.Equals(normalizeRelativePath path, normalizeRelativePath otherPath)
+
+                member _.GetHashCode(struct (generation, _)) = generation.GetHashCode()
+            }
+
+        let completed = HashSet<_>(processedFiles.Count, comparer)
+
+        for processedFile in processedFiles do
+            completed.Add(struct (processedFile.Generation, processedFile.RelativePath))
+            |> ignore
+
+        completed
+
+    /// Clears only uploaded file generations whose matching status boundary has completed or transferred responsibility.
+    let private clearProcessedFileRelativePathsPendingStatus (completed: HashSet<struct (int64 * string)>) =
+        lock processedFileRelativePathsPendingStatusLock (fun () ->
+            if completed.Count > 0 then
+                processedFileRelativePathsPendingStatus.RemoveAll(fun existing -> completed.Contains(struct (existing.Generation, existing.RelativePath)))
                 |> ignore)
 
     /// Clears every processed generation for paths whose upload proof was invalidated before a status boundary.
@@ -2670,17 +2688,10 @@ module Watch =
                 fileRecoveryEvidence.TryRemove(evidence.Key, &retiredEvidence) |> ignore
 
     /// Retires only the recovery evidence generation that a completed file status boundary actually accounted for.
-    let private retireFileRecoveryEvidenceForProcessedStatusFiles (processedFiles: seq<ProcessedFileStatusSnapshot>) =
-        let processedFileSnapshots = processedFiles |> Seq.toArray
-
+    let private retireFileRecoveryEvidenceForProcessedStatusFiles (completed: HashSet<struct (int64 * string)>) =
         for evidence in fileRecoveryEvidence.ToArray() do
             let evidenceRelativePath = relativePathForPendingFileWork evidence.Value
-
-            let accountedFor =
-                processedFileSnapshots
-                |> Array.exists (fun processedFile ->
-                    evidence.Value.Generation = processedFile.Generation
-                    && String.Equals(normalizeRelativePath evidenceRelativePath, normalizeRelativePath processedFile.RelativePath, watchPathComparison))
+            let accountedFor = completed.Contains(struct (evidence.Value.Generation, evidenceRelativePath))
 
             if pendingFileWorkMatchesCurrentScope evidence.Value && accountedFor then
                 (fileRecoveryEvidence :> ICollection<KeyValuePair<string, PendingFileWorkSnapshot>>).Remove(KeyValuePair(evidence.Key, evidence.Value))
@@ -9460,7 +9471,8 @@ module Watch =
 
                                     clearPendingStatusDifferences (mergeStatusDifferences pendingDifferencesToClear statusDifferencesForApply.Resolved)
                                     clearStartupReplaySequences (mergeStatusDifferences pendingDifferencesToClear statusDifferencesForApply.Resolved)
-                                    clearProcessedFileRelativePathsPendingStatus processedFileStatusSnapshotsForStatus
+                                    let completed = completedFileStatusGenerations processedFileStatusSnapshotsForStatus
+                                    clearProcessedFileRelativePathsPendingStatus completed
 
                                     let trustedFileStatusPaths =
                                         seq {
@@ -9472,7 +9484,7 @@ module Watch =
                                                 |> Seq.map (fun difference -> difference.RelativePath)
                                         }
 
-                                    retireFileRecoveryEvidenceForProcessedStatusFiles processedFileStatusSnapshotsForStatus
+                                    retireFileRecoveryEvidenceForProcessedStatusFiles completed
                                     retireFileRecoveryEvidenceForPaths trustedFileStatusPaths
 
                                     removeUploadedFileVersionsForPaths (
@@ -9484,8 +9496,9 @@ module Watch =
                             else
                                 clearPendingStatusDifferences pendingDifferencesToClear
                                 clearStartupReplaySequences pendingDifferencesToClear
-                                clearProcessedFileRelativePathsPendingStatus processedFileStatusSnapshotsForStatus
-                                retireFileRecoveryEvidenceForProcessedStatusFiles processedFileStatusSnapshotsForStatus
+                                let completed = completedFileStatusGenerations processedFileStatusSnapshotsForStatus
+                                clearProcessedFileRelativePathsPendingStatus completed
+                                retireFileRecoveryEvidenceForProcessedStatusFiles completed
 
                                 logToAnsiConsole
                                     Colors.Important
