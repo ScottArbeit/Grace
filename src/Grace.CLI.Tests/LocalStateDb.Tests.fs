@@ -3598,6 +3598,57 @@ module LocalStateDbTests =
                 assertSwitchSnapshot dbPath expectedPath
             })
 
+    /// A switch can select different DirectoryVersion IDs with identical hashes. Replay must also retain their creation times.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Branch switch replay preserves DirectoryVersion identity and creation ticks`` (readOnly: bool) =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let replayPath = Path.Combine(root, "replay.db")
+                let time = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+
+                /// Build two versions of the same tree with distinct IDs.
+                let makeStatus () =
+                    let file = createFileVersion "src/a" "sha" false 1L (Instant.FromUnixTimeTicks(77L)) time
+                    let child = createDirectoryVersion configuration (Guid.NewGuid()) "src" "child" [||] [| file |] 1L time
+                    let status = switchStatus configuration "a" 1L [| child |]
+                    status.Index[status.RootDirectoryId].CreatedAt <- Instant.FromUnixTimeTicks(123456789L)
+                    child.CreatedAt <- Instant.FromUnixTimeTicks(987654321L)
+                    status, child.DirectoryVersionId
+
+                let before, _ = makeStatus ()
+                let selected, childId = makeStatus ()
+                do! writeFullSnapshot dbPath before
+                do! writeFullSnapshot replayPath before
+
+                let target, operation, details =
+                    completionTargetAndOperation configuration selected.RootDirectoryId selected.RootDirectorySha256Hash selected.RootDirectoryBlake3Hash
+
+                let! _ = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath selected selected.Index.Values details target operation
+
+                let! actual =
+                    task {
+                        if readOnly then
+                            let! result =
+                                LocalStateDb.readStatusSnapshotReadOnly dbPath configuration.OwnerId configuration.OrganizationId configuration.RepositoryId
+
+                            return result |> Result.defaultWith (fun error -> failwithf "%A" error)
+                        else
+                            return! LocalStateDb.readStatusSnapshot dbPath
+                    }
+
+                actual.RootDirectoryId |> should equal selected.RootDirectoryId
+                let rootVersion = actual.Index[selected.RootDirectoryId]
+                rootVersion.DirectoryVersionId |> should equal selected.RootDirectoryId
+                rootVersion.Directories |> Seq.exactlyOne |> should equal childId
+                actual.Index[childId].DirectoryVersionId |> should equal childId
+                rootVersion.CreatedAt.ToUnixTimeTicks() |> should equal 123456789L
+                actual.Index[childId].CreatedAt.ToUnixTimeTicks() |> should equal 987654321L
+                do! writeFullSnapshot replayPath actual
+                assertSwitchSnapshot dbPath replayPath
+            })
+
     /// Counts writes for the 99 retained DirectoryVersions and their 9,900 files separately from the changed subtree.
     [<TestCase(false)>]
     [<TestCase(true)>]

@@ -4524,6 +4524,7 @@ module LocalStateDb =
                             directory.SizeBytes
                             directory.LastWriteTimeUtc
 
+                    localDirectory.CreatedAt <- directory.CreatedAt
                     index.TryAdd(directory.DirectoryVersionId, localDirectory) |> ignore)
 
                 return
@@ -4802,6 +4803,7 @@ module LocalStateDb =
                                                 directory.SizeBytes
                                                 directory.LastWriteTimeUtc
 
+                                        localDirectory.CreatedAt <- directory.CreatedAt
                                         index.TryAdd(directory.DirectoryVersionId, localDirectory) |> ignore)
 
                                     return
