@@ -300,8 +300,7 @@ module HistoryStorageTests =
             |> should equal [ "branch recent"; "branch new" ])
 
     /// Verifies that a command which started long ago but finished recently, so its entry follows newer ones, still expires,
-    /// even when retention was off while it was recorded. Zero also turns retention off, but saving the configuration leaves
-    /// zeros out, so it would be read back as the default.
+    /// even when retention was off while it was recorded.
     [<TestCase(365)>]
     [<TestCase(-1)>]
     let ``an expired entry behind a newer first entry is removed`` (earlierRetentionDays: int) =
