@@ -666,70 +666,74 @@ module internal LibraryLocalState =
         use connection = openConnection dbPath
         writeUpdate connection repositoryId expected updated
 
+    /// Keep synchronous queue reads and callback setup outside the resumable task so Debug builds can compile it statically.
+    let private startSubmission observe (connection: SqliteConnection) repositoryId submit : System.Threading.Tasks.Task<'T> =
+        /// Report the rows actually decoded, including a single row checked before the next submission.
+        let read transaction key =
+            let rows = readMatching connection transaction repositoryId key
+            observe rows
+            rows
+
+        /// An unsupported pragma returns no row. Only a known counter can justify a narrower read.
+        let counter transaction sql =
+            use command = connection.CreateCommand()
+            transaction |> Option.iter (fun value -> command.Transaction <- value)
+            command.CommandText <- sql
+
+            match command.ExecuteScalar() with
+            | :? int64 as value -> Some value
+            | _ -> None
+
+        // Sample before reading. A later commit on any other connection, including a replacement transaction,
+        // invalidates the initial scan for the rest of this pass.
+        let version = counter None "PRAGMA main.data_version;"
+        let pending = read None None
+        let mutable writes = 0L
+        let mutable previous = None
+
+        /// Freeze, upload and receipt updates between validations all touch the same operation.
+        let update expected updated =
+            checkUpdate expected updated
+            writeUpdate connection repositoryId expected updated
+            writes <- writes + 1L
+            previous <- Some expected.OperationId
+
+        /// Only an independent capture can resolve its edit base without any predecessors. Check for external
+        /// commits and extra writes such as triggers in the same snapshot as the fresh read of our last update.
+        let validate (operation: PendingOperation) =
+            match operation.Work, version with
+            | OperationWork.SavedFile({ Base = (SavedBase.MaterializedItem _ | SavedBase.NewFile _) }, SavedFileProgress.Captured), Some initial ->
+                use tx = connection.BeginTransaction(deferred = true)
+
+                let unchanged =
+                    counter (Some tx) "PRAGMA main.data_version;" = Some initial
+                    && counter (Some tx) "SELECT total_changes();" = Some writes
+
+                let rows =
+                    match unchanged, previous with
+                    | true, None -> Array.empty
+                    | true, Some key ->
+                        let changed = read (Some tx) (Some key)
+
+                        if changed.Length = 1 && changed[0].OperationId = key then
+                            Array.empty
+                        else
+                            read (Some tx) None
+                    | _ -> read (Some tx) None
+
+                tx.Commit()
+                rows
+            | _ -> read None None
+
+        submit pending validate update
+
     /// Owns one non-pooled connection for the sequential submissions under the root lease. Each write still commits
     /// separately. The validation transaction ends before any catalog check, upload or submission can suspend.
     let internal withSubmissionOperationsObserved observe dbPath repositoryId submit =
         task {
             use connection = openConnection dbPath
 
-            /// Report the rows actually decoded, including a single row checked before the next submission.
-            let read transaction key =
-                let rows = readMatching connection transaction repositoryId key
-                observe rows
-                rows
-
-            /// An unsupported pragma returns no row. Only a known counter can justify a narrower read.
-            let counter transaction sql =
-                use command = connection.CreateCommand()
-                transaction |> Option.iter (fun value -> command.Transaction <- value)
-                command.CommandText <- sql
-
-                match command.ExecuteScalar() with
-                | :? int64 as value -> Some value
-                | _ -> None
-
-            // Sample before reading. A later commit on any other connection, including a replacement transaction,
-            // invalidates the initial scan for the rest of this pass.
-            let version = counter None "PRAGMA main.data_version;"
-            let pending = read None None
-            let mutable writes = 0L
-            let mutable previous = None
-
-            /// Freeze, upload and receipt updates between validations all touch the same operation.
-            let update expected updated =
-                checkUpdate expected updated
-                writeUpdate connection repositoryId expected updated
-                writes <- writes + 1L
-                previous <- Some expected.OperationId
-
-            /// Only an independent capture can resolve its edit base without any predecessors. Check for external
-            /// commits and extra writes such as triggers in the same snapshot as the fresh read of our last update.
-            let validate (operation: PendingOperation) =
-                match operation.Work, version with
-                | OperationWork.SavedFile({ Base = (SavedBase.MaterializedItem _ | SavedBase.NewFile _) }, SavedFileProgress.Captured), Some initial ->
-                    use tx = connection.BeginTransaction(deferred = true)
-
-                    let unchanged =
-                        counter (Some tx) "PRAGMA main.data_version;" = Some initial
-                        && counter (Some tx) "SELECT total_changes();" = Some writes
-
-                    let rows =
-                        match unchanged, previous with
-                        | true, None -> Array.empty
-                        | true, Some key ->
-                            let changed = read (Some tx) (Some key)
-
-                            if changed.Length = 1 && changed[0].OperationId = key then
-                                Array.empty
-                            else
-                                read (Some tx) None
-                        | _ -> read (Some tx) None
-
-                    tx.Commit()
-                    rows
-                | _ -> read None None
-
-            return! submit pending validate update
+            return! startSubmission observe connection repositoryId submit
         }
 
     /// Submit without retaining any diagnostic information about the reads.
