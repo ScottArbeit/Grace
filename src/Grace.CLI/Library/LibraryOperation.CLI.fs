@@ -645,12 +645,10 @@ module internal LibraryOperation =
         | OperationWork.SavedFile(_, SavedFileProgress.Retired(_, _, replacement)) -> Some replacement
         | _ -> None
 
-    /// The operation that now carries `id`'s intent, among `operations`: `id`'s own, or, when it was an expired save
-    /// that was replaced, its replacement's, followed through every replacement since (#1145).
-    let carrying (operations: Operation array) (id: Guid) =
+    /// Follows a save through every replacement since it expired, using the caller's operation lookup (#1145).
+    let carryingWith (tryFind: Guid -> Operation option) (id: Guid) =
         let rec follow seen id =
-            operations
-            |> Array.tryFind (fun value -> value.OperationId = id)
+            tryFind id
             |> Option.bind (fun operation ->
                 match replacementOf operation with
                 | Some next when not (Set.contains next seen) -> follow (Set.add next seen) next
@@ -658,6 +656,9 @@ module internal LibraryOperation =
                 | None -> Some operation)
 
         follow (Set.singleton id) id
+
+    /// Finds the operation that now carries `id`'s intent in capture order.
+    let carrying (operations: Operation array) (id: Guid) = carryingWith (fun key -> operations |> Array.tryFind (fun value -> value.OperationId = key)) id
 
     /// The ids that carry `id`'s intent among `operations`: `id`, then each replacement after it (#1145).
     let replacementChain (operations: Operation array) (id: Guid) =
