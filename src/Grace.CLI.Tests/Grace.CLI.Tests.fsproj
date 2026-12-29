@@ -46,6 +46,7 @@
     <Compile Include="WorkItem.CLI.Tests.fs" />
     <Compile Include="Review.CLI.Tests.fs" />
     <Compile Include="Queue.CLI.Parsing.Tests.fs" />
+    <Compile Include="Repository.CLI.Parsing.Tests.fs" />
     <Compile Include="Queue.CLI.Tests.fs" />
     <Compile Include="WebhookApproval.CLI.Parsing.Tests.fs" />
     <Compile Include="WebhookApproval.CLI.Tests.fs" />

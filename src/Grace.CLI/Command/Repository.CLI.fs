@@ -116,9 +116,23 @@ module Repository =
                 Required = true,
                 Description =
                     "Changing a Private Repository to Public also publishes its existing default Branch. Changing to Private leaves existing Branch visibility as it is. Other Branches and permissions stay the same.",
-                Arity = ArgumentArity.ExactlyOne
+                Arity = ArgumentArity.ExactlyOne,
+                CustomParser =
+                    (fun result ->
+                        // Arity and AcceptOnlyFromAmong report missing and invalid values.
+                        if result.Tokens.Count = 0 then
+                            Unchecked.defaultof<RepositoryType>
+                        else
+                            let value = result.Tokens[0].Value
+
+                            if StringComparer.OrdinalIgnoreCase.Equals(value, nameof RepositoryType.Private) then
+                                RepositoryType.Private
+                            elif StringComparer.OrdinalIgnoreCase.Equals(value, nameof RepositoryType.Public) then
+                                RepositoryType.Public
+                            else
+                                Unchecked.defaultof<RepositoryType>)
             ))
-                .AcceptOnlyFromAmong(RepositoryType.Names)
+                .AcceptOnlyFromAmong(StringComparer.OrdinalIgnoreCase, RepositoryType.Names)
 
         let status =
             (new Option<String>(OptionName.Status, Required = true, Description = "The status of the repository.", Arity = ArgumentArity.ExactlyOne))
