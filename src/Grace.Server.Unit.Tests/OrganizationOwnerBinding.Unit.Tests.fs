@@ -30,14 +30,17 @@ type OrganizationOwnerBindingTests() =
     let ownerAdminOnOwnerA (scope: Scope, _correlationId: string) =
         match scope with
         | Scope.Owner ownerId when ownerId = ownerA ->
-            Task.FromResult [ {
-                                  Principal = principal
-                                  Scope = scope
-                                  RoleId = "OwnerAdmin"
-                                  Source = "test"
-                                  SourceDetail = None
-                                  CreatedAt = Instant.FromUnixTimeSeconds 0L
-                              } ]
+            Task.FromResult
+                [
+                    {
+                        Principal = principal
+                        Scope = scope
+                        RoleId = "OwnerAdmin"
+                        Source = "test"
+                        SourceDetail = None
+                        CreatedAt = Instant.FromUnixTimeSeconds 0L
+                    }
+                ]
         | _ -> Task.FromResult []
 
     /// Builds a signed-in request whose services hold the real evaluator over `loader`.
@@ -45,15 +48,7 @@ type OrganizationOwnerBindingTests() =
         let context = DefaultHttpContext()
         context.Response.Body <- new MemoryStream()
 
-        context.User <-
-            ClaimsPrincipal(
-                ClaimsIdentity(
-                    [
-                        Claim(PrincipalMapper.GraceUserIdClaim, principal.PrincipalId)
-                    ],
-                    "test"
-                )
-            )
+        context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, principal.PrincipalId) ], "test"))
 
         let evaluator = GracePermissionEvaluator(loader, (fun _ -> Task.FromResult [])) :> IGracePermissionEvaluator
 
@@ -79,9 +74,7 @@ type OrganizationOwnerBindingTests() =
         }
 
     /// Marks that the protected handler ran.
-    let reached: HttpHandler =
-        setStatusCode StatusCodes.Status200OK
-        >=> text "reached"
+    let reached: HttpHandler = setStatusCode StatusCodes.Status200OK >=> text "reached"
 
     /// The OrganizationAdmin route as Startup.Server.fs builds it, for a request that names `requestOwnerId` and the
     /// organization, over a record read that answers `readRecordedOwner`.
@@ -137,10 +130,7 @@ type OrganizationOwnerBindingTests() =
     [<Test>]
     member _.``an owner admin gets the missing-organization answer for another owner's organization``() =
         task {
-            let grants =
-                [
-                    EntityNotFoundAnswers.assignment (Scope.Owner ownerA) "OwnerAdmin"
-                ]
+            let grants = [ EntityNotFoundAnswers.assignment (Scope.Owner ownerA) "OwnerAdmin" ]
 
             let! missing = EntityNotFoundAnswers.missingEntityAnswer ()
             let! answer = EntityNotFoundAnswers.run (route ownerA (recordedUnder ownerB)) (EntityNotFoundAnswers.createContext grants)

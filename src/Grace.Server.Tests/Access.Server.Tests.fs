@@ -587,7 +587,7 @@ type AccessControl() =
             Assert.That(granted.IsSome, Is.True)
 
             match granted.Value.Scope with
-            | Scope.Repository (storedOwnerId, storedOrganizationId, storedRepositoryId) ->
+            | Scope.Repository(storedOwnerId, storedOrganizationId, storedRepositoryId) ->
                 Assert.That(storedOwnerId, Is.EqualTo(Guid.Parse(ownerId)))
                 Assert.That(storedOrganizationId, Is.EqualTo(Guid.Parse(organizationId)))
                 Assert.That(storedRepositoryId, Is.EqualTo(Guid.Parse(repositoryId)))
@@ -628,21 +628,9 @@ type AccessControl() =
 
             do! grantRoleAsync Client ownerId organizationId "" "org" "OrganizationAdmin" testUserId
 
-            do!
-                upsertPathPermissionAsync
-                    Client
-                    ownerId
-                    organizationId
-                    repositoryId
-                    "/images"
-                    [
-                        ("engineering", "NoAccess")
-                        ("writers", "Modify")
-                    ]
+            do! upsertPathPermissionAsync Client ownerId organizationId repositoryId "/images" [ ("engineering", "NoAccess"); ("writers", "Modify") ]
 
-            use claimsClient =
-                createClientWithClaims [ "engineering"
-                                         "writers" ]
+            use claimsClient = createClientWithClaims [ "engineering"; "writers" ]
 
             let! permission = checkPermissionAsync claimsClient ownerId organizationId repositoryId "path" "PathWrite" "/images"
 
@@ -694,21 +682,9 @@ type AccessControl() =
 
             do! grantRoleAsync Client ownerId orgId "" "org" "OrganizationAdmin" testUserId
 
-            do!
-                upsertPathPermissionAsync
-                    Client
-                    ownerId
-                    orgId
-                    repoId
-                    "images/foo.png"
-                    [
-                        ("engineering", "NoAccess")
-                        ("writers", "Modify")
-                    ]
+            do! upsertPathPermissionAsync Client ownerId orgId repoId "images/foo.png" [ ("engineering", "NoAccess"); ("writers", "Modify") ]
 
-            use claimsClient =
-                createClientWithClaims [ "engineering"
-                                         "writers" ]
+            use claimsClient = createClientWithClaims [ "engineering"; "writers" ]
 
             let fileVersion = AccessStorageTestData.createFileVersion "images/foo.png"
 
@@ -745,9 +721,7 @@ type AccessControl() =
             let! branchBody = branchResponse.Content.ReadAsStringAsync()
             Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchBody)
 
-            let branch =
-                (deserialize<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchBody)
-                    .ReturnValue
+            let branch = (deserialize<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchBody).ReturnValue
 
             do! grantRoleAsync Client ownerId organizationId repositoryId "repo" "RepositoryReader" testUserId
 
@@ -1021,18 +995,9 @@ type EndpointAuthorizationTests() =
 
             let roles =
                 if rebasePath |> Option.isSome then
-                    [
-                        "NoGrant"
-                        "BranchReader"
-                        allowedRole
-                    ]
+                    [ "NoGrant"; "BranchReader"; allowedRole ]
                 else
-                    [
-                        "NoGrant"
-                        "BranchReader"
-                        "BranchWriter"
-                        allowedRole
-                    ]
+                    [ "NoGrant"; "BranchReader"; "BranchWriter"; allowedRole ]
 
             for role in roles do
                 let user = string (Guid.NewGuid())
@@ -1085,9 +1050,7 @@ type EndpointAuthorizationTests() =
     /// Gets default branch from the running test server.
     let getDefaultBranchAsync (repositoryId: string) =
         task {
-            let repositoryIndex =
-                repositoryIds
-                |> Array.findIndex (fun candidate -> candidate = repositoryId)
+            let repositoryIndex = repositoryIds |> Array.findIndex (fun candidate -> candidate = repositoryId)
 
             let branchId = repositoryDefaultBranchIds[repositoryIndex]
             let parameters = Parameters.Branch.GetBranchParameters()
@@ -1113,9 +1076,10 @@ type EndpointAuthorizationTests() =
                     let returnValue = deserialize<GraceReturnValue<BranchDto>> responseBody
                     let branchDto = returnValue.ReturnValue
 
-                    if branchDto.BranchId <> Guid.Empty
-                       && branchDto.LatestPromotion.ReferenceId
-                          <> Guid.Empty then
+                    if
+                        branchDto.BranchId <> Guid.Empty
+                        && branchDto.LatestPromotion.ReferenceId <> Guid.Empty
+                    then
                         branch <- Some branchDto
 
                 if branch.IsNone then
@@ -1268,10 +1232,7 @@ type EndpointAuthorizationTests() =
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId
 
-        parameters.FileVersions <-
-            [|
-                AccessStorageTestData.createFileVersion "images/test.txt"
-            |]
+        parameters.FileVersions <- [| AccessStorageTestData.createFileVersion "images/test.txt" |]
 
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
@@ -1326,7 +1287,8 @@ type EndpointAuthorizationTests() =
             // Issue the CLI token as the principal; with sendClaim it carries the claim a path rule names.
             use agent = createClientWithUserId user
 
-            if sendClaim then agent.DefaultRequestHeaders.Add("x-grace-claims", user)
+            if sendClaim then
+                agent.DefaultRequestHeaders.Add("x-grace-claims", user)
 
             let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"principal-{user}", CorrelationId = generateCorrelationId ())
             use! issued = agent.PostAsync("/authenticate/token/create", createJsonContent request)
@@ -1356,30 +1318,20 @@ type EndpointAuthorizationTests() =
 
                         let path = Path.Combine(config.RootDirectory, relativePath)
 
-                        Directory.CreateDirectory(Path.GetDirectoryName(path))
-                        |> ignore
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
 
                         File.WriteAllBytes(path, expected)
 
                         let exitCode, _ =
-                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                                         "save"
-                                                                                         "--message"
-                                                                                         "principal save"
-                                                                                         "--output"
-                                                                                         "Normal" |]
+                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout
+                                [| "branch"; "save"; "--message"; "principal save"; "--output"; "Normal" |]
 
                         Assert.That(exitCode, Is.Zero)
                         let! status = Grace.CLI.Services.readGraceStatusFile ()
 
                         // The same principal reads the Branch history through the public CLI.
                         let historyExitCode, historyOutput =
-                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                                         "get-references"
-                                                                                         "--max-count"
-                                                                                         "10"
-                                                                                         "--output"
-                                                                                         "Json" |]
+                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"; "get-references"; "--max-count"; "10"; "--output"; "Json" |]
 
                         Assert.That(historyExitCode, Is.Zero, historyOutput)
                         return status, historyOutput
@@ -1415,22 +1367,13 @@ type EndpointAuthorizationTests() =
             use history = Text.Json.JsonDocument.Parse(historyOutput)
 
             let historyBranch, historyReferences =
-                deserialize<BranchDto * Grace.Types.Reference.ReferenceDto array> (
-                    history
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetRawText()
-                )
+                deserialize<BranchDto * Grace.Types.Reference.ReferenceDto array>(history.RootElement.GetProperty("ReturnValue").GetRawText())
 
             Assert.That(historyBranch.BranchId, Is.EqualTo(branch.BranchId))
 
             Assert.That(
-                historyReferences
-                |> Array.map (fun reference -> reference.ReferenceId),
-                Is.EquivalentTo(
-                    after
-                    |> Array.map (fun reference -> reference.ReferenceId)
-                )
+                historyReferences |> Array.map (fun reference -> reference.ReferenceId),
+                Is.EquivalentTo(after |> Array.map (fun reference -> reference.ReferenceId))
             )
 
             Assert.That(
@@ -1642,14 +1585,7 @@ type EndpointAuthorizationTests() =
                     let body =
                         match body.StartsWith '{' with
                         | true ->
-                            let answer =
-                                System
-                                    .Text
-                                    .Json
-                                    .Nodes
-                                    .JsonNode
-                                    .Parse(body)
-                                    .AsObject()
+                            let answer = System.Text.Json.Nodes.JsonNode.Parse(body).AsObject()
 
                             answer.Remove "EventTime" |> ignore
                             answer.ToJsonString()
@@ -1663,12 +1599,7 @@ type EndpointAuthorizationTests() =
             use otherOwnerAdmin = createClientWithUserId otherAdmin
             otherOwnerAdmin.DefaultRequestHeaders.Add("X-Correlation-Id", correlationId)
 
-            for route in
-                [
-                    "/organization/setName"
-                    "/organization/delete"
-                    "/organization/undelete"
-                ] do
+            for route in [ "/organization/setName"; "/organization/delete"; "/organization/undelete" ] do
                 let! missingStatus, missingBody = answerAsync noRole route ownerId $"{Guid.NewGuid()}"
                 Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{route} for a missing Organization: {missingBody}")
 
@@ -1960,10 +1891,7 @@ type EndpointAuthorizationTests() =
                             OwnerId = ownerId
                             OrganizationId = organizationId
                             RepositoryId = repositoryId
-                            FileVersions =
-                                [|
-                                    AccessStorageTestData.createFileVersion relativePath
-                                |]
+                            FileVersions = [| AccessStorageTestData.createFileVersion relativePath |]
                             CorrelationId = generateCorrelationId ()
                         |}
 
@@ -1977,10 +1905,7 @@ type EndpointAuthorizationTests() =
                     let! body = response.Content.ReadAsStringAsync()
 
                     if expected = HttpStatusCode.Forbidden then
-                        let containsUrl =
-                            body
-                                .Replace("\\/", "/")
-                                .Contains("://", StringComparison.Ordinal)
+                        let containsUrl = body.Replace("\\/", "/").Contains("://", StringComparison.Ordinal)
 
                         Assert.That(containsUrl, Is.False, label)
                         Assert.That(response.Headers.Location |> isNull, Is.True, label)
@@ -1992,12 +1917,9 @@ type EndpointAuthorizationTests() =
                                         let uploads = deserialize<System.Collections.Generic.Dictionary<string, Uri>> body
                                         if uploads.Count = 1 then uploads[relativePath] else null
                                     else
-                                        let metadata =
-                                            (deserialize<GraceReturnValue<Parameters.Storage.UploadMetadata array>> body)
-                                                .ReturnValue
+                                        let metadata = (deserialize<GraceReturnValue<Parameters.Storage.UploadMetadata array>> body).ReturnValue
 
-                                        if metadata.Length = 1
-                                           && metadata[0].RelativePath = relativePath then
+                                        if metadata.Length = 1 && metadata[0].RelativePath = relativePath then
                                             metadata[0].BlobUriWithSasToken
                                         else
                                             null
@@ -2005,8 +1927,8 @@ type EndpointAuthorizationTests() =
                                 not (isNull uri)
                                 && uri.IsAbsoluteUri
                                 && (uri.Scheme = "https" || uri.Scheme = "http")
-                            with
-                            | _ -> false
+                            with _ ->
+                                false
 
                         Assert.That(hasUpload, Is.True, label)
                 }
@@ -2107,10 +2029,7 @@ type EndpointAuthorizationTests() =
                     relativePath
                     (Grace.Shared.Services.computeSha256ForDirectoryEntries relativePath entries)
                     (Grace.Shared.Services.computeBlake3ForDirectory relativePath entries)
-                    (Collections.Generic.List<DirectoryVersionId>(
-                        children
-                        |> List.map (fun child -> child.DirectoryVersionId)
-                    ))
+                    (Collections.Generic.List<DirectoryVersionId>(children |> List.map (fun child -> child.DirectoryVersionId)))
                     (Collections.Generic.List<FileVersion>(files))
                     ((children |> List.sumBy (fun child -> child.Size))
                      + (files |> List.sumBy (fun file -> file.Size)))
@@ -2149,10 +2068,7 @@ type EndpointAuthorizationTests() =
             Assert.That(refused.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
             let! refusedBody = refused.Content.ReadAsStringAsync()
 
-            let containsUrl =
-                refusedBody
-                    .Replace("\\/", "/")
-                    .Contains("://", StringComparison.Ordinal)
+            let containsUrl = refusedBody.Replace("\\/", "/").Contains("://", StringComparison.Ordinal)
 
             Assert.That(containsUrl, Is.False)
             Assert.That(refused.Headers.Location |> isNull, Is.True)
