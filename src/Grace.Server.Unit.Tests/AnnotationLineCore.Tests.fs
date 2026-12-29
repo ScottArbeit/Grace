@@ -124,6 +124,35 @@ type AnnotationLineCoreTests() =
         result.History
         |> Array.map (fun document -> document.SourceReference.SourceReferenceId)
 
+    /// Sharing bytes across Commits preserves both the restored line and the original source of the shifted line.
+    [<Test>]
+    member _.RestoringSharedTextCreditsTheRestoringCommit() =
+        let original = bytes "restored\nkept"
+
+        let history =
+            [|
+                historyDocumentBytes oldReference original
+                historyDocument saveReference "kept"
+                historyDocumentBytes newReference original
+            |]
+
+        let annotation = build { StartLine = 1; EndLine = 2 } history |> assertOk
+        assertValid annotation
+
+        let sources =
+            annotation.SourceRows
+            |> Array.map (fun row -> row.SourceReferenceId, row.LineRange)
+
+        Assert.That(
+            sources,
+            Is.EqualTo(
+                [|
+                    newReference.SourceReferenceId, { StartLine = 1; EndLine = 1 }
+                    oldReference.SourceReferenceId, { StartLine = 2; EndLine = 2 }
+                |]
+            )
+        )
+
     /// Verifies that traverse Effective Branch History Orders Based On Ancestors Before Target.
     [<Test>]
     member _.TraverseEffectiveBranchHistoryOrdersBasedOnAncestorsBeforeTarget() =
