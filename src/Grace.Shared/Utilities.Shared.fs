@@ -121,21 +121,38 @@ module Utilities =
     /// Gets the first eight characters of a SHA256 hash.
     let getShortSha256Hash (sha256Hash: String) = if sha256Hash.Length >= 8 then sha256Hash.Substring(0, 8) else String.Empty
 
+    /// Shares one tag reader and one pair of names per case for each closed union type.
+    type private UnionCaseNames<'T> =
+        static let lookup =
+            let unionType = typeof<'T>
+
+            /// Use the declared type name, including its generic arity.
+            let names (case: UnionCaseInfo) = case.Name, $"{unionType.Name}.{case.Name}"
+
+            /// Keep F# reflection's handling of invalid types and null values, including None.
+            let reflect value =
+                let case, _ = FSharpValue.GetUnionFields(value, unionType)
+                names case
+
+            if FSharpType.IsUnion unionType then
+                let readTag = FSharpValue.PreComputeUnionTagReader unionType
+                let byTag = FSharpType.GetUnionCases unionType |> Array.map names
+                fun value -> if isNull value then reflect value else byTag[readTag value]
+            else
+                reflect
+
+        /// Read the case and type-qualified names without reading or retaining the payload.
+        static member Get(value: 'T) = lookup (box value)
+
     /// Converts both the type name and case name of a discriminated union to a string.
     ///
     /// Example: Animal.Dog -> "Animal.Dog"
-    let getDiscriminatedUnionFullName (x: 'T) =
-        let discriminatedUnionType = typeof<'T>
-        let (case, _) = FSharpValue.GetUnionFields(x, discriminatedUnionType)
-        $"{discriminatedUnionType.Name}.{case.Name}"
+    let getDiscriminatedUnionFullName (x: 'T) = UnionCaseNames<'T>.Get(x) |> snd
 
     /// Converts just the case name of a discriminated union to a string.
     ///
     /// Example: Animal.Dog -> "Dog"
-    let getDiscriminatedUnionCaseName (x: 'T) =
-        let discriminatedUnionType = typeof<'T>
-        let (case, _) = FSharpValue.GetUnionFields(x, discriminatedUnionType)
-        $"{case.Name}"
+    let getDiscriminatedUnionCaseName (x: 'T) = UnionCaseNames<'T>.Get(x) |> fst
 
     /// Creates the CLR default value for a supplied type.
     let defaultForType (t: Type) : obj = if t.IsValueType then Activator.CreateInstance t else null

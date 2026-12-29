@@ -513,8 +513,7 @@ type CommonTypesTests() =
         Assert.That(directoryRoundTrip.Sha256Hash, Is.EqualTo(directoryVersion.Sha256Hash))
         Assert.That(directoryRoundTrip.Blake3Hash, Is.EqualTo(directoryVersion.Blake3Hash))
 
-/// Keeps each union's written-out `Names` in step with its real cases, so CLI option validation stays correct without
-/// reflecting over unions at startup.
+/// Checks the case names used for CLI option validation and the names formatted from union values.
 [<Parallelizable(ParallelScope.All)>]
 module UnionCaseNamesTests =
     open Microsoft.FSharp.Reflection
@@ -552,6 +551,22 @@ module UnionCaseNamesTests =
     [<TestCaseSource(nameof unions)>]
     let ``union Names match reflected case names`` (unionType: Type) (names: string array) =
         Assert.That(names, Is.EqualTo(reflectedCaseNames unionType), unionType.FullName)
+
+    /// None is represented by null, but Some can also carry a null field. Result is a struct union.
+    [<Test>]
+    let ``union names distinguish missing and null values and keep generic arity`` () =
+        Assert.That(getDiscriminatedUnionFullName (None: string option), Is.EqualTo "FSharpOption`1.None")
+        Assert.That(getDiscriminatedUnionCaseName (Some(null: string)), Is.EqualTo "Some")
+        Assert.That(getDiscriminatedUnionFullName (Error "missing": Result<int, string>), Is.EqualTo "FSharpResult`2.Error")
+
+    /// The helpers reflect on the declared type. Boxing a union hides that type, and a null ReferenceType has no case.
+    [<Test>]
+    let ``boxed unions and null references keep their reflection errors`` () =
+        Assert.Throws<ArgumentException>(fun () -> getDiscriminatedUnionCaseName (box ReferenceType.Commit) |> ignore)
+        |> ignore
+
+        Assert.Throws<Reflection.TargetException>(fun () -> getDiscriminatedUnionFullName Unchecked.defaultof<ReferenceType> |> ignore)
+        |> ignore
 
 /// Covers turning a `/repository/setConflictResolutionPolicy` request into the policy a Repository stores (Issue #1694).
 ///
