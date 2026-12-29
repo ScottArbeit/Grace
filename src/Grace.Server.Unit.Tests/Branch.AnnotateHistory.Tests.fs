@@ -17,6 +17,8 @@ open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging.Abstractions
 open NodaTime
+open Orleans
+open Orleans.Runtime
 open NUnit.Framework
 open System
 open System.Collections.Generic
@@ -40,21 +42,38 @@ type StoredFileHandler() =
     /// The path of every request, in order.
     member val Requests = ResizeArray<string>()
 
-    override this.SendAsync(request, _) =
+    /// Listing requests and response body lengths, separate from file content reads.
+    member val Listings = ResizeArray<string * int>()
+
+    /// OpenRead uses ranged GETs for a listing that fits in one response.
+    member private this.Answer(request: HttpRequestMessage) =
         let path = Uri.UnescapeDataString request.RequestUri.AbsolutePath
-        this.Requests.Add path
+
 
         let status, bytes =
             match this.Files.TryGetValue path with
             | true, bytes -> HttpStatusCode.OK, bytes
             | false, _ -> HttpStatusCode.NotFound, Array.empty
 
+        if path.EndsWith(".msgpack", StringComparison.Ordinal) then
+            this.Listings.Add((request.Method.Method, if request.Method = HttpMethod.Head then 0 else bytes.Length))
+        else
+            this.Requests.Add path
+
         let content = new ByteArrayContent(if request.Method = HttpMethod.Head then Array.empty else bytes)
         content.Headers.ContentLength <- Nullable(int64 bytes.Length)
         content.Headers.LastModified <- Nullable DateTimeOffset.UnixEpoch
         let response = new HttpResponseMessage(status, RequestMessage = request, Content = content)
         response.Headers.ETag <- Headers.EntityTagHeaderValue "\"1\""
-        Task.FromResult response
+
+        if request.Headers.Contains("x-ms-range") || request.Headers.Contains("Range") then
+            response.StatusCode <- HttpStatusCode.PartialContent
+            content.Headers.ContentRange <- Headers.ContentRangeHeaderValue(0L, int64 bytes.Length - 1L, int64 bytes.Length)
+
+        response
+
+    override this.Send(request, _) = this.Answer request
+    override this.SendAsync(request, _) = Task.FromResult(this.Answer request)
 
 /// Covers what one annotate request answers, and reads, over a long history in which the annotated file rarely changes.
 type BranchAnnotateHistoryTests() =
@@ -66,8 +85,8 @@ type BranchAnnotateHistoryTests() =
     /// so line 2 belongs to the Reference that restored it. The request reads storage for each distinct content, not for
     /// each Reference. When a folder's state can't be read on its own, the answer is the same.
     ///
-    /// Real: the annotate route's handler, its file reads and the Blob SDK. Simulated: grains, the Reference query, Blob
-    /// responses and permission decisions.
+    /// Compare direct listings with the same listings read through the DirectoryVersion grain and Blob SDK.
+    /// The Reference query, other grain calls, Blob responses and permission decisions run in memory.
     [<TestCase(true); TestCase(false)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.ALongHistoryIsAttributedCorrectlyWithoutReadingStorageForEachReference(foldersAreReadable: bool) = this.Annotate(foldersAreReadable, None)
@@ -129,10 +148,16 @@ type BranchAnnotateHistoryTests() =
 
             id
 
+        let mutable missingChild = Guid.Empty
+
         /// A folder and everything below it, as the recursive listing returns them.
+
         let rec listing id : DirectoryVersionDto list =
             { DirectoryVersionDto.Default with DirectoryVersion = folders[id] }
-            :: (folders[id].Directories |> Seq.toList |> List.collect listing)
+            :: (folders[id].Directories
+                |> Seq.filter ((<>) missingChild)
+                |> Seq.toList
+                |> List.collect listing)
 
         let first = "a\nb\n"
 
@@ -192,7 +217,26 @@ type BranchAnnotateHistoryTests() =
                 box (JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, Constants.JsonSerializerOptions)))
 
         let mutable listingsRead = 0
+        let mutable useCache = false
+        let grains = ref Unchecked.defaultof<IGrainFactory>
 
+        /// Serve the same listing through the DirectoryVersion grain and the Blob SDK.
+        let readSavedListing id =
+            let document = StoredGrainDocument<List<DirectoryVersionEvent>>(box, unbox, fun () -> List<DirectoryVersionEvent>())
+            let created: DirectoryVersionEvent = { Event = DirectoryVersionEventType.Created folders[id]; Metadata = EventMetadata.New "create" "tester" }
+            document.Document <- Some(box (List<DirectoryVersionEvent>([ created ])))
+            let grain = Grace.Actors.DirectoryVersion.DirectoryVersionActor(document.Activate(), Unchecked.defaultof<_>)
+            ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create "directoryversion", GrainIdKeyExtensions.CreateGuidKey id)) grains.Value ignore
+
+            storage.Files[$"/{repositoryId}/{id}.msgpack"] <-
+                MessagePack.MessagePackSerializer.Serialize(listing id |> List.toArray, Constants.messagePackSerializerOptions)
+
+            task {
+                do! grain.OnActivateAsync CancellationToken.None
+                return! (grain :> IDirectoryVersionActor).GetRecursiveDirectoryVersions false "annotate-history"
+            }
+
+        /// Keep individual path reads independent of the way a recursive listing is served.
         let directoryVersionActor id =
             ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo _ ->
                 match methodInfo.Name with
@@ -213,6 +257,7 @@ type BranchAnnotateHistoryTests() =
                             |> Array.filter (fun dto -> dto.DirectoryVersion.RelativePath <> missingPath)
 
                         box (Task.FromResult(Orleans.Concurrency.Immutable partial))
+                    | _ when useCache -> box (readSavedListing id)
                     | _ -> box (Task.FromResult(Orleans.Concurrency.Immutable entries))
                 | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
@@ -233,12 +278,19 @@ type BranchAnnotateHistoryTests() =
                 else
                     failwith $"Unexpected grain {grainInterface.Name} {key}.")
 
+        grains.Value <- factory
+
+        let mutable permissionChecks = 0
+
         let permissions =
             { new IGracePermissionEvaluator with
                 member _.CheckForRouteAsync(_, _, _, _) = failwith "The handler makes no route check."
                 member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "The handler makes no caller visibility check."
                 member _.ReadScopeAssignmentsAsync(_, _) = failwith "The handler reads no assignments."
-                member _.CheckAsync(_, _, _, _) = Task.FromResult(Decided(Authorization.Allowed "The caller can read the Branch."))
+
+                member _.CheckAsync(_, _, _, _) =
+                    permissionChecks <- permissionChecks + 1
+                    Task.FromResult(Decided(Authorization.Allowed "The caller can read the Branch."))
             }
 
         ActorTestHarness.withActorContext factory (fun () ->
@@ -349,6 +401,47 @@ type BranchAnnotateHistoryTests() =
                         // Three distinct contents. Two requests for each leaves room for a size check before the read.
                         Assert.That(storage.Requests.Count, Is.LessThanOrEqualTo 6, "File reads follow the distinct contents, not the References.")
                         Assert.That(listingsRead, Is.LessThanOrEqualTo 2, "Whole-tree listings don't grow with the References.")
+
+                    if failure.IsNone then
+                        let expected = annotation
+                        let expectedChecks = permissionChecks
+                        let expectedFiles = storage.Requests.ToArray()
+                        permissionChecks <- 0
+                        listingsRead <- 0
+                        storage.Requests.Clear()
+                        useCache <- true
+                        let! cachedStatus, cached = request ()
+                        Assert.That(cachedStatus, Is.EqualTo 200, cached)
+
+                        let annotation =
+                            JsonSerializer.Deserialize<GraceReturnValue<Annotation.BranchAnnotationDto>>(cached, Constants.JsonSerializerOptions).ReturnValue
+
+                        let bytes = storage.Listings |> Seq.sumBy snd
+                        let sequence = storage.Listings |> Seq.map fst |> String.concat " "
+
+                        TestContext.Out.WriteLine
+                            $"Annotate readable={foldersAreReadable}, listings={listingsRead}, bytes={bytes}, checks={permissionChecks}, file requests={storage.Requests.Count}, requests={sequence}"
+
+                        Assert.That(permissionChecks, Is.EqualTo expectedChecks)
+                        Assert.That(storage.Requests, Is.EqualTo expectedFiles)
+
+                        Assert.That(
+                            JsonSerializer.Serialize(annotation, Constants.JsonSerializerOptions),
+                            Is.EqualTo(JsonSerializer.Serialize(expected, Constants.JsonSerializerOptions))
+                        )
+
+                        Assert.That(listingsRead, Is.Positive)
+
+                        Assert.That(storage.Listings |> Seq.map fst, Is.EqualTo(List.replicate listingsRead "GET"))
+
+                        // The parent still names the missing child. Neither listing can establish that the file is absent.
+                        missingChild <- app
+
+                        for cachedListing in [ false; true ] do
+                            useCache <- cachedListing
+                            let! status, body = request ()
+                            Assert.That(status, Is.EqualTo 500, body)
+                            Assert.That(body, Does.Contain "declared child DirectoryVersion")
                 finally
                     Utilities.memoryCache.Remove containerKey
                     Grace.Actors.Context.setActorStateStorageProvider previousProvider

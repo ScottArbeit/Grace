@@ -1085,7 +1085,7 @@ module Branch =
                                 readsLeft <- maxDirectoryVersionReads
                                 let! found = findBelow referenceDto.DirectoryId ValueNone
 
-                                // A listing takes three blob requests and one read of the root DirectoryVersion.
+                                // Keep the path walk score independent of the number of Blob requests for a cached listing.
                                 let listingRequests = if found.IsSome then 4 else 1
 
                                 requestsSaved <- requestsSaved + listingRequests - (maxDirectoryVersionReads - readsLeft)
