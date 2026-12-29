@@ -112,7 +112,7 @@ module Admin =
                 new Option<String>(
                     "--actor-name",
                     Required = false,
-                    Description = "Filter by target actor name (e.g., Branch, Repository, Owner).",
+                    Description = "Filter by target actor name (e.g., BranchActor, RepositoryActor, OwnerActor).",
                     Arity = ArgumentArity.ZeroOrOne
                 )
 
@@ -163,7 +163,7 @@ module Admin =
                 new Option<String>(
                     "--actor-name",
                     Required = true,
-                    Description = "The target actor name (e.g., Branch, Repository, Owner).",
+                    Description = "The target actor name (e.g., BranchActor, RepositoryActor, OwnerActor).",
                     Arity = ArgumentArity.ExactlyOne
                 )
 
