@@ -81,13 +81,8 @@ module DedupeIndexActor =
 
             for payload in payloads do
                 match ContentBlockFormat.readChunkAddresses payload.Payload with
-                | Ok (address, chunkAddresses) when address = payload.Address ->
-                    do!
-                        (blockWindowsActor correlationId storagePoolId address)
-                            .IndexBlock
-                            manifestAddress
-                            chunkAddresses
-                            correlationId
+                | Ok(address, chunkAddresses) when address = payload.Address ->
+                    do! (blockWindowsActor correlationId storagePoolId address).IndexBlock manifestAddress chunkAddresses correlationId
                 | _ -> ()
         }
 
@@ -99,11 +94,7 @@ module DedupeIndexActor =
                 && not (String.IsNullOrWhiteSpace metadata.StoragePoolId)
                 && not (String.IsNullOrWhiteSpace metadata.ContentBlockAddress)
             then
-                do!
-                    (blockWindowsActor correlationId metadata.StoragePoolId metadata.ContentBlockAddress)
-                        .MetadataChanged
-                        metadata
-                        correlationId
+                do! (blockWindowsActor correlationId metadata.StoragePoolId metadata.ContentBlockAddress).MetadataChanged metadata correlationId
         }
 
     /// Checks the stored manifest once. The returned reader checks membership before reading each block's current metadata.
@@ -115,16 +106,16 @@ module DedupeIndexActor =
         (manifestAddress: ManifestAddress)
         =
         task {
-            if String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
-               || String.IsNullOrWhiteSpace storagePoolId
-               || String.IsNullOrWhiteSpace manifestAddress then
+            if
+                String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
+                || String.IsNullOrWhiteSpace storagePoolId
+                || String.IsNullOrWhiteSpace manifestAddress
+            then
                 return None
             else
                 let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId manifestAddress
 
-                let! record =
-                    (manifestActor correlationId key)
-                        .Get correlationId
+                let! record = (manifestActor correlationId key).Get correlationId
 
                 match record with
                 | Some found when DedupeIndex.manifestRecordAuthorizesScope storagePoolId repositoryId authorizedScope manifestAddress found ->
@@ -133,12 +124,13 @@ module DedupeIndexActor =
                     /// Only the registered blocks in this pool can supply placement evidence.
                     let readBlock contentBlockAddress =
                         task {
-                            if String.IsNullOrWhiteSpace contentBlockAddress || not (manifestBlocks.Contains contentBlockAddress) then
+                            if
+                                String.IsNullOrWhiteSpace contentBlockAddress
+                                || not (manifestBlocks.Contains contentBlockAddress)
+                            then
                                 return None
                             else
-                                let! metadata =
-                                    (metadataActor correlationId storagePoolId contentBlockAddress)
-                                        .Get correlationId
+                                let! metadata = (metadataActor correlationId storagePoolId contentBlockAddress).Get correlationId
 
                                 return DedupeIndex.authoritativeMetadataForBlock storagePoolId contentBlockAddress metadata
                         }
@@ -157,7 +149,7 @@ module DedupeIndexActor =
                 let key = struct (storagePoolId, repositoryId, authorizedScope, manifestAddress)
 
                 match cached with
-                | Some (cachedKey, readBlock) when cachedKey = key -> return! readBlock contentBlockAddress
+                | Some(cachedKey, readBlock) when cachedKey = key -> return! readBlock contentBlockAddress
                 | _ ->
                     match! tryGetScopedManifestBlockReader correlationId storagePoolId repositoryId authorizedScope manifestAddress with
                     | None -> return None
@@ -206,12 +198,20 @@ module DedupeIndexActor =
     let scopedRangePresenceResolver correlationId =
         let manifestRecords = Collections.Generic.Dictionary<string, DedupeIndex.DedupeManifestRecord option>()
 
-        fun (storagePoolId: StoragePoolId) (repositoryId: RepositoryId) (authorizedScope: RelativePath) (manifestAddress: ManifestAddress) (contentBlockAddress: ContentBlockAddress) (query: ContentBlockRangeQuery) ->
+        fun
+            (storagePoolId: StoragePoolId)
+            (repositoryId: RepositoryId)
+            (authorizedScope: RelativePath)
+            (manifestAddress: ManifestAddress)
+            (contentBlockAddress: ContentBlockAddress)
+            (query: ContentBlockRangeQuery) ->
             task {
-                if String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
-                   || String.IsNullOrWhiteSpace storagePoolId
-                   || String.IsNullOrWhiteSpace manifestAddress
-                   || String.IsNullOrWhiteSpace contentBlockAddress then
+                if
+                    String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
+                    || String.IsNullOrWhiteSpace storagePoolId
+                    || String.IsNullOrWhiteSpace manifestAddress
+                    || String.IsNullOrWhiteSpace contentBlockAddress
+                then
                     return ContentBlockRangePresence.Absent
                 else
                     let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId manifestAddress
@@ -221,9 +221,7 @@ module DedupeIndexActor =
                         | true, record -> Task.FromResult record
                         | false, _ ->
                             task {
-                                let! record =
-                                    (manifestActor correlationId key)
-                                        .Get correlationId
+                                let! record = (manifestActor correlationId key).Get correlationId
 
                                 manifestRecords[key] <- record
                                 return record
@@ -233,9 +231,7 @@ module DedupeIndexActor =
                     | Some found when
                         DedupeIndex.manifestRecordAuthorizesBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress found
                         ->
-                        let! metadata =
-                            (metadataActor correlationId storagePoolId contentBlockAddress)
-                                .Get correlationId
+                        let! metadata = (metadataActor correlationId storagePoolId contentBlockAddress).Get correlationId
 
                         match DedupeIndex.authoritativeMetadataForBlock storagePoolId contentBlockAddress metadata with
                         | Some metadata -> return Grace.Types.ContentBlockMetadata.rangePresence metadata query
@@ -260,8 +256,7 @@ module DedupeIndexActor =
                     try
                         let! value = read ()
                         return Some value
-                    with
-                    | ex ->
+                    with ex ->
                         log.LogWarning(
                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Dedupe discovery skipped {Record}. Error: {Error}",
                             getCurrentInstantExtended (),
@@ -279,9 +274,7 @@ module DedupeIndexActor =
                 |> Array.map (fun token ->
                     readOrSkip "a token posting" (fun () ->
                         task {
-                            let! references =
-                                (postingActor correlationId storagePoolId token)
-                                    .Get correlationId
+                            let! references = (postingActor correlationId storagePoolId token).Get correlationId
 
                             return token, references
                         }))
@@ -291,9 +284,7 @@ module DedupeIndexActor =
 
             let blockAddresses =
                 postings
-                |> Array.collect (fun (_, references) ->
-                    references
-                    |> Array.map (fun reference -> reference.ContentBlockAddress))
+                |> Array.collect (fun (_, references) -> references |> Array.map (fun reference -> reference.ContentBlockAddress))
                 |> Array.distinct
 
             let! blocks =
@@ -301,9 +292,7 @@ module DedupeIndexActor =
                 |> Array.map (fun address ->
                     readOrSkip "a block-window record" (fun () ->
                         task {
-                            let! block =
-                                (blockWindowsActor correlationId storagePoolId address)
-                                    .Get correlationId
+                            let! block = (blockWindowsActor correlationId storagePoolId address).Get correlationId
 
                             return address, block
                         }))
@@ -312,20 +301,14 @@ module DedupeIndexActor =
             let result, stale = DedupeIndex.discoverFromIndex storagePoolId keyChunkAddresses (getCurrentInstant ()) postings (blocks |> Array.choose id)
 
             for token, references in stale do
-                do!
-                    (postingActor correlationId storagePoolId token)
-                        .RemoveReferences
-                        references
-                        correlationId
+                do! (postingActor correlationId storagePoolId token).RemoveReferences references correlationId
 
             return result
         }
 
     /// Implements the Orleans grain for one manifest record.
     type DedupeManifestActor
-        (
-            [<PersistentState(StateName.DedupeManifest, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeManifestRecord>
-        ) =
+        ([<PersistentState(StateName.DedupeManifest, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeManifestRecord>) =
         inherit Grain()
 
         let log = loggerFactory.CreateLogger("DedupeManifest.Actor")
@@ -351,8 +334,7 @@ module DedupeIndexActor =
 
                         try
                             do! state.WriteStateAsync()
-                        with
-                        | ex ->
+                        with ex ->
                             // The write's outcome is unknown, so drop the unconfirmed scope and reload the stored record
                             // on the next call. A retried Finalize then decides from what that activation reads: it writes
                             // nothing when the reloaded record already lists the scope, and writes the scope otherwise. A
@@ -368,10 +350,7 @@ module DedupeIndexActor =
 
             /// Returns the stored record.
             member this.Get correlationId =
-                if
-                    state.RecordExists
-                    && not (isNull (box state.State))
-                then
+                if state.RecordExists && not (isNull (box state.State)) then
                     Some state.State
                 else
                     None
@@ -382,9 +361,7 @@ module DedupeIndexActor =
     /// discovery never judges a posting against a record older than the posting. Every step repeats safely, so a failed
     /// step is retried by a grain timer, by the next hint, or by the next activation.
     type DedupeBlockWindowsActor
-        (
-            [<PersistentState(StateName.DedupeBlockWindows, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeBlockWindowsState>
-        ) =
+        ([<PersistentState(StateName.DedupeBlockWindows, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeBlockWindowsState>) =
         inherit Grain()
 
         let log = loggerFactory.CreateLogger("DedupeBlockWindows.Actor")
@@ -410,22 +387,20 @@ module DedupeIndexActor =
 
         /// Whether upkeep has work left: unread metadata, unwritten postings, or an unstored change.
         member private this.HasUnfinishedUpkeep =
-            (current.ChunkAddresses.Length > 0
-             && current.MetadataVersion = 0L)
+            (current.ChunkAddresses.Length > 0 && current.MetadataVersion = 0L)
             || DedupeIndex.hasPendingPostings current
             || current <> stored
 
         override this.OnActivateAsync(ct) =
             logActorActivation log this.IdentityString (getCurrentInstant ()) (getActorActivationMessage state.RecordExists)
 
-            if
-                state.RecordExists
-                && not (isNull (box state.State))
-            then
+            if state.RecordExists && not (isNull (box state.State)) then
                 current <- state.State
                 stored <- state.State
 
-            if this.HasUnfinishedUpkeep then this.RequestRetry()
+            if this.HasUnfinishedUpkeep then
+                this.RequestRetry()
+
             Task.CompletedTask
 
         /// Schedules one retry of unfinished upkeep, unless one is already scheduled.
@@ -435,8 +410,7 @@ module DedupeIndexActor =
             | None ->
                 if isNull retryTimer then
                     retryTimer <-
-                        (this :> IGrainBase)
-                            .RegisterGrainTimer((fun (_: CancellationToken) -> this.OnRetryTimer()), RetryDelay, Timeout.InfiniteTimeSpan)
+                        (this :> IGrainBase).RegisterGrainTimer((fun (_: CancellationToken) -> this.OnRetryTimer()), RetryDelay, Timeout.InfiniteTimeSpan)
 
         /// Runs upkeep again after a failure.
         member private this.OnRetryTimer() : Task =
@@ -463,37 +437,29 @@ module DedupeIndexActor =
                         do! state.ReadStateAsync()
 
                         let reloaded =
-                            if
-                                state.RecordExists
-                                && not (isNull (box state.State))
-                            then
+                            if state.RecordExists && not (isNull (box state.State)) then
                                 state.State
                             else
                                 DedupeIndex.DedupeBlockWindowsState.Empty
 
                         stored <- reloaded
 
-                        if reloaded.MetadataVersion > current.MetadataVersion then current <- reloaded
+                        if reloaded.MetadataVersion > current.MetadataVersion then
+                            current <- reloaded
 
                         writeOutcomeUnknown <- false
-                    with
-                    | ex ->
+                    with ex ->
                         failed <- true
                         this.LogUpkeepFailure "reload the block-window record" ex
 
-                if not failed
-                   && current.ChunkAddresses.Length > 0
-                   && current.MetadataVersion = 0L then
+                if not failed && current.ChunkAddresses.Length > 0 && current.MetadataVersion = 0L then
                     try
-                        let! metadata =
-                            (metadataActor this.correlationId storagePoolId contentBlockAddress)
-                                .Get this.correlationId
+                        let! metadata = (metadataActor this.correlationId storagePoolId contentBlockAddress).Get this.correlationId
 
                         match metadata with
                         | Some metadata -> current <- DedupeIndex.applyMetadata current metadata
                         | None -> ()
-                    with
-                    | ex ->
+                    with ex ->
                         failed <- true
                         this.LogUpkeepFailure "read ContentBlockMetadata" ex
 
@@ -503,8 +469,7 @@ module DedupeIndexActor =
                         state.State <- current
                         do! state.WriteStateAsync()
                         stored <- current
-                    with
-                    | ex ->
+                    with ex ->
                         failed <- true
                         writeOutcomeUnknown <- true
                         this.LogUpkeepFailure "store the block-window record" ex
@@ -516,15 +481,11 @@ module DedupeIndexActor =
                         do!
                             pending
                             |> Array.map (fun (token, reference) ->
-                                (postingActor this.correlationId storagePoolId token)
-                                    .AddReference
-                                    reference
-                                    this.correlationId)
+                                (postingActor this.correlationId storagePoolId token).AddReference reference this.correlationId)
                             |> Task.WhenAll
 
                         current <- DedupeIndex.markPosted current (pending |> Array.map snd |> Array.distinct)
-                    with
-                    | ex ->
+                    with ex ->
                         failed <- true
                         this.LogUpkeepFailure "write token postings" ex
 
@@ -533,13 +494,13 @@ module DedupeIndexActor =
                         state.State <- current
                         do! state.WriteStateAsync()
                         stored <- current
-                    with
-                    | ex ->
+                    with ex ->
                         failed <- true
                         writeOutcomeUnknown <- true
                         this.LogUpkeepFailure "store the block-window record" ex
 
-                if failed then this.RequestRetry()
+                if failed then
+                    this.RequestRetry()
             }
 
         /// Logs an upkeep step that failed and will be retried.
@@ -583,7 +544,8 @@ module DedupeIndexActor =
                     this.correlationId <- correlationId
                     current <- DedupeIndex.applyMetadata current metadata
 
-                    if this.HasUnfinishedUpkeep then do! this.CompleteUpkeep()
+                    if this.HasUnfinishedUpkeep then
+                        do! this.CompleteUpkeep()
                 }
                 :> Task
 
@@ -594,9 +556,7 @@ module DedupeIndexActor =
 
     /// Implements the Orleans grain for one protected token's posting.
     type DedupeTokenPostingActor
-        (
-            [<PersistentState(StateName.DedupeTokenPosting, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeTokenPostingState>
-        ) =
+        ([<PersistentState(StateName.DedupeTokenPosting, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeTokenPostingState>) =
         inherit Grain()
 
         let log = loggerFactory.CreateLogger("DedupeTokenPosting.Actor")
@@ -606,10 +566,7 @@ module DedupeIndexActor =
         let mutable writeOutcomeUnknown = false
 
         let storedOrEmpty () =
-            if
-                state.RecordExists
-                && not (isNull (box state.State))
-            then
+            if state.RecordExists && not (isNull (box state.State)) then
                 state.State
             else
                 DedupeIndex.DedupeTokenPostingState.Empty
@@ -640,8 +597,7 @@ module DedupeIndexActor =
 
                     try
                         do! state.WriteStateAsync()
-                    with
-                    | ex ->
+                    with ex ->
                         writeOutcomeUnknown <- true
                         ExceptionDispatchInfo.Capture(ex).Throw()
 
