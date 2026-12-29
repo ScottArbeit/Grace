@@ -13,7 +13,6 @@ open Grace.Types.Common
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open NodaTime
-open NodaTime.Text
 open Spectre.Console
 open System
 open System.Collections.Concurrent
@@ -23,9 +22,7 @@ open System.CommandLine.Parsing
 open System.Diagnostics
 open System.Globalization
 open System.IO
-open System.IO.Compression
 open System.IO.Enumeration
-open System.IO.Pipelines
 open System.Linq
 open System.Reflection
 open System.Security.Cryptography
@@ -33,14 +30,12 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading.Tasks
-open System.Reactive.Linq
 open System.Threading
 open Grace.Shared.Parameters
 open Grace.Shared.Parameters.Branch
 open Grace.Shared.Parameters.Storage
 open Grace.Types.Branch
 open Grace.Types.Reference
-open System.Runtime.Intrinsics.Arm
 
 /// Groups the services command parser, handlers, and output helpers.
 module Services =
@@ -71,11 +66,7 @@ module Services =
     /// Canonicalizes the configured HTTP endpoint used by operational snapshot comparisons.
     let private canonicalOperationalServerUri (value: string) =
         match Uri.TryCreate(value, UriKind.Absolute) with
-        | true, uri when
-            uri.Scheme = Uri.UriSchemeHttp
-            || uri.Scheme = Uri.UriSchemeHttps
-            ->
-            uri.AbsoluteUri.TrimEnd('/')
+        | true, uri when uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps -> uri.AbsoluteUri.TrimEnd('/')
         | _ -> invalidOp $"Grace requires an absolute HTTP or HTTPS server URI: {value}"
 
     /// Copies mutable Grace configuration into the immutable shape used across command trust boundaries.
@@ -213,9 +204,7 @@ module Services =
 
     /// Checks if the output format from the command line is a specific format.
     let private isOutputFormat (outputFormat: string) (parseResult: ParseResult) =
-        if parseResult
-            .ToString()
-            .IndexOf($"<{outputFormat}>", StringComparison.InvariantCultureIgnoreCase) > 0 then
+        if parseResult.ToString().IndexOf($"<{outputFormat}>", StringComparison.InvariantCultureIgnoreCase) > 0 then
             true
         else if outputFormat = "Normal" then
             true
@@ -244,8 +233,7 @@ module Services =
             try
                 let probeDirectory = Path.Combine(rootDirectory, Constants.GraceConfigDirectory)
 
-                Directory.CreateDirectory(probeDirectory)
-                |> ignore
+                Directory.CreateDirectory(probeDirectory) |> ignore
 
                 let probeName = $"grace-watch-root-case-probe-{Guid.NewGuid():N}"
                 probePath <- Path.Combine(probeDirectory, probeName.ToLowerInvariant())
@@ -253,18 +241,15 @@ module Services =
 
                 File.WriteAllText(probePath, String.Empty)
                 File.Exists(alternateProbePath)
-            with
-            | _ -> OperatingSystem.IsWindows()
+            with _ ->
+                OperatingSystem.IsWindows()
         finally
             for path in [| probePath; alternateProbePath |] do
                 try
-                    if
-                        not (String.IsNullOrWhiteSpace(path))
-                        && File.Exists(path)
-                    then
+                    if not (String.IsNullOrWhiteSpace(path)) && File.Exists(path) then
                         File.Delete(path)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
 
     let mutable private watchRootPathCaseInsensitiveLookup = detectWatchRootPathCaseInsensitiveLookup
 
@@ -278,9 +263,7 @@ module Services =
     /// Compares normalized repository root paths using the supplied repository path identity semantics.
     let internal watchRootDirectoriesMatchWithComparison comparison persistedRootDirectory currentRootDirectory =
         let normalizeRootDirectory (rootDirectory: string) =
-            Path
-                .GetFullPath(rootDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            Path.GetFullPath(rootDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
 
         String.Equals(normalizeRootDirectory persistedRootDirectory, normalizeRootDirectory currentRootDirectory, comparison)
 
@@ -322,21 +305,16 @@ module Services =
             && not (String.IsNullOrWhiteSpace($"{this.RootDirectoryBlake3Hash}"))
 
         /// Reports whether this status has at least one directory identity for current-state comparisons.
-        member private this.HasDirectoryIndexSnapshot =
-            not (isNull this.DirectoryIds)
-            && this.DirectoryIds.Count > 0
+        member private this.HasDirectoryIndexSnapshot = not (isNull this.DirectoryIds) && this.DirectoryIds.Count > 0
 
         /// Reports whether this status is recent enough to represent a live Watch process.
-        member private this.IsFreshSnapshot =
-            this.UpdatedAt > getCurrentInstant()
-                .Minus(Duration.FromMinutes(5.0))
+        member private this.IsFreshSnapshot = this.UpdatedAt > getCurrentInstant().Minus(Duration.FromMinutes(5.0))
 
         /// Identifies the current Grace Watch runtime mode without introducing a larger state hierarchy.
         member this.Mode =
             if this.IsStartupClaim then
                 GraceWatchRuntimeMode.StartingUp
-            elif this.HasUsableRootSnapshot
-                 && this.HasDirectoryIndexSnapshot then
+            elif this.HasUsableRootSnapshot && this.HasDirectoryIndexSnapshot then
                 GraceWatchRuntimeMode.HealthyIncremental
             else
                 GraceWatchRuntimeMode.Resynchronizing
@@ -349,9 +327,7 @@ module Services =
             let isFreshSnapshot = this.IsFreshSnapshot
             let mode = this.Mode
 
-            let hasPendingWatchWork =
-                this.HasPendingWatchWork
-                || not this.IsWorkingTreeClean
+            let hasPendingWatchWork = this.HasPendingWatchWork || not this.IsWorkingTreeClean
 
             let isTrustedCleanSnapshot =
                 mode = GraceWatchRuntimeMode.HealthyIncremental
@@ -370,9 +346,11 @@ module Services =
                 && hasPendingWatchWork
 
             [|
-                if isStartupClaim then "startupClaim"
+                if isStartupClaim then
+                    "startupClaim"
 
-                if not isFreshSnapshot then "staleStatus"
+                if not isFreshSnapshot then
+                    "staleStatus"
 
                 if hasPendingWatchWork then "pendingWatchWork"
                 elif isTrustedCleanSnapshot then "cleanWorkingTree"
@@ -454,9 +432,7 @@ module Services =
         /// Reports whether the IPC heartbeat is recent enough to represent a live Watch process.
         member this.IsFresh =
             match this.Status with
-            | Some status ->
-                status.UpdatedAt > getCurrentInstant()
-                    .Minus(Duration.FromMinutes(5.0))
+            | Some status -> status.UpdatedAt > getCurrentInstant().Minus(Duration.FromMinutes(5.0))
             | None -> false
 
         /// Reports whether the IPC snapshot belongs to the current repository identity before trust checks.
@@ -474,8 +450,8 @@ module Services =
                                 (watchRootPathComparisonForRepository current.RootDirectory)
                                 status.RootDirectory
                                 current.RootDirectory
-                        with
-                        | _ -> false
+                        with _ ->
+                            false
 
                 let repositoryIdentityMatches =
                     if status.RepositoryId <> RepositoryId.Empty then
@@ -512,8 +488,7 @@ module Services =
             match this.Status, this.EffectiveMode with
             | Some _, Some effectiveMode ->
                 this.HasCurrentRepositoryIdentity
-                || (effectiveMode
-                    <> GraceWatchRuntimeMode.HealthyIncremental
+                || (effectiveMode <> GraceWatchRuntimeMode.HealthyIncremental
                     && this.HasLegacyLiveWatchStateIdentity)
             | _ -> false
 
@@ -536,9 +511,7 @@ module Services =
             | _ -> false
 
         /// Reports whether the IPC snapshot can serve trusted incremental shortcuts.
-        member this.IsUsable =
-            this.IsHealthyAndClean
-            && this.IsFromCurrentWatchAndConfiguration
+        member this.IsUsable = this.IsHealthyAndClean && this.IsFromCurrentWatchAndConfiguration
 
         /// Reports whether the running Watch can confirm its own clean status. Only Watch may use this. It accepts a
         /// configuration without a version, which IsUsable refuses.
@@ -553,8 +526,7 @@ module Services =
             this.Exists
             && this.IsFresh
             && this.Status.IsSome
-            && this.EffectiveMode
-               <> Some GraceWatchRuntimeMode.Stopping
+            && this.EffectiveMode <> Some GraceWatchRuntimeMode.Stopping
 
     /// Reports whether a compact Watch safety flag must be recomputed from a fresh heartbeat before consumers trust it.
     let private isRawGraceWatchSafetyFlagLivenessSensitive safetyFlag =
@@ -594,18 +566,15 @@ module Services =
         | Some GraceWatchRuntimeMode.Resynchronizing
         | Some GraceWatchRuntimeMode.Stopping ->
             let nonIncrementalFlags =
-                if safetyFlags
-                   |> Array.exists (fun safetyFlag -> String.Equals(safetyFlag, "pendingWatchWork", StringComparison.Ordinal)) then
+                if
+                    safetyFlags
+                    |> Array.exists (fun safetyFlag -> String.Equals(safetyFlag, "pendingWatchWork", StringComparison.Ordinal))
+                then
                     [| "requiresExplicitResync" |]
                 else
-                    [|
-                        "noQueuedWatchWork"
-                        "requiresExplicitResync"
-                    |]
+                    [| "noQueuedWatchWork"; "requiresExplicitResync" |]
 
-            safetyFlags
-            |> Array.append nonIncrementalFlags
-            |> Array.distinct
+            safetyFlags |> Array.append nonIncrementalFlags |> Array.distinct
         | _ -> safetyFlags
 
     /// Removes clean shortcut claims from inspected IPC when current repository identity makes the snapshot unusable.
@@ -620,25 +589,22 @@ module Services =
                     && not status.IsStartupClaim
                     && status.Mode = GraceWatchRuntimeMode.HealthyIncremental
                     && inspection.HasCurrentRepositoryIdentity
-                    && (status.HasPendingWatchWork
-                        || not status.IsWorkingTreeClean)
+                    && (status.HasPendingWatchWork || not status.IsWorkingTreeClean)
                 | _ -> false
 
             let safetyFlags =
                 inspection.SafetyFlags
                 |> Array.filter (isAllowedInspectedSafetyFlag isCurrentRepositoryLiveDirtySnapshot inspection.HasCurrentRepositoryIdentity)
 
-            if safetyFlags
-               |> Array.exists (fun safetyFlag -> String.Equals(safetyFlag, "requiresExplicitResync", StringComparison.Ordinal)) then
+            if
+                safetyFlags
+                |> Array.exists (fun safetyFlag -> String.Equals(safetyFlag, "requiresExplicitResync", StringComparison.Ordinal))
+            then
                 safetyFlags
             elif isCurrentRepositoryLiveDirtySnapshot then
                 safetyFlags
             else
-                [|
-                    yield! safetyFlags
-                    "requiresExplicitResync"
-                |]
-                |> Array.distinct
+                [| yield! safetyFlags; "requiresExplicitResync" |] |> Array.distinct
 
     /// Selects only durable compact modes for persisted IPC JSON so liveness must be derived from the raw status data.
     let private modeForGraceWatchStatusContract (status: GraceWatchStatus) =
@@ -742,15 +708,9 @@ module Services =
         if isEligible branchDto.LatestReference then
             Some branchDto.LatestReference
         else
-            [|
-                branchDto.LatestSave
-                branchDto.LatestCheckpoint
-                branchDto.LatestCommit
-            |]
+            [| branchDto.LatestSave; branchDto.LatestCheckpoint; branchDto.LatestCommit |]
             |> Array.filter isEligible
-            |> Array.sortByDescending (fun referenceDto ->
-                referenceDto.UpdatedAt
-                |> Option.defaultValue referenceDto.CreatedAt)
+            |> Array.sortByDescending (fun referenceDto -> referenceDto.UpdatedAt |> Option.defaultValue referenceDto.CreatedAt)
             |> Array.tryHead
 
     /// Reports whether the current BranchDto still names the notification as the latest eligible materialization input.
@@ -767,10 +727,7 @@ module Services =
         =
         match localStatus with
         | None -> LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.LocalStatusUnavailable, payload)
-        | Some status when
-            status.RepositoryId <> repositoryId
-            || status.BranchId <> branchId
-            ->
+        | Some status when status.RepositoryId <> repositoryId || status.BranchId <> branchId ->
             LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.LocalStatusIdentityMismatch, payload)
         | Some status when
             status.SafetyFlags
@@ -804,10 +761,7 @@ module Services =
         | Some decision -> decision
         | None ->
             match localStatus with
-            | Some status when
-                status.RepositoryId <> repositoryId
-                || status.BranchId <> branchId
-                ->
+            | Some status when status.RepositoryId <> repositoryId || status.BranchId <> branchId ->
                 LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.LocalStatusIdentityMismatch, payload)
             | Some status when currentBranchReferenceMatchesLocalRoot status payload ->
                 LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.SameRoot, payload)
@@ -870,9 +824,11 @@ module Services =
             use document = JsonDocument.Parse(json)
             let mutable modeElement = Unchecked.defaultof<JsonElement>
 
-            if document.RootElement.TryGetProperty("Mode", &modeElement)
-               && modeElement.ValueKind <> JsonValueKind.Null
-               && modeElement.ValueKind <> JsonValueKind.Undefined then
+            if
+                document.RootElement.TryGetProperty("Mode", &modeElement)
+                && modeElement.ValueKind <> JsonValueKind.Null
+                && modeElement.ValueKind <> JsonValueKind.Undefined
+            then
                 let modeText =
                     if modeElement.ValueKind = System.Text.Json.JsonValueKind.String then
                         modeElement.GetString()
@@ -887,8 +843,8 @@ module Services =
                     None
             else
                 None
-        with
-        | _ -> None
+        with _ ->
+            None
 
     let mutable graceWatchStatusUpdateTime = Instant.MinValue
     let mutable private graceWatchHasPendingWorkForStatus = 0
@@ -906,8 +862,7 @@ module Services =
 
     /// Releases the Watch lock. Call this after deleting the status, so a command never sees the lock without a current status.
     let internal releaseGraceWatchLock () =
-        heldWatchLock
-        |> Option.iter (fun watchLock -> watchLock.Dispose())
+        heldWatchLock |> Option.iter (fun watchLock -> watchLock.Dispose())
 
         heldWatchLock <- None
 
@@ -946,19 +901,14 @@ module Services =
         |> ignore
 
     /// Reads the pending-work fact that is copied into Grace Watch IPC status snapshots.
-    let private hasGraceWatchPendingWorkForStatus () =
-        Volatile.Read(&graceWatchHasPendingWorkForStatus)
-        <> 0
+    let private hasGraceWatchPendingWorkForStatus () = Volatile.Read(&graceWatchHasPendingWorkForStatus) <> 0
 
     /// Restores fields omitted by Watch IPC snapshots written before the current status identity and clean contract.
     let private normalizeLegacyGraceWatchStatusFields (json: string) =
         try
             let statusNode = JsonNode.Parse(json).AsObject()
 
-            let defaultStatusNode =
-                JsonNode
-                    .Parse(serialize GraceWatchStatus.Default)
-                    .AsObject()
+            let defaultStatusNode = JsonNode.Parse(serialize GraceWatchStatus.Default).AsObject()
 
             let mutable addedLegacyField = false
 
@@ -971,27 +921,24 @@ module Services =
                 statusNode.ToJsonString(Constants.JsonSerializerOptions)
             else
                 json
-        with
-        | _ -> json
+        with _ ->
+            json
 
     /// Reads Watch IPC JSON while backfilling fields omitted by legacy Watch writers.
-    let private deserializeNormalizedGraceWatchStatus (json: string) =
-        json
-        |> normalizeLegacyGraceWatchStatusFields
-        |> deserialize<GraceWatchStatus>
+    let private deserializeNormalizedGraceWatchStatus (json: string) = json |> normalizeLegacyGraceWatchStatusFields |> deserialize<GraceWatchStatus>
 
     /// Coordinates directory version preimage entries behavior for this CLI command path.
     let private directoryVersionPreimageEntries (directories: seq<LocalDirectoryVersion>) (files: seq<LocalFileVersion>) =
         let directoryEntries =
             directories
-            |> Seq.map (fun directory -> DirectoryVersionPreimageEntry.Directory directory.RelativePath directory.Size directory.Blake3Hash directory.Sha256Hash)
+            |> Seq.map (fun directory ->
+                DirectoryVersionPreimageEntry.Directory directory.RelativePath directory.Size directory.Blake3Hash directory.Sha256Hash)
 
         let fileEntries =
             files
             |> Seq.map (fun file -> DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
 
-        Seq.append directoryEntries fileEntries
-        |> Seq.toArray
+        Seq.append directoryEntries fileEntries |> Seq.toArray
 
     /// Checks whether compute directory version hashes is true for the parsed command input.
     let private computeDirectoryVersionHashes relativeDirectoryPath directories files =
@@ -1012,12 +959,7 @@ module Services =
         if String.IsNullOrWhiteSpace assembly.Location then
             $"{assembly.GetName().Version}"
         else
-            let fileVersion =
-                FileVersionInfo
-                    .GetVersionInfo(
-                        assembly.Location
-                    )
-                    .FileVersion
+            let fileVersion = FileVersionInfo.GetVersionInfo(assembly.Location).FileVersion
 
             if String.IsNullOrWhiteSpace fileVersion then
                 $"{assembly.GetName().Version}"
@@ -1041,8 +983,6 @@ module Services =
     type LocalDirectoryVersion with
         /// Gets the full path for this file in the working directory.
         member this.FullName = Path.Combine(Current().RootDirectory, $"{this.RelativePath}")
-        /// Gets a DirectoryInfo instance for the parent directory of this local file.
-        member this.DirectoryInfo = DirectoryInfo(this.FullName)
 
     /// Gets the local object-cache file name. Rows without BLAKE3 keep the SHA-only name; dual-hash rows
     /// include BLAKE3 so same-path SHA-256 collisions do not overwrite or reuse the wrong local bytes.
@@ -1058,8 +998,6 @@ module Services =
         /// Gets the full path for this file in the working directory.
         member this.FullName = getNativeFilePath (Path.Combine(Current().RootDirectory, $"{this.RelativePath}"))
 
-        /// Gets the full working directory path for this file.
-        member this.FullRelativePath = FileInfo(this.FullName).DirectoryName
         /// Gets a FileInfo instance for this local file.
         member this.FileInfo = FileInfo(this.FullName)
 
@@ -1154,10 +1092,7 @@ module Services =
         }
 
     /// Normalizes a path for boundary-aware repository identity checks.
-    let private normalizeRepositoryClassifierPath path =
-        path
-        |> Path.GetFullPath
-        |> Path.TrimEndingDirectorySeparator
+    let private normalizeRepositoryClassifierPath path = path |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
 
     /// Resolves a directory path once and returns a check for whether a normalized path is that directory or a separator-bounded descendant.
     let private isNormalizedPathWithin pathComparison directoryPath =
@@ -1167,8 +1102,7 @@ module Services =
             if Path.EndsInDirectorySeparator(normalizedDirectory) then
                 normalizedDirectory
             else
-                normalizedDirectory
-                + string Path.DirectorySeparatorChar
+                normalizedDirectory + string Path.DirectorySeparatorChar
 
         fun (normalizedCandidate: string) ->
             String.Equals(normalizedCandidate, normalizedDirectory, pathComparison)
@@ -1241,15 +1175,16 @@ module Services =
                     || directoryRulesMatchCandidate ()
                     || anyRuleMatchesFileName ()
 
-            if localStateArtifacts
-               |> Array.exists (fun artifact -> String.Equals(normalizedCandidate, artifact, input.PathComparison)) then
+            if
+                localStateArtifacts
+                |> Array.exists (fun artifact -> String.Equals(normalizedCandidate, artifact, input.PathComparison))
+            then
                 LocalStateArtifact
             elif not (isInsideRepository normalizedCandidate) then
                 Ignored
             elif isGraceInternal normalizedCandidate then
                 GraceInternal
-            elif isInLibrary
-                 |> Array.exists (fun isWithin -> isWithin normalizedCandidate) then
+            elif isInLibrary |> Array.exists (fun isWithin -> isWithin normalizedCandidate) then
                 Library
             elif matchesConfiguredIgnore () then
                 Ignored
@@ -1292,8 +1227,7 @@ module Services =
 
 
             //logToAnsiConsole Colors.Verbose $"In shouldIgnoreFile: filePath: {filePath}; shouldIgnore: {shouldIgnoreThisFile}"
-            shouldIgnoreCache.TryAdd(filePath, shouldIgnoreThisFile)
-            |> ignore
+            shouldIgnoreCache.TryAdd(filePath, shouldIgnoreThisFile) |> ignore
 
             shouldIgnoreThisFile
 
@@ -1309,8 +1243,7 @@ module Services =
                 classifyRepositoryPath (currentRepositoryPathClassifierInput ()) RepositoryPathKind.DirectoryPath directoryPath
                 <> Eligible
 
-            shouldIgnoreCache.TryAdd(directoryPath, shouldIgnoreDirectory)
-            |> ignore
+            shouldIgnoreCache.TryAdd(directoryPath, shouldIgnoreDirectory) |> ignore
             //logToAnsiConsole Colors.Verbose $"In shouldIgnoreDirectory: directoryPath: {directoryPath}; shouldIgnore: {shouldIgnoreDirectory}"
             shouldIgnoreDirectory
 
@@ -1350,8 +1283,7 @@ module Services =
                             lastWriteTimeUtc
 
                     return Some returnValue
-                with
-                | ex ->
+                with ex ->
                     reportFileError
                         $"Error reading {fileInfo.FullName}: {ex.Message}"
                         [
@@ -1539,8 +1471,8 @@ module Services =
                         differences.Add(FileSystemDifference.Create Delete fileSystemEntryType relativePath)
 
                 return Ok differences
-            with
-            | ex -> return Error ex.Message
+            with ex ->
+                return Error ex.Message
         }
 
     /// Scans a copied working-tree snapshot using the current platform's default path comparison.
@@ -1724,10 +1656,7 @@ module Services =
                 for kvp in localWriteTimes do
                     let ((fileSystemEntryType, relativePath), listedState) = kvp.Deconstruct()
                     // Check for additions
-                    if
-                        not
-                        <| lookupCache.ContainsKey((fileSystemEntryType, relativePath))
-                    then
+                    if not <| lookupCache.ContainsKey((fileSystemEntryType, relativePath)) then
                         // This is new file or directory.
                         differences.Push(FileSystemDifference.Create Add fileSystemEntryType relativePath)
 
@@ -1735,8 +1664,10 @@ module Services =
                     if lookupCache.ContainsKey((fileSystemEntryType, relativePath)) then
                         let (knownLastWriteTimeUtc, knownSize, existingSha256Hash, existingBlake3Hash) = lookupCache[(fileSystemEntryType, relativePath)]
                         // Has the LastWriteTimeUtc or the size changed from the one in GraceStatus?
-                        if fileSystemEntryType.IsFile
-                           && mustHashFile (Current().RootDirectory) relativePath listedState knownLastWriteTimeUtc knownSize then
+                        if
+                            fileSystemEntryType.IsFile
+                            && mustHashFile (Current().RootDirectory) relativePath listedState knownLastWriteTimeUtc knownSize
+                        then
                             // If it's a directory, ignore it. I don't care when the local directory was created vs. the one stored in GraceIndex.
                             // If this is a file, then check that the contents have actually changed.
                             let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, relativePath))
@@ -1756,10 +1687,7 @@ module Services =
                 for keyValuePair in lookupCache do
                     let (fileSystemEntryType, relativePath) = keyValuePair.Key
 
-                    if
-                        not
-                        <| localWriteTimes.ContainsKey((fileSystemEntryType, relativePath))
-                    then
+                    if not <| localWriteTimes.ContainsKey((fileSystemEntryType, relativePath)) then
                         if parseResult |> isOutputFormat "Verbose" then
                             logToAnsiConsole Colors.Verbose $"scanForDifferences: Deletion found: {relativePath}."
 
@@ -1767,8 +1695,7 @@ module Services =
 
                 lastScanForDifferencesSucceeded <- true
                 return differences.ToList()
-            with
-            | ex ->
+            with ex ->
                 lastScanForDifferencesSucceeded <- false
                 reportFileError $"Error scanning the working directory: {ex.Message}" [ $"{ExceptionResponse.Create ex}" ]
                 return List<FileSystemDifference>()
@@ -1796,9 +1723,7 @@ module Services =
                     // Create LocalFileVersion instances for each file in this directory.
                     do!
                         Parallel.ForEachAsync(
-                            directoryInfo
-                                .GetFiles()
-                                .Where(fun f -> not <| shouldIgnoreFile f.FullName),
+                            directoryInfo.GetFiles().Where(fun f -> not <| shouldIgnoreFile f.FullName),
                             Constants.ParallelOptions,
                             (fun fileInfo continuationToken ->
                                 ValueTask(
@@ -1807,8 +1732,7 @@ module Services =
                                             match! createLocalFileVersion fileInfo with
                                             | Some fileVersion -> files.Enqueue(fileVersion)
                                             | None -> ()
-                                        with
-                                        | ex ->
+                                        with ex ->
                                             logToAnsiConsole Colors.Error $"Exception in getDirectoryContents (Parallel.ForEachAsync):"
                                             logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
                                     }
@@ -1818,9 +1742,7 @@ module Services =
                     // Create or reuse existing LocalDirectoryVersion instances for each subdirectory in this directory.
                     do!
                         Parallel.ForEachAsync(
-                            directoryInfo
-                                .GetDirectories()
-                                .Where(fun d -> shouldNotIgnoreDirectory d.FullName),
+                            directoryInfo.GetDirectories().Where(fun d -> shouldNotIgnoreDirectory d.FullName),
                             Constants.ParallelOptions,
                             (fun subdirectoryInfo continuationToken ->
                                 ValueTask(
@@ -1844,16 +1766,13 @@ module Services =
 
                                             // Check if we already have this exact SHA-256 hash for this relative path; if so, keep the existing SubdirectoryVersion and its Guid.
                                             // If the DirectoryId is Guid.Empty (from LocalDirectoryVersion.Default), or the Sha256Hash doesn't match, create a new LocalDirectoryVersion reflecting the changes.
-                                            if existingSubdirectoryVersion.DirectoryVersionId = Guid.Empty
-                                               || existingSubdirectoryVersion.Sha256Hash
-                                                  <> sha256Hash
-                                               || existingSubdirectoryVersion.Blake3Hash
-                                                  <> blake3Hash then
+                                            if
+                                                existingSubdirectoryVersion.DirectoryVersionId = Guid.Empty
+                                                || existingSubdirectoryVersion.Sha256Hash <> sha256Hash
+                                                || existingSubdirectoryVersion.Blake3Hash <> blake3Hash
+                                            then
                                                 let directoryIds =
-                                                    subdirectoryVersions
-                                                        .OrderBy(fun d -> d.RelativePath)
-                                                        .Select(fun d -> d.DirectoryVersionId)
-                                                        .ToList()
+                                                    subdirectoryVersions.OrderBy(fun d -> d.RelativePath).Select(fun d -> d.DirectoryVersionId).ToList()
 
                                                 let subdirectoryVersion =
                                                     LocalDirectoryVersion.CreateWithHashes
@@ -1872,8 +1791,7 @@ module Services =
                                                 newGraceStatus.Index.TryAdd(subdirectoryVersion.DirectoryVersionId, subdirectoryVersion)
                                                 |> ignore
 
-                                                Interlocked.Increment(&newDirectoryVersionCount)
-                                                |> ignore
+                                                Interlocked.Increment(&newDirectoryVersionCount) |> ignore
 
                                                 directories.Enqueue(subdirectoryVersion)
                                             else
@@ -1881,23 +1799,17 @@ module Services =
                                                 newGraceStatus.Index.TryAdd(existingSubdirectoryVersion.DirectoryVersionId, existingSubdirectoryVersion)
                                                 |> ignore
 
-                                                Interlocked.Increment(&existingDirectoryVersionCount)
-                                                |> ignore
+                                                Interlocked.Increment(&existingDirectoryVersionCount) |> ignore
 
                                                 directories.Enqueue(existingSubdirectoryVersion)
-                                        with
-                                        | ex -> logToAnsiConsole Colors.Error $"Exception in getDirectoryContents: {ExceptionResponse.Create ex}"
+                                        with ex ->
+                                            logToAnsiConsole Colors.Error $"Exception in getDirectoryContents: {ExceptionResponse.Create ex}"
                                     }
                                 ))
                         )
 
-                    return
-                        (directories
-                            .OrderBy(fun d -> d.RelativePath)
-                             .ToList(),
-                         files.OrderBy(fun d -> d.RelativePath).ToList())
-                with
-                | ex ->
+                    return (directories.OrderBy(fun d -> d.RelativePath).ToList(), files.OrderBy(fun d -> d.RelativePath).ToList())
+                with ex ->
                     logToAnsiConsole Colors.Error $"Exception in getDirectoryContents:"
                     logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
                     return (List<LocalDirectoryVersion>(), List<LocalFileVersion>())
@@ -1913,8 +1825,7 @@ module Services =
                 let sha256Hash, blake3Hash = computeDirectoryVersionHashes relativeDirectoryPath directories files
 
                 return (directories, files, sha256Hash, blake3Hash)
-            with
-            | ex ->
+            with ex ->
                 logToAnsiConsole Colors.Error $"Exception in collectDirectoriesAndFiles: {ExceptionResponse.Create ex}"
                 return (List<LocalDirectoryVersion>(), List<LocalFileVersion>(), Sha256Hash.Empty, Blake3Hash String.Empty)
         }
@@ -1935,10 +1846,7 @@ module Services =
                 let previousDirectoryVersions = Dictionary<RelativePath, LocalDirectoryVersion>()
 
                 for kvp in previousGraceStatus.Index do
-                    if
-                        not
-                        <| previousDirectoryVersions.TryAdd(kvp.Value.RelativePath, kvp.Value)
-                    then
+                    if not <| previousDirectoryVersions.TryAdd(kvp.Value.RelativePath, kvp.Value) then
                         logToAnsiConsole Colors.Error $"createNewGraceStatusFile: Failed to add {kvp.Value.RelativePath} to previousDirectoryVersions."
 
                 let! (subdirectoriesInRootDirectory, filesInRootDirectory, rootSha256Hash, rootBlake3Hash) =
@@ -1957,16 +1865,14 @@ module Services =
                             )
                             .Value
 
-                    if selectedRootDirectoryId.IsNone
-                       && previousRootDirectoryVersion.Sha256Hash = rootSha256Hash
-                       && previousRootDirectoryVersion.Blake3Hash = rootBlake3Hash then
+                    if
+                        selectedRootDirectoryId.IsNone
+                        && previousRootDirectoryVersion.Sha256Hash = rootSha256Hash
+                        && previousRootDirectoryVersion.Blake3Hash = rootBlake3Hash
+                    then
                         previousRootDirectoryVersion
                     else
-                        let subdirectoryIds =
-                            subdirectoriesInRootDirectory
-                                .OrderBy(fun d -> d.RelativePath)
-                                .Select(fun d -> d.DirectoryVersionId)
-                                .ToList()
+                        let subdirectoryIds = subdirectoriesInRootDirectory.OrderBy(fun d -> d.RelativePath).Select(fun d -> d.DirectoryVersionId).ToList()
 
                         let rootDirectoryId =
                             match selectedRootDirectoryId with
@@ -1995,10 +1901,7 @@ module Services =
                 //do! File.WriteAllTextAsync(@$"C:\Intel\ProcessedThings{sb.Length}.txt", sb.ToString())
                 let rootDirectoryVersion = getRootDirectoryVersion newGraceStatus
 
-                if
-                    not (isNull parseResult)
-                    && parseResult |> isOutputFormat "Verbose"
-                then
+                if not (isNull parseResult) && parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Finished createNewGraceStatusFile. newGraceStatus.Index.Count: {newGraceStatus.Index.Count}."
 
                 let newGraceStatus =
@@ -2009,8 +1912,7 @@ module Services =
                     }
 
                 return newGraceStatus
-            with
-            | ex ->
+            with ex ->
                 logToAnsiConsole Colors.Error $"Exception in createNewGraceStatusFile: {ExceptionResponse.Create ex}"
                 return GraceStatus.Default
         }
@@ -2021,29 +1923,6 @@ module Services =
     /// Scans a materialized working directory using the exact root identity selected by the server boundary.
     let createNewGraceStatusFileForRoot rootDirectoryId previousGraceStatus parseResult =
         createNewGraceStatusFileCore (Some rootDirectoryId) previousGraceStatus parseResult
-
-    /// Adds a LocalDirectoryVersion to the local object cache.
-    let addDirectoryToObjectCache (localDirectoryVersion: LocalDirectoryVersion) =
-        task {
-            let! exists = LocalStateDb.isDirectoryVersionInObjectCache (getLocalStateDbPath ()) localDirectoryVersion.DirectoryVersionId
-
-            if not exists then
-                let allFilesExist =
-                    localDirectoryVersion.Files
-                    |> Seq.forall (fun file -> File.Exists(file.FullObjectPath))
-
-                if allFilesExist then
-                    do! upsertObjectCache [ localDirectoryVersion ]
-                    return Ok()
-                else
-                    return Error "Directory could not be added to object cache. All files do not exist in /objects directory."
-            else
-                return Ok()
-        }
-
-    /// Removes a directory from the local object cache.
-    let removeDirectoryFromObjectCache (directoryId: DirectoryVersionId) =
-        task { do! LocalStateDb.removeObjectCacheDirectory (getLocalStateDbPath ()) directoryId }
 
     /// Defines structured data exchanged by CLI helpers.
     type internal ObjectStorageDownloadFile = { LocalFileVersion: LocalFileVersion; SourceFileVersion: FileVersion option }
@@ -2096,12 +1975,11 @@ module Services =
                 let deleteTemporaryFile () =
                     try
                         File.Delete temporaryPath
-                    with
-                    | ex -> logToAnsiConsole Colors.Verbose $"Failed to delete temporary manifest download {temporaryPath}: {ExceptionResponse.Create ex}"
+                    with ex ->
+                        logToAnsiConsole Colors.Verbose $"Failed to delete temporary manifest download {temporaryPath}: {ExceptionResponse.Create ex}"
 
                 try
-                    Directory.CreateDirectory(Path.GetDirectoryName objectFilePath)
-                    |> ignore
+                    Directory.CreateDirectory(Path.GetDirectoryName objectFilePath) |> ignore
 
                     use outputStream = File.Open(temporaryPath, fileStreamOptionsWrite)
 
@@ -2145,8 +2023,7 @@ module Services =
                         outputStream.Dispose()
                         deleteTemporaryFile ()
                         return! wholeFileDownload parameters fileVersion correlationId
-                with
-                | ex ->
+                with ex ->
                     deleteTemporaryFile ()
 
                     return Error(GraceError.Create $"Failed writing manifest-backed file to object cache: {ExceptionResponse.Create ex}" correlationId)
@@ -2154,10 +2031,35 @@ module Services =
                 return! wholeFileDownload parameters fileVersion correlationId
         }
 
-    /// Downloads the files that are missing from the object cache, a limited number at a time and without holding a thread while
-    /// a download waits. After the first failure no more downloads start. The running ones finish before this returns, so nothing
-    /// writes to the object cache afterwards, and the files that did arrive are kept for a retry.
-    let internal downloadFilesFromObjectStorageWithClients
+    /// Check size first. Watch and scanned files need both recorded hashes, which share one read of the cached bytes.
+    let private checkObjectCacheContent requireBothHashes (fileVersion: LocalFileVersion) =
+        task {
+            let cachedFile = FileInfo(fileVersion.FullObjectPath)
+
+            if not cachedFile.Exists || cachedFile.Length <> fileVersion.Size then
+                return false
+            else
+                use stream = cachedFile.Open(fileStreamOptionsRead)
+
+                if requireBothHashes then
+                    let! sha256Hash, blake3Hash = computeHashesForFile stream fileVersion.RelativePath
+
+                    return sha256Hash = fileVersion.Sha256Hash && blake3Hash = fileVersion.Blake3Hash
+                else
+                    let! hash = computeBlake3ForFile stream
+                    return String.Equals(hash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
+        }
+
+    /// A final cache name can still contain bytes left by an interrupted download from an older client.
+    let isFileInObjectCache (fileVersion: LocalFileVersion) = checkObjectCacheContent false fileVersion
+
+    /// Name the configured provider so the caller can diagnose a refused transfer.
+    let internal unsupportedStorageMessage (provider: ObjectStorageProvider) = $"Grace cannot transfer files with object storage provider {provider}."
+
+    /// Check the cache before requiring a provider. Leave a damaged file in place until a completed download replaces it.
+    /// After the first failure no more downloads start. The running ones finish before this returns.
+    let internal downloadFilesFromObjectStorageCore
+        (requireBothHashes: bool)
         (manifestDownload: ManifestDownload.ManifestDownloadRequest -> Task<GraceResult<ManifestDownload.ManifestDownloadResult>>)
         (wholeFileDownload: GetDownloadUriParameters -> FileVersion -> string -> Task<GraceResult<string>>)
         (getDownloadUriParameters: GetDownloadUriParameters)
@@ -2165,65 +2067,75 @@ module Services =
         (correlationId: string)
         =
         task {
-            match Current().ObjectStorageProvider with
-            | ObjectStorageProvider.Unknown -> return Ok()
-            | AzureBlobStorage ->
-                let missingFiles =
-                    files.ToArray()
-                    // A folder replaced by a file with the same name lists that file twice. Two downloads must not save to one path.
-                    |> Array.distinctBy (fun f -> f.LocalFileVersion.FullObjectPath)
-                    |> Array.where (fun f ->
-                        not
-                        <| File.Exists(f.LocalFileVersion.FullObjectPath))
+            let provider = Current().ObjectStorageProvider
 
-                let errors = ConcurrentQueue<struct (RelativePath * GraceError)>()
+            // A folder replaced by a file with the same name lists that file twice. Only one worker may write to each path.
+            let distinctFiles =
+                files.ToArray()
+                |> Array.distinctBy (fun file -> file.LocalFileVersion.FullObjectPath)
 
-                /// Downloads one file and records its failure, unless another download has already failed.
-                let downloadUnlessFailed (downloadFile: ObjectStorageDownloadFile) =
-                    task {
-                        if errors.IsEmpty then
-                            let relativePath = downloadFile.LocalFileVersion.RelativePath
+            let errors = ConcurrentQueue<struct (RelativePath * GraceError)>()
+            let checkCache = if requireBothHashes then checkObjectCacheContent true else isFileInObjectCache
 
-                            try
-                                match! downloadFileToObjectCache manifestDownload wholeFileDownload getDownloadUriParameters downloadFile correlationId with
-                                | Ok _ -> ()
-                                | Error error -> errors.Enqueue(struct (relativePath, error))
-                            with
-                            | ex -> errors.Enqueue(struct (relativePath, GraceError.Create $"{ExceptionResponse.Create ex}" correlationId))
-                    }
+            /// Downloads one file and records its failure, unless another download has already failed.
+            let downloadUnlessFailed (downloadFile: ObjectStorageDownloadFile) =
+                task {
+                    if errors.IsEmpty then
+                        let relativePath = downloadFile.LocalFileVersion.RelativePath
 
-                do!
-                    Parallel.ForEachAsync(
-                        missingFiles,
-                        ParallelOptions(MaxDegreeOfParallelism = MaximumConcurrentDownloads),
-                        fun downloadFile _ -> ValueTask(downloadUnlessFailed downloadFile :> Task)
-                    )
+                        try
+                            // Watch needs both recorded hashes. Check a hit once, and check a replacement only after publication.
+                            let! cached = checkCache downloadFile.LocalFileVersion
 
-                if errors.IsEmpty then
-                    return Ok()
-                else
-                    let sb = stringBuilderPool.Get()
+                            if not cached && errors.IsEmpty then
+                                match provider with
+                                | AzureBlobStorage ->
+                                    match! downloadFileToObjectCache manifestDownload wholeFileDownload getDownloadUriParameters downloadFile correlationId with
+                                    | Ok _ when requireBothHashes ->
+                                        let! valid = checkCache downloadFile.LocalFileVersion
 
-                    try
-                        sb.Append($"Some files could not be downloaded from object storage.{Environment.NewLine}")
+                                        if not valid then
+                                            let error = GraceError.Create $"Object-cache content is missing or corrupt for {relativePath}." correlationId
+                                            errors.Enqueue(struct (relativePath, error))
+                                    | Ok _ -> ()
+                                    | Error error -> errors.Enqueue(struct (relativePath, error))
+                                | _ -> errors.Enqueue(struct (relativePath, GraceError.Create (unsupportedStorageMessage provider) correlationId))
+                        with ex ->
+                            errors.Enqueue(struct (relativePath, GraceError.Create $"{ExceptionResponse.Create ex}" correlationId))
+                }
+
+            do!
+                Parallel.ForEachAsync(
+                    distinctFiles,
+                    ParallelOptions(MaxDegreeOfParallelism = MaximumConcurrentDownloads),
+                    fun downloadFile _ -> ValueTask(downloadUnlessFailed downloadFile :> Task)
+                )
+
+            if errors.IsEmpty then
+                return Ok()
+            else
+                let sb = stringBuilderPool.Get()
+
+                try
+                    sb.Append($"Some files could not be downloaded from object storage.{Environment.NewLine}")
+                    |> ignore
+
+                    for struct (relativePath, error) in errors do
+                        sb.AppendLine($"{relativePath}: {error.Error}{Environment.NewLine}{serialize error.Properties}")
                         |> ignore
 
-                        for struct (relativePath, error) in errors do
-                            sb.AppendLine($"{relativePath}: {error.Error}{Environment.NewLine}{serialize error.Properties}")
-                            |> ignore
-
-                        return Error(sb.ToString())
-                    finally
-                        stringBuilderPool.Return(sb) |> ignore
-            | AWSS3 -> return Ok()
-            | GoogleCloudStorage -> return Ok()
+                    return Error(sb.ToString())
+                finally
+                    stringBuilderPool.Return(sb) |> ignore
         }
+
+    /// Ordinary downloads rely on the client's publication check for newly downloaded bytes.
+    let internal downloadFilesFromObjectStorageWithClients manifestDownload wholeFileDownload parameters files correlationId =
+        downloadFilesFromObjectStorageCore false manifestDownload wholeFileDownload parameters files correlationId
 
     /// Downloads files from object storage that aren't already present in the local object cache.
     let downloadFilesFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (files: IEnumerable<LocalFileVersion>) (correlationId: string) =
-        let downloadFiles =
-            files
-            |> Seq.map objectStorageDownloadFileFromLocal
+        let downloadFiles = files |> Seq.map objectStorageDownloadFileFromLocal
 
         downloadFilesFromObjectStorageWithClients
             ManifestDownload.downloadFile
@@ -2234,9 +2146,7 @@ module Services =
 
     /// Scans the repository working directory and writes the Grace index file.
     let downloadFileVersionsFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (files: IEnumerable<FileVersion>) (correlationId: string) =
-        let downloadFiles =
-            files
-            |> Seq.map objectStorageDownloadFileFromFileVersion
+        let downloadFiles = files |> Seq.map objectStorageDownloadFileFromFileVersion
 
         downloadFilesFromObjectStorageWithClients
             ManifestDownload.downloadFile
@@ -2247,7 +2157,7 @@ module Services =
 
     /// Reads find file version for upload metadata data needed by the command workflow without changing remote state.
     let internal findFileVersionForUploadMetadata (fileVersions: IEnumerable<FileVersion>) (uploadMetadata: UploadMetadata) =
-        fileVersions.First (fun fileVersion ->
+        fileVersions.First(fun fileVersion ->
             fileVersion.RelativePath = uploadMetadata.RelativePath
             && fileVersion.Sha256Hash = uploadMetadata.Sha256Hash
             && fileVersion.Blake3Hash = uploadMetadata.Blake3Hash)
@@ -2296,7 +2206,7 @@ module Services =
                                                     fileVersion
                                                     (uploadMetadata.BlobUriWithSasToken)
                                                     parameters.CorrelationId
-                                                with
+                                            with
                                             | Ok _ -> ()
                                             | Error error ->
                                                 reportFileError
@@ -2314,9 +2224,7 @@ module Services =
                         return Ok(GraceReturnValue.Create parameters.FileVersions parameters.CorrelationId)
                     else
                         // use Seq.fold to create a single error message from the ConcurrentQueue<GraceError>
-                        let errorMessage =
-                            errors
-                            |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
+                        let errorMessage = errors |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
 
                         let graceError = GraceError.Create (getErrorMessage StorageError.FailedUploadingFilesToObjectStorage) parameters.CorrelationId
 
@@ -2329,15 +2237,9 @@ module Services =
     /// Uploads whole files to the configured object storage, asking `stillAllowed` before each blob write.
     let private uploadWholeFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
         match Current().ObjectStorageProvider with
-        | ObjectStorageProvider.Unknown -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
         | AzureBlobStorage ->
             uploadWholeFilesToAzureBlobStorageWithClients stillAllowed Storage.GetUploadMetadataForFiles Storage.SaveFileToObjectStorage parameters
-        | AWSS3 -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
-        | GoogleCloudStorage -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
-
-    /// Reads upload whole files to object storage data needed by the command workflow without changing remote state.
-    let private uploadWholeFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
-        uploadWholeFilesToObjectStorageWhile (fun () -> true) parameters
+        | provider -> Task.FromResult(Error(GraceError.Create (unsupportedStorageMessage provider) parameters.CorrelationId))
 
     /// Carries the parsed values consumed by the copy storage command handler.
     let private copyStorageParameters (source: GetUploadMetadataForFilesParameters) (fileVersions: FileVersion array) =
@@ -2412,9 +2314,7 @@ module Services =
                         fileVersionIndex <- fileVersionIndex + 1
 
                 if errors |> Seq.isEmpty |> not then
-                    let errorMessage =
-                        errors
-                        |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
+                    let errorMessage = errors |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
 
                     // Callers show only this error's text, so it includes the first cause. One is enough, because a lost
                     // connection fails every file the same way. The Errors property has them all.
@@ -2475,13 +2375,18 @@ module Services =
         (wholeFileUpload: (unit -> bool) -> GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>)
         (parameters: GetUploadMetadataForFilesParameters)
         =
-        let manifestClient = guardManifestUploadClient stillAllowed manifestClient
+        let provider = Current().ObjectStorageProvider
 
-        uploadFilesToObjectStorageWithClientsWhile
-            stillAllowed
-            (fun fileVersion -> ManifestUpload.uploadFileWithClient manifestClient (createManifestUploadRequest parameters fileVersion))
-            (wholeFileUpload stillAllowed)
-            parameters
+        if parameters.FileVersions.Length > 0 && provider <> AzureBlobStorage then
+            Task.FromResult(Error(GraceError.Create (unsupportedStorageMessage provider) parameters.CorrelationId))
+        else
+            let manifestClient = guardManifestUploadClient stillAllowed manifestClient
+
+            uploadFilesToObjectStorageWithClientsWhile
+                stillAllowed
+                (fun fileVersion -> ManifestUpload.uploadFileWithClient manifestClient (createManifestUploadRequest parameters fileVersion))
+                (wholeFileUpload stillAllowed)
+                parameters
 
     /// Uploads new or changed files to object storage while `stillAllowed` holds, checking it in the CLI before each
     /// SDK call that uploads a file or writes a blob or manifest step.
@@ -2489,11 +2394,7 @@ module Services =
         uploadFilesToObjectStorageWithStorageClientsWhile stillAllowed ManifestUpload.serverClient uploadWholeFilesToObjectStorageWhile parameters
 
     /// Uploads all new or changed files from a directory to object storage.
-    let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
-        uploadFilesToObjectStorageWithClients
-            (fun fileVersion -> ManifestUpload.uploadFile (createManifestUploadRequest parameters fileVersion))
-            uploadWholeFilesToObjectStorage
-            parameters
+    let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) = uploadFilesToObjectStorageWhile (fun () -> true) parameters
 
     /// Reads uploaded file version identity data needed by the command workflow without changing remote state.
     let private uploadedFileVersionIdentity (fileVersion: FileVersion) = (fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash)
@@ -2509,8 +2410,7 @@ module Services =
     /// Coordinates local unknown or same blake3 matches trusted behavior for this CLI command path.
     let private localUnknownOrSameBlake3MatchesTrusted savedBlake3 localBlake3 =
         not (String.IsNullOrWhiteSpace(string savedBlake3))
-        && (String.IsNullOrWhiteSpace(string localBlake3)
-            || savedBlake3 = localBlake3)
+        && (String.IsNullOrWhiteSpace(string localBlake3) || savedBlake3 = localBlake3)
 
     /// Tries to map find single trusted path sha match and returns a GraceError instead of throwing on unsupported input.
     let private tryFindSingleTrustedPathShaMatch
@@ -2576,35 +2476,41 @@ module Services =
                                 && block.Size > 0L
                                 && block.Size <= manifest.Size - offset
 
-                            if valid then offset <- offset + block.Size
+                            if valid then
+                                offset <- offset + block.Size
+
                             valid
 
-                        if reference.Class = "FileContentReference"
-                           && manifest.Class = "FileManifest"
-                           && manifest.FileContentHash = file.Blake3Hash
-                           && manifest.Size > 0L
-                           && ContentAddress.isValidAddress manifest.FileContentHash
-                           && manifest.Size = file.Size
-                           && manifest.ChunkingSuiteId = RabinChunking.SuiteName
-                           && not (String.IsNullOrWhiteSpace manifest.StoragePoolId)
-                           && Seq.forall validBlock manifest.Blocks
-                           && offset = file.Size
-                           && ContentAddress.computeManifestAddressForManifest manifest = manifest.ManifestAddress then
+                        if
+                            reference.Class = "FileContentReference"
+                            && manifest.Class = "FileManifest"
+                            && manifest.FileContentHash = file.Blake3Hash
+                            && manifest.Size > 0L
+                            && ContentAddress.isValidAddress manifest.FileContentHash
+                            && manifest.Size = file.Size
+                            && manifest.ChunkingSuiteId = RabinChunking.SuiteName
+                            && not (String.IsNullOrWhiteSpace manifest.StoragePoolId)
+                            && Seq.forall validBlock manifest.Blocks
+                            && offset = file.Size
+                            && ContentAddress.computeManifestAddressForManifest manifest = manifest.ManifestAddress
+                        then
                             Some reference
                         else
                             None
                     | _ -> None
-            with
-            | _ -> None
+            with _ ->
+                None
         | _ -> None
 
     /// Keep the server's exact reference without changing the recorded write time.
     let internal withConfirmedReference id (source: FileVersion) (file: LocalFileVersion) =
-        if isNull (box source.ContentReference)
-           || source.RelativePath <> file.RelativePath
-           || source.Sha256Hash <> file.Sha256Hash
-           || source.Blake3Hash <> file.Blake3Hash
-           || source.Size <> file.Size then
+        if
+            isNull (box source.ContentReference)
+            || source.RelativePath <> file.RelativePath
+            || source.Sha256Hash <> file.Sha256Hash
+            || source.Blake3Hash <> file.Blake3Hash
+            || source.Size <> file.Size
+        then
             { file with SavedContentReference = None }
         else
             let json =
@@ -2620,7 +2526,7 @@ module Services =
         let local = source.ToLocalDirectoryVersion lastWriteTimeUtc
 
         for i in 0 .. local.Files.Count - 1 do
-            local.Files[ i ] <- withConfirmedReference source.DirectoryVersionId source.Files[i] local.Files[i]
+            local.Files[i] <- withConfirmedReference source.DirectoryVersionId source.Files[i] local.Files[i]
 
         local
 
@@ -2635,7 +2541,7 @@ module Services =
             match byId.TryGetValue local.DirectoryVersionId with
             | true, source when source.Files.Count = local.Files.Count ->
                 for i in 0 .. local.Files.Count - 1 do
-                    local.Files[ i ] <- withConfirmedReference local.DirectoryVersionId source.Files[i] local.Files[i]
+                    local.Files[i] <- withConfirmedReference local.DirectoryVersionId source.Files[i] local.Files[i]
             | _ -> ()
 
 
@@ -2687,15 +2593,15 @@ module Services =
                     let mutable uploadedFileVersion = Unchecked.defaultof<FileVersion>
 
                     if uploadedByIdentity.TryGetValue(uploadedFileVersionIdentity fileVersion, &uploadedFileVersion) then
-                        directoryVersion.Files[ index ] <- uploadedFileVersion
+                        directoryVersion.Files[index] <- uploadedFileVersion
                     else
                         let mutable savedManifestBackedFileVersion = Unchecked.defaultof<FileVersion>
 
                         if savedManifestBackedByIdentity.TryGetValue(uploadedFileVersionIdentity fileVersion, &savedManifestBackedFileVersion) then
-                            directoryVersion.Files[ index ] <- savedManifestBackedFileVersion
+                            directoryVersion.Files[index] <- savedManifestBackedFileVersion
                         else
                             match tryFindSingleTrustedPathShaMatch savedManifestBackedByPathAndSha fileVersion with
-                            | Some savedManifestBackedFileVersion -> directoryVersion.Files[ index ] <- savedManifestBackedFileVersion
+                            | Some savedManifestBackedFileVersion -> directoryVersion.Files[index] <- savedManifestBackedFileVersion
                             | None -> ()
 
                 let localChildDirectories = List<LocalDirectoryVersion>()
@@ -2715,10 +2621,7 @@ module Services =
                             $"Unable to resolve child DirectoryVersionId '{childDirectoryId}' while recomputing DirectoryVersion '{directoryVersion.RelativePath}'."
 
                 let localFiles =
-                    directoryVersion
-                        .Files
-                        .Select(fun fileVersion -> fileVersion.ToLocalFileVersion localDirectoryVersion.LastWriteTimeUtc)
-                        .ToList()
+                    directoryVersion.Files.Select(fun fileVersion -> fileVersion.ToLocalFileVersion localDirectoryVersion.LastWriteTimeUtc).ToList()
 
                 let sha256Hash, blake3Hash = computeDirectoryVersionHashes directoryVersion.RelativePath localChildDirectories localFiles
 
@@ -2727,10 +2630,7 @@ module Services =
                 directoryVersions[directoryVersion.DirectoryVersionId] <- directoryVersion
                 directoryVersion
 
-        let uploadedDirectoryVersions =
-            localDirectoryVersions
-            |> Seq.map buildDirectoryVersion
-            |> Seq.toList
+        let uploadedDirectoryVersions = localDirectoryVersions |> Seq.map buildDirectoryVersion |> Seq.toList
 
         for uploadedDirectoryVersion in uploadedDirectoryVersions do
             let mutable localDirectoryVersion = Unchecked.defaultof<LocalDirectoryVersion>
@@ -2770,15 +2670,10 @@ module Services =
         // Get LocalDirectoryVersion instances for the subdirectories of this DirectoryVersion.
         let subdirectoryVersions =
             if previousDirectoryVersion.Directories.Count > 0 then
-                previousDirectoryVersion
-                    .Directories
+                previousDirectoryVersion.Directories
                     .Select(fun directoryId ->
                         match newGraceStatus.Index.TryGetValue directoryId with
-                        | true, localDirectoryVersion when
-                            localDirectoryVersion.DirectoryVersionId
-                            <> Guid.Empty
-                            ->
-                            Some localDirectoryVersion
+                        | true, localDirectoryVersion when localDirectoryVersion.DirectoryVersionId <> Guid.Empty -> Some localDirectoryVersion
                         | _ -> None)
                     .Where(fun opt -> Option.isSome opt)
                     .Select(fun opt -> Option.get opt)
@@ -2825,16 +2720,11 @@ module Services =
     let private processDirectoryChange (newGraceStatus: GraceStatus) (previousGraceStatus: GraceStatus) (difference: FileSystemDifference) =
 
         let previousDirectoryVersion =
-            previousGraceStatus
-                .Index
-                .FirstOrDefault(
-                    (fun kvp -> kvp.Value.RelativePath = difference.RelativePath),
-                    KeyValuePair(Guid.Empty, LocalDirectoryVersion.Default)
-                )
+            previousGraceStatus.Index
+                .FirstOrDefault((fun kvp -> kvp.Value.RelativePath = difference.RelativePath), KeyValuePair(Guid.Empty, LocalDirectoryVersion.Default))
                 .Value
 
-        if previousDirectoryVersion.DirectoryVersionId
-           <> Guid.Empty then
+        if previousDirectoryVersion.DirectoryVersionId <> Guid.Empty then
             Some(processChangedDirectoryVersion newGraceStatus (previousDirectoryVersion.CopyForUpdate()))
         else
             let directoryInfo = DirectoryInfo(Path.Combine(Current().RootDirectory, difference.RelativePath))
@@ -2910,10 +2800,10 @@ module Services =
 
             match! createLocalFileVersion fileInfo with
             | Some fileVersion ->
-                if fileVersion.Sha256Hash
-                   <> existingFileVersion.Sha256Hash
-                   || fileVersion.Blake3Hash
-                      <> existingFileVersion.Blake3Hash then
+                if
+                    fileVersion.Sha256Hash <> existingFileVersion.Sha256Hash
+                    || fileVersion.Blake3Hash <> existingFileVersion.Blake3Hash
+                then
                     directoryVersion.Files.RemoveAt(existingFileIndex)
                     directoryVersion.Files.Add(fileVersion)
                     directoryVersion.Size <- directoryVersion.Files.Sum(fun file -> int64 (file.Size))
@@ -2934,12 +2824,7 @@ module Services =
         let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, difference.RelativePath))
         let relativeDirectoryPath = normalizeFilePath (getLocalRelativeDirectory fileInfo.DirectoryName (Current().RootDirectory))
 
-        let directoryVersion =
-            newGraceStatus
-                .Index
-                .Values
-                .Where(fun dv -> dv.RelativePath = relativeDirectoryPath)
-                .ToList()
+        let directoryVersion = newGraceStatus.Index.Values.Where(fun dv -> dv.RelativePath = relativeDirectoryPath).ToList()
 
         match directoryVersion.Count with
         | 0 -> ()
@@ -2965,11 +2850,7 @@ module Services =
         if changedDirectoryVersions.IsEmpty then
             ()
         else
-            let relativePath =
-                changedDirectoryVersions
-                    .Keys
-                    .OrderByDescending(fun rp -> countSegments rp)
-                    .First()
+            let relativePath = changedDirectoryVersions.Keys.OrderByDescending(fun rp -> countSegments rp).First()
 
             let mutable previousDirectoryVersion = LocalDirectoryVersion.Default
 
@@ -2996,8 +2877,7 @@ module Services =
                     let replacedDirectoryIds =
                         dv.Directories
                         |> Seq.filter (fun directoryId ->
-                            if foundPrevious
-                               && directoryId = previous.DirectoryVersionId then
+                            if foundPrevious && directoryId = previous.DirectoryVersionId then
                                 true
                             else
                                 let mutable directoryVersion = LocalDirectoryVersion.Default
@@ -3011,11 +2891,9 @@ module Services =
                         |> Seq.toArray
 
                     for replacedDirectoryId in replacedDirectoryIds do
-                        dv.Directories.Remove(replacedDirectoryId)
-                        |> ignore
+                        dv.Directories.Remove(replacedDirectoryId) |> ignore
 
-                    dv.Directories.Add(newDirectoryVersion.DirectoryVersionId)
-                    |> ignore
+                    dv.Directories.Add(newDirectoryVersion.DirectoryVersionId) |> ignore
 
                     changedDirectoryVersions.AddOrUpdate(path, (fun _ -> dv), (fun _ _ -> dv))
                     |> ignore
@@ -3047,9 +2925,7 @@ module Services =
 
         let deletedDirectories =
             differences
-                .Where(fun difference ->
-                    isDirectoryChange difference
-                    && difference.DifferenceType = Delete)
+                .Where(fun difference -> isDirectoryChange difference && difference.DifferenceType = Delete)
                 .Select(fun difference -> normalizeDirectoryDifferencePath difference.RelativePath)
                 .Distinct(StringComparer.Ordinal)
                 .OrderBy(fun relativePath -> countSegments relativePath)
@@ -3072,8 +2948,7 @@ module Services =
 
         for difference in differences do
             if difference.DifferenceType = Delete then
-                deleted.Add((difference.FileSystemEntryType, difference.RelativePath))
-                |> ignore
+                deleted.Add((difference.FileSystemEntryType, difference.RelativePath)) |> ignore
 
         /// A directory deletion can cover descendants that have no separate observation.
         let rec removedDirectory (path: RelativePath) =
@@ -3082,16 +2957,12 @@ module Services =
             else
                 let separator = path.LastIndexOf('/')
 
-                separator > 0
-                && removedDirectory (path.Substring(0, separator))
+                separator > 0 && removedDirectory (path.Substring(0, separator))
 
         let paths =
             seq {
                 for directory in status.Index.Values do
-                    if
-                        deleted.Count = 0
-                        || not (removedDirectory directory.RelativePath)
-                    then
+                    if deleted.Count = 0 || not (removedDirectory directory.RelativePath) then
                         yield directory.RelativePath
 
                         for file in directory.Files do
@@ -3099,7 +2970,8 @@ module Services =
                                 yield file.RelativePath
 
                 for difference in differences do
-                    if difference.DifferenceType = Add then yield difference.RelativePath
+                    if difference.DifferenceType = Add then
+                        yield difference.RelativePath
             }
 
         tryFindRepositoryPathCollision paths
@@ -3147,17 +3019,11 @@ module Services =
         if relativePath = Constants.RootDirectoryPath then
             ()
         else
-            let deletedDirectoryVersions =
-                newGraceStatus
-                    .Index
-                    .Values
-                    .Where(fun dv -> isDirectoryPathInSubtree relativePath dv.RelativePath)
-                    .ToList()
+            let deletedDirectoryVersions = newGraceStatus.Index.Values.Where(fun dv -> isDirectoryPathInSubtree relativePath dv.RelativePath).ToList()
 
             let deletedDirectoryVersion = deletedDirectoryVersions.FirstOrDefault((fun dv -> dv.RelativePath = relativePath), LocalDirectoryVersion.Default)
 
-            if deletedDirectoryVersion.DirectoryVersionId
-               <> Guid.Empty then
+            if deletedDirectoryVersion.DirectoryVersionId <> Guid.Empty then
                 for deletedDirectoryVersion in deletedDirectoryVersions do
                     let mutable removedDirectoryVersion = LocalDirectoryVersion.Default
 
@@ -3191,7 +3057,7 @@ module Services =
             let changedDirectoryVersions = ConcurrentDictionary<RelativePath, LocalDirectoryVersion>()
             let index = GraceIndex()
 
-            for KeyValue (id, directory) in previousGraceStatus.Index do
+            for KeyValue(id, directory) in previousGraceStatus.Index do
                 index[id] <- directory.CopyForUpdate()
 
             let mutable newGraceStatus = { previousGraceStatus with Index = index }
@@ -3241,13 +3107,8 @@ module Services =
 
             if newDirectoryVersions.Count > 0 then
                 let rootExists =
-                    newGraceStatus
-                        .Index
-                        .Values
-                        .FirstOrDefault(
-                            (fun dv -> dv.RelativePath = Constants.RootDirectoryPath),
-                            LocalDirectoryVersion.Default
-                        )
+                    newGraceStatus.Index.Values
+                        .FirstOrDefault((fun dv -> dv.RelativePath = Constants.RootDirectoryPath), LocalDirectoryVersion.Default)
                         .DirectoryVersionId
                     <> Guid.Empty
 
@@ -3280,10 +3141,6 @@ module Services =
         saveParameters.DirectoryVersions <- directoryVersions.ToList()
 
         DirectoryVersion.SaveDirectoryVersions saveParameters
-
-    /// Reads upload directory versions data needed by the command workflow without changing remote state.
-    let uploadDirectoryVersions (localDirectoryVersions: List<LocalDirectoryVersion>) correlationId =
-        saveDirectoryVersions (localDirectoryVersions.Select(fun ldv -> ldv.ToDirectoryVersion)) correlationId
 
     /// Reads saved directory versions for root directory from ParseResult, local configuration, or Grace ids.
     let getSavedDirectoryVersionsForRootDirectory (rootDirectoryId: DirectoryVersionId) (correlationId: CorrelationId) =
@@ -3331,8 +3188,7 @@ module Services =
             |> Seq.filter (fun localDirectoryVersion -> not (savedDirectoryVersionIds.Contains localDirectoryVersion.DirectoryVersionId))
             |> Seq.map (fun localDirectoryVersion -> localDirectoryVersion.ToDirectoryVersion)
 
-        Seq.append savedDirectoryVersions unreturnedDirectoryVersions
-        |> Seq.toArray
+        Seq.append savedDirectoryVersions unreturnedDirectoryVersions |> Seq.toArray
 
     /// Reads one DirectoryVersion's state. A DirectoryVersion the server does not have answers with the typed missing id.
     let getDirectoryVersionForRecovery (directoryVersionId: DirectoryVersionId) (correlationId: CorrelationId) =
@@ -3392,9 +3248,7 @@ module Services =
     let withMissingDirectoryVersionIdsFrom (source: GraceError) (error: GraceError) =
         match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get source with
         | [||] -> error
-        | missingIds ->
-            error
-            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
+        | missingIds -> error |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
 
     /// A save's DirectoryVersions after a rebuild of the ones the server no longer has.
     type private RebuiltDirectoryVersions =
@@ -3483,7 +3337,7 @@ module Services =
         let saved = List<DirectoryVersion>()
         let mutable complete = true
 
-        for KeyValue (id, local) in previous.Index do
+        for KeyValue(id, local) in previous.Index do
             if complete then
                 let directory = local.ToDirectoryVersion
                 complete <- id = local.DirectoryVersionId
@@ -3501,7 +3355,8 @@ module Services =
                 saved.Add directory
 
         if
-            complete && required.Count = 0
+            complete
+            && required.Count = 0
             && Result.isOk (LocalStateDb.validateCompleteStatusTree previous)
         then
             Some(saved.ToArray())
@@ -3550,7 +3405,8 @@ module Services =
                 for fileVersion in unreferencedFiles do
                     let! available = operations.EnsureLocalFileContent fileVersion
 
-                    if not available then unavailablePaths.Add(string fileVersion.RelativePath)
+                    if not available then
+                        unavailablePaths.Add(string fileVersion.RelativePath)
 
                 if unavailablePaths.Count > 0 then
                     let pathsText = String.Join(", ", unavailablePaths |> Seq.distinct |> Seq.sort)
@@ -3581,10 +3437,7 @@ module Services =
         =
         task {
             match savedDirectoryVersionsResult with
-            | Ok savedDirectoryVersions when
-                (savedTreeGaps previousRootDirectoryId savedDirectoryVersions)
-                    .Length = 0
-                ->
+            | Ok savedDirectoryVersions when (savedTreeGaps previousRootDirectoryId savedDirectoryVersions).Length = 0 ->
                 return Ok(savedDirectoryVersions, uploadedFileVersions)
             | Ok savedDirectoryVersions ->
                 match! reconstructFileVersionsForIncompleteSavedTree operations newDirectoryVersions savedDirectoryVersions uploadedFileVersions with
@@ -3614,9 +3467,7 @@ module Services =
                 let! read = readTree previous.RootDirectoryId
                 let! resolved = resolveSavedTreeFileVersions operations previous.RootDirectoryId read newDirectories uploaded
 
-                return
-                    resolved
-                    |> Result.map (fun (saved, files) -> saved, files, saved)
+                return resolved |> Result.map (fun (saved, files) -> saved, files, saved)
         }
 
     /// Classifies the DirectoryVersions under the reported missing ones and returns every missing id, reported or found.
@@ -3644,7 +3495,8 @@ module Services =
 
             let enqueueChildren (id: DirectoryVersionId) =
                 for childId in byId[id].Directories do
-                    if byId.ContainsKey childId && visited.Add childId then pending.Enqueue childId
+                    if byId.ContainsKey childId && visited.Add childId then
+                        pending.Enqueue childId
 
             for reportedId in reportedMissingIds do
                 enqueueChildren reportedId
@@ -3749,15 +3601,9 @@ module Services =
                         pending.Enqueue child
                     | _ -> ()
 
-            let inTree =
-                HashSet<DirectoryVersionId>(
-                    treeOrder
-                    |> Seq.map (fun ldv -> ldv.DirectoryVersionId)
-                )
+            let inTree = HashSet<DirectoryVersionId>(treeOrder |> Seq.map (fun ldv -> ldv.DirectoryVersionId))
 
-            let unknownIds =
-                reportedMissingIds
-                |> Array.filter (fun id -> not (inTree.Contains id))
+            let unknownIds = reportedMissingIds |> Array.filter (fun id -> not (inTree.Contains id))
 
             if unknownIds.Length > 0 then
                 let unknownText = String.Join(", ", unknownIds)
@@ -3769,11 +3615,7 @@ module Services =
                             correlationId
                     )
             else
-                let thisSaveIds =
-                    HashSet<DirectoryVersionId>(
-                        newDirectoryVersions
-                        |> Seq.map (fun ldv -> ldv.DirectoryVersionId)
-                    )
+                let thisSaveIds = HashSet<DirectoryVersionId>(newDirectoryVersions |> Seq.map (fun ldv -> ldv.DirectoryVersionId))
 
                 let survivors = List<DirectoryVersion>()
 
@@ -3797,9 +3639,12 @@ module Services =
 
                     // The FileVersions the save already holds: what it sent, what it read, and the survivors it classified.
                     let heldFileVersions =
-                        Seq.concat [ directoryVersionsToSave :> seq<DirectoryVersion>
-                                     knownDirectoryVersions
-                                     survivors ]
+                        Seq.concat
+                            [
+                                directoryVersionsToSave :> seq<DirectoryVersion>
+                                knownDirectoryVersions
+                                survivors
+                            ]
                         |> Seq.collect (fun directoryVersion -> directoryVersion.Files)
                         |> Seq.toArray
 
@@ -3810,7 +3655,8 @@ module Services =
                     for fileVersion in missingFiles do
                         let! available = operations.EnsureLocalFileContent fileVersion
 
-                        if not available then unavailablePaths.Add(string fileVersion.RelativePath)
+                        if not available then
+                            unavailablePaths.Add(string fileVersion.RelativePath)
 
                     if unavailablePaths.Count > 0 then
                         let pathsText = String.Join(", ", unavailablePaths |> Seq.distinct |> Seq.sort)
@@ -3865,10 +3711,13 @@ module Services =
                             let rebuiltDirectoryVersions =
                                 applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
                                     (Seq.append heldFileVersions uploadedFileVersions)
-                                    (Seq.concat [ knownDirectoryVersions :> seq<DirectoryVersion>
-                                                  directoryVersionsToSave
-                                                  survivors
-                                                  unaffectedDirectoryVersions ])
+                                    (Seq.concat
+                                        [
+                                            knownDirectoryVersions :> seq<DirectoryVersion>
+                                            directoryVersionsToSave
+                                            survivors
+                                            unaffectedDirectoryVersions
+                                        ])
                                     rebuiltLocals
 
                             // Reusing a held FileVersion can fill in a blank BLAKE3, which is part of the directory hash
@@ -3892,8 +3741,9 @@ module Services =
                             else
                                 let index = GraceIndex()
 
-                                for KeyValue (id, ldv) in graceStatus.Index do
-                                    if not (affected.Contains id) then index[id] <- ldv
+                                for KeyValue(id, ldv) in graceStatus.Index do
+                                    if not (affected.Contains id) then
+                                        index[id] <- ldv
 
                                 for rebuilt in rebuiltLocals do
                                     index[rebuilt.DirectoryVersionId] <- rebuilt
@@ -3939,7 +3789,7 @@ module Services =
             | Error error -> return Error error
             | Ok rebuilt ->
                 match! operations.SaveDirectoryVersions rebuilt.DirectoryVersionsToSave with
-                | Ok () ->
+                | Ok() ->
                     retainSavedReferences rebuilt.NewDirectoryVersions rebuilt.DirectoryVersionsToSave
 
                     return
@@ -3974,7 +3824,7 @@ module Services =
         =
         task {
             match! operations.SaveDirectoryVersions directoryVersionsToSave with
-            | Ok () ->
+            | Ok() ->
                 retainSavedReferences newDirectoryVersions directoryVersionsToSave
 
                 return
@@ -4080,7 +3930,7 @@ module Services =
         task {
             match! resolveSaveInputs operations previousGraceStatus readSavedTree newDirectoryVersions uploadedFileVersions with
             | Error error -> return Error error
-            | Ok (savedDirectoryVersions, fileVersions, serverDirectories) ->
+            | Ok(savedDirectoryVersions, fileVersions, serverDirectories) ->
                 let directoryVersionsToSave =
                     applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
                         fileVersions
@@ -4094,7 +3944,7 @@ module Services =
                         newDirectoryVersions
                         directoryVersionsToSave
                         serverDirectories
-                    with
+                with
                 | Error error -> return Error error
                 | Ok outcome ->
                     let outcome = { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
@@ -4109,7 +3959,7 @@ module Services =
 
                             match! createReferenceWithRecovery operations guardedCreateReference outcome with
                             | Error error -> return Error error
-                            | Ok (created, finalOutcome) ->
+                            | Ok(created, finalOutcome) ->
                                 return Ok(Some({ finalOutcome with GraceStatus = syncGraceStatusRootDirectoryHash finalOutcome.GraceStatus }, Some created))
         }
 
@@ -4123,11 +3973,8 @@ module Services =
     let createWatchReferenceWithRecovery
         (operations: MissingDirectoryVersionRecoveryOperations)
         (readGraceStatusWithRevision: unit -> Task<GraceStatus * int64>)
-        (applyGraceStatusIfRevision: int64
-                                         -> GraceStatus
-                                         -> IEnumerable<LocalDirectoryVersion>
-                                         -> IEnumerable<FileSystemDifference>
-                                         -> Task<Result<int64, int64>>)
+        (applyGraceStatusIfRevision:
+            int64 -> GraceStatus -> IEnumerable<LocalDirectoryVersion> -> IEnumerable<FileSystemDifference> -> Task<Result<int64, int64>>)
         (createReference: LocalDirectoryVersion -> Task<Result<'T, GraceError>>)
         (watchRoot: LocalDirectoryVersion)
         : Task<Result<'T * DirectoryVersionUploadOutcome option, GraceError>>
@@ -4141,16 +3988,16 @@ module Services =
                 | missingIds ->
                     let! (graceStatus, revision) = readGraceStatusWithRevision ()
 
-                    if graceStatus.RootDirectoryId
-                       <> watchRoot.DirectoryVersionId
-                       || (getRootDirectoryVersion graceStatus)
-                           .DirectoryVersionId
-                          <> watchRoot.DirectoryVersionId then
+                    if
+                        graceStatus.RootDirectoryId <> watchRoot.DirectoryVersionId
+                        || (getRootDirectoryVersion graceStatus).DirectoryVersionId
+                           <> watchRoot.DirectoryVersionId
+                    then
                         return Error error
                     else
                         match! recoverMissingReferenceTree operations createReference graceStatus (List<LocalDirectoryVersion>()) Array.empty missingIds with
                         | Error recoveryError -> return Error recoveryError
-                        | Ok (created, outcome) ->
+                        | Ok(created, outcome) ->
                             match! applyGraceStatusIfRevision revision outcome.GraceStatus outcome.NewDirectoryVersions (List<FileSystemDifference>()) with
                             | Ok _ -> return Ok(created, Some outcome)
                             | Error _ ->
@@ -4168,19 +4015,14 @@ module Services =
     let private localRepositoryScopeSegment (value: string) =
         let normalizedValue = if String.IsNullOrWhiteSpace(value) then "empty" else value.Trim()
 
-        Convert
-            .ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalizedValue)))
-            .ToLowerInvariant()
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalizedValue))).ToLowerInvariant()
 
     /// Gets the normalized repository root text used to keep local coordination files scoped to one checkout.
     let private localRepositoryRootScope (rootDirectory: string) =
         if String.IsNullOrWhiteSpace(rootDirectory) then
             "empty-root"
         else
-            let normalizedRoot =
-                Path
-                    .GetFullPath(rootDirectory)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            let normalizedRoot = Path.GetFullPath(rootDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
 
             if runningOnWindows then normalizedRoot.ToUpperInvariant() else normalizedRoot
 
@@ -4198,10 +4040,7 @@ module Services =
             else
                 localRepositoryScopeSegment repositoryName
 
-        let rootScope =
-            rootDirectory
-            |> localRepositoryRootScope
-            |> localRepositoryScopeSegment
+        let rootScope = rootDirectory |> localRepositoryRootScope |> localRepositoryScopeSegment
 
         let branchScope =
             if branchId <> Guid.Empty then
@@ -4222,10 +4061,7 @@ module Services =
 
     /// Gets the Watch status path for one working directory. Every Branch uses the same file, and its contents name the Branch.
     let internal IpcFileNameForRootDirectory (rootDirectory: string) =
-        let rootScope =
-            rootDirectory
-            |> localRepositoryRootScope
-            |> localRepositoryScopeSegment
+        let rootScope = rootDirectory |> localRepositoryRootScope |> localRepositoryScopeSegment
 
         getNativeFilePath (Path.Combine(Path.GetTempPath(), "Grace", "working-directories", rootScope, Constants.IpcFileName))
 
@@ -4253,18 +4089,13 @@ module Services =
                             ReadError = None
                             WatchIsRunning = false
                         }
-                with
-                | _ ->
+                with _ ->
                     return
                         {
                             Exists = true
                             Status = None
                             PersistedMode = None
-                            SafetyFlags =
-                                [|
-                                    "unreadableStatus"
-                                    "requiresExplicitResync"
-                                |]
+                            SafetyFlags = [| "unreadableStatus"; "requiresExplicitResync" |]
                             ReadError = Some "The Grace Watch status file exists but could not be read."
                             WatchIsRunning = false
                         }
@@ -4274,11 +4105,7 @@ module Services =
                         Exists = false
                         Status = None
                         PersistedMode = None
-                        SafetyFlags =
-                            [|
-                                "missingStatus"
-                                "requiresExplicitResync"
-                            |]
+                        SafetyFlags = [| "missingStatus"; "requiresExplicitResync" |]
                         ReadError = None
                         WatchIsRunning = false
                     }
@@ -4288,9 +4115,8 @@ module Services =
     let private inspectGraceWatchStatusAtPath ipcFileName =
         task {
             let! watchIsRunning, read =
-                WatchSession.readStatusAfterLock
-                    (fun () -> watchLockOperations.Observe(watchLockFileName ipcFileName))
-                    (fun () -> readGraceWatchStatusAtPath ipcFileName)
+                WatchSession.readStatusAfterLock (fun () -> watchLockOperations.Observe(watchLockFileName ipcFileName)) (fun () ->
+                    readGraceWatchStatusAtPath ipcFileName)
 
             let inspection = { read with WatchIsRunning = watchIsRunning }
 
@@ -4324,9 +4150,7 @@ module Services =
         =
         let current = Current()
 
-        let hasPendingWatchWork =
-            pendingWorkOverride
-            |> Option.defaultWith hasGraceWatchPendingWorkForStatus
+        let hasPendingWatchWork = pendingWorkOverride |> Option.defaultWith hasGraceWatchPendingWorkForStatus
 
         let directoryIds =
             match directoryIdsOverride with
@@ -4383,9 +4207,7 @@ module Services =
         }
 
     /// Checks if the Grace Watch status is within the past 5m.
-    let private isGraceWatchStatusFresh (graceWatchStatus: GraceWatchStatus) =
-        graceWatchStatus.UpdatedAt > getCurrentInstant()
-            .Minus(Duration.FromMinutes(5.0))
+    let private isGraceWatchStatusFresh (graceWatchStatus: GraceWatchStatus) = graceWatchStatus.UpdatedAt > getCurrentInstant().Minus(Duration.FromMinutes(5.0))
 
     /// Checks if the Grace Watch status is valid and has data.
     let private isGraceWatchStatusUsable (graceWatchStatus: GraceWatchStatus) =
@@ -4396,8 +4218,7 @@ module Services =
     /// Writes Grace Watch IPC JSON to disk after the caller has acquired the status write gate.
     let private writeGraceWatchStatusWithPersistedModeCore persistedModeOverride fileMode graceWatchStatus =
         task {
-            Directory.CreateDirectory(Path.GetDirectoryName(IpcFileName()))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(IpcFileName())) |> ignore
 
             use fileStream = new FileStream(IpcFileName(), fileMode, FileAccess.Write, FileShare.None)
 
@@ -4446,8 +4267,7 @@ module Services =
                     graceWatchStatusWriteGate.Release() |> ignore
 
                 logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
-            with
-            | ex ->
+            with ex ->
                 logToAnsiConsole Colors.Error $"Exception in updateGraceWatchInterprocessFile."
                 logToAnsiConsole Colors.Error $"ex.GetType: {ex.GetType().FullName}{Environment.NewLine}{Environment.NewLine}"
                 logToAnsiConsole Colors.Error $"ex.Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
@@ -4476,11 +4296,7 @@ module Services =
         let pendingWorkOverride =
             if shouldPreserveLiveWork then
                 match inspection.Status, inspection.EffectiveMode with
-                | Some status, Some GraceWatchRuntimeMode.HealthyIncremental ->
-                    Some(
-                        status.HasPendingWatchWork
-                        || not status.IsWorkingTreeClean
-                    )
+                | Some status, Some GraceWatchRuntimeMode.HealthyIncremental -> Some(status.HasPendingWatchWork || not status.IsWorkingTreeClean)
                 | Some _, Some _ -> Some true
                 | _ -> None
             else
@@ -4512,8 +4328,7 @@ module Services =
 
                     let! boundaryInspection = inspectGraceWatchStatus ()
 
-                    if boundaryInspection.WatchIsRunning
-                       && boundaryInspection.Status.IsSome then
+                    if boundaryInspection.WatchIsRunning && boundaryInspection.Status.IsSome then
                         let persistedModeOverride, pendingWorkOverride = liveWorkPreservationFromInspection boundaryInspection
 
                         // Watch can delete its status after the lock check. Never recreate it on Watch's behalf.
@@ -4521,8 +4336,7 @@ module Services =
                         logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
                 finally
                     graceWatchStatusWriteGate.Release() |> ignore
-            with
-            | ex ->
+            with ex ->
                 logToAnsiConsole Colors.Error $"Exception in updateGraceWatchInterprocessFile."
                 logToAnsiConsole Colors.Error $"ex.GetType: {ex.GetType().FullName}{Environment.NewLine}{Environment.NewLine}"
                 logToAnsiConsole Colors.Error $"ex.Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
@@ -4556,8 +4370,7 @@ module Services =
                     do! writeGraceWatchStatusWithPersistedModeCore None FileMode.Create newGraceWatchStatus
                 finally
                     graceWatchStatusWriteGate.Release() |> ignore
-            with
-            | ex ->
+            with ex ->
                 logToAnsiConsole Colors.Error $"Exception in updateGraceWatchInterprocessFile."
                 logToAnsiConsole Colors.Error $"ex.GetType: {ex.GetType().FullName}{Environment.NewLine}{Environment.NewLine}"
                 logToAnsiConsole Colors.Error $"ex.Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
@@ -4615,7 +4428,8 @@ module Services =
                     return None
             with
             // A new file is empty, and a killed Watch can leave a partial one. Neither has a root to keep.
-            | _ -> return None
+            | _ ->
+                return None
         }
 
     /// Claims the working directory for this Watch and holds its lock, or reports that another Watch owns it.
@@ -4626,8 +4440,7 @@ module Services =
             let lockFileName = watchLockFileName ipcFileName
             let claimStatus = createGraceWatchStartupClaim ()
 
-            Directory.CreateDirectory(Path.GetDirectoryName(ipcFileName))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(ipcFileName)) |> ignore
 
             let operations: WatchSession.StartupOperations<FileStream, GraceWatchStatus option> =
                 {
@@ -4635,8 +4448,8 @@ module Services =
                         fun () ->
                             try
                                 Some(new FileStream(ipcFileName, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
-                            with
-                            | :? IOException -> None
+                            with :? IOException ->
+                                None
                     ObserveLock = fun () -> watchLockOperations.Observe lockFileName
                     WriteClaim =
                         fun fileStream ->
@@ -4653,7 +4466,7 @@ module Services =
 
             match! WatchSession.start 20 operations with
             | None -> return { Claimed = false; RetainedStatus = None }
-            | Some (watchLock, retainedStatus) ->
+            | Some(watchLock, retainedStatus) ->
                 heldWatchLock <- Some watchLock
                 graceWatchStatusUpdateTime <- claimStatus.UpdatedAt
                 publishedConfigurationVersionId <- Some claimStatus.ConfigurationVersionId
@@ -4666,9 +4479,6 @@ module Services =
             let! claim = claimGraceWatchInterprocessFile ()
             return claim.Claimed
         }
-
-    /// Checks if a file already exists in the object cache.
-    let isFileInObjectCache (fileVersion: LocalFileVersion) = task { return File.Exists(fileVersion.FullObjectPath) }
 
     /// Combines fetched and local DirectoryVersions, keeping only those reachable from the selected root.
     let updateGraceStatusWithNewDirectoryVersionsFromServer
@@ -4703,8 +4513,7 @@ module Services =
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Replacing existing DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
-                newGraceIndex.TryRemove(existingDirectoryVersionId, &dvForDeletions)
-                |> ignore
+                newGraceIndex.TryRemove(existingDirectoryVersionId, &dvForDeletions) |> ignore
 
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Removed old DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
@@ -4898,12 +4707,7 @@ module Services =
                             logToAnsiConsole Colors.Verbose $"Downloaded {fileVersion.FullObjectPath} from the object storage provider."
 
                             ()
-                        | Error error ->
-                            logToAnsiConsole
-                                Colors.Error
-                                $"An error occurred while downloading a file from the object storage provider. CorrelationId: {correlationId}."
-
-                            logToAnsiConsole Colors.Error $"{error}"
+                        | Error error -> invalidOp error
 
                     if existingFileOnDisk.Exists then
                         // Need to compare existing file to new version from the object cache.
@@ -4928,14 +4732,13 @@ module Services =
 
                             // If the length or content identity changes in the new version, we'll delete the
                             //   file in the working directory, and copy the version from the object cache to replace it.
-                            if not lengthMatches
-                               || fileVersionFromPreviousGraceStatus.Sha256Hash
-                                  <> fileVersion.Sha256Hash
-                               || (fileVersionFromPreviousGraceStatus.Blake3Hash
-                                   <> Blake3Hash String.Empty
-                                   && fileVersion.Blake3Hash <> Blake3Hash String.Empty
-                                   && fileVersionFromPreviousGraceStatus.Blake3Hash
-                                      <> fileVersion.Blake3Hash) then
+                            if
+                                not lengthMatches
+                                || fileVersionFromPreviousGraceStatus.Sha256Hash <> fileVersion.Sha256Hash
+                                || (fileVersionFromPreviousGraceStatus.Blake3Hash <> Blake3Hash String.Empty
+                                    && fileVersion.Blake3Hash <> Blake3Hash String.Empty
+                                    && fileVersionFromPreviousGraceStatus.Blake3Hash <> fileVersion.Blake3Hash)
+                            then
                                 //logToAnsiConsole
                                 //    Colors.Verbose
                                 //    $"Replacing {fileVersion.FullName}; previous length: {fileVersionFromPreviousGraceStatus.Size}; new length: {fileVersion.Size}."
@@ -4969,10 +4772,12 @@ module Services =
                     //    that means that it was deleted, and we should delete it from the working directory.
                     let relativeSubdirectoryPath = Path.GetRelativePath(Current().RootDirectory, subdirectoryInfo.FullName)
 
-                    if not
-                       <| (subdirectoryVersions
-                           |> Seq.exists (fun subdirectoryVersion -> subdirectoryVersion.RelativePath = relativeSubdirectoryPath))
-                       && shouldNotIgnoreDirectory subdirectoryInfo.FullName then
+                    if
+                        not
+                        <| (subdirectoryVersions
+                            |> Seq.exists (fun subdirectoryVersion -> subdirectoryVersion.RelativePath = relativeSubdirectoryPath))
+                        && shouldNotIgnoreDirectory subdirectoryInfo.FullName
+                    then
                         //logToAnsiConsole Colors.Verbose $"Deleting directory {subdirectoryInfo.FullName}."
                         subdirectoryInfo.Delete(true)
 
@@ -4982,9 +4787,11 @@ module Services =
                     // If we don't have this file in the new version of the directory, and it's a file that we shouldn't ignore,
                     //   that means that it was deleted, and we should delete it from the working directory.
                     // Ignored files get... ignored.
-                    if not
-                       <| newLocalFileVersions.Any(fun fileVersion -> fileVersion.FullName = fileInfo.FullName)
-                       && not <| shouldIgnoreFile fileInfo.FullName then
+                    if
+                        not
+                        <| newLocalFileVersions.Any(fun fileVersion -> fileVersion.FullName = fileInfo.FullName)
+                        && not <| shouldIgnoreFile fileInfo.FullName
+                    then
                         //logToAnsiConsole Colors.Verbose $"Deleting file {fileInfo.FullName}."
                         fileInfo.Delete()
         }
@@ -5058,11 +4865,8 @@ module Services =
             /// Reads local status with the revision it reflects, for a write that must not overwrite a concurrent one.
             ReadGraceStatusWithRevision: unit -> Task<GraceStatus * int64>
             /// Writes local status only if it is still at the given revision; Error carries the revision found instead.
-            ApplyGraceStatusIncrementalIfRevision: int64
-                -> GraceStatus
-                -> IEnumerable<LocalDirectoryVersion>
-                -> IEnumerable<FileSystemDifference>
-                -> Task<Result<int64, int64>>
+            ApplyGraceStatusIncrementalIfRevision:
+                int64 -> GraceStatus -> IEnumerable<LocalDirectoryVersion> -> IEnumerable<FileSystemDifference> -> Task<Result<int64, int64>>
             CreateSaveReference: LocalDirectoryVersion -> string -> Task<Result<ReferenceId, GraceError>>
             EnsureLocalFileContent: LocalFileVersion -> Task<bool>
             NewDirectoryVersionId: unit -> DirectoryVersionId
@@ -5109,11 +4913,7 @@ module Services =
         differences
         |> Seq.iter (fun difference ->
             match difference.DifferenceType, difference.FileSystemEntryType with
-            | (DifferenceType.Add
-              | DifferenceType.Change),
-              FileSystemEntryType.File ->
-                changedFilePaths.Add(difference.RelativePath)
-                |> ignore
+            | (DifferenceType.Add | DifferenceType.Change), FileSystemEntryType.File -> changedFilePaths.Add(difference.RelativePath) |> ignore
             | _ -> ())
 
         directoryVersions
@@ -5207,9 +5007,9 @@ module Services =
                         operations.ApplyGraceStatusIncrementalIfRevision
                         createReference
                         rootDirectoryVersion
-                    with
+                with
                 | Error error -> return Error error
-                | Ok (referenceId, recovered) ->
+                | Ok(referenceId, recovered) ->
                     let finalRoot =
                         match recovered with
                         | None -> rootDirectoryVersion
@@ -5247,7 +5047,7 @@ module Services =
                                 graceWatchStatus.RootDirectorySha256Hash
                                 graceWatchStatus.RootDirectoryBlake3Hash
                                 branchDto
-                            with
+                        with
                         | Some referenceDto ->
                             return
                                 Ok(
@@ -5291,7 +5091,7 @@ module Services =
 
                                     match! createReferenceWithRecovery recoveryOperations createReference outcome with
                                     | Error error -> return Error error
-                                    | Ok (referenceId, finalOutcome) ->
+                                    | Ok(referenceId, finalOutcome) ->
                                         if differences.Count > 0 || finalOutcome.Recovered then
                                             do! operations.ApplyGraceStatusIncremental finalOutcome.GraceStatus finalOutcome.NewDirectoryVersions differences
 
@@ -5320,7 +5120,7 @@ module Services =
                                     previousGraceStatus.RootDirectorySha256Hash
                                     previousGraceStatus.RootDirectoryBlake3Hash
                                     branchDto
-                                with
+                            with
                             | Some referenceDto ->
                                 return
                                     Ok(
@@ -5356,7 +5156,7 @@ module Services =
 
                                 match! resolveSaveInputs recoveryOperations previousGraceStatus readTree newDirectoryVersions uploadedFileVersions with
                                 | Error error -> return Error error
-                                | Ok (savedDirectoryVersions, uploadedFileVersions, serverDirectories) ->
+                                | Ok(savedDirectoryVersions, uploadedFileVersions, serverDirectories) ->
                                     let uploadedDirectoryVersions =
                                         applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
                                             uploadedFileVersions
@@ -5373,7 +5173,7 @@ module Services =
                                             newDirectoryVersions
                                             uploadedDirectoryVersions
                                             serverDirectories
-                                        with
+                                    with
                                     | Error error -> return Error error
                                     | Ok outcome ->
                                         let outcome =
@@ -5427,12 +5227,8 @@ module Services =
                         }
 
                     //logToConsole $"filePath: {filePath}; tempFilePath: {tempFilePath}"
-                    let mutable iteration = 0
 
-                    Constants.DefaultFileCopyRetryPolicy.Execute (fun () ->
-                        //iteration <- iteration + 1
-                        //logToAnsiConsole Colors.Deemphasized $"Attempt #{iteration} to copy file to object directory..."
-                        File.Copy(sourceFileName = filePath, destFileName = tempFilePath, overwrite = true))
+                    Constants.DefaultFileCopyRetryPolicy.Execute(fun () -> File.Copy(sourceFileName = filePath, destFileName = tempFilePath, overwrite = true))
 
                     // Now that we've copied it, compute the SHA-256 hash.
                     let relativeFilePath = Path.GetRelativePath(Current().RootDirectory, filePath)
@@ -5477,15 +5273,15 @@ module Services =
                             false
                         else
                             //logToConsole $"Before moving temp file to object storage..."
-                            Directory.CreateDirectory(objectDirectoryPath)
-                            |> ignore // No-op if the directory already exists
+                            Directory.CreateDirectory(objectDirectoryPath) |> ignore // No-op if the directory already exists
 
                             try
                                 File.Move(tempFilePath, objectFilePath)
                                 true
                             with
                             // Another process, such as Watch, just put a file here. Its content is checked below like any other existing file's.
-                            | :? IOException when File.Exists(objectFilePath) -> false
+                            | :? IOException when File.Exists(objectFilePath) ->
+                                false
 
                     let mutable ready = movedIntoPlace
                     let mutable delayMs = 50
@@ -5497,17 +5293,14 @@ module Services =
                             let! existingFileContentHash = computeBlake3ForFile objectFileStream
                             do! objectFileStream.DisposeAsync()
 
-                            if Blake3Hash $"{existingFileContentHash}"
-                               <> blake3Hash then
+                            if Blake3Hash $"{existingFileContentHash}" <> blake3Hash then
                                 File.Move(tempFilePath, objectFilePath, true)
 
                             ready <- true
-                        with
-                        | ex when
+                        with ex when
                             delayMs <= 400
                             && OperatingSystem.IsWindows()
-                            && (ex.HResult = 0x80070020 || ex.HResult = 0x80070005)
-                            ->
+                            && (ex.HResult = 0x80070020 || ex.HResult = 0x80070005) ->
                             do! wait delayMs
                             delayMs <- delayMs * 2
 
@@ -5517,13 +5310,8 @@ module Services =
                     let message = $"File {filePath} does not exist."
                     reportFileError message [ message ]
                     return None
-            with
-            | ex ->
-                reportFileError
-                    $"Error copying {filePath}: {ex.Message}"
-                    [
-                        $"Exception in copyToObjectDirectory: {ExceptionResponse.Create ex}"
-                    ]
+            with ex ->
+                reportFileError $"Error copying {filePath}: {ex.Message}" [ $"Exception in copyToObjectDirectory: {ExceptionResponse.Create ex}" ]
 
                 return None
         }
@@ -5551,6 +5339,12 @@ module Services =
                     .Where(fun relativePathOption -> relativePathOption.IsSome)
                     .Select(fun relativePath -> relativePath.Value)
             //logToAnsiConsole Colors.Verbose $"relativePathsOfUpdatedFiles: {serialize relativePathsOfUpdatedFiles}"
+
+            // Save and Diff stage the files before they ask for upload URLs. Refuse before the first cache write.
+            let provider = Current().ObjectStorageProvider
+
+            if provider <> AzureBlobStorage && relativePathsOfUpdatedFiles.Any() then
+                invalidOp (unsupportedStorageMessage provider)
 
             // Create new LocalFileVersion instances for each updated file.
             let increment =
@@ -5586,36 +5380,20 @@ module Services =
             return newFileVersions
         }
 
-    /// Checks that the object cache holds a file with this version's size and hash. A file with the right name can still have the wrong bytes,
-    /// because an older client could be stopped partway through writing it.
-    let private objectCacheHasContent (fileVersion: LocalFileVersion) =
-        task {
-            try
-                let cachedFile = FileInfo(getLocalObjectCachePathForFileVersion fileVersion.ToFileVersion)
-
-                if not cachedFile.Exists
-                   || cachedFile.Length <> fileVersion.Size then
-                    return false
-                else
-                    use stream = cachedFile.Open(fileStreamOptionsRead)
-                    let! sha256Hash, blake3Hash = computeHashesForFile stream fileVersion.RelativePath
-
-                    return
-                        Sha256Hash $"{sha256Hash}" = fileVersion.Sha256Hash
-                        && (String.IsNullOrWhiteSpace fileVersion.Blake3Hash
-                            || Blake3Hash $"{blake3Hash}" = fileVersion.Blake3Hash)
-            with
-            // The caller then tries to copy the working file, which reports the path and the reason if this file still can't be opened.
-            | :? IOException
-            | :? UnauthorizedAccessException -> return false
-        }
-
     /// Makes one file's recorded bytes available in the local object cache. Uses the cached file when its content matches.
     /// Otherwise copies the working-tree file in, and only accepts it when its SHA-256 and BLAKE3 hashes match the recorded
     /// file, so the cache never holds other bytes under the recorded name.
     let ensureLocalFileContentInObjectCache (fileVersion: LocalFileVersion) =
         task {
-            let! hasContent = objectCacheHasContent fileVersion
+            let! hasContent =
+                task {
+                    try
+                        return! checkObjectCacheContent true fileVersion
+                    with
+                    // Try the working file if the cached copy can't be read.
+                    | :? IOException
+                    | :? UnauthorizedAccessException -> return false
+                }
 
             if hasContent then
                 return true
@@ -5647,7 +5425,10 @@ module Services =
                         ValueTask(
                             task {
                                 let! hasContent = ensureLocalFileContentInObjectCache fileVersion
-                                if not hasContent then missingFiles.Enqueue(fileVersion.RelativePath)
+
+                                if not hasContent then
+                                    missingFiles.Enqueue(fileVersion.RelativePath)
+
                                 onFileDone ()
                             }
                         ))
@@ -5783,9 +5564,7 @@ module Services =
         let normalizedName = optionName.TrimStart('-')
 
         /// Evaluates has alias against parsed options and command state.
-        let hasAlias alias =
-            option.Aliases
-            |> Seq.exists (fun optionAlias -> optionAlias = alias)
+        let hasAlias alias = option.Aliases |> Seq.exists (fun optionAlias -> optionAlias = alias)
 
         option.Name = optionName
         || option.Name = normalizedName
@@ -5799,8 +5578,8 @@ module Services =
     let private tryFindSymbolResultByName (parseResult: ParseResult) (name: string) =
         try
             ValueSome(parseResult.GetResult(name))
-        with
-        | :? ArgumentException -> ValueNone
+        with :? ArgumentException ->
+            ValueNone
 
     /// Gets the parse result for a symbol by name, or null when it wasn't supplied or isn't declared in the built tree.
     let getResultByName (parseResult: ParseResult) (name: string) : SymbolResult =
@@ -5818,8 +5597,10 @@ module Services =
     let rec private hasOptionInCommandResult (commandResult: CommandResult) (optionName: string) =
         if isNull commandResult then
             false
-        elif commandResult.Command.Options
-             |> Seq.exists (fun option -> matchesOptionName option optionName) then
+        elif
+            commandResult.Command.Options
+            |> Seq.exists (fun option -> matchesOptionName option optionName)
+        then
             true
         else
             match commandResult.Parent with
@@ -5828,10 +5609,7 @@ module Services =
 
     /// Checks if an option was present in the definition of the command.
     let isOptionPresent (parseResult: ParseResult) (optionName: string) =
-        if
-            not
-            <| isNull (getResultByName parseResult optionName)
-        then
+        if not <| isNull (getResultByName parseResult optionName) then
             true
         else
             hasOptionInCommandResult parseResult.CommandResult optionName
@@ -5851,9 +5629,10 @@ module Services =
 
     /// Resolves correlation id from command options, configuration, or local state.
     let resolveCorrelationId (parseResult: ParseResult) : CorrelationId =
-        if isOptionPresent parseResult OptionName.CorrelationId
-           && not
-              <| isOptionResultImplicit parseResult OptionName.CorrelationId then
+        if
+            isOptionPresent parseResult OptionName.CorrelationId
+            && not <| isOptionResultImplicit parseResult OptionName.CorrelationId
+        then
             parseResult.GetValue(OptionName.CorrelationId)
         else
             match invocationCorrelationId with
@@ -5870,10 +5649,8 @@ module Services =
         /// Evaluates is explicit name against parsed options and command state.
         let isExplicitName (nameOption: string) =
             isOptionPresent parseResult nameOption
-            && not
-               <| isOptionResultImplicit parseResult nameOption
-            && not
-               <| String.IsNullOrWhiteSpace(getValueByName<string> parseResult nameOption)
+            && not <| isOptionResultImplicit parseResult nameOption
+            && not <| String.IsNullOrWhiteSpace(getValueByName<string> parseResult nameOption)
 
         /// Coordinates needs fallback behavior for this CLI command path.
         let needsFallback (idOption: string) (nameOption: string) =
@@ -5896,14 +5673,9 @@ module Services =
             let explicitName = isExplicitName nameOption
             let idValue = getValueByName<Guid> parseResult idOption
 
-            if isImplicit && explicitName then
-                Guid.Empty
-            elif isImplicit
-                 && idValue = Guid.Empty
-                 && not explicitName then
-                configValue
-            else
-                idValue
+            if isImplicit && explicitName then Guid.Empty
+            elif isImplicit && idValue = Guid.Empty && not explicitName then configValue
+            else idValue
 
         // If the name was specified on the command line, but the id wasn't (i.e. the default value was specified, and Implicit = true),
         //   then we should only send the name, and we set the id to Guid.Empty.
@@ -5913,8 +5685,10 @@ module Services =
         if isOptionPresent parseResult OptionName.CorrelationId then
             graceIds <- { graceIds with CorrelationId = resolveCorrelationId parseResult }
 
-        if isOptionPresent parseResult OptionName.OwnerId
-           || isOptionPresent parseResult OptionName.OwnerName then
+        if
+            isOptionPresent parseResult OptionName.OwnerId
+            || isOptionPresent parseResult OptionName.OwnerName
+        then
             let ownerId =
                 let configValue =
                     config
@@ -5931,8 +5705,10 @@ module Services =
                     HasOwner = true
                 }
 
-        if isOptionPresent parseResult OptionName.OrganizationId
-           || isOptionPresent parseResult OptionName.OrganizationName then
+        if
+            isOptionPresent parseResult OptionName.OrganizationId
+            || isOptionPresent parseResult OptionName.OrganizationName
+        then
             let organizationId =
                 let configValue =
                     config
@@ -5949,8 +5725,10 @@ module Services =
                     HasOrganization = true
                 }
 
-        if isOptionPresent parseResult OptionName.RepositoryId
-           || isOptionPresent parseResult OptionName.RepositoryName then
+        if
+            isOptionPresent parseResult OptionName.RepositoryId
+            || isOptionPresent parseResult OptionName.RepositoryName
+        then
             let repositoryId =
                 let configValue =
                     config
@@ -5967,8 +5745,10 @@ module Services =
                     HasRepository = true
                 }
 
-        if isOptionPresent parseResult OptionName.BranchId
-           || isOptionPresent parseResult OptionName.BranchName then
+        if
+            isOptionPresent parseResult OptionName.BranchId
+            || isOptionPresent parseResult OptionName.BranchName
+        then
             let branchId =
                 let configValue =
                     config

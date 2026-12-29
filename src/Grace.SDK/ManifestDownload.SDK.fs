@@ -262,6 +262,8 @@ module ManifestDownload =
     let downloadFileWithClient (client: ManifestDownloadClient) (request: ManifestDownloadRequest) : Task<GraceResult<ManifestDownloadResult>> =
         if isNull (box request.FileVersion) then
             Task.FromResult(error request.CorrelationId "FileVersion is required for manifest download.")
+        elif not (Storage.hasValidFileBlake3 request.FileVersion) then
+            Task.FromResult(error request.CorrelationId "A valid FileVersion BLAKE3 hash is required.")
         elif
             isNull (box request.FileVersion.ContentReference)
             || request.FileVersion.ContentReference.ReferenceType = FileContentReferenceType.WholeFileContent

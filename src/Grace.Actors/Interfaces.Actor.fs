@@ -108,6 +108,9 @@ module Interfaces =
         /// Retrieves the current state of the branch.
         abstract member Get: correlationId: CorrelationId -> Task<BranchDto>
 
+        /// Checks the recorded IDs and deletion state without reading References.
+        abstract member IsLiveInScope: ownerId: OwnerId -> organizationId: OrganizationId -> repositoryId: RepositoryId -> branchId: BranchId -> Task<bool>
+
         /// Confirms the live default without rebuilding any Reference projections.
         abstract member IsPublicDefault:
             ownerId: OwnerId -> organizationId: OrganizationId -> repositoryId: RepositoryId -> branchName: BranchName -> Task<bool>
@@ -1071,8 +1074,4 @@ module Interfaces =
 
         /// Validates token before the operation continues.
         abstract member ValidateToken:
-            tokenId: PersonalAccessTokenId ->
-            secret: byte [] ->
-            now: Instant ->
-            correlationId: CorrelationId ->
-                Task<PersonalAccessTokenValidationResult option>
+            tokenId: PersonalAccessTokenId -> secret: byte[] -> now: Instant -> correlationId: CorrelationId -> Task<PersonalAccessTokenValidationResult option>
