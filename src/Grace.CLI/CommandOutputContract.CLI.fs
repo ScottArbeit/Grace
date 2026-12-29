@@ -42,8 +42,22 @@ module CommandOutputContract =
         | SchemaReady
         | MetadataIncomplete
 
-    /// Describes the `ReturnValue` payload that `--schema` and `--examples` publish for one command.
-    type ReturnValueContract = { Name: string; Provenance: string; Status: ReturnValueMetadataStatus; Schema: obj; Example: obj; Notes: string list }
+    /// Describes one command's payload. Each lazy value is shared by callers and computed only when requested.
+    type ReturnValueContract
+        internal (name: Lazy<string>, provenance: Lazy<string>, status: ReturnValueMetadataStatus, schema: Lazy<obj>, example: Lazy<obj>, notes: string list) =
+
+        /// Gets the payload type name shown in the success envelope.
+        member _.Name = name.Value
+        /// Gets the source of the metadata shown in example properties.
+        member _.Provenance = provenance.Value
+        /// Gets whether the command has a declared payload type.
+        member _.Status = status
+        /// Gets the schema used by `--schema` and `--select`.
+        member _.Schema = schema.Value
+        /// Gets the representative payload used by `--examples`.
+        member _.Example = example.Value
+        /// Gets the explanation included in the command's schema.
+        member _.Notes = notes
 
     /// Holds the facts `--schema`, `--examples`, and `--select` rely on for one live leaf command.
     type CommandContractEntry =
@@ -158,7 +172,8 @@ module CommandOutputContract =
 
     let private reflectionFlags = BindingFlags.Public ||| BindingFlags.NonPublic
 
-    let private schemaSerializerOptions =
+    /// Copies Grace's serializer policy and supplies the resolver required by the JSON schema exporter.
+    let private createSchemaSerializerOptions () =
         let options = JsonSerializerOptions(Grace.Shared.Constants.JsonSerializerOptions)
 
         if isNull options.TypeInfoResolver then
@@ -166,6 +181,8 @@ module CommandOutputContract =
 
         options
 
+    /// Loading Grace's serializer settings can wait until a schema needs the exporter.
+    let private schemaSerializerOptions = lazy (createSchemaSerializerOptions ())
     let private schemaExporterOptions = JsonSchemaExporterOptions(TreatNullObliviousAsNonNullable = true)
 
     /// Identifies a closed generic type without relying on its display name.
@@ -333,8 +350,10 @@ module CommandOutputContract =
                 schema["items"] <- nestedSchema elementType
                 box schema
             | None, None ->
+                let options = schemaSerializerOptions.Value
+
                 try
-                    box (JsonSchemaExporter.GetJsonSchemaAsNode(schemaSerializerOptions, resultType, schemaExporterOptions))
+                    box (JsonSchemaExporter.GetJsonSchemaAsNode(options, resultType, schemaExporterOptions))
                 with _ ->
                     box true
 
@@ -452,24 +471,9 @@ module CommandOutputContract =
         | null -> invalidOp $"CLI output result type '{fullName}' was not found."
         | resultType -> resultType
 
-    /// Builds command-output contract metadata for supported return value contract so automation can rely on stable JSON shapes.
-    let private supportedReturnValueContract name provenance schema example notes =
-        { Name = name; Provenance = provenance; Status = SchemaReady; Schema = schema; Example = example; Notes = notes }
-
-    /// Builds the explicit metadata gap that `--schema` reports for a command whose success output still needs migration.
-    let private incompleteReturnValueContract name reason =
-        {
-            Name = name
-            Provenance = "CommandOutputContract"
-            Status = MetadataIncomplete
-            Schema = incompleteReturnValueSchema reason
-            Example = incompleteReturnValueExample reason
-            Notes = [ reason ]
-        }
-
     /// Declares the exact `ReturnValue` type each envelope-emitting command produces, keyed by dotted command ID.
     /// `--schema` and `--examples` derive their documents from these types. The registry tests require every live leaf
-    /// command to appear exactly once across this list, `migrationRequiredCommandIds`, and the owner observation entry.
+    /// command to appear exactly once across this list and `migrationRequiredCommandIds`.
     let private declaredResultTypes: (string * Type) list =
         [
             "authorize.can", typeof<Grace.Types.Authorization.PermissionCheckResult>
@@ -700,22 +704,32 @@ module CommandOutputContract =
         | "watch" -> Conditional watchCheckCondition
         | _ -> Supported
 
-    /// Builds type-derived schema and examples for a command that emits a Grace success envelope.
+    /// Registers the type without reflecting over its members or building either document during lookup.
     let private typeDerivedReturnValueContract (resultType: Type) =
-        supportedReturnValueContract
-            (contractTypeName resultType)
-            $"Declared ReturnValue type: {resultType.FullName}"
-            (schemaForType [] resultType)
-            (representativeExample resultType)
-            [
-                "ReturnValue schema and example are derived from the declared result type and Grace's configured JSON serializer policy."
-            ]
+        ReturnValueContract(
+            name = lazy (contractTypeName resultType),
+            provenance = lazy $"Declared ReturnValue type: {resultType.FullName}",
+            status = SchemaReady,
+            schema = lazy (schemaForType [] resultType),
+            example = lazy (representativeExample resultType),
+            notes =
+                [
+                    "ReturnValue schema and example are derived from the declared result type and Grace's configured JSON serializer policy."
+                ]
+        )
 
     /// Explains why a migration-required command cannot publish a `ReturnValue` schema or example yet.
     let private migrationRequiredContract =
-        incompleteReturnValueContract
-            "migration-required"
-            "This command's JSON success path still requires migration before schema/examples can describe the emitted ReturnValue."
+        let reason = "This command's JSON success path still requires migration before schema/examples can describe the emitted ReturnValue."
+
+        ReturnValueContract(
+            name = lazy "migration-required",
+            provenance = lazy "CommandOutputContract",
+            status = MetadataIncomplete,
+            schema = lazy (incompleteReturnValueSchema reason),
+            example = lazy (incompleteReturnValueExample reason),
+            notes = [ reason ]
+        )
 
     /// Builds the command document section of the machine-readable command-output contract.
     let private commandDocument (identity: CommandIdentity) =
