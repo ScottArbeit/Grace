@@ -15080,6 +15080,46 @@ module WatchTests =
             uploadCalls |> should equal 2
             updateCalls |> should equal 1)
 
+    /// Exercises Watch path admission without creating the synthetic drive or enumerating its contents.
+    [<TestCase("/")>]
+    [<TestCase("/Repo")>]
+    [<TestCase(@"D:\", IncludePlatform = "Win")>]
+    let ``Watch root paths retain tracked deletes and nested additions`` (root: string) =
+        withTempRepo (fun _ ->
+            let root = Path.GetFullPath(root)
+            use _scope = Watch.usePathRootForWatchTests root
+            let status = graceStatusTracking [| "ReadMe.md" |] Array.empty<string>
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForWatchTests (fun () -> Task.FromResult(status))
+
+            use assertions = Assert.EnterMultipleScope()
+
+            Watch.enqueueStatusUpdateTriggerFrom root (Path.Combine(root, "ReadMe.md"))
+            |> should equal true
+
+            Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests().StatusUpdateTriggers
+            |> should equal [| "ReadMe.md" |]
+
+            let nested = Path.Combine(root, "Src", "New")
+
+            Watch.directoryAndAncestorsShouldNotBeIgnoredFrom root nested
+            |> should equal true
+
+            Watch.repositoryRelativePathFrom root nested |> should equal (Some "Src/New")
+
+            Watch.repositoryRelativePathFrom root root
+            |> should equal (Some Constants.RootDirectoryPath)
+
+            if not (Path.EndsInDirectorySeparator(root)) then
+                let outside = Path.Combine(root + "-other", "ReadMe.md")
+                Watch.enqueueStatusUpdateTriggerFrom root outside |> should equal false
+
+                Watch.directoryAndAncestorsShouldNotBeIgnoredFrom root (Path.GetDirectoryName(outside))
+                |> should equal false
+
+                Watch.repositoryRelativePathFrom root outside
+                |> should equal (None: string option))
+
     /// Verifies that one new file is uploaded once however Watch finds it, and that deleting it cancels that upload.
     [<Test>]
     let ``file in a new nested directory is queued once from its event, its directory and startup`` () =
