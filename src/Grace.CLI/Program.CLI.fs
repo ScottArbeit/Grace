@@ -268,8 +268,8 @@ module GraceCommand =
         Common.writeJsonErrorStdout error
         -1
 
-    /// System.CommandLine localizes the error text. Only an omitted setting has an implicit result.
-    let private isOmittedBooleanSetting commandId (error: ParseError) =
+    /// Match omitted options by symbol because System.CommandLine localizes the error text.
+    let private isOmittedIntrospectionOption commandId (error: ParseError) =
         match error.SymbolResult with
         | :? OptionResult as result when result.Implicit && result.Option.Required ->
             match commandId, result.Option.Name with
@@ -281,20 +281,23 @@ module GraceCommand =
             | "branch.enable-tag", OptionName.Enabled
             | "branch.enable-external", OptionName.Enabled
             | "branch.enable-auto-rebase", OptionName.Enabled
+            | "diff.directoryid", OptionName.DirectoryVersionId1
+            | "diff.sha", OptionName.Sha256Hash1
+            | "diff.tag", OptionName.Tag
             | "repository.set-anonymous-access", OptionName.AnonymousAccess
             | "repository.set-allows-large-files", OptionName.AllowsLargeFiles
             | "repository.set-record-saves", OptionName.RecordSaves -> true
             | _ -> false
         | _ -> false
 
-    /// Introspection can omit positional arguments and the selected command's setting. Keep all other diagnostics.
+    /// Introspection can omit positional arguments, Boolean settings and Diff inputs. Keep all other diagnostics.
     let private blockingIntrospectionParseErrors commandId (parseResult: ParseResult) =
         parseResult.Errors
         |> Seq.filter (fun error ->
             not (
                 (error.Message.StartsWith("Required argument ", StringComparison.Ordinal)
                  && error.Message.Contains(" missing for command: ", StringComparison.Ordinal))
-                || isOmittedBooleanSetting commandId error
+                || isOmittedIntrospectionOption commandId error
             ))
         |> Seq.map (fun error -> error.Message)
         |> Seq.toList
