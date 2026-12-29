@@ -992,17 +992,31 @@ module Watch =
         relativePaths
         |> Seq.filter (fun relativePath -> normalizedPaths.Add(normalizeRelativePath relativePath))
 
+    /// Avoids allocating a set when either the path batch or the retained snapshot is small.
+    let private indexRetirementPaths (normalizedPaths: string array) retainedCount =
+        if normalizedPaths.Length <= 16 || retainedCount <= 16 then
+            ValueNone
+        else
+            ValueSome(HashSet<string>(normalizedPaths, stringComparerForWatchPathComparison watchPathComparison))
+
+    /// Uses the original paths if the active repository comparison has changed since the index was built.
+    let private matchesRetirementPath normalizedPaths (index: HashSet<string> voption) path =
+        match index with
+        | ValueSome paths when paths.Comparer = stringComparerForWatchPathComparison watchPathComparison -> paths.Contains(path)
+        | _ ->
+            normalizedPaths
+            |> Array.exists (fun candidate -> String.Equals(candidate, path, watchPathComparison))
+
     /// Removes uploaded identities after their matching watch work is either applied or proven content-equivalent.
     let private removeUploadedFileVersionsForPaths (relativePaths: seq<RelativePath>) =
         let normalizedPaths = relativePaths |> Seq.map normalizeFilePath |> Seq.toArray
+        let versions = uploadedFileVersions.Values.ToArray()
+        let pathIndex = indexRetirementPaths normalizedPaths versions.Length
 
-        for uploadedFileVersion in uploadedFileVersions.Values.ToArray() do
+        for uploadedFileVersion in versions do
             let normalizedUploadedPath = normalizeFilePath $"{uploadedFileVersion.RelativePath}"
 
-            if
-                normalizedPaths
-                |> Array.exists (fun relativePath -> String.Equals(relativePath, normalizedUploadedPath, watchPathComparison))
-            then
+            if matchesRetirementPath normalizedPaths pathIndex normalizedUploadedPath then
                 let mutable removedFileVersion = Unchecked.defaultof<FileVersion>
 
                 uploadedFileVersions.TryRemove(uploadedFileVersionIdentity uploadedFileVersion, &removedFileVersion)
@@ -2749,14 +2763,15 @@ module Watch =
     /// Retires evidence only for file states whose matching status paths reached a trusted terminal boundary.
     let private retireFileRecoveryEvidenceForPaths (relativePaths: seq<RelativePath>) =
         let normalizedRelativePaths = relativePaths |> Seq.map normalizeRelativePath |> Seq.toArray
+        let retainedEvidence = fileRecoveryEvidence.ToArray()
+        let pathIndex = indexRetirementPaths normalizedRelativePaths retainedEvidence.Length
 
-        for evidence in fileRecoveryEvidence.ToArray() do
+        for evidence in retainedEvidence do
             let evidenceRelativePath = relativePathForPendingFileWork evidence.Value
 
             if
                 pendingFileWorkMatchesCurrentScope evidence.Value
-                && (normalizedRelativePaths
-                    |> Array.exists (fun relativePath -> String.Equals(relativePath, normalizeRelativePath evidenceRelativePath, watchPathComparison)))
+                && matchesRetirementPath normalizedRelativePaths pathIndex evidenceRelativePath
             then
                 let mutable retiredEvidence = Unchecked.defaultof<PendingFileWorkSnapshot>
 
