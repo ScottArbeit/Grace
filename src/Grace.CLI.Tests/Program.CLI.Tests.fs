@@ -2181,7 +2181,7 @@ module HelpDoesNotReadConfigTests =
         invoke "with-handler" |> should equal 11
 
     /// Replaces every leaf handler, keeps history in memory and captures both streams and the number of calls.
-    let private runWithCountingHandler (handler: CommandLine.ParseResult -> int) (args: string array) =
+    let private runWithContract findContract (handler: CommandLine.ParseResult -> int) (args: string array) =
         let mutable handlerCalls = 0
 
         /// Count the call before the fake handler runs so a thrown exception still counts.
@@ -2203,9 +2203,78 @@ module HelpDoesNotReadConfigTests =
 
         let standardOut, standardError =
             withReplacedHandlers fakeHandler (fun replaceHandlers ->
-                captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.runWithCommands (buildCommands replaceHandlers) history args))
+                captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.runWithCommands findContract (buildCommands replaceHandlers) history args))
 
         exitCode, standardOut, standardError, handlerCalls
+
+    /// Counts calls with the registered output contract.
+    let private runWithCountingHandler handler args = runWithContract CommandOutputContract.tryFind handler args
+
+    /// Renders a synthetic result using the supplied contract.
+    let private runWithFakeContract findContract (result: GraceResult<'T>) args =
+        runWithContract findContract (fun parseResult -> Common.renderOutput parseResult result) args
+
+    /// Checks exact precedence and refuses collisions before invoking the handler, including across union alternatives.
+    [<TestCase("Name", 1, "First")>]
+    [<TestCase("name", 1, "Second")>]
+    [<TestCase("NAME", 0, "is ambiguous")>]
+    [<TestCase("other.Missing", 0, "was not found")>]
+    [<TestCase("oThEr", 1, "MiXeD")>]
+    [<TestCase("Nested.Sub", 1, "Open")>]
+    let ``select resolves declared names before dispatch`` (selector: string) (calls: int) (expected: string) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            /// Replaces only the output schema for this invocation.
+            let findContract identity =
+                let entry = CommandOutputContract.tryFind identity |> Option.get
+
+                let schema =
+                    JsonElement.Parse(
+                        """{"anyOf":[
+                            {"properties":{"Name":{},"Other":{"type":"string"}},"additionalProperties":true},
+                            {"properties":{"name":{},"Nested":{"type":"string"}}},
+                            {"const":"Empty"}
+                        ]}"""
+                    )
+
+                let original = entry.ReturnValueContract
+
+                let contract =
+                    CommandOutputContract.ReturnValueContract(
+                        lazy original.Name,
+                        lazy original.Provenance,
+                        original.Status,
+                        lazy (box schema),
+                        lazy original.Example,
+                        original.Notes
+                    )
+
+                Some { entry with ReturnValueContract = contract }
+
+            let result =
+                dict
+                    [
+                        "Name", box "First"
+                        "name", box "Second"
+                        "Other", box "MiXeD"
+                        "Nested", box {| Sub = "Open" |}
+                    ]
+
+            let code, output, errors, actual =
+                runWithFakeContract findContract (Ok(GraceReturnValue.Create result "corr-select")) [| "branch"; "get"; "--select"; selector |]
+
+            actual |> should equal calls
+
+            if calls = 0 then
+                code |> should equal -1
+
+                assertGraceErrorEnvelopeOnCleanStreams output errors
+                |> should contain $"'{selector}' {expected}"
+            else
+                code |> should equal 0
+                errors |> should equal String.Empty
+                output.Trim() |> should equal $"\"{expected}\"")
 
     /// Renders the supplied result in place of the command's handler.
     let private runWithFakeHandlers (result: GraceResult<'T>) (args: string array) =
@@ -2385,7 +2454,7 @@ module HelpDoesNotReadConfigTests =
     [<TestCase("branch commit -m x", "NoSuchField")>]
     [<TestCase("authenticate token create --name x", "NoSuchField")>]
     [<TestCase("authenticate token create --name x", "Summary.NoSuchField")>]
-    [<TestCase("authenticate token create --name x", "summary")>]
+    [<TestCase("authenticate token create --name x", "sUmMaRy.NoSuchField")>]
     [<TestCase("branch get", "BranchName.NoSuchField")>]
     [<TestCase("branch get-commits", "BranchId")>]
     [<TestCase("config write", "NoSuchField")>]
@@ -2405,6 +2474,8 @@ module HelpDoesNotReadConfigTests =
 
     /// Verifies that a declared field still runs the command once and prints only that field.
     [<TestCase("BranchName", "\"root\"")>]
+    [<TestCase("bRaNcHnAmE", "\"root\"")>]
+    [<TestCase("latestPROMOTION.cLass", "\"ReferenceDto\"")>]
     [<TestCase("LatestPromotion.Class", "\"ReferenceDto\"")>]
     let ``declared select field runs the command once and prints the field`` (selector: string) (expected: string) =
         withTempDir (fun root ->

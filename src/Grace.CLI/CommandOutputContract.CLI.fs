@@ -893,33 +893,73 @@ module CommandOutputContract =
         let segments = commandId.Split('.') |> List.ofArray
         commandIdentity (segments |> List.take (segments.Length - 1)) (List.last segments)
 
-    /// Checks whether a value described by a JSON Schema could hold the property path. Anything the schema doesn't describe
-    /// is allowed, so a gap in the metadata never refuses a field the command might return.
-    let rec private schemaAllowsPath (schema: JsonNode) (path: string list) =
-        match path, schema with
-        | [], _ -> true
-        | segment :: rest, (:? JsonObject as schemaObject) ->
-            match schemaObject["anyOf"], schemaObject["properties"], schemaObject["additionalProperties"] with
-            | (:? JsonArray as alternatives), _, _ ->
-                alternatives
-                |> Seq.exists (fun alternative -> schemaAllowsPath alternative path)
-            | _, (:? JsonObject as properties), _ when properties.ContainsKey segment -> schemaAllowsPath properties[segment] rest
-            | _, _, additionalProperties when not (isNull additionalProperties) -> schemaAllowsPath additionalProperties rest
-            | _, (:? JsonObject), _ -> false
-            | _ ->
-                match schemaObject["type"] with
-                | null -> true
-                | :? JsonArray as types -> types |> Seq.exists (fun typeName -> typeName.GetValue<string>() = "object")
-                | typeName -> typeName.GetValue<string>() = "object"
-        | _, (:? JsonValue as schemaValue) when schemaValue.GetValueKind() = JsonValueKind.False -> false
-        | _ -> true
+    /// Collects possible fields at one level before matching a name across union alternatives.
+    /// None represents a dictionary key or a value whose schema leaves its fields unspecified.
+    let rec private fields (segment: string) (schema: JsonNode) : seq<string option * JsonNode> =
+        seq {
+            match schema with
+            | :? JsonObject as node ->
+                match node["anyOf"], node["properties"], node["additionalProperties"] with
+                | (:? JsonArray as alternatives), _, _ ->
+                    for alternative in alternatives do
+                        yield! fields segment alternative
+                | _, (:? JsonObject as properties), additional ->
+                    for property in properties do
+                        yield Some property.Key, property.Value
 
-    /// Checks whether a command's declared `ReturnValue` could hold the property path, without running the command.
-    let returnValueAllowsPath (entry: CommandContractEntry) (path: string list) =
-        // Parse the text with default options. SerializeToNode would match property names in any case, but `--select` doesn't.
+                    // A declaration takes precedence only within its own union alternative.
+                    if
+                        not (isNull additional)
+                        && additional.GetValueKind() <> JsonValueKind.False
+                        && not (
+                            properties
+                            |> Seq.exists (fun property -> String.Equals(property.Key, segment, StringComparison.OrdinalIgnoreCase))
+                        )
+                    then
+                        yield None, additional
+                | _, _, additional when not (isNull additional) ->
+                    if additional.GetValueKind() <> JsonValueKind.False then
+                        yield None, additional
+                | _ when not (isNull node["const"]) -> ()
+                | _ ->
+                    match node["type"] with
+                    | null -> yield None, null
+                    | :? JsonArray as types ->
+                        if types |> Seq.exists (fun name -> name.GetValue<string>() = "object") then
+                            yield None, null
+                    | name when name.GetValue<string>() = "object" -> yield None, null
+                    | _ -> ()
+            | :? JsonValue as value when value.GetValueKind() = JsonValueKind.False -> ()
+            | _ -> yield None, null
+        }
+
+    /// Resolves each segment before checking its children, so a suffix cannot disambiguate an earlier collision.
+    let rec private checkPath schemas path =
+        match schemas, path with
+        | [], _ -> Error SelectProjection.Missing
+        | _, [] -> Ok()
+        | _, segment :: rest ->
+            let candidates = schemas |> List.collect (fields segment >> Seq.toList)
+            let names = candidates |> Seq.choose fst
+
+            match SelectProjection.resolveProperty segment names with
+            | Error SelectProjection.Ambiguous -> Error SelectProjection.Ambiguous
+            | resolution ->
+                // Keep open alternatives alongside the resolved declaration.
+                let name = resolution |> Result.toOption
+
+                candidates
+                |> List.choose (fun (key, child) -> if key.IsNone || key = name then Some child else None)
+                |> fun children -> checkPath children rest
+
+    /// Keeps property spellings distinct even though Grace's deserializer accepts case variants.
+    let internal checkReturnValuePath (entry: CommandContractEntry) path =
         JsonSerializer.Serialize(entry.ReturnValueContract.Schema, Grace.Shared.Constants.JsonSerializerOptions)
         |> JsonNode.Parse
-        |> fun schema -> schemaAllowsPath schema path
+        |> fun schema -> checkPath [ schema ] path
+
+    /// Checks whether an example path is consistent with the command's declared result.
+    let returnValueAllowsPath entry path = checkReturnValuePath entry path |> Result.isOk
 
     /// Walks the live System.CommandLine tree and returns the identity of every leaf command a user can invoke.
     let discoverLeafCommands (rootCommand: Command) =
