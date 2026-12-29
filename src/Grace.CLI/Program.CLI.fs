@@ -1283,6 +1283,7 @@ module GraceCommand =
         match identity.CommandId with
         | "watch" -> isGraceWatchForeground parseResult
         | "diff.directoryid" -> Command.Diff.directoryIdUsesWorkingTree parseResult
+        | "diff.sha" -> Command.Diff.shaUsesWorkingTree parseResult
         | "owner.create"
         | "organization.create"
         | "repository.create"
@@ -1304,7 +1305,6 @@ module GraceCommand =
         | "diff.checkpoint"
         | "diff.save"
         | "diff.tag"
-        | "diff.sha"
         | "maintenance.update-index"
         | "maintenance.clear-journal"
         | "library.rename"
