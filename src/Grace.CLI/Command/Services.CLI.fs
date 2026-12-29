@@ -678,24 +678,18 @@ module Services =
     type LatestCurrentBranchReferenceDecisionReason =
         /// No supplied Reference notification applies to the requested repository, branch, and eligible Reference types.
         | NoApplicableReference = 0
-        /// The latest applicable Reference does not include the remote root identity required for safe materialization.
+        /// The supplied Reference does not include the remote root identity required for safe materialization.
         | ReferenceRootIdentityUnavailable = 1
-        /// The local Watch status is unavailable, so remote materialization cannot proceed from a trusted boundary.
-        | LocalStatusUnavailable = 2
         /// The local Watch status belongs to a different repository or branch than the chosen Reference.
         | LocalStatusIdentityMismatch = 3
-        /// The local Watch status is not a clean healthy-incremental snapshot.
-        | LocalStatusRequiresResync = 4
         /// The remote Reference already matches the local root identity, so materialization would be a no-op.
         | SameRoot = 5
-        /// The remote Reference is the latest eligible current-branch Reference and differs from the local root.
+        /// Watch needs to materialize the Reference because it cannot confirm a matching local root.
         | RemoteMaterializationRequired = 6
         /// The supplied Reference notification did not include a concrete Reference id.
         | ReferenceIdUnavailable = 7
-        /// The current BranchDto no longer names the notification Reference as the latest eligible materialization input.
-        | StaleLatestReference = 8
 
-    /// Carries the Watch decision for the latest applicable current-branch Reference notification.
+    /// Carries the Watch decision for a current-branch Reference notification.
     type LatestCurrentBranchReferenceDecision =
         {
             NeedsMaterialization: bool
@@ -703,7 +697,7 @@ module Services =
             Reference: CurrentBranchReferenceNotification option
         }
 
-        /// Defines the deterministic no-reference decision used when all candidates are stale or unsupported.
+        /// Indicates that the notification does not apply to this repository, Branch, or Reference type.
         static member NoApplicableReference =
             { NeedsMaterialization = false; Reason = LatestCurrentBranchReferenceDecisionReason.NoApplicableReference; Reference = None }
 
@@ -727,55 +721,6 @@ module Services =
         status.RootDirectoryId = payload.DirectoryId
         && status.RootDirectorySha256Hash = payload.Sha256Hash
         && status.RootDirectoryBlake3Hash = payload.Blake3Hash
-
-    /// Selects the latest eligible overall Reference, falling back to typed materializable slots when overall latest is ineligible.
-    let internal tryLatestEligibleCurrentBranchReference (branchDto: Grace.Types.Branch.BranchDto) =
-        let isEligible (referenceDto: ReferenceDto) =
-            referenceDto.ReferenceId <> ReferenceId.Empty
-            && CurrentBranchReferenceNotification.IsEligibleReferenceType referenceDto.ReferenceType
-
-        if isEligible branchDto.LatestReference then
-            Some branchDto.LatestReference
-        else
-            [|
-                branchDto.LatestSave
-                branchDto.LatestCheckpoint
-                branchDto.LatestCommit
-            |]
-            |> Array.filter isEligible
-            |> Array.sortByDescending (fun referenceDto ->
-                referenceDto.UpdatedAt
-                |> Option.defaultValue referenceDto.CreatedAt)
-            |> Array.tryHead
-
-    /// Reports whether the current BranchDto still names the notification as the latest eligible materialization input.
-    let private currentBranchNotificationMatchesLatestEligibleReference (branchDto: Grace.Types.Branch.BranchDto) payload =
-        tryLatestEligibleCurrentBranchReference branchDto
-        |> Option.exists (fun latestEligibleReference -> latestEligibleReference.ReferenceId = payload.ReferenceId)
-
-    /// Applies the non-latest safety checks that an already accepted mailbox request must repeat before mutation.
-    let private decideAcceptedCurrentBranchReferenceMaterialization
-        repositoryId
-        branchId
-        (localStatus: GraceWatchStatus option)
-        (payload: CurrentBranchReferenceNotification)
-        =
-        match localStatus with
-        | None -> LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.LocalStatusUnavailable, payload)
-        | Some status when
-            status.RepositoryId <> repositoryId
-            || status.BranchId <> branchId
-            ->
-            LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.LocalStatusIdentityMismatch, payload)
-        | Some status when
-            status.SafetyFlags
-            |> Array.exists (fun safetyFlag -> String.Equals(safetyFlag, "incrementalSafe", StringComparison.Ordinal))
-            |> not
-            ->
-            LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.LocalStatusRequiresResync, payload)
-        | Some status when currentBranchReferenceMatchesLocalRoot status payload ->
-            LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.SameRoot, payload)
-        | Some _ -> { NeedsMaterialization = true; Reason = LatestCurrentBranchReferenceDecisionReason.RemoteMaterializationRequired; Reference = Some payload }
 
     /// Rejects current-branch notifications that cannot safely wake same-branch materialization.
     let currentBranchReferenceProtocolValidationDecision repositoryId branchId (payload: CurrentBranchReferenceNotification) =
@@ -807,22 +752,6 @@ module Services =
             | Some status when currentBranchReferenceMatchesLocalRoot status payload ->
                 LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.SameRoot, payload)
             | _ -> { NeedsMaterialization = true; Reason = LatestCurrentBranchReferenceDecisionReason.RemoteMaterializationRequired; Reference = Some payload }
-
-    /// Chooses whether the latest eligible BranchDto current-branch Reference requires remote materialization.
-    let decideLatestCurrentBranchReferenceMaterialization
-        repositoryId
-        branchId
-        (localStatus: GraceWatchStatus option)
-        (branchDto: Grace.Types.Branch.BranchDto)
-        (payload: CurrentBranchReferenceNotification)
-        =
-        match currentBranchReferenceProtocolValidationDecision repositoryId branchId payload with
-        | Some decision -> decision
-        | None ->
-            if not (currentBranchNotificationMatchesLatestEligibleReference branchDto payload) then
-                LatestCurrentBranchReferenceDecision.Rejected(LatestCurrentBranchReferenceDecisionReason.StaleLatestReference, payload)
-            else
-                decideAcceptedCurrentBranchReferenceMaterialization repositoryId branchId localStatus payload
 
     /// Converts the in-memory Watch status model to the IPC JSON contract written for commands and agents.
     let private toGraceWatchStatusContractWithPersistedMode persistedModeOverride (status: GraceWatchStatus) =

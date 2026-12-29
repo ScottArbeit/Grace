@@ -17,30 +17,22 @@ open Microsoft.AspNetCore.Http.Connections
 open Microsoft.AspNetCore.SignalR
 open Microsoft.AspNetCore.SignalR.Client
 open NodaTime
-open Spectre.Console
 open System
-open System.Buffers
 open System.Collections.Generic
 open System.CommandLine
 open System.CommandLine.Invocation
 open System.CommandLine.Parsing
-open System.ComponentModel
 open System.Diagnostics
-open System.Globalization
 open System.IO
-open System.IO.Compression
-open System.IO.Enumeration
 open System.Linq
 open System.Net
 open System.Net.Http
 open System.Reactive.Linq
-open System.Security.Cryptography
 open System.Text.Json
 open System.Threading.Tasks
 open System.Threading
 open System.Collections.Concurrent
 open Spectre.Console
-open System.Text
 open Grace.Shared.Parameters.Storage
 open Grace.CLI.Text
 open Grace.Types.Automation
@@ -795,7 +787,6 @@ module Watch =
 
     let mutable private graceStatus = GraceStatus.Default
     let mutable private graceStatusDirectoryIds = HashSet<DirectoryVersionId>()
-    let mutable graceStatusMemoryStream: MemoryStream = null
     let mutable graceStatusHasChanged = false
     let mutable private graceStatusRefreshGeneration = 0L
     let mutable private localStatusRevisionCheckGeneration = 0L
@@ -2127,7 +2118,10 @@ module Watch =
                 | :? IOException -> false
                 | :? UnauthorizedAccessException -> false)
 
-    /// Coordinates set grace status for watch tests behavior for this CLI command path.
+    /// Simulates the transient status reset after processing without clearing the published observation scope.
+    let internal resetGraceStatusPreservingPublishedScopeForWatchTests () = graceStatus <- GraceStatus.Default
+
+    /// Sets the test status and clears the published scope if the status has no root identity.
     let internal setGraceStatusForWatchTests status =
         graceStatus <- status
 
@@ -4563,7 +4557,6 @@ module Watch =
     /// Claims every due candidate, then reconciles IPC from the complete post-claim pending state even when no local work was queued.
     let private processDueLocalObservationCandidates now =
         let scheduler, dueCandidates = dueLocalObservationCandidates now
-        let mutable queuedPendingWork = false
         let mutable claimedCandidate = false
 
         for dueCandidate in dueCandidates do
@@ -4579,48 +4572,36 @@ module Watch =
                     | Some candidate ->
                         claimedCandidate <- true
 
-                        let candidateQueuedWork =
-                            match markerBoundary with
-                            | AmbiguousMarkerBoundary reason ->
-                                recordLocalObservationConfidenceLoss reason
-                                false
-                            | ActiveMarker _ -> false
-                            | NoActiveMarker ->
-                                match candidate.Scope with
-                                | Some scope when not (watchObservationScopeMatchesCurrent scope) ->
-                                    recordLocalObservationConfidenceLoss
-                                        $"raw local observation scope changed before claim for {candidate.FullPath}; incremental work was rejected."
+                        match markerBoundary with
+                        | AmbiguousMarkerBoundary reason -> recordLocalObservationConfidenceLoss reason
+                        | ActiveMarker _ -> ()
+                        | NoActiveMarker ->
+                            match candidate.Scope with
+                            | Some scope when not (watchObservationScopeMatchesCurrent scope) ->
+                                recordLocalObservationConfidenceLoss
+                                    $"raw local observation scope changed before claim for {candidate.FullPath}; incremental work was rejected."
+                            | _ ->
+                                match candidate.Kind with
+                                | CreatedOrChanged ->
+                                    if candidate.RequiresRemovalProof then
+                                        applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                        |> ignore
 
-                                    false
-                                | _ ->
-                                    match candidate.Kind with
-                                    | CreatedOrChanged ->
-                                        let removalQueuedWork =
-                                            if candidate.RequiresRemovalProof then
-                                                applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-                                            else
-                                                false
+                                    applyCreatedOrChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                    |> ignore
+                                | Changed ->
+                                    if candidate.RequiresRemovalProof then
+                                        applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                        |> ignore
 
-                                        let finalQueuedWork = applyCreatedOrChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-
-                                        removalQueuedWork || finalQueuedWork
-                                    | Changed ->
-                                        let removalQueuedWork =
-                                            if candidate.RequiresRemovalProof then
-                                                applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-                                            else
-                                                false
-
-                                        let finalQueuedWork = applyChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-
-                                        removalQueuedWork || finalQueuedWork
-                                    | Deleted -> applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-
-                        queuedPendingWork <- queuedPendingWork || candidateQueuedWork
+                                    applyChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                    |> ignore
+                                | Deleted ->
+                                    applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                    |> ignore
                     | None -> ()
 
         if claimedCandidate
-           || queuedPendingWork
            || hasPendingLocalObservationCandidates () then
             publishPendingWatchWorkTransitionIfNeeded ()
 
@@ -6840,7 +6821,7 @@ module Watch =
         | NotCurrentBranch = 0
         /// The notification failed the concrete Reference and root-identity protocol checks.
         | ProtocolRejected = 1
-        /// The latest eligible Reference comparison or current Watch evidence rejected the notification without change.
+        /// Watch rejected the notification during revalidation without applying it.
         | LatestEligibleReferenceRejected = 2
         /// Local Watch status is clean and trusted, so the apply seam completed for this exact Reference.
         | Applied = 3
@@ -6862,7 +6843,7 @@ module Watch =
     /// Serializes current-branch Reference coordination inside this Watch process.
     let private currentBranchMaterializationCoordinatorLane = new SemaphoreSlim(1, 1)
 
-    /// Names the local status gate that decides whether a BranchDto-latest Reference may reach apply.
+    /// Describes whether local Watch status permits applying the replayed Reference.
     type internal CurrentBranchMaterializationStatusGate =
         | NotCurrentBranch
         | Clean of GraceWatchStatus
@@ -7211,9 +7192,7 @@ module Watch =
             | LatestCurrentBranchReferenceDecisionReason.ReferenceIdUnavailable
             | LatestCurrentBranchReferenceDecisionReason.ReferenceRootIdentityUnavailable ->
                 return outcome CurrentBranchMaterializationCoordinatorOutcomeReason.ProtocolRejected decision
-            | LatestCurrentBranchReferenceDecisionReason.LocalStatusUnavailable
-            | LatestCurrentBranchReferenceDecisionReason.LocalStatusIdentityMismatch
-            | LatestCurrentBranchReferenceDecisionReason.LocalStatusRequiresResync ->
+            | LatestCurrentBranchReferenceDecisionReason.LocalStatusIdentityMismatch ->
                 let! inspection = clients.InspectLocalStatus()
 
                 match currentBranchMaterializationStatusGate false None payload inspection with
@@ -7292,13 +7271,9 @@ module Watch =
 
     /// Reports whether the coordinator outcome permits the matching eligible event cursor to advance.
     let private currentBranchReplayEventReachedTerminalAcknowledgement (outcome: CurrentBranchMaterializationCoordinatorOutcome) =
-        match outcome.Reason, outcome.Decision with
-        | CurrentBranchMaterializationCoordinatorOutcomeReason.Applied, _
-        | CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed, _ -> true
-        | CurrentBranchMaterializationCoordinatorOutcomeReason.LatestEligibleReferenceRejected, Some decision when
-            decision.Reason = LatestCurrentBranchReferenceDecisionReason.SameRoot
-            ->
-            true
+        match outcome.Reason with
+        | CurrentBranchMaterializationCoordinatorOutcomeReason.Applied
+        | CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed -> true
         | _ -> false
 
     /// Replays one immutable server interval sequentially and advances only terminally acknowledged opaque cursors. A
@@ -7418,13 +7393,6 @@ module Watch =
 
     /// Serializes current-branch replay wakes so each interval starts from the latest durable cursor.
     let private currentBranchReferenceReplayGate = new SemaphoreSlim(1, 1)
-
-    /// Rejects replay acknowledgement unless the current local root exactly matches the event root identity.
-    let internal ensureCurrentBranchReplayReferenceRootAcknowledged (status: GraceWatchStatus) (reference: CurrentBranchReferenceNotification option) =
-        match reference with
-        | Some payload when not (currentBranchReferenceMatchesLocalRoot status payload) ->
-            invalidOp "Watch local root does not acknowledge the replayed Reference."
-        | _ -> ()
 
     /// Captures every durable and configured identity that must remain stable across the Watch IPC startup claim.
     type private InitializedWatchLocalState =
@@ -8838,20 +8806,6 @@ module Watch =
     let internal updateGraceStatusFromDifferencesWithClientsForWatchTests trustPredicate clients graceStatus differences correlationId =
         runWithStatusSideEffectTrustPredicate trustPredicate (fun () -> updateGraceStatusFromDifferencesWith clients graceStatus differences correlationId)
 
-    /// Updates the Grace Status file's Index with updates detected from the file system.
-    let updateGraceStatus graceStatus correlationId =
-        task {
-            let runtimeMode = currentGraceWatchRuntimeMode ()
-
-            if not (isGraceWatchScanLegal runtimeMode) then
-                logToAnsiConsole Colors.Verbose $"Grace Watch skipped working-tree scan while runtime mode is {runtimeMode}."
-                return Some graceStatus
-            else
-                // Get the list of differences between what's in the working directory, and what Grace Index knows about.
-                let! differences = scanForDifferencesWithWatchIgnoreSnapshot graceStatus
-                return! updateGraceStatusFromDifferences graceStatus differences correlationId
-        }
-
     /// Reads cached file version for upload skip from ParseResult, local configuration, or Grace ids.
     let private getCachedFileVersionForUploadSkip (fullPath: FilePath) =
         task {
@@ -8935,41 +8889,8 @@ module Watch =
             getUploadMetadataForFilesParameters
             fullPath
 
-
-    /// Decompresses the GraceStatus information from the memory stream.
-    let retrieveGraceStatusFromMemoryStream () =
-        task {
-            logToAnsiConsole Colors.Verbose $"Retrieving Grace Status from compressed memory stream."
-            graceStatusMemoryStream.Position <- 0
-            use gzStream = new GZipStream(graceStatusMemoryStream, CompressionMode.Decompress)
-
-            let! retrievedGraceStatus = JsonSerializer.DeserializeAsync<GraceStatus>(gzStream, Constants.JsonSerializerOptions)
-            graceStatus <- retrievedGraceStatus
-            logToAnsiConsole Colors.Verbose $"Retrieved Grace Status from compressed memory stream."
-
-            do! gzStream.DisposeAsync() // Dispose the GZipStream first, before disposing the MemoryStream.
-            do! graceStatusMemoryStream.DisposeAsync()
-            graceStatusMemoryStream <- null
-        }
-
-    /// Compresses the GraceStatus information into a gzipped memory stream.
-    let storeGraceStatusInMemoryStream () =
-        task {
-            logToAnsiConsole Colors.Verbose $"Storing Grace Status in compressed memory stream."
-            graceStatusMemoryStream <- new MemoryStream()
-
-            use gzStream = new GZipStream(graceStatusMemoryStream, CompressionLevel.SmallestSize, leaveOpen = true)
-
-            do! serializeAsync gzStream graceStatus
-            do! gzStream.FlushAsync()
-            do! graceStatusMemoryStream.FlushAsync()
-            logToAnsiConsole Colors.Verbose $"Stored Grace Status in compressed memory stream."
-            do! gzStream.DisposeAsync()
-            graceStatus <- GraceStatus.Default
-        }
-
     /// Publishes a trusted Watch IPC snapshot only when incremental mode is currently safe for other processes.
-    let private tryPublishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context =
+    let internal tryPublishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context =
         task {
             let runtimeMode = currentGraceWatchRuntimeMode ()
 
@@ -8996,18 +8917,6 @@ module Watch =
 
             return publicationVerified
         }
-
-    /// Publishes a trusted Watch IPC snapshot only when incremental mode is currently safe for other processes.
-    let private publishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context =
-        task {
-            let! _ = tryPublishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context
-
-            ()
-        }
-
-    /// Publishes Watch IPC for tests that verify confidence-lost states cannot advertise incremental safety.
-    let internal publishGraceWatchInterprocessFileForCurrentConfidenceForWatchTests trustedStatus directoryIds updateGraceWatchInterprocessFileClient =
-        publishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient "test refresh"
 
     /// Publishes a reloaded Grace Status snapshot after clearing the refresh flag consumed by this timer tick.
     let private publishGraceStatusRefreshSnapshot observedRefreshGeneration updatedGraceStatus updateGraceWatchInterprocessFileClient =
@@ -9334,8 +9243,7 @@ module Watch =
         readGraceStatusMetaClient
         readGraceStatusFileClient
         copyFileToObjectDirectoryAndUploadToStorageClient
-        _updateGraceStatusClient
-        (_scanForDifferencesClient: GraceStatus -> Task<List<FileSystemDifference>>)
+        (scanForDifferencesClient: GraceStatus -> Task<List<FileSystemDifference>>)
         (updateGraceStatusFromDifferencesClient: GraceStatus -> List<FileSystemDifference> -> CorrelationId -> Task<GraceStatus option>)
         applyGraceStatusIncrementalClient
         updateGraceWatchInterprocessFileClient
@@ -9426,7 +9334,7 @@ module Watch =
                             let! graceStatusSnapshot = readGraceStatusFileClient ()
                             graceStatus <- graceStatusSnapshot
 
-                            let! scanDerivedDifferences = _scanForDifferencesClient graceStatus
+                            let! scanDerivedDifferences = scanForDifferencesClient graceStatus
 
                             if not (wasLastScanForDifferencesSuccessful ()) then
                                 failwith "scan-derived resync did not complete successfully"
@@ -9940,7 +9848,6 @@ module Watch =
         readGraceStatusMetaClient
         readGraceStatusFileClient
         (copyFileToObjectDirectoryAndUploadToStorageClient: GetUploadMetadataForFilesParameters -> FilePath -> Task<unit>)
-        updateGraceStatusClient
         scanForDifferencesClient
         updateGraceStatusFromDifferencesClient
         applyGraceStatusIncrementalClient
@@ -9950,7 +9857,6 @@ module Watch =
             readGraceStatusMetaClient
             readGraceStatusFileClient
             (fun (_: unit -> bool) parameters fullPath -> copyFileToObjectDirectoryAndUploadToStorageClient parameters fullPath)
-            updateGraceStatusClient
             scanForDifferencesClient
             updateGraceStatusFromDifferencesClient
             applyGraceStatusIncrementalClient
@@ -9962,7 +9868,6 @@ module Watch =
             readGraceStatusMeta
             readGraceStatusFile
             copyFileToObjectDirectoryAndUploadToStorageWhile
-            updateGraceStatus
             scanForDifferencesWithWatchIgnoreSnapshot
             updateGraceStatusFromDifferences
             applyGraceStatusIncrementalAndRecordRevision
@@ -10249,22 +10154,6 @@ module Watch =
                 else
                     setGraceWatchPendingWorkStatusFlag true
         }
-
-    /// Re-enters startup replay and promotion after delayed startup work drains on a later timer pass.
-    let private completeStartupRecoveryIfPendingWorkDrained readGraceStatusFileClient updateGraceWatchInterprocessFileClient processChangedFilesClient =
-        completeStartupRecoveryIfPendingWorkDrainedWithReplay
-            readGraceStatusFileClient
-            updateGraceWatchInterprocessFileClient
-            processChangedFilesClient
-            (fun () -> Task.FromResult(()))
-
-    /// Exposes delayed startup replay completion to tests without starting the foreground watcher loop.
-    let internal completeStartupRecoveryIfPendingWorkDrainedForWatchTests
-        readGraceStatusFileClient
-        updateGraceWatchInterprocessFileClient
-        processChangedFilesClient
-        =
-        completeStartupRecoveryIfPendingWorkDrained readGraceStatusFileClient updateGraceWatchInterprocessFileClient processChangedFilesClient
 
     /// Exposes verified startup publication before the cursor-replay wake for focused Watch tests.
     let internal completeStartupRecoveryIfPendingWorkDrainedWithReplayForWatchTests
