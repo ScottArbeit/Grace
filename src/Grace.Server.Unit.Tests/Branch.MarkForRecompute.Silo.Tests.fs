@@ -1985,7 +1985,7 @@ type BranchMarkForRecomputeSiloTests() =
                     let! candidate = Grace.Server.Review.executeCandidateRetry context (Grace.Shared.Parameters.Review.CandidateIdentityProjection()) stale
 
                     match candidate with
-                    | Error e -> failwith e.Error
+                    | Error(_, e) -> failwith e.Error
                     | Ok result ->
                         Assert.That(result.Diagnostics, Does.Contain("PromotionSet was already applied."))
                         Assert.That(result.AppliedOperations, Is.Empty)
