@@ -828,7 +828,7 @@ module WatchTests =
         LocalFileVersion.CreateWithHashes
             relativePath
             (Sha256Hash $"sha-{relativePath}")
-            (Blake3Hash $"blake3-{relativePath}")
+            (ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes(string relativePath)))
             false
             1L
             (getCurrentInstant ())
@@ -1014,21 +1014,6 @@ module WatchTests =
             (List<DirectoryVersionId>(childIds))
             (List<FileVersion>(files))
             (getDirectorySize (List<FileVersion>(files)))
-
-    /// Recomputes a test DirectoryVersion from the exact child records and files supplied to the metadata response.
-    let private setCanonicalRemoteDirectoryHashes (directoryVersion: DirectoryVersion) (children: DirectoryVersion array) =
-        let entries =
-            seq {
-                for child in children do
-                    yield DirectoryVersionPreimageEntry.Directory child.RelativePath child.Size child.Blake3Hash child.Sha256Hash
-
-                for fileVersion in directoryVersion.Files do
-                    yield DirectoryVersionPreimageEntry.File fileVersion.RelativePath fileVersion.Size fileVersion.Blake3Hash fileVersion.Sha256Hash
-            }
-
-        directoryVersion.Sha256Hash <- computeSha256ForDirectoryEntries directoryVersion.RelativePath entries
-        directoryVersion.Blake3Hash <- computeBlake3ForDirectory directoryVersion.RelativePath entries
-        directoryVersion
 
     /// Builds a GraceStatus snapshot around a caller-supplied root directory version.
     let private graceStatusFromRootDirectory (rootDirectory: LocalDirectoryVersion) =
@@ -16739,7 +16724,6 @@ module WatchTests =
     let ``parent directory delete resolves stale child add without requeueing missing upload`` () =
         withTempRepo (fun root ->
             let directoryRelativePath = "transient-parent"
-            let childRelativePath = "transient-parent/child.txt"
             let directoryPath = Path.Combine(root, directoryRelativePath)
             let childPath = Path.Combine(directoryPath, "child.txt")
             /// Tracks scan Calls changes so stale child resolution does not use a healthy scan.
@@ -23487,16 +23471,7 @@ module WatchTests =
         let relativePath = RelativePath "target.txt"
         let currentFile = localFileVersion relativePath
 
-        let remoteFileWithSha sha256Hash =
-            LocalFileVersion.CreateWithHashes
-                relativePath
-                sha256Hash
-                (Blake3Hash String.Empty)
-                currentFile.IsBinary
-                currentFile.Size
-                currentFile.CreatedAt
-                currentFile.UploadedToObjectStorage
-                currentFile.LastWriteTimeUtc
+        let remoteFileWithSha sha256Hash = { currentFile with Sha256Hash = sha256Hash; Blake3Hash = String.Empty }
 
         let remoteFile = remoteFileWithSha currentFile.Sha256Hash
         let currentRoot = localDirectoryVersion Constants.RootDirectoryPath (List<DirectoryVersionId>()) (List<LocalFileVersion>([| currentFile |]))

@@ -71,10 +71,10 @@ module Repository =
             | _ -> None)
         |> Option.exists (fun createdEvent -> createCommandMatchesCreationEvent createdEvent command)
 
-    /// Check the selected record against both names the resolver can return. A missing Created event never matches.
+    /// A blank created name marks permanent deletion. The activation can still hold the former current name until it deactivates.
     let internal matchesName (repositoryEventTypes: RepositoryEventType seq) (currentName: string) (repositoryName: string) =
         match Seq.tryHead repositoryEventTypes with
-        | Some (Created (createdRepositoryName, _, _, _, _)) ->
+        | Some (Created (createdRepositoryName, _, _, _, _)) when not (String.IsNullOrEmpty createdRepositoryName) ->
             String.Equals(currentName, repositoryName, StringComparison.OrdinalIgnoreCase)
             || String.Equals(createdRepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase)
         | _ -> false

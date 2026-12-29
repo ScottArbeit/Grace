@@ -56,9 +56,7 @@ module LibraryRecords =
 
     /// Builds the provider key whose leading components form the configured hierarchical partition key.
     let key (components: string list) =
-        if List.isEmpty components
-           || components
-              |> List.exists String.IsNullOrWhiteSpace then
+        if List.isEmpty components || components |> List.exists String.IsNullOrWhiteSpace then
             invalidArg (nameof components) "Library record keys require non-empty components."
 
         String.Join('|', components)
@@ -74,9 +72,12 @@ module LibraryRecords =
 
     /// The key of one accepted journal record: its cursor, in a partition of 200 consecutive cursors.
     let changeKey (repositoryId: Guid) (cursor: int64) =
-        key [ repositoryId.ToString("D")
-              ((cursor - 1L) / 200L).ToString("D20")
-              cursor.ToString("D20") ]
+        key
+            [
+                repositoryId.ToString("D")
+                ((cursor - 1L) / 200L).ToString("D20")
+                cursor.ToString("D20")
+            ]
 
     /// Reads one record into a fresh Orleans state wrapper so retries cannot reuse a stale ETag.
     let read<'T> (services: IServiceProvider) storageName grainType recordKey =
@@ -96,23 +97,22 @@ module LibraryRecords =
             try
                 do! storage.WriteStateAsync(grainType, GrainId.Create(grainType, recordKey), state)
                 return state.ETag
-            with
-            | ex ->
+            with ex ->
                 let original = ExceptionDispatchInfo.Capture(ex)
 
                 try
                     match! read<'T> services storageName grainType recordKey with
-                    | Some (existing, recoveredEtag) when valuesEqual existing value -> return recoveredEtag
+                    | Some(existing, recoveredEtag) when valuesEqual existing value -> return recoveredEtag
                     | _ -> return rethrow original
-                with
-                | _ -> return rethrow original
+                with _ ->
+                    return rethrow original
         }
 
     /// Creates an immutable record or returns its existing value for deterministic replay comparison.
     let create<'T> (services: IServiceProvider) storageName grainType recordKey (value: 'T) : Task<Choice<'T, 'T>> =
         task {
             match! read<'T> services storageName grainType recordKey with
-            | Some (existing, _) -> return Choice2Of2 existing
+            | Some(existing, _) -> return Choice2Of2 existing
             | None ->
                 let! _ = write services storageName grainType recordKey null value
                 return Choice1Of2 value
