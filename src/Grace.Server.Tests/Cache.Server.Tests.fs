@@ -41,9 +41,7 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
     let requests = ConcurrentQueue<ForwardedRequest>()
     let builder = WebApplication.CreateBuilder()
 
-    do
-        builder.WebHost.UseUrls("http://127.0.0.1:0")
-        |> ignore
+    do builder.WebHost.UseUrls("http://127.0.0.1:0") |> ignore
 
     do builder.Logging.ClearProviders() |> ignore
     let app = builder.Build()
@@ -51,11 +49,14 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
 
     /// Request headers that belong to one hop, plus Accept-Encoding so JSON bodies arrive uncompressed for `rewrite`.
     static let hopHeaders =
-        set [ "host"
-              "content-length"
-              "transfer-encoding"
-              "connection"
-              "accept-encoding" ]
+        set
+            [
+                "host"
+                "content-length"
+                "transfer-encoding"
+                "connection"
+                "accept-encoding"
+            ]
 
     /// Reads the first byte a ranged GET asks for, from Range or the Azure Blob x-ms-range header.
     static let rangeStart (context: Microsoft.AspNetCore.Http.HttpContext) =
@@ -80,8 +81,7 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
                     not (forward.Headers.TryAddWithoutValidation(header.Key, values))
                     && not (isNull forward.Content)
                 then
-                    forward.Content.Headers.TryAddWithoutValidation(header.Key, values)
-                    |> ignore
+                    forward.Content.Headers.TryAddWithoutValidation(header.Key, values) |> ignore
 
     /// Copies the upstream response headers onto the caller's response, leaving out Content-Length when the body changes.
     static let copyResponseHeaders (response: HttpResponseMessage) (context: Microsoft.AspNetCore.Http.HttpContext) bodyChanges =
@@ -95,7 +95,7 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
                 && name <> "connection"
                 && not (bodyChanges && name = "content-length")
             then
-                context.Response.Headers[ header.Key ] <- Microsoft.Extensions.Primitives.StringValues(Seq.toArray header.Value)
+                context.Response.Headers[header.Key] <- Microsoft.Extensions.Primitives.StringValues(Seq.toArray header.Value)
 
     /// Forwards one request to the upstream and records what it carried back.
     let forward (context: Microsoft.AspNetCore.Http.HttpContext) : Task =
@@ -106,17 +106,9 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
 
             // The path goes upstream exactly as it arrived. Resolving it against the upstream instead would read a path
             // like `//owner/Get` as a host name.
-            use request =
-                new HttpRequestMessage(
-                    HttpMethod(context.Request.Method),
-                    Uri(
-                        upstream.GetLeftPart(UriPartial.Authority)
-                        + relative
-                    )
-                )
+            use request = new HttpRequestMessage(HttpMethod(context.Request.Method), Uri(upstream.GetLeftPart(UriPartial.Authority) + relative))
 
-            if context.Request.Method <> "GET"
-               && context.Request.Method <> "HEAD" then
+            if context.Request.Method <> "GET" && context.Request.Method <> "HEAD" then
                 use buffer = new MemoryStream()
                 do! context.Request.Body.CopyToAsync(buffer)
                 request.Content <- new ByteArrayContent(buffer.ToArray())
@@ -145,10 +137,7 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
                 let bytes = Encoding.UTF8.GetBytes(rewrite body)
                 do! context.Response.Body.WriteAsync(bytes, 0, bytes.Length)
                 total <- int64 bytes.Length
-            elif
-                context.Request.Method <> "HEAD"
-                && not (isNull response.Content)
-            then
+            elif context.Request.Method <> "HEAD" && not (isNull response.Content) then
                 use! body = response.Content.ReadAsStreamAsync()
                 let buffer = Array.zeroCreate<byte> 81920
                 let mutable read = 1
@@ -179,11 +168,9 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
             do! app.StartAsync()
 
             let address =
-                app
-                    .Services
+                app.Services
                     .GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
-                    .Features
-                    .Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()
+                    .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()
                     .Addresses
                 |> Seq.head
 
@@ -210,11 +197,7 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
         member _.Dispose() =
             app.StopAsync().GetAwaiter().GetResult()
 
-            (app :> IAsyncDisposable)
-                .DisposeAsync()
-                .AsTask()
-                .GetAwaiter()
-                .GetResult()
+            (app :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
 
             client.Dispose()
 
@@ -247,8 +230,8 @@ module CacheConnectTracerSummary =
             match getVariable StepSummaryVariable with
             | path when not (String.IsNullOrWhiteSpace path) -> File.AppendAllText(path, table + Environment.NewLine + Environment.NewLine)
             | _ -> ()
-        with
-        | _ -> ()
+        with _ ->
+            ()
 
 /// Exercises the supported development topology through real Cache, Server, Actor, and Blob boundaries.
 [<Parallelizable(ParallelScope.Self)>]
@@ -262,7 +245,7 @@ type CacheServerIntegrationTests() =
 
     /// Creates a Server client for the caller whose access is bound into the permit.
     let createCallerClient (userId: string) =
-        let client = new HttpClient(BaseAddress = Client.BaseAddress)
+        let client = PublishedAnswerCheck.CreateClient Client.BaseAddress
         client.DefaultRequestHeaders.Add("x-grace-user-id", userId)
         client
 
@@ -313,14 +296,12 @@ type CacheServerIntegrationTests() =
         // Nothing reads the Cache's console, so it isn't redirected: a full pipe would stall the process.
         info.RedirectStandardOutput <- false
         info.RedirectStandardError <- false
-        info.Environment[ "Cache__DatabasePath" ] <- Path.Combine(root, "cache.db")
-        info.Environment[ "Cache__ManagedRoot" ] <- Path.Combine(root, "managed")
-        info.Environment[ "GRACE_SERVER_URI" ] <- serverUri
-        info.Environment[ "ASPNETCORE_URLS" ] <- "http://127.0.0.1:0"
+        info.Environment["Cache__DatabasePath"] <- Path.Combine(root, "cache.db")
+        info.Environment["Cache__ManagedRoot"] <- Path.Combine(root, "managed")
+        info.Environment["GRACE_SERVER_URI"] <- serverUri
+        info.Environment["ASPNETCORE_URLS"] <- "http://127.0.0.1:0"
 
-        info.Environment[
-            Constants.EnvironmentVariables.GraceListenAddressFile
-        ] <- cacheAddressFile root
+        info.Environment[Constants.EnvironmentVariables.GraceListenAddressFile] <- cacheAddressFile root
 
         Process.Start(info)
 
@@ -359,8 +340,8 @@ type CacheServerIntegrationTests() =
                 try
                     use! response = client.GetAsync("/fill-public-key")
                     ready <- response.IsSuccessStatusCode
-                with
-                | :? HttpRequestException -> do! Task.Delay(100)
+                with :? HttpRequestException ->
+                    do! Task.Delay(100)
 
             if not ready then
                 failwith "Grace Cache did not become ready for the cross-service tracer."
@@ -382,7 +363,8 @@ type CacheServerIntegrationTests() =
     /// Stops a process the test started, if it's still running, and waits until it has exited.
     let stopProcess (started: Process) =
         if not (isNull started) then
-            if not started.HasExited then started.Kill(entireProcessTree = true)
+            if not started.HasExited then
+                started.Kill(entireProcessTree = true)
 
             if not (started.WaitForExit(TimeSpan.FromSeconds(30.0))) then
                 failwith $"Process {started.Id} did not exit within 30 seconds after it was stopped."
@@ -390,7 +372,8 @@ type CacheServerIntegrationTests() =
     /// Deletes a temporary folder the test created, leaving it only if something still holds a file in it.
     let deleteTree (path: string) =
         try
-            if Directory.Exists path then Directory.Delete(path, true)
+            if Directory.Exists path then
+                Directory.Delete(path, true)
         with
         | :? IOException
         | :? UnauthorizedAccessException -> ()
@@ -419,26 +402,22 @@ type CacheServerIntegrationTests() =
             info.RedirectStandardOutput <- true
             info.RedirectStandardError <- true
 
-            info.Environment[
-                Constants.EnvironmentVariables.GraceToken
-            ] <- token
+            info.Environment[Constants.EnvironmentVariables.GraceToken] <- token
 
-            info.Environment[
-                Constants.EnvironmentVariables.GraceServerUri
-            ] <- serverUri
+            info.Environment[Constants.EnvironmentVariables.GraceServerUri] <- serverUri
 
             match cacheUri with
-            | Some uri -> info.Environment[ "GRACE_CACHE_URI" ] <- string uri
-            | None ->
-                info.Environment.Remove("GRACE_CACHE_URI")
-                |> ignore
+            | Some uri -> info.Environment["GRACE_CACHE_URI"] <- string uri
+            | None -> info.Environment.Remove("GRACE_CACHE_URI") |> ignore
 
+            Grace.CLI.Tests.TestUserDirectory.addTo info
             info.ArgumentList.Add(graceCliAssembly ())
             arguments |> Array.iter info.ArgumentList.Add
             use cli = new Process(StartInfo = info)
             let stopwatch = Stopwatch.StartNew()
 
-            if not (cli.Start()) then invalidOp "The Grace CLI process did not start."
+            if not (cli.Start()) then
+                invalidOp "The Grace CLI process did not start."
 
             let standardOutput = cli.StandardOutput.ReadToEndAsync()
             let standardError = cli.StandardError.ReadToEndAsync()
@@ -446,8 +425,7 @@ type CacheServerIntegrationTests() =
 
             try
                 do! cli.WaitForExitAsync(timeout.Token)
-            with
-            | :? OperationCanceledException ->
+            with :? OperationCanceledException ->
                 stopProcess cli
                 failwith $"""grace {String.Join(' ', arguments)} did not finish within three minutes."""
 
@@ -517,8 +495,7 @@ type CacheServerIntegrationTests() =
 
             let path = Path.Combine(source, directory, $"file{index:D2}.{extension}")
 
-            Directory.CreateDirectory(Path.GetDirectoryName(path))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
 
             File.WriteAllBytes(path, bytes)
             total <- total + int64 bytes.Length
@@ -528,11 +505,7 @@ type CacheServerIntegrationTests() =
     /// Maps each file's relative path in a working directory to its BLAKE3 hash, leaving out Grace's own .grace folder.
     let workingDirectoryHashes root =
         Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-        |> Seq.map (fun path ->
-            Path
-                .GetRelativePath(root, path)
-                .Replace('\\', '/'),
-            path)
+        |> Seq.map (fun path -> Path.GetRelativePath(root, path).Replace('\\', '/'), path)
         |> Seq.filter (fun (relative, _) -> not (relative.StartsWith(Constants.GraceConfigDirectory + "/", StringComparison.Ordinal)))
         |> Seq.map (fun (relative, path) -> relative, BranchServerTestHelpers.blake3Hex (File.ReadAllBytes(path)))
         |> Map.ofSeq
@@ -550,14 +523,10 @@ type CacheServerIntegrationTests() =
 
         let downloads =
             zipGets
-            |> Array.filter (fun request ->
-                request.RangeStart
-                |> Option.forall (fun start -> start = 0L))
+            |> Array.filter (fun request -> request.RangeStart |> Option.forall (fun start -> start = 0L))
             |> Array.length
 
-        downloads,
-        zipGets
-        |> Array.sumBy (fun request -> request.ResponseBytes)
+        downloads, zipGets |> Array.sumBy (fun request -> request.ResponseBytes)
 
     /// Creates a public Repository with two separately readable files in one root, saved under a visible Reference.
     /// Returns the `docs` sibling's FileVersion, its bytes and that ReferenceId too, so a test can show that file stays
@@ -641,12 +610,7 @@ type CacheServerIntegrationTests() =
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "permitted file download URI")
             let! downloadUri = response.Content.ReadAsStringAsync()
 
-            let! content =
-                Azure
-                    .Storage
-                    .Blobs
-                    .BlobClient(Uri(downloadUri))
-                    .DownloadContentAsync()
+            let! content = Azure.Storage.Blobs.BlobClient(Uri(downloadUri)).DownloadContentAsync()
 
             // The fixture stores files gzipped with `Content-Encoding: gzip`, as the CLI does.
             use compressed = content.Value.Content.ToStream()
@@ -678,8 +642,7 @@ type CacheServerIntegrationTests() =
     /// Reads a ZIP answer's status and body without printing either. Direct denies with plain text.
     let readZipAnswer prepare (response: HttpResponseMessage) =
         task {
-            if not prepare
-               && response.StatusCode = HttpStatusCode.Forbidden then
+            if not prepare && response.StatusCode = HttpStatusCode.Forbidden then
                 Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"), "Direct denial")
 
             let! body = response.Content.ReadAsStringAsync()
@@ -702,9 +665,7 @@ type CacheServerIntegrationTests() =
 
     /// Inspect JSON property names only. Direct can also return plain text.
     let hasPermitProperty (body: string) =
-        if body
-            .TrimStart()
-               .StartsWith("{", StringComparison.Ordinal) then
+        if body.TrimStart().StartsWith("{", StringComparison.Ordinal) then
             let mutable reader = Utf8JsonReader(ReadOnlySpan<byte>(Encoding.UTF8.GetBytes(body)))
             let mutable found = false
 
@@ -723,13 +684,7 @@ type CacheServerIntegrationTests() =
 
         Assert.That(hasPermitProperty body, Is.False, $"{label} permit")
 
-        for marker in
-            [
-                "returnValue"
-                "artifactGrant"
-                "sourceUri"
-                "sig="
-            ] do
+        for marker in [ "returnValue"; "artifactGrant"; "sourceUri"; "sig=" ] do
             Assert.That(body.Contains(marker, StringComparison.OrdinalIgnoreCase), Is.False, $"{label} {marker}")
 
         if status = HttpStatusCode.NotFound then
@@ -821,18 +776,7 @@ type CacheServerIntegrationTests() =
                             organizationId
                         |]
 
-                let! _ =
-                    requireGrace
-                        None
-                        token
-                        graceServerBaseAddress
-                        source
-                        [|
-                            "repository"
-                            "init"
-                            "--directory"
-                            source
-                        |]
+                let! _ = requireGrace None token graceServerBaseAddress source [| "repository"; "init"; "--directory"; source |]
 
                 let branchParameters = BranchServerTestHelpers.getBranchParameters (string repositoryId) ""
                 branchParameters.BranchName <- "main"
@@ -865,9 +809,7 @@ type CacheServerIntegrationTests() =
                 let objectStoragePort = objectStorage.Port
 
                 let throughProxy (proxy: CountingProxy) (body: string) =
-                    body
-                        .Replace($"http://127.0.0.1:{objectStoragePort}", proxy.Authority)
-                        .Replace($"http://localhost:{objectStoragePort}", proxy.Authority)
+                    body.Replace($"http://127.0.0.1:{objectStoragePort}", proxy.Authority).Replace($"http://localhost:{objectStoragePort}", proxy.Authority)
 
                 use cliObjectStorage = new CountingProxy(objectStorage, id)
                 use cacheObjectStorage = new CountingProxy(objectStorage, id)
@@ -894,14 +836,7 @@ type CacheServerIntegrationTests() =
                 use cliCache = new CountingProxy(cacheClient.BaseAddress, id)
                 do! cliCache.StartAsync()
 
-                let proxies =
-                    [
-                        cliServer
-                        cacheServer
-                        cliCache
-                        cliObjectStorage
-                        cacheObjectStorage
-                    ]
+                let proxies = [ cliServer; cacheServer; cliCache; cliObjectStorage; cacheObjectStorage ]
 
                 /// Runs one connect into a fresh directory and returns its measurement and the files it wrote.
                 let connectAs token cacheUri mode (cacheArguments: string array) =
@@ -909,8 +844,7 @@ type CacheServerIntegrationTests() =
                         proxies |> List.iter (fun proxy -> proxy.Clear())
                         let workingDirectory = Path.Combine(root, mode)
 
-                        Directory.CreateDirectory(workingDirectory)
-                        |> ignore
+                        Directory.CreateDirectory(workingDirectory) |> ignore
 
                         let arguments =
                             Array.append
@@ -944,43 +878,25 @@ type CacheServerIntegrationTests() =
                                 CliZipBytes = cliZipBytes
                                 CacheZipDownloads = cacheZipDownloads
                                 CacheZipBytes = cacheZipBytes
-                                ObjectStorageRequests =
-                                    cliObjectStorage.Requests.Length
-                                    + cacheObjectStorage.Requests.Length
+                                ObjectStorageRequests = cliObjectStorage.Requests.Length + cacheObjectStorage.Requests.Length
                             }
 
                         return measurement, workingDirectoryHashes workingDirectory
                     }
 
-                let cacheArguments =
-                    [|
-                        "--cache-required"
-                        "--cache-uri"
-                        string cliCache.BaseAddress
-                    |]
+                let cacheArguments = [| "--cache-required"; "--cache-uri"; string cliCache.BaseAddress |]
 
                 let connect = connectAs token None
                 let! direct, directFiles = connect "direct" [||]
                 let! cold, coldFiles = connect "cold" cacheArguments
                 let! warm, warmFiles = connect "warm" cacheArguments
 
-                Assert.That(
-                    [
-                        direct.CliServerRequests
-                        cold.CliServerRequests
-                        warm.CliServerRequests
-                    ],
-                    Is.EqualTo([ 7; 7; 7 ])
-                )
+                Assert.That([ direct.CliServerRequests; cold.CliServerRequests; warm.CliServerRequests ], Is.EqualTo([ 7; 7; 7 ]))
 
                 let row (measurement: ConnectMeasurement) =
-                    let downloads =
-                        measurement.CliZipDownloads
-                        + measurement.CacheZipDownloads
+                    let downloads = measurement.CliZipDownloads + measurement.CacheZipDownloads
 
-                    let zipBytes =
-                        measurement.CliZipBytes
-                        + measurement.CacheZipBytes
+                    let zipBytes = measurement.CliZipBytes + measurement.CacheZipBytes
 
                     String.Join(
                         " | ",
@@ -1021,24 +937,22 @@ type CacheServerIntegrationTests() =
                 try
                     Console.Error.WriteLine(baseline)
                     Console.Error.Flush()
-                with
-                | ex ->
+                with ex ->
                     try
                         TestContext.Out.WriteLine($"Cache connect tracer baseline wasn't written to standard error: {ex.Message}")
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
 
                 CacheConnectTracerSummary.appendToStepSummary Environment.GetEnvironmentVariable baseline
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(directFiles, Is.EqualTo(sourceHashes), "A Direct connect writes the repository's files.")
                         Assert.That(coldFiles, Is.EqualTo(directFiles), "A cold Cache connect writes the same files as Direct.")
                         Assert.That(warmFiles, Is.EqualTo(directFiles), "A warm Cache connect writes the same files as Direct.")
 
                         Assert.That(
-                            directFiles.Keys
-                            |> Seq.exists (fun path -> path.Split('/').Length >= 4),
+                            directFiles.Keys |> Seq.exists (fun path -> path.Split('/').Length >= 4),
                             Is.True,
                             "The repository has files in nested directories."
                         )
@@ -1080,12 +994,7 @@ type CacheServerIntegrationTests() =
                 // A required Cache never falls back to direct downloads for a filtered result.
                 proxies |> List.iter (fun proxy -> proxy.Clear())
 
-                let required =
-                    Directory
-                        .CreateDirectory(
-                            Path.Combine(root, "required")
-                        )
-                        .FullName
+                let required = Directory.CreateDirectory(Path.Combine(root, "required")).FullName
 
                 let! refused, reason, _ =
                     runGrace
@@ -1111,13 +1020,7 @@ type CacheServerIntegrationTests() =
                 Assert.That(refused, Is.Not.Zero)
                 Assert.That(reason, Does.Contain("--cache-required"))
 
-                for proxy in
-                    [
-                        cliCache
-                        cacheServer
-                        cliObjectStorage
-                        cacheObjectStorage
-                    ] do
+                for proxy in [ cliCache; cacheServer; cliObjectStorage; cacheObjectStorage ] do
                     Assert.That(proxy.Requests, Is.Empty)
 
                 Assert.That(
@@ -1196,11 +1099,7 @@ type CacheServerIntegrationTests() =
                 Assert.That(changes, Does.Contain("change.txt"))
                 cliServer.Clear()
 
-                for command in
-                    [
-                        [| "branch"; "save" |]
-                        [| "watch" |]
-                    ] do
+                for command in [ [| "branch"; "save" |]; [| "watch" |] ] do
                     let! exitCode, message, _ = runGrace readerToken cliServer.Authority working command
                     Assert.That(exitCode, Is.Not.Zero)
                     Assert.That(message, Does.Contain("read-only"))
@@ -1228,13 +1127,9 @@ type CacheServerIntegrationTests() =
                 let! hiddenContents = readBranch reader "/branch/listContents"
                 let! hiddenSize = readBranch reader "/branch/getRecursiveSize"
 
-                let contents body =
-                    (deserialize<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> body)
-                        .ReturnValue
+                let contents body = (deserialize<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> body).ReturnValue
 
-                let size body =
-                    (deserialize<GraceReturnValue<int64>> body)
-                        .ReturnValue
+                let size body = (deserialize<GraceReturnValue<int64>> body).ReturnValue
 
                 Assert.That(
                     contents fullContents
@@ -1244,7 +1139,7 @@ type CacheServerIntegrationTests() =
 
                 Assert.That(size fullSize, Is.GreaterThan(0L))
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(contents hiddenContents |> Array.length, Is.Zero)
                     Assert.That(size hiddenSize, Is.EqualTo(Constants.InitialDirectorySize)))
 
@@ -1336,11 +1231,7 @@ type CacheServerIntegrationTests() =
             use document = JsonDocument.Parse(body)
 
             Assert.That(
-                document
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("KeyId")
-                    .GetString(),
+                document.RootElement.GetProperty("ReturnValue").GetProperty("KeyId").GetString(),
                 Is.Not.Empty,
                 "The live JSON must retain the property names consumed by generated clients."
             )
@@ -1349,7 +1240,7 @@ type CacheServerIntegrationTests() =
             Assert.That(envelope, Is.Not.Null)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(envelope.CorrelationId, Is.Not.Empty)
                     Assert.That(envelope.ReturnValue.Issuer, Is.EqualTo(CacheArtifactGrantContract.Issuer))
                     Assert.That(envelope.ReturnValue.Audience, Is.EqualTo(CacheArtifactGrantContract.Audience))
@@ -1391,37 +1282,21 @@ type CacheServerIntegrationTests() =
                 let! nonRoot = probe reader repositoryId child.DirectoryVersionId prepare
 
 
-                for label, (status, body) in
-                    [
-                        "reader", directReader
-                        "group", groupReader
-                    ] do
+                for label, (status, body) in [ "reader", directReader; "group", groupReader ] do
                     Assert.That(status, Is.EqualTo(HttpStatusCode.OK), $"{route} {label}")
 
                     if status = HttpStatusCode.OK then
                         if prepare then
-                            let value =
-                                (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> body)
-                                    .ReturnValue
+                            let value = (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> body).ReturnValue
 
                             Assert.That(value.Artifact.RepositoryId, Is.EqualTo(repositoryId))
                             Assert.That(value.Artifact.DirectoryVersionId, Is.EqualTo(string root.DirectoryVersionId))
 
-                            Assert.That(
-                                String.IsNullOrEmpty value.ArtifactGrant
-                                || String.IsNullOrEmpty value.Permit,
-                                Is.False
-                            )
+                            Assert.That(String.IsNullOrEmpty value.ArtifactGrant || String.IsNullOrEmpty value.Permit, Is.False)
                         else
-                            let uri =
-                                (deserialize<GraceReturnValue<Uri>> body)
-                                    .ReturnValue
+                            let uri = (deserialize<GraceReturnValue<Uri>> body).ReturnValue
 
-                            Assert.That(
-                                uri.IsAbsoluteUri
-                                && uri.AbsolutePath.Contains(string root.DirectoryVersionId),
-                                Is.True
-                            )
+                            Assert.That(uri.IsAbsoluteUri && uri.AbsolutePath.Contains(string root.DirectoryVersionId), Is.True)
 
                 for label, result, expected in
                     [
@@ -1453,22 +1328,14 @@ type CacheServerIntegrationTests() =
             let! directStatus, directBody = probe false
             Assert.That(directStatus, Is.EqualTo(HttpStatusCode.OK))
 
-            let uri =
-                (deserialize<GraceReturnValue<Uri>> directBody)
-                    .ReturnValue
+            let uri = (deserialize<GraceReturnValue<Uri>> directBody).ReturnValue
 
-            Assert.That(
-                uri.IsAbsoluteUri
-                && uri.AbsolutePath.Contains(string root.DirectoryVersionId),
-                Is.True
-            )
+            Assert.That(uri.IsAbsoluteUri && uri.AbsolutePath.Contains(string root.DirectoryVersionId), Is.True)
 
             let! prepareStatus, prepareBody = probe true
             Assert.That(prepareStatus, Is.EqualTo(HttpStatusCode.OK))
 
-            let prepared =
-                (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> prepareBody)
-                    .ReturnValue
+            let prepared = (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> prepareBody).ReturnValue
 
             let redemption = RedeemDirectoryVersionZipFillParameters()
             redemption.Permit <- prepared.Permit
@@ -1489,13 +1356,7 @@ type CacheServerIntegrationTests() =
                 assertCacheDenial "prepared fill" "Repository access changed." body
                 Assert.That(hasPermitProperty body, Is.False, "prepared fill permit")
 
-            for marker in
-                [
-                    "sourceUri"
-                    "sig="
-                    "SharedAccessSignature"
-                    "returnValue"
-                ] do
+            for marker in [ "sourceUri"; "sig="; "SharedAccessSignature"; "returnValue" ] do
                 Assert.That(body.Contains(marker, StringComparison.OrdinalIgnoreCase), Is.False, $"prepared fill {marker}")
 
             for prepare in [ false; true ] do
@@ -1575,9 +1436,7 @@ type CacheServerIntegrationTests() =
                         let! status, body = probeZip jwk caller repositoryId root.DirectoryVersionId true
                         Assert.That(status, Is.EqualTo(HttpStatusCode.OK), "preparation before redemption")
 
-                        let prepared =
-                            (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> body)
-                                .ReturnValue
+                        let prepared = (deserialize<GraceReturnValue<DirectoryVersionZipPreparation>> body).ReturnValue
 
                         let redemption = RedeemDirectoryVersionZipFillParameters()
                         redemption.Permit <- prepared.Permit
@@ -1630,7 +1489,7 @@ type CacheServerIntegrationTests() =
                     assertZipRefusal route HttpStatusCode.BadRequest (status, body)
                     let! missing = probeZip jwk caller repositoryId (Guid.NewGuid()) (route = "prepare")
                     assertZipRefusal route HttpStatusCode.BadRequest missing
-                    Assert.That((deserialize<GraceError> body).Error = (deserialize<GraceError> (snd missing)).Error, Is.True)
+                    Assert.That((deserialize<GraceError> body).Error = (deserialize<GraceError>(snd missing)).Error, Is.True)
                 | "redeem", _ ->
                     assertZipRefusal route HttpStatusCode.Forbidden (status, body)
 
@@ -1729,7 +1588,9 @@ type CacheServerIntegrationTests() =
                 Assert.That(content.ToArray(), Is.EqualTo(payload))
                 TestContext.Out.WriteLine($"{principalType} prepare 200 miss 404 fill 204 hit 200 ZIP {bytes.Length} bytes digest and payload match")
             finally
-                if not cache.HasExited then cache.Kill(true)
+                if not cache.HasExited then
+                    cache.Kill(true)
+
                 cache.WaitForExit()
                 Directory.Delete(root, true)
         }
@@ -1806,7 +1667,8 @@ type CacheServerIntegrationTests() =
                 use! directResponse = Client.PostAsync("/directory/getZipFile", createJsonContent direct)
                 Assert.That(directResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             finally
-                if not cache.HasExited then cache.Kill(true)
+                if not cache.HasExited then
+                    cache.Kill(true)
 
                 cache.WaitForExit()
                 Directory.Delete(root, true)
@@ -1845,10 +1707,7 @@ type CacheServerIntegrationTests() =
             let! _ = archive.DeleteAsync()
 
             for child in root.Directories do
-                let! _ =
-                    container
-                        .GetBlobClient($"{Constants.GraceZipFilesFolderName}/{child}.zip")
-                        .DeleteAsync()
+                let! _ = container.GetBlobClient($"{Constants.GraceZipFilesFolderName}/{child}.zip").DeleteAsync()
 
                 ()
 
@@ -1859,11 +1718,7 @@ type CacheServerIntegrationTests() =
             use stream = fresh.Value.Content.ToStream()
             use zip = new Compression.ZipArchive(stream, Compression.ZipArchiveMode.Read)
 
-            Assert.That(
-                zip.Entries
-                |> Seq.map (fun entry -> entry.FullName),
-                Is.EquivalentTo([ "src/sample.txt"; "docs/sample.txt" ])
-            )
+            Assert.That(zip.Entries |> Seq.map (fun entry -> entry.FullName), Is.EquivalentTo([ "src/sample.txt"; "docs/sample.txt" ]))
         }
 
     /// Proves an existing ZIP without its exact artifact metadata has no compatibility preparation path.
@@ -1947,6 +1802,10 @@ type CacheServerIntegrationTests() =
             Assert.That(redemptionResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! redemptionEnvelope = deserializeContent<GraceReturnValue<DirectoryVersionZipFillSource>> redemptionResponse
             Assert.That(Uri.IsWellFormedUriString(redemptionEnvelope.ReturnValue.SourceUri, UriKind.Absolute), Is.True)
+
+            if relativePath = "." then
+                do! PublishedAnswerCheck.SaveForSdkDecoders("prepareDirectoryVersionZip.json", preparationResponse)
+                do! PublishedAnswerCheck.SaveForSdkDecoders("redeemDirectoryVersionZipFill.json", redemptionResponse)
         }
 
     /// Proves access revoked after artifact preparation still prevents the prepared SAS from leaving Server.
@@ -2020,7 +1879,8 @@ type CacheServerIntegrationTests() =
             finally
                 AspireTestHost.releaseDescriptionClearPreAppendTestGate listener
 
-                if not cache.HasExited then cache.Kill(true)
+                if not cache.HasExited then
+                    cache.Kill(true)
 
                 cache.WaitForExit()
                 Directory.Delete(cacheRoot, true)

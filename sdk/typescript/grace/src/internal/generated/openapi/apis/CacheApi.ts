@@ -14,25 +14,30 @@
 
 import * as runtime from '../runtime.js';
 import {
-    type CacheArtifactGrantValidationKeyReturnValue,
-    CacheArtifactGrantValidationKeyReturnValueFromJSON,
-    CacheArtifactGrantValidationKeyReturnValueToJSON,
-} from '../models/CacheArtifactGrantValidationKeyReturnValue.js';
-import {
-    type DirectoryVersionZipFillSource,
-    DirectoryVersionZipFillSourceFromJSON,
-    DirectoryVersionZipFillSourceToJSON,
-} from '../models/DirectoryVersionZipFillSource.js';
-import {
-    type DirectoryVersionZipPreparation,
-    DirectoryVersionZipPreparationFromJSON,
-    DirectoryVersionZipPreparationToJSON,
-} from '../models/DirectoryVersionZipPreparation.js';
-import {
     type GraceError,
     GraceErrorFromJSON,
     GraceErrorToJSON,
 } from '../models/GraceError.js';
+import {
+    type GraceReturnValueOfCacheArtifactGrantValidationKey,
+    GraceReturnValueOfCacheArtifactGrantValidationKeyFromJSON,
+    GraceReturnValueOfCacheArtifactGrantValidationKeyToJSON,
+} from '../models/GraceReturnValueOfCacheArtifactGrantValidationKey.js';
+import {
+    type GraceReturnValueOfDirectoryVersionZipFillSource,
+    GraceReturnValueOfDirectoryVersionZipFillSourceFromJSON,
+    GraceReturnValueOfDirectoryVersionZipFillSourceToJSON,
+} from '../models/GraceReturnValueOfDirectoryVersionZipFillSource.js';
+import {
+    type GraceReturnValueOfDirectoryVersionZipPreparation,
+    GraceReturnValueOfDirectoryVersionZipPreparationFromJSON,
+    GraceReturnValueOfDirectoryVersionZipPreparationToJSON,
+} from '../models/GraceReturnValueOfDirectoryVersionZipPreparation.js';
+import {
+    type PrepareDirectoryVersionZip403Response,
+    PrepareDirectoryVersionZip403ResponseFromJSON,
+    PrepareDirectoryVersionZip403ResponseToJSON,
+} from '../models/PrepareDirectoryVersionZip403Response.js';
 import {
     type PrepareDirectoryVersionZipParameters,
     PrepareDirectoryVersionZipParametersFromJSON,
@@ -79,17 +84,17 @@ export class CacheApi extends runtime.BaseAPI {
     /**
      * Get the current Server process public key for local Cache grant validation.
      */
-    async getCacheArtifactGrantValidationKeyRaw(initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<CacheArtifactGrantValidationKeyReturnValue>> {
+    async getCacheArtifactGrantValidationKeyRaw(initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfCacheArtifactGrantValidationKey>> {
         const requestOptions = await this.getCacheArtifactGrantValidationKeyRequestOpts();
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => CacheArtifactGrantValidationKeyReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfCacheArtifactGrantValidationKeyFromJSON(jsonValue));
     }
 
     /**
      * Get the current Server process public key for local Cache grant validation.
      */
-    async getCacheArtifactGrantValidationKey(initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<CacheArtifactGrantValidationKeyReturnValue> {
+    async getCacheArtifactGrantValidationKey(initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfCacheArtifactGrantValidationKey> {
         const response = await this.getCacheArtifactGrantValidationKeyRaw(initOverrides);
         return await response.value();
     }
@@ -134,17 +139,17 @@ export class CacheApi extends runtime.BaseAPI {
     /**
      * Prepare one Server-approved DirectoryVersion ZIP read and fill.
      */
-    async prepareDirectoryVersionZipRaw(requestParameters: PrepareDirectoryVersionZipRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<DirectoryVersionZipPreparation>> {
+    async prepareDirectoryVersionZipRaw(requestParameters: PrepareDirectoryVersionZipRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfDirectoryVersionZipPreparation>> {
         const requestOptions = await this.prepareDirectoryVersionZipRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => DirectoryVersionZipPreparationFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfDirectoryVersionZipPreparationFromJSON(jsonValue));
     }
 
     /**
      * Prepare one Server-approved DirectoryVersion ZIP read and fill.
      */
-    async prepareDirectoryVersionZip(requestParameters: PrepareDirectoryVersionZipRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<DirectoryVersionZipPreparation> {
+    async prepareDirectoryVersionZip(requestParameters: PrepareDirectoryVersionZipRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfDirectoryVersionZipPreparation> {
         const response = await this.prepareDirectoryVersionZipRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -181,17 +186,17 @@ export class CacheApi extends runtime.BaseAPI {
     /**
      * Redeem one permit and Cache process signature for a read-only ZIP source.
      */
-    async redeemDirectoryVersionZipFillRaw(requestParameters: RedeemDirectoryVersionZipFillRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<DirectoryVersionZipFillSource>> {
+    async redeemDirectoryVersionZipFillRaw(requestParameters: RedeemDirectoryVersionZipFillRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfDirectoryVersionZipFillSource>> {
         const requestOptions = await this.redeemDirectoryVersionZipFillRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => DirectoryVersionZipFillSourceFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfDirectoryVersionZipFillSourceFromJSON(jsonValue));
     }
 
     /**
      * Redeem one permit and Cache process signature for a read-only ZIP source.
      */
-    async redeemDirectoryVersionZipFill(requestParameters: RedeemDirectoryVersionZipFillRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<DirectoryVersionZipFillSource> {
+    async redeemDirectoryVersionZipFill(requestParameters: RedeemDirectoryVersionZipFillRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfDirectoryVersionZipFillSource> {
         const response = await this.redeemDirectoryVersionZipFillRaw(requestParameters, initOverrides);
         return await response.value();
     }

@@ -59,11 +59,7 @@ module Utilities =
     let getCurrentInstantExtended () = getCurrentInstant () |> formatInstantExtended
 
     /// Converts an Instant to local time, and produces a string in short date/time format, using the CurrentUICulture.
-    let instantToLocalTime (instant: Instant) =
-        instant
-            .ToDateTimeUtc()
-            .ToLocalTime()
-            .ToString("g", CultureInfo.CurrentUICulture)
+    let instantToLocalTime (instant: Instant) = instant.ToDateTimeUtc().ToLocalTime().ToString("g", CultureInfo.CurrentUICulture)
 
     /// Ensures that the DateTime is printed in exactly the same number of characters, so the output is aligned.
     let formatDateTimeAligned (dateTime: DateTime) =
@@ -89,8 +85,7 @@ module Utilities =
     let writeListenAddressFile (path: string) (addresses: string seq) =
         let fullPath = Path.GetFullPath(path)
 
-        Directory.CreateDirectory(Path.GetDirectoryName(fullPath))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)) |> ignore
 
         let temporaryPath = $"{fullPath}.{Guid.NewGuid():N}.tmp"
         File.WriteAllLines(temporaryPath, addresses)
@@ -109,7 +104,8 @@ module Utilities =
                 None
         with
         // Windows can refuse a read while the writer replaces the file; callers read again.
-        | :? IOException -> None
+        | :? IOException ->
+            None
 
     /// Gets the elapsed time since the start time, in milliseconds, right-aligned in a string of not less than 7 characters.
     ///
@@ -118,9 +114,7 @@ module Utilities =
     let getDurationRightAligned_ms (time: Instant) =
         let milliseconds = $"{getCurrentInstant().Minus(time).TotalMilliseconds:F3}"
 
-        let result =
-            (String.replicate (Math.Max(7 - milliseconds.Length, 0)) " ")
-            + milliseconds // Right-align, 7 characters.
+        let result = (String.replicate (Math.Max(7 - milliseconds.Length, 0)) " ") + milliseconds // Right-align, 7 characters.
 
         result
 
@@ -156,9 +150,10 @@ module Utilities =
     ///
     ///   discriminatedUnionFromString<Status> "InProgress" (where InProgress has a PercentDone field) -> Status.InProgress 0
     let discriminatedUnionFromString<'T> (s: string) =
-        match FSharpType.GetUnionCases typeof<'T>
-              |> Array.filter (fun case -> String.Compare(case.Name, s, ignoreCase = true) = 0)
-            with
+        match
+            FSharpType.GetUnionCases typeof<'T>
+            |> Array.filter (fun case -> String.Compare(case.Name, s, ignoreCase = true) = 0)
+        with
         | [| case |] ->
             let fieldCount = case.GetFields().Length
 
@@ -178,13 +173,11 @@ module Utilities =
     /// Gets the cases of a discriminated union as an array of strings.
     ///
     /// Example: listCases<Animal> -> [| "Dog"; "Cat" |]
-    let listCases<'T> () =
-        FSharpType.GetUnionCases typeof<'T>
-        |> Array.map (fun c -> c.Name)
+    let listCases<'T> () = FSharpType.GetUnionCases typeof<'T> |> Array.map (fun c -> c.Name)
 
     /// Gets the cases of discriminated union for serialization.
     let GetKnownTypes<'T> () =
-        typeof<'T>.GetNestedTypes (BindingFlags.Public ||| BindingFlags.NonPublic)
+        typeof<'T>.GetNestedTypes(BindingFlags.Public ||| BindingFlags.NonPublic)
         |> Array.filter FSharpType.IsUnion
 
     /// Serializes an object to JSON, using Grace's custom JsonSerializerOptions.
@@ -228,8 +221,7 @@ module Utilities =
         if not <| memoryCache.TryGetValue(filePath, &result) then
             let normalized = filePath.Replace(@"\", "/")
 
-            memoryCache.Set(filePath, normalized, normalizedTimeSpan)
-            |> ignore
+            memoryCache.Set(filePath, normalized, normalizedTimeSpan) |> ignore
 
             normalized
         else
@@ -245,9 +237,7 @@ module Utilities =
             Mode = FileMode.Open,
             Access = FileAccess.Read,
             Share = FileShare.Read,
-            Options =
-                (FileOptions.Asynchronous
-                 ||| FileOptions.SequentialScan)
+            Options = (FileOptions.Asynchronous ||| FileOptions.SequentialScan)
         )
 
     /// File stream options for writing files efficiently in Grace.
@@ -274,8 +264,7 @@ module Utilities =
                     relativePathParts[0..^1]
                     |> Array.fold (fun (sb: StringBuilder) currentPart -> sb.Append($"{currentPart}/")) sb
 
-                relativeDirectoryPath.Remove(relativeDirectoryPath.Length - 1, 1)
-                |> ignore // Remove trailing slash.
+                relativeDirectoryPath.Remove(relativeDirectoryPath.Length - 1, 1) |> ignore // Remove trailing slash.
                 //logToConsole $"relativeDirectoryPath.ToString(): {relativeDirectoryPath.ToString()}"
                 (relativeDirectoryPath.ToString())
             finally
@@ -294,8 +283,10 @@ module Utilities =
         //logToConsole $"In getRelativeDirectory: originalFileRelativePath: {originalFileRelativePath}"
         let relativePathParts = originalFileRelativePath.Split(Path.DirectorySeparatorChar)
         //logToConsole $"In getRelativeDirectory: relativePathParts.Length: {relativePathParts.Length}; relativePathParts[0]: {relativePathParts[0]}"
-        if relativePathParts.Length = 1
-           && relativePathParts[0] = Constants.RootDirectoryPath then
+        if
+            relativePathParts.Length = 1
+            && relativePathParts[0] = Constants.RootDirectoryPath
+        then
             Constants.RootDirectoryPath
         else
             let sb = stringBuilderPool.Get()
@@ -305,8 +296,7 @@ module Utilities =
                     relativePathParts
                     |> Array.fold (fun (sb: StringBuilder) currentPart -> sb.Append($"{currentPart}{Path.DirectorySeparatorChar}")) sb
 
-                relativeDirectoryPath.Remove(relativeDirectoryPath.Length - 1, 1)
-                |> ignore
+                relativeDirectoryPath.Remove(relativeDirectoryPath.Length - 1, 1) |> ignore
                 //logToConsole $"In getRelativeDirectory: relativeDirectoryPath.ToString(): {relativeDirectoryPath.ToString()}"
                 (relativeDirectoryPath.ToString())
             finally
@@ -339,21 +329,8 @@ module Utilities =
         else
             generateCorrelationId ()
 
-    /// Formats a byte array as a string. For example, [0xab, 0x15, 0x03] -> "ab1503"
-    ///
-    /// Each byte is formatted as a two-character hexadecimal number.
-    ///
-    /// NOTE: This is different from Encoding.UTF8.GetString, which interprets the bytes as UTF-8 characters.
-    let byteArrayToString (array: Span<byte>) =
-        let sb = stringBuilderPool.Get()
-
-        try
-            for b in array do
-                sb.Append($"{b:x2}") |> ignore
-
-            sb.ToString()
-        finally
-            stringBuilderPool.Return(sb)
+    /// Formats each byte in the span as two lowercase hexadecimal digits.
+    let byteArrayToString (array: Span<byte>) = Convert.ToHexStringLower(array)
 
     /// The universal Grace exception response type
     type ExceptionResponse =
@@ -432,13 +409,7 @@ module Utilities =
         if path = Constants.RootDirectoryPath then
             None
         else
-            let lastIndex =
-                path.LastIndexOfAny(
-                    [|
-                        Path.DirectorySeparatorChar
-                        Path.AltDirectorySeparatorChar
-                    |]
-                )
+            let lastIndex = path.LastIndexOfAny([| Path.DirectorySeparatorChar; Path.AltDirectorySeparatorChar |])
 
             if lastIndex = -1 then
                 Some Constants.RootDirectoryPath
@@ -462,14 +433,10 @@ module Utilities =
     let getParametersAsDictionary<'T> (obj: 'T) =
         let mutable properties = Array.Empty<PropertyInfo>()
 
-        if
-            not
-            <| propertyLookupByType.TryGetValue(typeof<'T>, &properties)
-        then
-            properties <- typeof<'T>.GetProperties (BindingFlags.Instance ||| BindingFlags.Public)
+        if not <| propertyLookupByType.TryGetValue(typeof<'T>, &properties) then
+            properties <- typeof<'T>.GetProperties(BindingFlags.Instance ||| BindingFlags.Public)
 
-            propertyLookupByType.TryAdd(typeof<'T>, properties)
-            |> ignore
+            propertyLookupByType.TryAdd(typeof<'T>, properties) |> ignore
 
         let dictionary = Dictionary<string, obj>()
 

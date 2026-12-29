@@ -18,23 +18,20 @@ import pprint
 import re  # noqa: F401
 import json
 
-from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
-from grace_sdk._generated.openapi.models.cache_artifact_grant_validation_key import CacheArtifactGrantValidationKey
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
 
-class CacheArtifactGrantValidationKeyReturnValue(BaseModel):
+class ExceptionObject(BaseModel):
     """
-    Grace response envelope containing the current Server process validation key.
+    ExceptionObject
     """ # noqa: E501
-    return_value: CacheArtifactGrantValidationKey = Field(alias="ReturnValue")
-    event_time: Optional[datetime] = Field(default=None, alias="EventTime")
-    correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
-    properties: Optional[Dict[str, StrictStr]] = Field(default=None, alias="Properties")
-    __properties: ClassVar[List[str]] = ["ReturnValue", "EventTime", "CorrelationId", "Properties"]
+    message: StrictStr = Field(alias="Message")
+    stack_trace: StrictStr = Field(alias="StackTrace")
+    inner_exception: Optional[ExceptionObject] = Field(alias="InnerException")
+    __properties: ClassVar[List[str]] = ["Message", "StackTrace", "InnerException"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -54,7 +51,7 @@ class CacheArtifactGrantValidationKeyReturnValue(BaseModel):
 
     @classmethod
     def from_json(cls, json_str: str) -> Optional[Self]:
-        """Create an instance of CacheArtifactGrantValidationKeyReturnValue from a JSON string"""
+        """Create an instance of ExceptionObject from a JSON string"""
         return cls.from_dict(json.loads(json_str))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -75,14 +72,19 @@ class CacheArtifactGrantValidationKeyReturnValue(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
-        # override the default output from pydantic by calling `to_dict()` of return_value
-        if self.return_value:
-            _dict['ReturnValue'] = self.return_value.to_dict()
+        # override the default output from pydantic by calling `to_dict()` of inner_exception
+        if self.inner_exception:
+            _dict['InnerException'] = self.inner_exception.to_dict()
+        # set to None if inner_exception (nullable) is None
+        # and model_fields_set contains the field
+        if self.inner_exception is None and "inner_exception" in self.model_fields_set:
+            _dict['InnerException'] = None
+
         return _dict
 
     @classmethod
     def from_dict(cls, obj: Optional[Dict[str, Any]]) -> Optional[Self]:
-        """Create an instance of CacheArtifactGrantValidationKeyReturnValue from a dict"""
+        """Create an instance of ExceptionObject from a dict"""
         if obj is None:
             return None
 
@@ -90,9 +92,11 @@ class CacheArtifactGrantValidationKeyReturnValue(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "ReturnValue": CacheArtifactGrantValidationKey.from_dict(obj["ReturnValue"]) if obj.get("ReturnValue") is not None else None,
-            "EventTime": obj.get("EventTime"),
-            "CorrelationId": obj.get("CorrelationId"),
-            "Properties": obj.get("Properties")
+            "Message": obj.get("Message"),
+            "StackTrace": obj.get("StackTrace"),
+            "InnerException": ExceptionObject.from_dict(obj["InnerException"]) if obj.get("InnerException") is not None else None
         })
         return _obj
+
+# TODO: Rewrite to not use raise_errors
+ExceptionObject.model_rebuild(raise_errors=False)
