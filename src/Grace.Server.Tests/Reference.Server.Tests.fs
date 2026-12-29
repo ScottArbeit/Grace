@@ -834,3 +834,482 @@ type ReferenceCliServer() =
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
                 ReferenceCliTestHelpers.deleteWorkingCopy received
         }
+
+/// Exercises the running CLI across a real interruption without stopping the shared server.
+[<NonParallelizable>]
+module WatchOutageServerTests =
+    open Microsoft.AspNetCore.Builder
+    open Microsoft.AspNetCore.Hosting
+    open Microsoft.AspNetCore.Http
+    open Microsoft.Extensions.Logging
+    open System.Collections.Concurrent
+    open System.Linq
+
+    /// Forwards only this Watch process to the hosted server. Abort the active SSE stream and refuse new requests while offline.
+    type private WatchEndpoint(server: Uri) =
+        let builder = WebApplication.CreateBuilder()
+
+        do
+            if not server.IsLoopback then
+                invalidOp "Watch requires a loopback test server."
+
+            builder.Logging.ClearProviders() |> ignore
+            builder.WebHost.UseUrls("http://127.0.0.1:0") |> ignore
+
+        let app = builder.Build()
+        let client = new HttpClient(new HttpClientHandler(AllowAutoRedirect = false, UseCookies = false, UseProxy = false), Timeout = Timeout.InfiniteTimeSpan)
+        let attempts = ConcurrentQueue<TimeSpan>()
+        let notifications = ConcurrentQueue<Guid>()
+        let events = ConcurrentQueue<Reference.ReferenceReplayEventDto>()
+        let observationErrors = ConcurrentQueue<string>()
+
+        /// A SignalR frame can carry unrelated invocations with primitive arguments.
+        let observeFrame (record: string) =
+            try
+                use document = JsonDocument.Parse(record)
+                let message = document.RootElement
+
+                if message.ValueKind = JsonValueKind.Object then
+                    match message.TryGetProperty("target"), message.TryGetProperty("arguments") with
+                    | (true, methodName), (true, arguments) when
+                        methodName.ValueKind = JsonValueKind.String
+                        && String.Equals(methodName.GetString(), "NotifyCurrentBranchReference", StringComparison.OrdinalIgnoreCase)
+                        && arguments.ValueKind = JsonValueKind.Array
+                        ->
+                        for argument in arguments.EnumerateArray() do
+                            if argument.ValueKind = JsonValueKind.Object then
+                                for field in argument.EnumerateObject() do
+                                    if
+                                        field.Name.Equals("ReferenceId", StringComparison.OrdinalIgnoreCase)
+                                        && field.Value.ValueKind = JsonValueKind.String
+                                    then
+                                        match field.Value.TryGetGuid() with
+                                        | true, id -> notifications.Enqueue(id)
+                                        | _ -> observationErrors.Enqueue("Invalid notification ReferenceId")
+                    | _ -> ()
+            with :? JsonException ->
+                observationErrors.Enqueue("Invalid SignalR JSON")
+
+        let offline = Stopwatch()
+        let gate = obj ()
+        let mutable stream: HttpContext option = None
+
+        /// Relay each SSE line immediately and retain only the ReferenceId of a current-branch wake.
+        let relay (ctx: HttpContext) (response: HttpResponseMessage) =
+            task {
+                let ct = ctx.RequestAborted
+                use! body = response.Content.ReadAsStreamAsync(ct)
+                use reader = new StreamReader(body)
+                do! ctx.Response.StartAsync(ct)
+                let mutable reading = true
+
+                while reading do
+                    let! line = reader.ReadLineAsync(ct)
+
+                    if isNull line then
+                        reading <- false
+                    else
+                        if
+                            line.StartsWith("data:")
+                            && line.Contains("NotifyCurrentBranchReference", StringComparison.OrdinalIgnoreCase)
+                        then
+                            for record in line.Substring(5).Split(char 30, StringSplitOptions.RemoveEmptyEntries) do
+                                observeFrame record
+
+                        do! ctx.Response.WriteAsync(line + "\n", ct)
+            }
+
+        /// Keep the original request body and credentials, and let each HTTP connection manage its own framing.
+        let forward (ctx: HttpContext) =
+            task {
+                let req = ctx.Request
+
+                let blocked =
+                    lock gate (fun () ->
+                        if offline.IsRunning && req.Path.Value = "/notifications/negotiate" then
+                            attempts.Enqueue(offline.Elapsed)
+
+                        offline.IsRunning)
+
+                if blocked then
+                    ctx.Response.StatusCode <- 503
+                else
+                    let url =
+                        server.GetLeftPart(UriPartial.Authority)
+                        + req.Path.ToUriComponent()
+                        + req.QueryString.ToUriComponent()
+
+                    use request = new HttpRequestMessage(HttpMethod(req.Method), url)
+
+                    if req.ContentLength.HasValue || req.Headers.ContainsKey("Transfer-Encoding") then
+                        request.Content <- new StreamContent(req.Body)
+
+                    for pair in req.Headers do
+                        match pair.Key.ToLowerInvariant() with
+                        | "host"
+                        | "transfer-encoding"
+                        | "connection" -> ()
+                        | _ ->
+                            if
+                                not (request.Headers.TryAddWithoutValidation(pair.Key, pair.Value.ToArray()))
+                                && not (isNull request.Content)
+                            then
+                                request.Content.Headers.TryAddWithoutValidation(pair.Key, pair.Value.ToArray())
+                                |> ignore
+
+                    let replay = req.Path.Value.Equals("/branch/replayReferenceEvents", StringComparison.OrdinalIgnoreCase)
+
+                    if replay then
+                        request.Headers.AcceptEncoding.Clear()
+
+                    let ct = ctx.RequestAborted
+                    use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+                    ctx.Response.StatusCode <- int response.StatusCode
+
+                    for header in Seq.append response.Headers response.Content.Headers do
+                        match header.Key.ToLowerInvariant() with
+                        | "transfer-encoding"
+                        | "connection" -> ()
+                        | _ -> ctx.Response.Headers[header.Key] <- Microsoft.Extensions.Primitives.StringValues(Seq.toArray header.Value)
+
+                    if
+                        req.Path.Value = "/notifications"
+                        && req.Method = "GET"
+                        && response.IsSuccessStatusCode
+                    then
+                        lock gate (fun () -> stream <- Some ctx)
+
+                        try
+                            do! relay ctx response
+                        finally
+                            lock gate (fun () ->
+                                if stream |> Option.exists (fun active -> obj.ReferenceEquals(active, ctx)) then
+                                    stream <- None)
+                    else
+                        if replay && response.IsSuccessStatusCode then
+                            let! bytes = response.Content.ReadAsByteArrayAsync(ct)
+
+                            try
+                                let result = deserialize<GraceReturnValue<Reference.ReferenceReplayDto>>(System.Text.Encoding.UTF8.GetString(bytes))
+
+                                for event in result.ReturnValue.Events do
+                                    events.Enqueue(event)
+                            with ex ->
+                                observationErrors.Enqueue(ex.GetType().Name)
+
+                        do! response.Content.CopyToAsync(ctx.Response.Body, ct)
+            }
+
+        do
+            app.Run(RequestDelegate(fun ctx -> forward ctx :> Task))
+            app.StartAsync().GetAwaiter().GetResult()
+
+        /// Only Watch receives this address.
+        member _.Address = Seq.exactlyOne app.Urls
+        /// Record the real negotiate requests that failed during the outage.
+        member _.Attempts = attempts.ToArray()
+        /// Check the actual hub payload independently of file convergence.
+        member _.Received id = notifications |> Seq.contains id
+
+        /// Count every replay delivery, including duplicates that leave identical file contents.
+        member _.Events = events.ToArray()
+        /// A parsing failure must fail the observation without disrupting the connection.
+        member _.Errors = observationErrors.ToArray()
+
+        /// Start timing at the loss of the already established connection.
+        member _.Disconnect(reset: unit -> unit) =
+            let active =
+                lock gate (fun () ->
+                    let current = stream |> Option.defaultWith (fun () -> failwith "No active Watch stream.")
+                    reset ()
+                    offline.Start()
+                    current)
+
+            active.Abort()
+
+        /// Admit new requests and start a single deadline for both files.
+        member _.Restore() =
+            lock gate (fun () ->
+                offline.Stop()
+                Stopwatch.StartNew())
+
+        interface IDisposable with
+            member _.Dispose() =
+                client.Dispose()
+                app.DisposeAsync().AsTask().GetAwaiter().GetResult()
+
+    /// A missed Commit must replay before a fresh Commit can wake Watch, with both files present within one minute of restoration.
+    [<Test>]
+    let WatchReplaysMissedCommitAndReceivesNextCommitAfterTwoMinuteOutage () =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parent = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parent
+            let! seed = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId branch
+            let! token = ReferenceCliTestHelpers.createTokenAsync ()
+            let watched = ReferenceCliTestHelpers.createWorkingCopy ()
+            let publisher = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                for copy in [ watched; publisher ] do
+                    do! ReferenceCliTestHelpers.connectAsync token copy repositoryId branch seed
+
+                use endpoint = new WatchEndpoint(Uri(graceServerBaseAddress))
+
+                let info =
+                    ProcessStartInfo("dotnet", WorkingDirectory = watched, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+
+                Grace.CLI.Tests.TestUserDirectory.addTo info
+                info.Environment[Constants.EnvironmentVariables.GraceToken] <- token
+                info.Environment[Constants.EnvironmentVariables.GraceServerUri] <- endpoint.Address
+
+                info.ArgumentList.Add(
+                    Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
+                )
+
+                for arg in [ "watch"; "--output"; "Verbose" ] do
+                    info.ArgumentList.Add(arg)
+
+                use watch = new Process(StartInfo = info)
+                let messages = ConcurrentQueue<string>()
+
+                let tail = ConcurrentQueue<string>()
+
+                /// Strip terminal escapes before redacting credentials and complete URLs, including signed queries.
+                let sanitize (text: string) =
+                    let clean = System.Text.RegularExpressions.Regex.Replace(text, "\x1B\\[[0-?]*[ -/]*[@-~]", "").Replace(token, "[redacted]")
+
+                    let safe =
+                        System.Text.RegularExpressions.Regex.Replace(
+                            clean,
+                            @"(?i)https?://\S+|(?:authorization|bearer|token|password|sig=|sharedaccesskey).*",
+                            "[redacted]"
+                        )
+
+                    safe.Substring(0, min 240 safe.Length)
+
+                /// Bound the diagnostic tail independently of the status assertions.
+                let observe (line: DataReceivedEventArgs) =
+                    if not (isNull line.Data) then
+                        let text = sanitize line.Data
+                        tail.Enqueue(text)
+
+                        while tail.Count > 16 do
+                            tail.TryDequeue() |> ignore
+
+                        for fragment in
+                            [
+                                "Starting timer."
+                                "SignalR connection reconnecting"
+                                "SignalR connection reconnected"
+                            ] do
+                            if text.Contains(fragment) then
+                                messages.Enqueue(fragment)
+
+                watch.OutputDataReceived.Add observe
+                watch.ErrorDataReceived.Add observe
+
+                /// Wait on a shared clock so publishing and file delivery count against the same limit.
+                let wait (timer: Stopwatch) (seconds: float) (label: string) ready =
+                    task {
+                        let mutable observed = false
+
+                        while timer.Elapsed.TotalSeconds < seconds && not watch.HasExited && not observed do
+                            observed <- ready ()
+
+                            if not observed then
+                                do! Task.Delay(50)
+
+                        Assert.That(watch.HasExited, Is.False, label)
+                        Assert.That(observed && timer.Elapsed.TotalSeconds <= seconds, Is.True, label)
+                        TestContext.Progress.WriteLine($"{label} at {timer.Elapsed.TotalSeconds:F3}s")
+                    }
+
+                /// Publish a distinct file and ReferenceId from the direct working copy.
+                let commit (name: string) =
+                    task {
+                        let id = Guid.NewGuid()
+                        File.WriteAllText(Path.Combine(publisher, name), string id)
+
+                        let! result =
+                            ReferenceCliTestHelpers.runGraceAsync token publisher [| "branch"; "commit"; "--reference-id"; string id; "--message"; name |]
+
+                        if result.ExitCode <> 0 then
+                            for line in
+                                (result.StandardOutput + result.StandardError).Split('\n')
+                                |> Seq.rev
+                                |> Seq.truncate 8
+                                |> Seq.rev do
+                                TestContext.Progress.WriteLine(sanitize line)
+
+                        Assert.That(result.ExitCode, Is.Zero, name)
+                        return id
+                    }
+
+                /// Require the exact bytes rather than just the creation of a file.
+                let arrived (name: string) (id: Guid) =
+                    let path = Path.Combine(watched, name)
+
+                    try
+                        File.ReadAllText(path) = string id
+                    with :? IOException ->
+                        false
+
+                // Count creations and atomic replacements separately from replay delivery. Changed can fire several times per write.
+                use files = new FileSystemWatcher(watched, "*.txt", NotifyFilter = NotifyFilters.FileName)
+                let arrivals = ConcurrentQueue<string>()
+                let errors = ConcurrentQueue<string>()
+                files.Created.Add(fun e -> arrivals.Enqueue(e.Name))
+                files.Renamed.Add(fun e -> arrivals.Enqueue(e.Name))
+                files.Error.Add(fun e -> errors.Enqueue(e.GetException().GetType().Name))
+                files.EnableRaisingEvents <- true
+                let db = Path.Combine(watched, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
+
+                /// Wait for Watch to persist the exact root and cursor supplied by replay, without opening a writer.
+                let acknowledged (event: Reference.ReferenceReplayEventDto) =
+                    try
+                        let options =
+                            Microsoft.Data.Sqlite.SqliteConnectionStringBuilder(
+                                DataSource = db,
+                                Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly,
+                                DefaultTimeout = 1,
+                                Pooling = false
+                            )
+
+                        use connection = new Microsoft.Data.Sqlite.SqliteConnection(options.ToString())
+                        connection.Open()
+                        use query = connection.CreateCommand()
+                        query.CommandTimeout <- 1
+
+                        query.CommandText <-
+                            "SELECT root_directory_version_id, event_cursor FROM remote_reference_boundaries WHERE repository_id = $repo AND branch_id = $branch"
+
+                        query.Parameters.AddWithValue("$repo", repositoryId) |> ignore
+                        query.Parameters.AddWithValue("$branch", string branch.BranchId) |> ignore
+                        use row = query.ExecuteReader()
+
+                        row.Read()
+                        && Guid.Parse(row.GetString(0)) = event.Reference.DirectoryId
+                        && row.GetString(1) = event.EventCursor
+                        && not (String.IsNullOrWhiteSpace event.EventCursor)
+                    with :? Microsoft.Data.Sqlite.SqliteException as ex when ex.SqliteErrorCode = 5 || ex.SqliteErrorCode = 6 ->
+                        false
+
+                /// Watch may receive the same Commit again before it saves the cursor.
+                let deliveriesFor id = endpoint.Events |> Array.filter (fun e -> e.Reference.ReferenceId = id)
+
+                /// Record the count as soon as the saved root and cursor match this Commit.
+                let waitForCursor timer seconds label id =
+                    task {
+                        let mutable count = 0
+
+                        do!
+                            wait timer seconds label (fun () ->
+                                match deliveriesFor id |> Array.tryHead with
+                                | Some event when acknowledged event ->
+                                    count <- (deliveriesFor id).Length
+                                    true
+                                | _ -> false)
+
+                        TestContext.Progress.WriteLine($"{label} ReferenceId={id} deliveries={count}")
+                        return count
+                    }
+
+                /// Require one file arrival and no more deliveries after Watch saved the cursor.
+                let verify name id (count: int) =
+                    let deliveries = deliveriesFor id
+                    Assert.That(deliveries.Length, Is.EqualTo(count), $"Replay count for {name} ({id})")
+                    Assert.That(arrivals |> Seq.filter ((=) name) |> Seq.length, Is.EqualTo(1), $"File arrivals for {name}")
+                    TestContext.Progress.WriteLine($"{name} ReferenceId={id} root={deliveries[0].Reference.DirectoryId} cursor={deliveries[0].EventCursor}")
+                    deliveries[0].EventCursor
+
+                Assert.That(watch.Start(), Is.True)
+                let mutable passed = false
+
+                try
+                    watch.BeginOutputReadLine()
+                    watch.BeginErrorReadLine()
+                    do! wait (Stopwatch.StartNew()) 60.0 "Watch startup" (fun () -> messages |> Seq.contains "Starting timer.")
+                    let! control = commit "control.txt"
+                    do! wait (Stopwatch.StartNew()) 45.0 "Connected control" (fun () -> endpoint.Received control && arrived "control.txt" control)
+                    let! controlCount = waitForCursor (Stopwatch.StartNew()) 10.0 "Control cursor" control
+                    endpoint.Disconnect(messages.Clear)
+                    let outage = Stopwatch.StartNew()
+                    let! missed = commit "during.txt"
+                    Assert.That(outage.Elapsed.TotalSeconds, Is.LessThan(120.0))
+
+                    while outage.Elapsed.TotalSeconds < 120.0 do
+                        do! Task.Delay(50)
+
+                    Assert.That(watch.HasExited, Is.False)
+                    Assert.That(File.Exists(Path.Combine(watched, "during.txt")), Is.False)
+                    Assert.That(messages, Does.Contain("SignalR connection reconnecting"))
+                    let attempts = endpoint.Attempts
+                    let times = String.Join(", ", attempts)
+                    TestContext.Progress.WriteLine($"Disconnected for {outage.Elapsed}. SignalR connection reconnecting. Failed negotiations at {times}.")
+                    Assert.That(attempts.Length, Is.GreaterThanOrEqualTo(5))
+                    let gaps = attempts |> Array.pairwise |> Array.map (fun (a, b) -> (b - a).TotalSeconds)
+                    Assert.That(gaps |> Array.pairwise |> Array.forall (fun (a, b) -> b > a), Is.True, times)
+                    Assert.That(Array.last gaps - gaps[0], Is.GreaterThan(30.0), times)
+                    messages.Clear()
+                    let recovery = endpoint.Restore()
+                    do! wait recovery 60.0 "Automatic reconnect" (fun () -> messages |> Seq.contains "SignalR connection reconnected")
+                    do! wait recovery 60.0 "Missed Commit replay" (fun () -> arrived "during.txt" missed)
+                    let! missedCount = waitForCursor recovery 60.0 "Missed Commit cursor" missed
+                    let missedWrite = File.GetLastWriteTimeUtc(Path.Combine(watched, "during.txt"))
+                    let! next = commit "after.txt"
+
+                    do!
+                        wait recovery 60.0 "Fresh Commit notification and file" (fun () ->
+                            endpoint.Received next
+                            && arrived "after.txt" next
+                            && arrived "during.txt" missed)
+
+                    let! nextCount = waitForCursor recovery 60.0 "Fresh Commit cursor" next
+                    // Keep observing after acceptance so a queued second application cannot pass on equal bytes alone.
+                    do! Task.Delay(2000)
+                    Assert.That(watch.HasExited, Is.False)
+                    do! wait (Stopwatch.StartNew()) 10.0 "Fresh Commit cursor retained" (fun () -> acknowledged (deliveriesFor next).[0])
+                    Assert.That(File.GetLastWriteTimeUtc(Path.Combine(watched, "during.txt")), Is.EqualTo(missedWrite))
+                    Assert.That(errors, Is.Empty)
+                    Assert.That(endpoint.Errors, Is.Empty)
+
+                    let cursors =
+                        [
+                            verify "control.txt" control controlCount
+                            verify "during.txt" missed missedCount
+                            verify "after.txt" next nextCount
+                        ]
+
+                    Assert.That(cursors, Is.Unique)
+                    passed <- true
+                finally
+                    let exited = watch.HasExited
+
+                    if not passed then
+                        let status = if exited then string watch.ExitCode else "still running"
+                        TestContext.Progress.WriteLine($"Watch before teardown={status}")
+
+                    try
+                        if not exited then
+                            watch.Kill(true)
+
+                        if not (watch.WaitForExit(10000)) then
+                            failwith "Watch did not exit within ten seconds."
+                    with ex when not passed ->
+                        TestContext.Progress.WriteLine($"Watch cleanup failed: {ex.GetType().Name}")
+
+                    if not passed then
+                        let status = if watch.HasExited then string watch.ExitCode else "still running"
+                        let times = String.Join(", ", endpoint.Attempts)
+                        TestContext.Progress.WriteLine($"Watch exit after teardown={status}, failed negotiations={times}")
+
+                        for e in endpoint.Events do
+                            TestContext.Progress.WriteLine($"Replay {e.Reference.ReferenceId} cursor={e.EventCursor}")
+
+                        for line in tail do
+                            TestContext.Progress.WriteLine(line)
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy watched
+                ReferenceCliTestHelpers.deleteWorkingCopy publisher
+        }
