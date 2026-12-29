@@ -1267,6 +1267,188 @@ module LibraryBaselineTests =
             Assert.That(File.ReadAllBytes(Path.Combine(parent, capital, "selected.bin")), Is.EqualTo(box fixture.Bytes))
         }
 
+    /// A retained tree can disappear or move before SQLite records the new pending paths.
+    [<TestCase("apply")>]
+    [<TestCase("rename")>]
+    [<TestCase("restart")>]
+    [<TestCase("missing")>]
+    [<TestCase("residual")>]
+    [<TestCase("levels")>]
+    let ``an incoming file frees its name without losing retained descendants`` (scenario: string) =
+        task {
+            let! fixture = fixture ()
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+            let file = fixture.Pages[0].Items[0]
+            let inner = fixture.Pages[1].Items[0]
+            let outer = fixture.Pages[2].Items[0]
+            let root = Path.Combine(configuration.RootDirectory, "Library", "one")
+            if scenario = "rename" then Directory.CreateDirectory(Path.Combine(root, "direct")) |> ignore
+            else File.WriteAllText(target fixture, "newer")
+            if scenario = "levels" then File.WriteAllText(Path.Combine(root, "direct"), "direct")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            /// Builds another copy's accepted change of an item at `cursor`.
+            let change kind cursor (item: LibraryItemDto) =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = kind
+                    AcceptedAt = getCurrentInstant ()
+                    AcceptedBy = "another copy"
+                    LibraryCatalogVersion = fixture.Catalog.Value.Version
+                    Item = { item with LastChangeCursor = cursor }
+                    Conflict = None
+                }
+
+            /// Builds the change another copy's delete of an item journals.
+            let deleted cursor (item: LibraryItemDto) =
+                change
+                    ChangeKind.Delete
+                    cursor
+                    { item with
+                        Namespace = None
+                        Content = None
+                        ContentRevision = None
+                        Tombstone =
+                            Some
+                                {
+                                    DeletedAt = getCurrentInstant ()
+                                    DeletedBy = "another copy"
+                                    DeleteCursor = cursor
+                                    LastNamespace = item.Namespace.Value
+                                    LastContentVersionId = item.Content |> Option.map (fun content -> content.ContentVersionId)
+                                }
+                    }
+            do!
+                withCatalogServer (fun () -> fixture.Catalog.Value) (fun () ->
+                    task {
+                        for item in [ file; inner; outer ] do
+                            let removal = deleted (string item.ItemId) item
+                            do! LibrarySynchronization.applyChangeWith ignore configuration "delete" (state fixture) removal
+                    })
+
+            /// Read the pending rows again after each interruption.
+            let pending () = operations fixture |> Array.filter (fun op -> op.Direction = "local" && not op.Terminal)
+            let before = pending ()
+            let incoming =
+                change ChangeKind.CreateFile "replacement"
+                    { file with ItemId = Guid.NewGuid(); Namespace = outer.Namespace }
+
+            /// Reproduce the row persisted before apply inspects disk.
+            let enqueue (event: LibraryChangeDto) path =
+                let row: PendingOperation =
+                    { OperationId = event.OperationId
+                      CreatedAtTicks = DateTime.UtcNow.Ticks
+                      Work = Grace.CLI.LibraryOperation.OperationWork.Incoming(event, path, None, Grace.CLI.LibraryOperation.ApplicationProgress.AwaitingPreparation) }
+                insertOperation configuration.GraceStatusFile configuration.RepositoryId row
+
+            if scenario = "rename" then
+                // The accepted parent was created under a different name and then renamed onto the retained path.
+                let replacement = { outer with ItemId = Guid.NewGuid(); Namespace = Some { outer.Namespace.Value with Name = "other" } }
+                let childParent = { Kind = "item"; LibraryPath = None; ItemId = Some replacement.ItemId }
+                let child =
+                    { inner with
+                        ItemId = Guid.NewGuid()
+                        Namespace = Some { inner.Namespace.Value with Parent = childParent; Name = "direct" } }
+
+                let original = Array.exactlyOne before
+                let accepted = { change ChangeKind.CreateDirectory "child" child with OperationId = original.OperationId }
+                let receipt: Grace.CLI.LibraryOperation.AcceptedReceipt = { RequestHash = "synthetic"; Change = accepted }
+                let progress = Grace.CLI.LibraryOperation.DirectoryProgress.Accepted("{}", receipt, Grace.CLI.LibraryOperation.ApplicationProgress.AwaitingPreparation)
+
+                match original.Work with
+                | Grace.CLI.LibraryOperation.OperationWork.DirectoryCreate(intent, _) ->
+                    updateOperation configuration.GraceStatusFile configuration.RepositoryId original
+                        { original with Work = Grace.CLI.LibraryOperation.OperationWork.DirectoryCreate(intent, progress) }
+                | _ -> Assert.Fail("Expected the direct directory create.")
+
+                do!
+                    withCatalogServer (fun () -> fixture.Catalog.Value) (fun () ->
+                        task {
+                            let renamed = { replacement with Namespace = outer.Namespace }
+                            for event in [ change ChangeKind.CreateDirectory "other" replacement; change ChangeKind.Rename "back" renamed; accepted ] do
+                                do! LibrarySynchronization.applyChangeWith ignore configuration "reuse" (state fixture) event
+                                Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+                        })
+
+                Assert.That(Directory.Exists(Path.Combine(root, "direct")), Is.True)
+                Assert.That(pending (), Is.Empty)
+            elif scenario = "apply" then
+                let original = Array.exactlyOne before
+                let accepted = { change ChangeKind.CreateFile "saved" file with OperationId = original.OperationId }
+                let receipt: Grace.CLI.LibraryOperation.AcceptedReceipt = { RequestHash = "synthetic"; Change = accepted }
+                let progress = Grace.CLI.LibraryOperation.SavedFileProgress.Accepted("{}", receipt, Grace.CLI.LibraryOperation.ApplicationProgress.AwaitingPreparation)
+
+                match original.Work with
+                | Grace.CLI.LibraryOperation.OperationWork.SavedFile(intent, _) ->
+                    updateOperation configuration.GraceStatusFile configuration.RepositoryId original
+                        { original with Work = Grace.CLI.LibraryOperation.OperationWork.SavedFile(intent, progress) }
+                | _ -> Assert.Fail("Expected the captured edit.")
+
+                // The catalog-only peer refuses content download. Preparation must get past
+                // the obstruction first. Replay with the accepted bytes already published.
+                do!
+                    withCatalogServer (fun () -> fixture.Catalog.Value) (fun () ->
+                        task {
+                            try
+                                do! LibrarySynchronization.applyChangeWith ignore configuration "collision" (state fixture) incoming
+                            with _ when operations fixture |> Array.exists (fun op -> op.OperationId = incoming.OperationId && op.Prepared && not op.Terminal) ->
+                                ()
+
+                            Assert.That(Directory.Exists(root), Is.False)
+                            File.WriteAllBytes(root, fixture.Bytes)
+                            do! LibrarySynchronization.applyChangeWith ignore configuration "retry" (state fixture) incoming
+                        })
+
+                Assert.That((state fixture).AppliedCursor, Is.EqualTo("replacement"))
+                Assert.That(File.ReadAllText(Path.Combine(configuration.RootDirectory, (Array.exactlyOne (pending ())).SourcePath)), Is.EqualTo("newer"))
+            else
+                enqueue incoming "Library/one"
+                if scenario = "missing" then
+                    File.Delete(target fixture)
+                    Directory.Delete(Path.GetDirectoryName(target fixture))
+                    Directory.Delete(root)
+
+                /// Stop immediately before the path transaction.
+                let interrupt () =
+                    Assert.Throws<OperationCanceledException>(
+                        TestDelegate(fun () -> LibrarySynchronization.finishConflictCopyMovesWith (fun _ _ _ -> raise (OperationCanceledException())) configuration))
+                    |> ignore
+
+                interrupt ()
+                Assert.That(Directory.Exists(root), Is.False)
+                LibrarySynchronization.finishConflictCopyMoves configuration
+                let moved = pending ()
+                let name = Grace.Shared.Validation.Library.conflictName "Library" "one" before[0].OperationId 0
+                let provisional = Path.Combine(configuration.RootDirectory, "Library", name)
+                for op in before do
+                    let current = moved |> Array.find (fun row -> row.OperationId = op.OperationId)
+                    Assert.That(current.SourcePath, Is.EqualTo("Library/" + name + op.SourcePath.Substring("Library/one".Length)))
+                Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+                if scenario <> "missing" then
+                    Assert.That(File.ReadAllText(Path.Combine(provisional, "two", "selected.bin")), Is.EqualTo("newer"))
+                if scenario = "residual" then File.WriteAllText(Path.Combine(provisional, "extra"), "keep")
+                if scenario <> "levels" then
+                    let restored = change ChangeKind.CreateDirectory "restored" { inner with Namespace = Some { outer.Namespace.Value with Name = "restored" } }
+                    enqueue restored "Library/restored"
+                    // Stop before cleanup, then after cleanup but before SQLite commits.
+                    Assert.Throws<OperationCanceledException>(
+                        TestDelegate(fun () ->
+                            LibrarySynchronization.finishConflictCopyMovesObserving
+                                (fun () -> raise (OperationCanceledException()))
+                                recordConflictCopyMove
+                                configuration))
+                    |> ignore
+                    Assert.That(Directory.Exists(provisional), Is.EqualTo(scenario <> "missing"))
+                    interrupt ()
+                    LibrarySynchronization.finishConflictCopyMoves configuration
+                    Assert.That((pending ()).[0].SourcePath, Is.EqualTo("Library/restored/selected.bin"))
+                    Assert.That(Directory.Exists(provisional), Is.EqualTo(scenario = "residual"))
+                    if scenario = "residual" then Assert.That(File.ReadAllText(Path.Combine(provisional, "extra")), Is.EqualTo("keep"))
+        }
+
     /// #1144 review: this copy saves `one/two/selected.bin`, then pulls a rename of `one` to `moved` and the deletes of the
     /// file, `two`, and `moved`, deepest first, before the save reaches the server. Every delete keeps the folders that
     /// hold the save where they sit now, completes, and leaves no removal for Watch to echo. On 0c333d90, the delete of

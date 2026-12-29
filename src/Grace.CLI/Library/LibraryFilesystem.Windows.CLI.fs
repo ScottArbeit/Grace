@@ -790,28 +790,9 @@ module internal LibraryFilesystem =
         finally
             Marshal.FreeHGlobal information
 
-    /// #1148: moves this copy's own Library file or folder to its conflict-copy name, never over anything already there.
-    /// A rename keeps the entry itself, so its bytes and everything inside a folder go with it, and a save that lands at
-    /// the old name afterwards is a new file there, which capture finds. A program holding the file, or a file inside the
-    /// folder, open without delete sharing blocks the move, as it blocks File.Replace: the run stops and a later run tries
-    /// again once it's closed. Returns false, having changed nothing, when no entry of that kind is at the source. Every
-    /// folder from the working root down to the entry's is checked and held, without delete sharing, from before it looks
-    /// at the source until the rename is done, and the entry and its new name are looked up only from the held folder,
-    /// so a junction swapped in anywhere on the path, above the root included, can't redirect the rename. The root is the
-    /// one the pass's probes used.
-    let moveToConflictCopy (root: ConflictCopyRoot) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
-        if
-            not
-                (
-                    String.Equals(
-                        Path.GetDirectoryName(Path.GetFullPath source),
-                        Path.GetDirectoryName(Path.GetFullPath destination),
-                        StringComparison.OrdinalIgnoreCase
-                    )
-                )
-        then
-            invalidOp "A conflict-copy move stays beside its entry inside the working root."
-
+    /// Hold both parent chains until the no-replace rename finishes. A restored directory
+    /// may now belong to a different parent under the same working root.
+    let private moveEntry (root: ConflictCopyRoot) kind (source: string) (destination: string) =
         let held, folder = holdAncestry root source
         use _ = held
 
@@ -848,8 +829,54 @@ module internal LibraryFilesystem =
 
                 afterConflictCopyCheck source
 
-                match renameIn entry folder (Path.GetFileName destination) with
+                let result =
+                    if String.Equals(Path.GetDirectoryName source, Path.GetDirectoryName destination, StringComparison.OrdinalIgnoreCase) then
+                        renameIn entry folder (Path.GetFileName destination)
+                    else
+                        let destinationHeld, destinationParent = holdAncestry root destination
+                        use _ = destinationHeld
+                        let parent = destinationParent |> Option.defaultWith (fun () -> invalidOp "The Library destination parent is gone.")
+                        renameIn entry parent (Path.GetFileName destination)
+
+                match result with
                 | Ok () -> true
                 | Error status when uint32 status = LibraryWin32.StatusObjectNameCollision ->
                     invalidOp $"The conflict-copy name '{Path.GetFileName destination}' is taken; Library sync kept both entries as they are."
                 | Error status -> raise (ntFailure status name)
+
+    /// Ordinary conflict copies must remain siblings.
+    let moveToConflictCopy (root: ConflictCopyRoot) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
+        if
+            not
+                (
+                    String.Equals(
+                        Path.GetDirectoryName(Path.GetFullPath source),
+                        Path.GetDirectoryName(Path.GetFullPath destination),
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                )
+        then
+            invalidOp "A conflict-copy move stays beside its entry inside the working root."
+
+        moveEntry root kind source destination
+
+    /// Move only a retained directory, never a file that has since taken its place.
+    let moveRetainedDirectory root source destination =
+        moveEntry root Grace.Types.Common.ItemKind.Directory source destination
+
+    /// Windows refuses disposition of a nonempty directory. Never enumerate and recursively delete a residual tree.
+    let removeEmptyRetainedDirectory root path =
+        let held, folder = holdAncestry root path
+        use _ = held
+
+        folder
+        |> Option.bind (fun parent ->
+            openRelative parent (Path.GetFileName path) (LibraryWin32.DeleteAccess ||| LibraryWin32.ReadAttributes) LibraryWin32.ShareReadWrite)
+        |> Option.iter (fun entry ->
+            use entry = entry
+
+            if kindOf entry = Grace.Types.Common.ItemKind.Directory then
+                if not (LibraryWin32.SetFileInformationByHandle(entry, LibraryWin32.FileDispositionInfo, [| 1uy |], 1u)) then
+                    let error = Marshal.GetLastWin32Error()
+                    // ERROR_DIR_NOT_EMPTY leaves unrelated work for the next capture.
+                    if error <> 145 then raise (System.ComponentModel.Win32Exception(error)))
