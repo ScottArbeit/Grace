@@ -2352,40 +2352,71 @@ module Watch =
             return differences, unresolvedFilePaths
         }
 
-    /// Derives delete differences from GraceStatus while rejecting stale deletes for paths that exist again.
+    /// Resolves only the requested spellings against one GraceStatus snapshot, in the order Watch encounters them.
+    let private indexTrackedDeletePaths (status: GraceStatus) (paths: string array) =
+        let comparer = stringComparerForWatchPathComparison watchPathComparison
+        let first = Dictionary<string, (FileSystemEntryType * RelativePath) option>(paths.Length, comparer)
+        let exact = Dictionary<string, (FileSystemEntryType * RelativePath) option>(paths.Length, StringComparer.Ordinal)
+
+        for path in paths do
+            first[path] <- None
+            exact[path] <- None
+
+        let mutable remaining = exact.Count
+
+        /// Keep the first compatible match and the first exact match, retaining the original tracked path for disk checks.
+        let remember entryType relativePath =
+            let key = normalizeRelativePath relativePath
+
+            match first.TryGetValue(key) with
+            | false, _ -> ()
+            | true, Some(FileSystemEntryType.File, _) when entryType = FileSystemEntryType.Directory -> ()
+            | true, previous ->
+                let tracked = Some(entryType, relativePath)
+
+                if previous.IsNone then
+                    first[key] <- tracked
+
+                match exact.TryGetValue(key) with
+                | true, None ->
+                    exact[key] <- tracked
+                    remaining <- remaining - 1
+                | _ -> ()
+
+        // A file wins even over an exact directory match. Stop early when every spelling has an exact file.
+        let directories = status.Index.Values
+        use iterator = directories.GetEnumerator()
+
+        while remaining > 0 && iterator.MoveNext() do
+            let files = iterator.Current.Files
+            let mutable i = 0
+
+            while remaining > 0 && i < files.Count do
+                remember FileSystemEntryType.File files[i].RelativePath
+                i <- i + 1
+
+        if remaining > 0 then
+            for directory in directories do
+                remember FileSystemEntryType.Directory directory.RelativePath
+
+        fun path -> exact[path] |> Option.orElse first[path]
+
+    /// Check the current kind for every tracked trigger, including repeated events whose disk state may have changed.
     let private deriveDeleteDifferences (status: GraceStatus) (statusTriggerSnapshot: StatusUpdateTriggerSnapshot array) =
         let differences = List<FileSystemDifference>()
 
-        for statusTrigger in statusTriggerSnapshot do
-            let relativePath = RelativePath statusTrigger.RelativePath
+        if statusTriggerSnapshot.Length > 0 then
+            let paths =
+                statusTriggerSnapshot
+                |> Array.map (fun trigger -> normalizeRelativePath trigger.RelativePath)
 
-            match trackedDeletedPathKind status statusTrigger.RelativePath with
-            | DeletedFile ->
-                let trackedFile =
-                    match tryFindTrackedFileWithComparison StringComparison.Ordinal status relativePath with
-                    | Some exactTrackedFile -> Some exactTrackedFile
-                    | None -> tryFindTrackedFileWithComparison watchPathComparison status relativePath
+            let tryFindTrackedPath = indexTrackedDeletePaths status paths
 
-                match trackedFile with
-                | Some trackedFile ->
-                    if not (finalPathMatchesEntryType FileSystemEntryType.File trackedFile.RelativePath) then
-                        differences.Add(FileSystemDifference.Create Delete FileSystemEntryType.File trackedFile.RelativePath)
-                | None ->
-                    if not (finalPathMatchesEntryType FileSystemEntryType.File relativePath) then
-                        differences.Add(FileSystemDifference.Create Delete FileSystemEntryType.File relativePath)
-            | DeletedDirectory ->
-                let trackedDirectoryRelativePath =
-                    match tryFindTrackedDirectoryWithComparison StringComparison.Ordinal status relativePath with
-                    | Some exactTrackedDirectory -> exactTrackedDirectory.RelativePath
-                    | None ->
-                        match tryFindTrackedDirectoryWithComparison watchPathComparison status relativePath with
-                        | Some trackedDirectory -> trackedDirectory.RelativePath
-                        | None -> relativePath
-
-                if not (finalPathMatchesEntryType FileSystemEntryType.Directory trackedDirectoryRelativePath) then
-                    differences.Add(FileSystemDifference.Create Delete FileSystemEntryType.Directory trackedDirectoryRelativePath)
-            | DeletedPathKindUnknown
-            | DeletedPathStatusUnavailable -> ()
+            for path in paths do
+                match tryFindTrackedPath path with
+                | Some(entryType, relativePath) when not (finalPathMatchesEntryType entryType relativePath) ->
+                    differences.Add(FileSystemDifference.Create Delete entryType relativePath)
+                | _ -> ()
 
         differences
 
