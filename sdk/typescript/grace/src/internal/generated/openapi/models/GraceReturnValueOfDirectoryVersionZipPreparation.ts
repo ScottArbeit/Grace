@@ -13,42 +13,50 @@
  */
 
 import { mapValues } from '../runtime.js';
+import type { DirectoryVersionZipPreparation } from './DirectoryVersionZipPreparation.js';
+import {
+    DirectoryVersionZipPreparationFromJSON,
+    DirectoryVersionZipPreparationFromJSONTyped,
+    DirectoryVersionZipPreparationToJSON,
+    DirectoryVersionZipPreparationToJSONTyped,
+} from './DirectoryVersionZipPreparation.js';
+
 /**
- * Grace response envelope returned by owner command endpoints.
+ *
  * @export
- * @interface OwnerCommandReturnValue
+ * @interface GraceReturnValueOfDirectoryVersionZipPreparation
  */
-export interface OwnerCommandReturnValue {
+export interface GraceReturnValueOfDirectoryVersionZipPreparation {
     /**
      *
-     * @type {string}
-     * @memberof OwnerCommandReturnValue
+     * @type {DirectoryVersionZipPreparation}
+     * @memberof GraceReturnValueOfDirectoryVersionZipPreparation
      */
-    ReturnValue: string;
+    ReturnValue: DirectoryVersionZipPreparation;
     /**
      *
      * @type {Date}
-     * @memberof OwnerCommandReturnValue
+     * @memberof GraceReturnValueOfDirectoryVersionZipPreparation
      */
     EventTime: Date;
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.
+     *
      * @type {string}
-     * @memberof OwnerCommandReturnValue
+     * @memberof GraceReturnValueOfDirectoryVersionZipPreparation
      */
     CorrelationId: string;
     /**
      *
-     * @type {{ [key: string]: string; }}
-     * @memberof OwnerCommandReturnValue
+     * @type {{ [key: string]: any; }}
+     * @memberof GraceReturnValueOfDirectoryVersionZipPreparation
      */
-    Properties: { [key: string]: string; };
+    Properties: { [key: string]: any; };
 }
 
 /**
- * Check if a given object implements the OwnerCommandReturnValue interface.
+ * Check if a given object implements the GraceReturnValueOfDirectoryVersionZipPreparation interface.
  */
-export function instanceOfOwnerCommandReturnValue(value: object): value is OwnerCommandReturnValue {
+export function instanceOfGraceReturnValueOfDirectoryVersionZipPreparation(value: object): value is GraceReturnValueOfDirectoryVersionZipPreparation {
     if (!('ReturnValue' in value) || value['ReturnValue'] === undefined) return false;
     if (!('EventTime' in value) || value['EventTime'] === undefined) return false;
     if (!('CorrelationId' in value) || value['CorrelationId'] === undefined) return false;
@@ -56,35 +64,35 @@ export function instanceOfOwnerCommandReturnValue(value: object): value is Owner
     return true;
 }
 
-export function OwnerCommandReturnValueFromJSON(json: any): OwnerCommandReturnValue {
-    return OwnerCommandReturnValueFromJSONTyped(json, false);
+export function GraceReturnValueOfDirectoryVersionZipPreparationFromJSON(json: any): GraceReturnValueOfDirectoryVersionZipPreparation {
+    return GraceReturnValueOfDirectoryVersionZipPreparationFromJSONTyped(json, false);
 }
 
-export function OwnerCommandReturnValueFromJSONTyped(json: any, ignoreDiscriminator: boolean): OwnerCommandReturnValue {
+export function GraceReturnValueOfDirectoryVersionZipPreparationFromJSONTyped(json: any, ignoreDiscriminator: boolean): GraceReturnValueOfDirectoryVersionZipPreparation {
     if (json == null) {
         return json;
     }
     return {
 
-        'ReturnValue': json['ReturnValue'],
+        'ReturnValue': DirectoryVersionZipPreparationFromJSON(json['ReturnValue']),
         'EventTime': (new Date(json['EventTime'])),
         'CorrelationId': json['CorrelationId'],
         'Properties': json['Properties'],
     };
 }
 
-export function OwnerCommandReturnValueToJSON(json: any): OwnerCommandReturnValue {
-    return OwnerCommandReturnValueToJSONTyped(json, false);
+export function GraceReturnValueOfDirectoryVersionZipPreparationToJSON(json: any): GraceReturnValueOfDirectoryVersionZipPreparation {
+    return GraceReturnValueOfDirectoryVersionZipPreparationToJSONTyped(json, false);
 }
 
-export function OwnerCommandReturnValueToJSONTyped(value?: OwnerCommandReturnValue | null, ignoreDiscriminator: boolean = false): any {
+export function GraceReturnValueOfDirectoryVersionZipPreparationToJSONTyped(value?: GraceReturnValueOfDirectoryVersionZipPreparation | null, ignoreDiscriminator: boolean = false): any {
     if (value == null) {
         return value;
     }
 
     return {
 
-        'ReturnValue': value['ReturnValue'],
+        'ReturnValue': DirectoryVersionZipPreparationToJSON(value['ReturnValue']),
         'EventTime': value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],
         'Properties': value['Properties'],
