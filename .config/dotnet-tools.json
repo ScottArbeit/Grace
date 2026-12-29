@@ -2,8 +2,8 @@
   "version": 1,
   "isRoot": true,
   "tools": {
-    "fantomas-tool": {
-      "version": "4.7.9",
+    "fantomas": {
+      "version": "8.1.5",
       "commands": [
         "fantomas"
       ],
