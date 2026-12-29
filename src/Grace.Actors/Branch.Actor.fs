@@ -38,6 +38,18 @@ open System.Threading
 /// Groups Orleans actor helpers for branch keys, proxies, state, or workflow transitions.
 module Branch =
 
+    /// Uploads need the recorded Branch identity and deletion state even when latest References cannot be read.
+    let internal isLiveInScope (branch: BranchDto) ownerId organizationId repositoryId branchId =
+        // Get throws for an uncreated Branch. Upload authorization distinguishes that failure from a mismatch.
+        if branch.BranchId = BranchId.Empty then
+            invalidOp "The Branch has no recorded identity."
+
+        branch.BranchId = branchId
+        && branch.RepositoryId = repositoryId
+        && branch.OwnerId = ownerId
+        && branch.OrganizationId = organizationId
+        && branch.DeletedAt.IsNone
+
     /// Classifies whether a caller-owned Reference identity is new, an exact retry, or conflicting reuse.
     type internal ReferenceOperationDisposition =
         | NewReference
@@ -2319,17 +2331,7 @@ module Branch =
         interface IBranchActor with
             /// Leave any pending Reference refresh for the next caller that needs it.
             member this.IsLiveInScope ownerId organizationId repositoryId branchId =
-                // Get throws for an uncreated Branch. Upload authorization distinguishes that failure from a mismatch.
-                if branchDto.BranchId = BranchId.Empty then
-                    invalidOp "The Branch has no recorded identity."
-
-                Task.FromResult(
-                    branchDto.BranchId = branchId
-                    && branchDto.RepositoryId = repositoryId
-                    && branchDto.OwnerId = ownerId
-                    && branchDto.OrganizationId = organizationId
-                    && branchDto.DeletedAt.IsNone
-                )
+                Task.FromResult(isLiveInScope branchDto ownerId organizationId repositoryId branchId)
 
             /// Recheck after the Repository resolves the name a second time.
             member this.IsPublicDefault ownerId organizationId repositoryId name =
