@@ -867,8 +867,8 @@ module MaintenanceCliTests =
 
                 if command = "scan" then Assert.That(result, Does.Contain("added.txt")))
 
-    /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
-    /// one JSON document that names the problem, or nothing for Silent.
+    /// A quiet save that can't read or upload changed files fails, creates no Reference, and prints only what its mode promises:
+    /// one JSON document that names each file, or nothing for Silent.
     [<TestCase("Json", true)>]
     [<TestCase("Silent", true)>]
     [<TestCase("Json", false)>]
@@ -889,17 +889,25 @@ module MaintenanceCliTests =
                 None
 
         withLoopbackServer refuse (fun root run ->
-            // Records all three files in local status, so the save finds one changed file.
+            // Records all three files in local status, so the save finds the two changed files.
             let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
             Assert.That(indexed, Is.Zero, indexOutput)
 
             let changedFile = Path.Combine(root, "second.txt")
+            let otherChangedFile = Path.Combine(root, "third.txt")
             File.WriteAllText(changedFile, "changed content")
+            File.WriteAllText(otherChangedFile, "changed content")
             refuseUploads <- not heldByAnotherProcess
 
             use _held =
                 if heldByAnotherProcess then
                     new FileStream(changedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                else
+                    null
+
+            use _otherHeld =
+                if heldByAnotherProcess then
+                    new FileStream(otherChangedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
                 else
                     null
 
@@ -924,12 +932,19 @@ module MaintenanceCliTests =
                 // Parsing the whole of stdout fails if anything but the JSON document was printed.
                 use document = JsonDocument.Parse(output)
 
-                Assert.That(
+                let message =
                     document
                         .RootElement
                         .GetProperty("Error")
-                        .GetString(),
-                    Does.Contain("second.txt")
+                        .GetString()
+
+                Assert.That(message, Does.StartWith("No save was created."))
+
+                Assert.That(
+                    message,
+                    Does
+                        .Contain("second.txt")
+                        .And.Contain("third.txt")
                 )
             else
                 Assert.That(output, Is.Empty)

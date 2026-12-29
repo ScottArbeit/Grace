@@ -1629,6 +1629,12 @@ module Branch =
         GraceError.Create $"{step}: {error.Error}" error.CorrelationId
         |> withMissingDirectoryVersionIdsFrom error
 
+    /// Stops a save if a step gathered errors about single files, and reports them all.
+    let internal stopSaveOnFileErrors (commandType: string) correlationId (fileErrors: ConcurrentQueue<string>) =
+        if not fileErrors.IsEmpty then
+            let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
+            raise (SaveStopped(GraceError.Create $"No {commandType} was created. {details}" correlationId))
+
     /// Converts a failure that ended a save into the GraceError the command renders.
     let internal saveFailureError (ex: exn) correlationId =
         match ex with
@@ -1743,11 +1749,8 @@ module Branch =
                     let fileErrors = ConcurrentQueue<string>()
                     use _fileErrors = if parseResult |> hasOutput then null else collectFileErrors fileErrors
 
-                    /// Stops the save if a step gathered errors about single files.
-                    let stopOnFileErrors () =
-                        if not fileErrors.IsEmpty then
-                            let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
-                            raise (SaveStopped(GraceError.Create $"No {commandType} was created. {details}" (getCorrelationId parseResult)))
+                    /// Stops this save if a step gathered errors about single files.
+                    let stopOnFileErrors () = stopSaveOnFileErrors commandType (getCorrelationId parseResult) fileErrors
 
                     //let sha256Bytes = SHA256.HashData(Encoding.ASCII.GetBytes(rnd.NextInt64().ToString("x8")))
                     //let sha256Hash = Seq.fold (fun (sb: StringBuilder) currentByte ->
@@ -1796,19 +1799,17 @@ module Branch =
                                         t0.Value <- 100.0
 
                                         t1.StartTask() // Scan for differences.
-                                        let! differences = scanForDifferences previousGraceStatus
+                                        let! differences = stopOnFailedRead stopOnFileErrors (fun () -> scanForDifferences previousGraceStatus)
                                         localDifferences <- differences
                                         //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
-                                        stopOnFileErrors ()
-                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
-                                        stopOnFileErrors ()
+                                        let! newFileVersions = stopOnFailedRead stopOnFileErrors (fun () -> copyUpdatedFilesToObjectCache t1 differences)
                                         //logToAnsiConsole Colors.Verbose $"newFileVersions: {serialize newFileVersions}"
                                         t1.Value <- 100.0
 
                                         t2.StartTask() // Create new directory versions.
 
-                                        let! (updatedGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
-                                        stopOnFileErrors ()
+                                        let! (updatedGraceStatus, newDirectoryVersions) =
+                                            stopOnFailedRead stopOnFileErrors (fun () -> getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
 
                                         newGraceStatus <- updatedGraceStatus
 

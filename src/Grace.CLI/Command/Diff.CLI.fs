@@ -358,7 +358,7 @@ module Diff =
     /// or saved, if one of those reads reported an error. Takes the build step so a test can make a read fail there.
     let internal buildDirectoryVersions (fileErrors: ConcurrentQueue<string>) (build: unit -> Task<'T>) =
         task {
-            let! built = build ()
+            let! built = stopOnFailedRead (fun () -> stopOnFileErrors fileErrors) build
             stopOnFileErrors fileErrors
             return built
         }
@@ -438,10 +438,9 @@ module Diff =
                                                 let! previousGraceStatus = readGraceStatusFile ()
                                                 t0.Value <- 100.0
                                                 t1.StartTask()
-                                                let! differences = scanForDifferences previousGraceStatus
-                                                stopOnFileErrors fileErrors
-                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
-                                                stopOnFileErrors fileErrors
+                                                let stopOnErrors () = stopOnFileErrors fileErrors
+                                                let! differences = stopOnFailedRead stopOnErrors (fun () -> scanForDifferences previousGraceStatus)
+                                                let! newFileVersions = stopOnFailedRead stopOnErrors (fun () -> copyUpdatedFilesToObjectCache t1 differences)
                                                 t1.Value <- 100.0
 
                                                 t2.StartTask()
@@ -834,18 +833,16 @@ module Diff =
                                             let! previousGraceStatus = readGraceStatusFile ()
                                             t0.Value <- 100.0
                                             t1.StartTask()
-                                            let! differences = scanForDifferences previousGraceStatus
-                                            stopOnFileErrors fileErrors
-                                            let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
-                                            stopOnFileErrors fileErrors
+                                            let stopOnErrors () = stopOnFileErrors fileErrors
+                                            let! differences = stopOnFailedRead stopOnErrors (fun () -> scanForDifferences previousGraceStatus)
+                                            let! newFileVersions = stopOnFailedRead stopOnErrors (fun () -> copyUpdatedFilesToObjectCache t1 differences)
                                             t1.Value <- 100.0
 
                                             t2.StartTask()
 
                                             let! (updatedGraceStatus, newDirectoryVersions) =
-                                                getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                                stopOnFailedRead stopOnErrors (fun () -> getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
 
-                                            stopOnFileErrors fileErrors
                                             rootDirectoryId <- updatedGraceStatus.RootDirectoryId
                                             rootDirectorySha256Hash <- updatedGraceStatus.RootDirectorySha256Hash
                                             t2.Value <- 100.0

@@ -21227,6 +21227,67 @@ module WatchTests =
                     "busy.txt"
                 |])
 
+    /// When several files are locked, Watch queues the first and saves nothing. The next attempt finds the next locked file.
+    [<Test>]
+    let ``a build with two locked files queues one retry each time`` () =
+        withTempRepo (fun root ->
+            let paths =
+                [ "first.txt"; "second.txt" ]
+                |> List.map (fun name -> Path.Combine(root, name))
+
+            for path in paths do
+                File.WriteAllText(path, "still being written")
+
+            let differences =
+                List<FileSystemDifference>(
+                    [
+                        FileSystemDifference.Create Add FileSystemEntryType.File "first.txt"
+                        FileSystemDifference.Create Add FileSystemEntryType.File "second.txt"
+                    ]
+                )
+
+            let previous = graceStatusTracking [||] [||]
+
+            let clients: Watch.WatchSaveClients =
+                {
+                    BuildUpdatedGraceStatus = fun status changes -> Services.getNewGraceStatusAndDirectoryVersions status changes
+                    Recovery =
+                        {
+                            SaveDirectoryVersions = fun _ -> failwith "Uploaded DirectoryVersions."
+                            EnsureLocalFileContent = fun _ -> failwith "Unexpected recovery."
+                            UploadFileVersions = fun _ -> failwith "Unexpected recovery upload."
+                            NewDirectoryVersionId = Guid.NewGuid
+                            GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read."
+                        }
+                    ReadSavedTree = fun _ -> failwith "Read the saved tree."
+                    CreateSaveReference = fun _ _ -> failwith "Created a Save."
+                    UpdateObjectCache = fun _ -> failwith "Updated the object cache."
+                    ApplyGraceStatusIncremental = fun _ _ _ -> failwith "Updated Grace Status."
+                }
+
+            /// Tries the save, and returns the files waiting for a retry.
+            let attempt () =
+                let result =
+                    (Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests (fun () -> true) clients previous differences "locked files")
+                        .GetAwaiter()
+                        .GetResult()
+
+                Assert.That(result.IsNone, Is.True)
+
+                Watch
+                    .pendingWatchWorkSnapshotForTests()
+                    .FilesToProcess
+                |> Seq.sort
+                |> Seq.toArray
+
+            use _second = new FileStream(paths[1], FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            do
+                use _first = new FileStream(paths[0], FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                attempt () |> should equal [| paths[0] |]
+
+            attempt () |> should equal (List.toArray paths))
+
     /// Verifies that scan-derived file uploads keep resync retryable instead of suspending Watch.
     [<Test>]
     let ``resync retries after queued file uploads complete`` () =

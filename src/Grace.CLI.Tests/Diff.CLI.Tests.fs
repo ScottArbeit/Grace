@@ -221,6 +221,22 @@ type DiffFileReadFailureTests() =
         | Error message -> Assert.That(message, Does.Contain "Could not read tracked.txt.")
         | Ok built -> Assert.Fail $"Continued with {built}."
 
+    /// A build step that raises its read error must still be reported in the diff's own words.
+    [<Test>]
+    member _.``a build that raises a read error reports that the diff stopped``() =
+        let fileErrors = ConcurrentQueue<string>()
+        use _collect = Grace.CLI.Services.collectFileErrors fileErrors
+
+        let failure =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                (Grace.CLI.Command.Diff.buildDirectoryVersions fileErrors (fun () ->
+                    Task.FromException<string>(System.IO.IOException "Error reading tracked.txt.")))
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+        Assert.That(failure.Message, Is.EqualTo "The working directory could not be compared. Error reading tracked.txt.")
+
     /// Normal and Verbose output gather no errors, so they always continue.
     [<Test>]
     member _.``building DirectoryVersions without gathered errors continues to the upload``() =

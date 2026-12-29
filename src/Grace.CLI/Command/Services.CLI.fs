@@ -184,6 +184,22 @@ module Services =
                 logToAnsiConsole Colors.Error line
         | errors -> errors.Enqueue(summary)
 
+    /// Runs a step that fails when it can't read a working file. If the command gathers file errors, the failure joins them and
+    /// `stopOnFileErrors` reports them all in the command's own words. Otherwise the step's own exception reaches the caller.
+    let internal stopOnFailedRead (stopOnFileErrors: unit -> unit) (step: unit -> Task<'T>) =
+        task {
+            try
+                return! step ()
+            with
+            | :? IOException as ex ->
+                match fileErrorsForOperation.Value with
+                | null -> ()
+                | errors -> errors.Enqueue(ex.Message)
+
+                stopOnFileErrors ()
+                return raise ex
+        }
+
     /// A cache of paths that we've already decided to ignore or not.
     let private shouldIgnoreCache = ConcurrentDictionary<FilePath, bool>()
 
@@ -1318,10 +1334,13 @@ module Services =
     let shouldNotIgnoreDirectory (directoryPath: string) = not <| shouldIgnoreDirectory directoryPath
 
     /// Watch needs the exact path to retry a failed working-file read without retrying unrelated I/O failures.
-    type internal WorkingFileReadException(path: string, cause: exn) =
-        inherit IOException($"Error reading {path}: {cause.Message}", cause)
+    type internal WorkingFileReadException(path: string, message: string, cause: exn) =
+        inherit IOException(message, cause)
 
-        /// The working file Watch should queue for upload.
+        /// Describes one file that couldn't be read.
+        new(path: string, cause: exn) = WorkingFileReadException(path, $"Error reading {path}: {cause.Message}", cause)
+
+        /// The working file Watch should queue for upload. When several files failed, this is the first, and later passes find the rest.
         member _.FilePath = path
 
     /// Reads an eligible file. A failed read must never produce a partial DirectoryVersion.
@@ -1709,13 +1728,35 @@ module Services =
     let upsertObjectCache (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>) =
         LocalStateDb.upsertObjectCache (getLocalStateDbPath ()) newDirectoryVersions
 
-    /// Returns differences only after every eligible directory was listed and every new or changed file was readable.
+    /// Raises one error that names every file a step failed on, or does nothing when there were none. The error keeps the first
+    /// failure's type and path, so Watch still retries that file.
+    let private raiseFileFailures (failures: IReadOnlyCollection<IOException>) =
+        if failures.Count = 1 then
+            raise (Seq.head failures)
+        elif failures.Count > 1 then
+            let details =
+                String.Join(
+                    Environment.NewLine,
+                    failures
+                    |> Seq.map (fun ex -> ex.Message)
+                    |> Seq.sort
+                )
+
+            let cause = AggregateException(failures |> Seq.cast<exn>)
+
+            match Seq.head failures with
+            | :? WorkingFileReadException as first -> raise (WorkingFileReadException(first.FilePath, details, cause))
+            | _ -> raise (IOException(details, cause))
+
+    /// Returns differences only after every eligible directory was listed and every new or changed file was readable. When files
+    /// can't be read, it still checks the rest, so its error names them all.
     let scanForDifferences (previousGraceStatus: GraceStatus) =
         task {
             try
                 let lookupCache = Dictionary<FileSystemEntryType * RelativePath, (DateTime * int64 * Sha256Hash * Blake3Hash)>()
 
                 let differences = ConcurrentStack<FileSystemDifference>()
+                let failedReads = List<IOException>()
 
                 let mutable fileCount = 0
                 // Create an indexed lookup table of path -> lastWriteTimeUtc from the Grace Status index.
@@ -1758,7 +1799,7 @@ module Services =
                                 use _stream = File.Open(path, fileStreamOptionsRead)
                                 ()
                             with
-                            | ex -> raise (IOException($"Error reading {path}: {ex.Message}", ex))
+                            | ex -> failedReads.Add(IOException($"Error reading {path}: {ex.Message}", ex))
 
                         differences.Push(FileSystemDifference.Create Add fileSystemEntryType relativePath)
 
@@ -1771,15 +1812,21 @@ module Services =
                             // If it's a directory, ignore it. I don't care when the local directory was created vs. the one stored in GraceIndex.
                             // If this is a file, then check that the contents have actually changed.
                             let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, relativePath))
-                            let! newFileVersion = readRequiredFileVersion fileInfo
 
-                            if hasFileContentChanged existingSha256Hash existingBlake3Hash newFileVersion then
-                                differences.Push(FileSystemDifference.Create Change fileSystemEntryType relativePath)
+                            try
+                                let! newFileVersion = readRequiredFileVersion fileInfo
 
-                                if parseResult |> isOutputFormat "Verbose" then
-                                    logToAnsiConsole
-                                        Colors.Verbose
-                                        $"scanForDifferences: Found change in file: {relativePath}; existing Sha256Hash: {getShortSha256Hash existingSha256Hash}; new Sha256Hash: {getShortSha256Hash newFileVersion.Sha256Hash}; existing Blake3Hash: {existingBlake3Hash}; new Blake3Hash: {newFileVersion.Blake3Hash}."
+                                if hasFileContentChanged existingSha256Hash existingBlake3Hash newFileVersion then
+                                    differences.Push(FileSystemDifference.Create Change fileSystemEntryType relativePath)
+
+                                    if parseResult |> isOutputFormat "Verbose" then
+                                        logToAnsiConsole
+                                            Colors.Verbose
+                                            $"scanForDifferences: Found change in file: {relativePath}; existing Sha256Hash: {getShortSha256Hash existingSha256Hash}; new Sha256Hash: {getShortSha256Hash newFileVersion.Sha256Hash}; existing Blake3Hash: {existingBlake3Hash}; new Blake3Hash: {newFileVersion.Blake3Hash}."
+                            with
+                            | :? IOException as ex -> failedReads.Add(ex)
+
+                raiseFileFailures failedReads
 
                 // Check for deletions
                 for keyValuePair in lookupCache do
@@ -2757,69 +2804,62 @@ module Services =
 
     /// Processes file additions to a directory
     let private processFileAddition
+        (fileVersion: LocalFileVersion)
         (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
         (newGraceStatus: GraceStatus)
         (difference: FileSystemDifference)
         =
-        task {
+        let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, difference.RelativePath))
+        let relativeDirectoryPath = normalizeFilePath (getLocalRelativeDirectory fileInfo.DirectoryName (Current().RootDirectory))
 
-            let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, difference.RelativePath))
-            let relativeDirectoryPath = normalizeFilePath (getLocalRelativeDirectory fileInfo.DirectoryName (Current().RootDirectory))
+        let directoryVersion =
+            let mutable changedDirectoryVersion = LocalDirectoryVersion.Default
 
-            let directoryVersion =
-                let mutable changedDirectoryVersion = LocalDirectoryVersion.Default
+            if changedDirectoryVersions.TryGetValue(relativeDirectoryPath, &changedDirectoryVersion) then
+                changedDirectoryVersion
+            else
+                newGraceStatus.Index.Values.FirstOrDefault((fun dv -> dv.RelativePath = relativeDirectoryPath), LocalDirectoryVersion.Default)
 
-                if changedDirectoryVersions.TryGetValue(relativeDirectoryPath, &changedDirectoryVersion) then
-                    changedDirectoryVersion
-                else
-                    newGraceStatus.Index.Values.FirstOrDefault((fun dv -> dv.RelativePath = relativeDirectoryPath), LocalDirectoryVersion.Default)
+        directoryVersion.Files.Add(fileVersion)
+        directoryVersion.Size <- directoryVersion.Files.Sum(fun file -> int64 (file.Size))
+        let updated = directoryVersion
 
-            let! fileVersion = readRequiredFileVersion fileInfo
+        changedDirectoryVersions.AddOrUpdate(directoryVersion.RelativePath, (fun _ -> updated), (fun _ _ -> updated))
+        |> ignore
+
+    /// Processes file changes (updates)
+    let private processFileChange
+        (fileVersion: LocalFileVersion)
+        (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
+        (newGraceStatus: GraceStatus)
+        (difference: FileSystemDifference)
+        =
+        let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, difference.RelativePath))
+        let relativeDirectoryPath = normalizeFilePath (getLocalRelativeDirectory fileInfo.DirectoryName (Current().RootDirectory))
+
+        let directoryVersion =
+            let alreadyChanged =
+                changedDirectoryVersions.Values.FirstOrDefault((fun dv -> dv.RelativePath = relativeDirectoryPath), LocalDirectoryVersion.Default)
+
+            if alreadyChanged.DirectoryVersionId <> Guid.Empty then
+                alreadyChanged
+            else
+                newGraceStatus.Index.Values.First(fun dv -> dv.RelativePath = relativeDirectoryPath)
+
+        let existingFileIndex = directoryVersion.Files.FindIndex(fun file -> file.RelativePath = difference.RelativePath)
+        let existingFileVersion = directoryVersion.Files[existingFileIndex]
+
+        if fileVersion.Sha256Hash
+           <> existingFileVersion.Sha256Hash
+           || fileVersion.Blake3Hash
+              <> existingFileVersion.Blake3Hash then
+            directoryVersion.Files.RemoveAt(existingFileIndex)
             directoryVersion.Files.Add(fileVersion)
             directoryVersion.Size <- directoryVersion.Files.Sum(fun file -> int64 (file.Size))
             let updated = directoryVersion
 
             changedDirectoryVersions.AddOrUpdate(directoryVersion.RelativePath, (fun _ -> updated), (fun _ _ -> updated))
             |> ignore
-        }
-
-    /// Processes file changes (updates)
-    let private processFileChange
-        (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
-        (newGraceStatus: GraceStatus)
-        (difference: FileSystemDifference)
-        =
-        task {
-
-            let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, difference.RelativePath))
-            let relativeDirectoryPath = normalizeFilePath (getLocalRelativeDirectory fileInfo.DirectoryName (Current().RootDirectory))
-
-            let directoryVersion =
-                let alreadyChanged =
-                    changedDirectoryVersions.Values.FirstOrDefault((fun dv -> dv.RelativePath = relativeDirectoryPath), LocalDirectoryVersion.Default)
-
-                if alreadyChanged.DirectoryVersionId <> Guid.Empty then
-                    alreadyChanged
-                else
-                    newGraceStatus.Index.Values.First(fun dv -> dv.RelativePath = relativeDirectoryPath)
-
-            let existingFileIndex = directoryVersion.Files.FindIndex(fun file -> file.RelativePath = difference.RelativePath)
-            let existingFileVersion = directoryVersion.Files[existingFileIndex]
-
-            let! fileVersion = readRequiredFileVersion fileInfo
-
-            if fileVersion.Sha256Hash
-               <> existingFileVersion.Sha256Hash
-               || fileVersion.Blake3Hash
-                  <> existingFileVersion.Blake3Hash then
-                directoryVersion.Files.RemoveAt(existingFileIndex)
-                directoryVersion.Files.Add(fileVersion)
-                directoryVersion.Size <- directoryVersion.Files.Sum(fun file -> int64 (file.Size))
-                let updated = directoryVersion
-
-                changedDirectoryVersions.AddOrUpdate(directoryVersion.RelativePath, (fun _ -> updated), (fun _ _ -> updated))
-                |> ignore
-        }
 
     /// Processes file deletions
     let private processFileDeletion
@@ -3041,11 +3081,30 @@ module Services =
                     |> ignore
                 | None -> ()
 
-    /// Main refactored function
+    /// Applies differences to Grace Status and returns it with the new DirectoryVersions. When added or changed files can't be read,
+    /// its error names them all and previousGraceStatus hasn't changed.
     let getNewGraceStatusAndDirectoryVersions (previousGraceStatus: GraceStatus) (differences: IEnumerable<FileSystemDifference>) =
         task {
             if parseResult |> isOutputFormat "Verbose" then
                 logToAnsiConsole Colors.Verbose $"In getNewGraceStatusAndDirectoryVersions: differences:{Environment.NewLine}{serialize differences}"
+
+            // Read every added and changed file first. The new index shares its LocalDirectoryVersions with previousGraceStatus, so a
+            // read that failed after an update would leave previousGraceStatus partly changed.
+            let fileChanges = List<FileSystemDifference * LocalFileVersion option>()
+            let failedReads = List<IOException>()
+
+            for difference in differences.Where(fun d -> isFileChange d) do
+                match difference.DifferenceType with
+                | Add
+                | Change ->
+                    try
+                        let! fileVersion = readRequiredFileVersion (FileInfo(Path.Combine(Current().RootDirectory, difference.RelativePath)))
+                        fileChanges.Add((difference, Some fileVersion))
+                    with
+                    | :? IOException as ex -> failedReads.Add(ex)
+                | Delete -> fileChanges.Add((difference, None))
+
+            raiseFileFailures failedReads
 
             let changedDirectoryVersions = ConcurrentDictionary<RelativePath, LocalDirectoryVersion>()
             let mutable newGraceStatus = { previousGraceStatus with Index = GraceIndex(previousGraceStatus.Index) }
@@ -3083,11 +3142,11 @@ module Services =
                 processDirectoryDeletion changedDirectoryVersions newGraceStatus deletedDirectory
 
             // Process file changes (Add/Change/Delete)
-            for difference in differences.Where(fun d -> isFileChange d) do
-                match difference.DifferenceType with
-                | Add -> do! processFileAddition changedDirectoryVersions newGraceStatus difference
-                | Change -> do! processFileChange changedDirectoryVersions newGraceStatus difference
-                | Delete -> processFileDeletion changedDirectoryVersions newGraceStatus difference
+            for (difference, fileVersion) in fileChanges do
+                match fileVersion with
+                | Some fileVersion when difference.DifferenceType = Add -> processFileAddition fileVersion changedDirectoryVersions newGraceStatus difference
+                | Some fileVersion -> processFileChange fileVersion changedDirectoryVersions newGraceStatus difference
+                | None -> processFileDeletion changedDirectoryVersions newGraceStatus difference
 
             // Recursively process changed directories from leaf to root
             let newDirectoryVersions = List<LocalDirectoryVersion>()
@@ -5296,7 +5355,7 @@ module Services =
     /// Optional cache fills report errors and let the caller decide whether the content is still needed.
     let copyToObjectDirectory filePath = copyToObjectDirectoryCore false filePath
 
-    /// A command must copy every changed file before it can publish the new root.
+    /// A command must copy every changed file before it can publish the new root. It tries them all, so its error names each one it couldn't copy.
     let private copyUpdatedFilesToObjectCacheCore (progressTask: ProgressTask option) (differences: List<FileSystemDifference>) =
         task {
             // Get the list of files that have been added or changed.
@@ -5324,6 +5383,7 @@ module Services =
                 | _ -> 0.0
 
             let newFileVersions = ConcurrentQueue<LocalFileVersion>()
+            let failedCopies = ConcurrentQueue<IOException>()
 
             do!
                 Parallel.ForEachAsync(
@@ -5333,10 +5393,13 @@ module Services =
                         ValueTask(
                             task {
                                 //logToAnsiConsole Colors.Verbose $"In Services.CLI.copyToObjectDirectory: Copying {relativePath} to object storage."
-                                match! copyToObjectDirectoryCore true (Path.Combine(Current().RootDirectory, relativePath)) with
-                                | Some fileVersion -> newFileVersions.Enqueue(fileVersion.ToLocalFileVersion(DateTime.UtcNow))
-                                //logToAnsiConsole Colors.Verbose $"Copied {fileVersion.RelativePath} to {fileVersion.GetObjectFileName} in object storage."
-                                | None -> raise (IOException($"Could not copy {relativePath} to the object cache."))
+                                try
+                                    match! copyToObjectDirectoryCore true (Path.Combine(Current().RootDirectory, relativePath)) with
+                                    | Some fileVersion -> newFileVersions.Enqueue(fileVersion.ToLocalFileVersion(DateTime.UtcNow))
+                                    //logToAnsiConsole Colors.Verbose $"Copied {fileVersion.RelativePath} to {fileVersion.GetObjectFileName} in object storage."
+                                    | None -> raise (IOException($"Could not copy {relativePath} to the object cache."))
+                                with
+                                | :? IOException as ex -> failedCopies.Enqueue(ex)
 
                                 match progressTask with
                                 | Some t -> t.Increment(increment)
@@ -5345,6 +5408,7 @@ module Services =
                         ))
                 )
 
+            raiseFileFailures failedCopies
             return newFileVersions
         }
 
