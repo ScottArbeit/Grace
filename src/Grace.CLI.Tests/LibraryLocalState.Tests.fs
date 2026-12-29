@@ -23,7 +23,16 @@ open Microsoft.Win32.SafeHandles
 module internal ReparseFixture =
 
     [<DllImport("kernel32.dll", SetLastError = true)>]
-    extern bool private DeviceIoControl(SafeFileHandle device, uint32 controlCode, byte [] input, int inputSize, nativeint output, int outputSize, int& returned, nativeint overlapped)
+    extern bool private DeviceIoControl(
+        SafeFileHandle device,
+        uint32 controlCode,
+        byte[] input,
+        int inputSize,
+        nativeint output,
+        int outputSize,
+        int& returned,
+        nativeint overlapped
+    )
 
     /// Adds a third-party reparse tag to an existing file. Its data stream, and so its bytes, stay as they were.
     let tag (path: string) =
@@ -31,15 +40,11 @@ module internal ReparseFixture =
         let genericWrite = 0x40000000u
         let setReparsePoint = 0x000900A4u
         let data = [| 1uy; 2uy; 3uy; 4uy |]
-        let buffer = Array.zeroCreate<byte> (24 + data.Length)
+        let buffer = Array.zeroCreate<byte>(24 + data.Length)
 
-        BitConverter
-            .GetBytes(0x00000123u)
-            .CopyTo(buffer, 0)
+        BitConverter.GetBytes(0x00000123u).CopyTo(buffer, 0)
 
-        BitConverter
-            .GetBytes(uint16 data.Length)
-            .CopyTo(buffer, 4)
+        BitConverter.GetBytes(uint16 data.Length).CopyTo(buffer, 4)
 
         Guid.NewGuid().ToByteArray().CopyTo(buffer, 8)
         data.CopyTo(buffer, 24)
@@ -69,8 +74,8 @@ module internal Junction =
     /// Makes `link` a junction to `target`, and fails the test if it can't.
     let create (link: string) (target: string) =
         let start = Diagnostics.ProcessStartInfo("pwsh", UseShellExecute = false, CreateNoWindow = true)
-        start.Environment[ "GRACE_JUNCTION_TEST_LINK" ] <- link
-        start.Environment[ "GRACE_JUNCTION_TEST_TARGET" ] <- target
+        start.Environment["GRACE_JUNCTION_TEST_LINK"] <- link
+        start.Environment["GRACE_JUNCTION_TEST_TARGET"] <- target
 
         [|
             "-NoProfile"
@@ -84,13 +89,7 @@ module internal Junction =
         made.WaitForExit()
         Assert.That(made.ExitCode, Is.Zero, "PowerShell made the junction.")
 
-        Assert.That(
-            File
-                .GetAttributes(link)
-                .HasFlag(FileAttributes.ReparsePoint),
-            Is.True,
-            "The junction exists."
-        )
+        Assert.That(File.GetAttributes(link).HasFlag(FileAttributes.ReparsePoint), Is.True, "The junction exists.")
 
 /// Creates temporary directories inside one new root, and deletes only the directories it created. A path alone doesn't
 /// show that, because another directory can take the same name. So each directory gets a marker file with a random ID that
@@ -120,23 +119,21 @@ type internal OwnedTemporaryDirectories(parent: string) =
     let verify (directory: string) =
         let refuse reason = invalidOp $"Refusing to delete '{directory}': {reason}"
         let info = DirectoryInfo directory
-        if not info.Exists then refuse "it's missing, so its owner can't be checked."
+
+        if not info.Exists then
+            refuse "it's missing, so its owner can't be checked."
 
         if info.Attributes.HasFlag FileAttributes.ReparsePoint then
             refuse "a link has taken its place."
 
         let marker = markerPath directory
 
-        if
-            not (File.Exists marker)
-            || File.ReadAllText marker <> markers[directory]
-        then
+        if not (File.Exists marker) || File.ReadAllText marker <> markers[directory] then
             refuse "it doesn't have the marker this test run wrote, so it may be a different directory."
 
     /// Deletes a verified directory that holds only its marker. This isn't recursive, so anything else keeps the directory.
     let deleteMarked directory =
-        if Directory.GetFileSystemEntries(directory).Length
-           <> 1 then
+        if Directory.GetFileSystemEntries(directory).Length <> 1 then
             invalidOp $"Refusing to delete '{directory}': it holds something this test run didn't record."
 
         File.Delete(markerPath directory)
@@ -172,9 +169,11 @@ type internal OwnedTemporaryDirectories(parent: string) =
     /// the caller can try again if a file couldn't be deleted.
     member _.Delete(path: string) =
         lock markers (fun () ->
-            if path = root
-               || not (markers.ContainsKey path)
-               || Path.GetDirectoryName path <> root then
+            if
+                path = root
+                || not (markers.ContainsKey path)
+                || Path.GetDirectoryName path <> root
+            then
                 invalidOp $"Refusing to delete '{path}': this test run didn't create it in '{root}'."
 
             verify root
@@ -182,8 +181,7 @@ type internal OwnedTemporaryDirectories(parent: string) =
 
             let withoutLinks = EnumerationOptions(RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint)
 
-            Directory.EnumerateFiles(path, "*.db", withoutLinks)
-            |> Seq.iter closePool
+            Directory.EnumerateFiles(path, "*.db", withoutLinks) |> Seq.iter closePool
 
             // Deleting a link here removes the link and leaves what it points to. On Linux, DirectoryInfo.Delete can't
             // remove a link once its destination is gone, which happens when this loop deletes the destination first.
@@ -200,7 +198,9 @@ type internal OwnedTemporaryDirectories(parent: string) =
                 | file -> file.Delete()
 
             deleteMarked path
-            if markers.Count = 1 then deleteMarked root)
+
+            if markers.Count = 1 then
+                deleteMarked root)
 
 /// Gives each test in a module its own temp directory, and deletes that directory when the test ends, even if it failed.
 /// Grace's own temp files, such as the update leases under Grace/repositories, go there too. If the delete fails, NUnit
@@ -236,7 +236,7 @@ type internal OwnTempDirectoryAttribute() =
         member _.AfterTest _ =
             match current with
             | None -> ()
-            | Some (directory, previous) ->
+            | Some(directory, previous) ->
                 current <- None
 
                 for name, value in previous do
@@ -258,13 +258,10 @@ module OwnedTemporaryDirectoriesTests =
         if OperatingSystem.IsWindows() then
             Junction.create link outside
         else
-            Directory.CreateSymbolicLink(link, outside)
-            |> ignore
+            Directory.CreateSymbolicLink(link, outside) |> ignore
 
     /// Checks that cleanup refused instead of deleting.
-    let private refuses (action: unit -> unit) =
-        Assert.Throws<InvalidOperationException>(Action action)
-        |> ignore
+    let private refuses (action: unit -> unit) = Assert.Throws<InvalidOperationException>(Action action) |> ignore
 
     /// Checks that a directory made by `existing` still has its file.
     let private kept path = Assert.That(File.Exists(Path.Combine(path, "keep.txt")), Is.True, $"'{path}' was kept.")
@@ -303,8 +300,11 @@ module OwnedTemporaryDirectoriesTests =
         kept mine
         kept second
 
-        if kind.EndsWith "directory" then kept aside
-        if kind.EndsWith "root" then kept (Path.Combine(aside, Path.GetFileName mine))
+        if kind.EndsWith "directory" then
+            kept aside
+
+        if kind.EndsWith "root" then
+            kept (Path.Combine(aside, Path.GetFileName mine))
 
     /// The root must be new. One that was already there, or that appeared after this run deleted its own, is left alone.
     [<TestCase("before"); TestCase("after"); TestCase("link")>]
@@ -314,7 +314,8 @@ module OwnedTemporaryDirectoriesTests =
         let outside = Path.Combine(parent, "outside")
         existing outside
 
-        if kind = "after" then directories.Create() |> directories.Delete
+        if kind = "after" then
+            directories.Create() |> directories.Delete
 
         if kind = "link" then
             linkTo directories.Root outside
@@ -408,7 +409,10 @@ module OwnedTemporaryDirectoriesTests =
         let directories = OwnedTemporaryDirectories parent
         let mine = directories.Create()
         let link = if replaced then mine else Path.Combine(mine, "link")
-        if replaced then Directory.Delete(mine, true)
+
+        if replaced then
+            Directory.Delete(mine, true)
+
         linkTo link outside
 
         if replaced then
@@ -450,8 +454,7 @@ module OwnedTemporaryDirectoriesTests =
         let held = File.Create(Path.Combine(mine, "held.txt"))
 
         try
-            Assert.Throws<IOException>(Action(fun () -> directories.Delete mine))
-            |> ignore
+            Assert.Throws<IOException>(Action(fun () -> directories.Delete mine)) |> ignore
         finally
             held.Dispose()
 
@@ -533,7 +536,7 @@ module LibraryLocalStateTests =
             }
 
         match operation.Work with
-        | OperationWork.ExplicitRename (intent, _) ->
+        | OperationWork.ExplicitRename(intent, _) ->
             { operation with
                 Work =
                     OperationWork.ExplicitRename(
@@ -630,8 +633,7 @@ module LibraryLocalStateTests =
         task {
             let root, db = location ()
 
-            Directory.CreateDirectory(Path.Combine(root, "Library"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "Library")) |> ignore
 
             let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
             configuration.RootDirectory <- root
@@ -680,9 +682,7 @@ module LibraryLocalStateTests =
             let saves = pending ()
             Assert.That(saves.Length, Is.EqualTo(2))
 
-            let recovered =
-                saves
-                |> Array.find (fun op -> op.SourcePath = "Library/item.bin")
+            let recovered = saves |> Array.find (fun op -> op.SourcePath = "Library/item.bin")
 
             Assert.That(recovered.MaterializedBase, Is.EqualTo(Some item))
             Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration recovered.SourceObject.Value), Is.EqualTo<byte array>(edit))
@@ -712,12 +712,11 @@ module LibraryLocalStateTests =
                 Assert.That(failure.HResult, Is.EqualTo(0x80070021))
 
                 try
-                    LibraryFilesystem.captureObject configuration relative identity
-                    |> ignore
+                    LibraryFilesystem.captureObject configuration relative identity |> ignore
 
                     Assert.Fail("The locked source was published.")
-                with
-                | LibraryFilesystem.CaptureSourceLocked -> ()
+                with LibraryFilesystem.CaptureSourceLocked ->
+                    ()
 
                 Assert.That(Directory.GetFiles(configuration.ObjectDirectory, "*", SearchOption.AllDirectories), Is.Empty)
 
@@ -730,6 +729,51 @@ module LibraryLocalStateTests =
 
             Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration operation.SourceObject.Value), Is.EqualTo<byte array>(bytes))
         }
+
+    /// Capture compares these hashes with saved and server values, so they must be right for an empty file and on every
+    /// side of the 64 KB read size.
+    [<Test>]
+    let ``a file's identity is the hash of all its bytes`` ([<Values(0, 1, 65535, 65536, 65537, 196609)>] size: int) =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let root, _ = location ()
+        let path = Path.Combine(root, "identity.bin")
+        let bytes = Array.init size (fun index -> byte (index % 251))
+        File.WriteAllBytes(path, bytes)
+        let expected = LibraryFilesystem.content bytes
+        let identity = LibraryFilesystem.stableIdentity path
+        Assert.That(identity.Size, Is.EqualTo(int64 size))
+        Assert.That(identity.Sha256Hash, Is.EqualTo(expected.Sha256Hash))
+        Assert.That(identity.Blake3Hash, Is.EqualTo(expected.Blake3Hash))
+
+    /// The open succeeds and the first reads return bytes, so only the read that reaches the lock can report it.
+    [<Test>]
+    let ``a byte-range lock partway through a file defers its capture`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let root, _ = location ()
+        let path = Path.Combine(root, "locked.bin")
+        File.WriteAllBytes(path, Array.init 196609 (fun index -> byte (index % 251)))
+
+        do
+            use held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+            held.Lock(131072L, 1L)
+
+            let failure = Assert.Throws<IOException>(Action(fun () -> LibraryFilesystem.stableIdentity path |> ignore))
+
+            Assert.That(failure.HResult, Is.EqualTo(0x80070021))
+
+            try
+                LibraryFilesystem.captureIdentity path |> ignore
+                Assert.Fail("The locked file was identified.")
+            with LibraryFilesystem.CaptureSourceLocked ->
+                ()
+
+        // The failed reads released the file.
+        use writable = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+        Assert.That(writable.Length, Is.EqualTo(196609L))
 
     /// The same byte-range violation on the destination is a storage error, never a deferred working file.
     [<Test>]
@@ -761,12 +805,7 @@ module LibraryLocalStateTests =
             let saved = LibraryFilesystem.captureObject configuration relative (LibraryFilesystem.stableIdentity path)
             use held = File.Open(LibraryFilesystem.objectPath configuration saved, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
-            let failure =
-                Assert.Throws<IOException>(
-                    Action (fun () ->
-                        LibrarySynchronization.captureSaved configuration
-                        |> ignore)
-                )
+            let failure = Assert.Throws<IOException>(Action(fun () -> LibrarySynchronization.captureSaved configuration |> ignore))
 
             Assert.That(failure.HResult, Is.EqualTo(0x80070020))
         }
@@ -792,14 +831,12 @@ module LibraryLocalStateTests =
                 LibrarySynchronization.classifyWatchObservations
                     ignore
                     configuration
-                    [|
-                        Path.Combine(configuration.RootDirectory, "Library", "item.bin")
-                    |]
+                    [| Path.Combine(configuration.RootDirectory, "Library", "item.bin") |]
                     System.Threading.CancellationToken.None
 
             Assert.That(readOperations db repository, Is.EqualTo<PendingOperation>(retained))
-            throws<InvalidOperationException> (fun () -> setState db before "blocked")
-            throws<InvalidOperationException> (fun () -> setPaused db before false)
+            throws<InvalidOperationException>(fun () -> setState db before "blocked")
+            throws<InvalidOperationException>(fun () -> setPaused db before false)
             let! _ = LibrarySynchronization.changePause configuration false System.Threading.CancellationToken.None
             Assert.That(readRepository db repository, Is.EqualTo(Some before))
             Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
@@ -827,8 +864,8 @@ module LibraryLocalStateTests =
             try
                 let! _ = LibrarySynchronization.pause configuration System.Threading.CancellationToken.None
                 Assert.Fail("Injected pause commit unexpectedly succeeded.")
-            with
-            | :? SqliteException -> ()
+            with :? SqliteException ->
+                ()
 
             Assert.That(readRepository db configuration.RepositoryId, Is.EqualTo(Some before))
             Assert.That(readOperations db configuration.RepositoryId, Is.EqualTo<PendingOperation>(operations))
@@ -855,8 +892,8 @@ module LibraryLocalStateTests =
             try
                 let! _ = waiting
                 Assert.Fail("Canceled pause unexpectedly committed.")
-            with
-            | :? OperationCanceledException -> ()
+            with :? OperationCanceledException ->
+                ()
 
             Assert.That(readRepository configuration.GraceStatusFile configuration.RepositoryId, Is.EqualTo(Some before))
             let stale = LibrarySynchronization.runFromWatch configuration "stale-watch" System.Threading.CancellationToken.None
@@ -865,12 +902,7 @@ module LibraryLocalStateTests =
             let! retryPaths = stale
             Assert.That(retryPaths, Is.Empty)
 
-            Assert.That(
-                (readRepository configuration.GraceStatusFile configuration.RepositoryId)
-                    .Value
-                    .Paused,
-                Is.True
-            )
+            Assert.That((readRepository configuration.GraceStatusFile configuration.RepositoryId).Value.Paused, Is.True)
         }
 
     /// Rejects toggles before onboarding and rejects non-Boolean SQLite values without adding another table.
@@ -886,7 +918,7 @@ module LibraryLocalStateTests =
             configuration.GraceStatusFile <- db
 
             let! disabled = LibrarySynchronization.status configuration
-            let decoded = deserialize<LibrarySynchronization.LibrarySynchronizationStatus> (serialize disabled)
+            let decoded = deserialize<LibrarySynchronization.LibrarySynchronizationStatus>(serialize disabled)
             Assert.That(decoded.Enabled, Is.False)
 
             if incomplete then
@@ -898,14 +930,14 @@ module LibraryLocalStateTests =
                 try
                     let! _ = LibrarySynchronization.changePause configuration paused System.Threading.CancellationToken.None
                     Assert.Fail("Incomplete participation admitted a toggle.")
-                with
-                | :? InvalidOperationException -> ()
+                with :? InvalidOperationException ->
+                    ()
 
             if incomplete then
                 use connection = openConnection db
                 use command = connection.CreateCommand()
                 command.CommandText <- "UPDATE library_repository_state SET paused=2;"
-                throws<SqliteException> (fun () -> command.ExecuteNonQuery() |> ignore)
+                throws<SqliteException>(fun () -> command.ExecuteNonQuery() |> ignore)
         }
 
     /// Retains one selected ID across interruption without changing files or replacing it with another requested name.
@@ -917,7 +949,7 @@ module LibraryLocalStateTests =
 
             let! configuration, before, item = renameCopy ()
 
-            throws<OperationCanceledException> (fun () ->
+            throws<OperationCanceledException>(fun () ->
                 LibrarySynchronization.selectRenameWith (fun () -> raise (OperationCanceledException())) configuration "Library/item.bin" "ne\u0301w.bin"
                 |> ignore)
 
@@ -934,7 +966,7 @@ module LibraryLocalStateTests =
             Assert.That(selected.MaterializedBase, Is.EqualTo(Some item))
             Assert.That(selected.Placement.Name, Is.EqualTo("n\u00e9w.bin"))
 
-            throws<InvalidOperationException> (fun () ->
+            throws<InvalidOperationException>(fun () ->
                 LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "other.bin"
                 |> ignore)
 
@@ -1005,18 +1037,12 @@ module LibraryLocalStateTests =
 
             Assert.That(saved.Length, Is.EqualTo(2))
 
-            Assert.That(
-                (saved
-                 |> Array.find (fun operation -> operation.SourcePath.EndsWith("new.bin")))
-                    .MaterializedBase,
-                Is.EqualTo(Some item)
-            )
+            Assert.That((saved |> Array.find (fun operation -> operation.SourcePath.EndsWith("new.bin"))).MaterializedBase, Is.EqualTo(Some item))
 
             Assert.That(
                 (saved
                  |> Array.find (fun operation -> operation.SourcePath.EndsWith("untracked.bin")))
-                    .MaterializedBase
-                    .IsNone,
+                    .MaterializedBase.IsNone,
                 Is.True
             )
 
@@ -1064,7 +1090,7 @@ module LibraryLocalStateTests =
             let previous = readOperations configuration.GraceStatusFile before.RepositoryId
 
             Assert.That(
-                Action (fun () ->
+                Action(fun () ->
                     LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" name
                     |> ignore),
                 Throws.Exception
@@ -1106,7 +1132,7 @@ module LibraryLocalStateTests =
                 "CREATE TRIGGER fail_rename_retirement BEFORE UPDATE OF terminal ON library_operations BEGIN SELECT RAISE(ABORT, 'retirement interrupted'); END;"
 
             command.ExecuteNonQuery() |> ignore
-            throws<SqliteException> (fun () -> retireRejectedRename db before.RepositoryId rejected)
+            throws<SqliteException>(fun () -> retireRejectedRename db before.RepositoryId rejected)
 
             Assert.That(
                 readOperations db before.RepositoryId
@@ -1129,22 +1155,16 @@ module LibraryLocalStateTests =
             Assert.That(readRepository db before.RepositoryId, Is.EqualTo(Some before))
 
             Assert.That(
-                (LibrarySynchronization.renameResult terminal None)
-                    .Outcome,
+                (LibrarySynchronization.renameResult terminal None).Outcome,
                 Is.EqualTo(LibrarySynchronization.RenameOutcome.Rejected(RejectionCode.Unknown "NamespaceVersionMismatch"))
             )
 
-            Assert.That(
-                (LibrarySynchronization.renameResult selected None)
-                    .Outcome,
-                Is.EqualTo(LibrarySynchronization.RenameOutcome.Ambiguous None)
-            )
+            Assert.That((LibrarySynchronization.renameResult selected None).Outcome, Is.EqualTo(LibrarySynchronization.RenameOutcome.Ambiguous None))
 
             let _, accepted = prepared ()
 
             Assert.That(
-                (LibrarySynchronization.renameResult (acceptedRename before.AppliedCursor accepted.Accepted.Value selected) None)
-                    .Outcome,
+                (LibrarySynchronization.renameResult (acceptedRename before.AppliedCursor accepted.Accepted.Value selected) None).Outcome,
                 Is.EqualTo(LibrarySynchronization.RenameOutcome.AcceptedButObstructed None)
             )
 
@@ -1157,7 +1177,7 @@ module LibraryLocalStateTests =
                 Is.EqualTo(LibrarySynchronization.RenameOutcome.Completed)
             )
 
-            throws<InvalidOperationException> (fun () -> retireRejectedRename db before.RepositoryId rejected)
+            throws<InvalidOperationException>(fun () -> retireRejectedRename db before.RepositoryId rejected)
             pruneClassified db before.RepositoryId 0
 
             Assert.That(
@@ -1168,7 +1188,7 @@ module LibraryLocalStateTests =
 
             let saved = { accepted with OperationId = Guid.NewGuid() }
             insertOperation db before.RepositoryId saved
-            throws<InvalidOperationException> (fun () -> retireRejectedRename db before.RepositoryId saved)
+            throws<InvalidOperationException>(fun () -> retireRejectedRename db before.RepositoryId saved)
 
             Assert.That(
                 readOperations db before.RepositoryId
@@ -1220,7 +1240,7 @@ module LibraryLocalStateTests =
                 File.Delete(Path.Combine(configuration.RootDirectory, "Library/item.bin"))
 
                 Assert.That(
-                    Action (fun () ->
+                    Action(fun () ->
                         LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
                         |> ignore),
                     Throws.Exception
@@ -1303,16 +1323,12 @@ module LibraryLocalStateTests =
             let blocked = (readRepository db before.RepositoryId).Value
             Assert.That(blocked.State, Is.EqualTo("blocked"))
 
-            Assert.That(
-                operations ()
-                |> Array.forall (fun operation -> operation.Terminal),
-                Is.True
-            )
+            Assert.That(operations () |> Array.forall (fun operation -> operation.Terminal), Is.True)
 
             Assert.That(LibrarySynchronization.rejectedRenameLeftBlocked blocked syncFailure operations, Is.True)
 
             let refused =
-                Assert.Throws<InvalidOperationException> (fun () ->
+                Assert.Throws<InvalidOperationException>(fun () ->
                     LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
                     |> ignore)
 
@@ -1375,11 +1391,7 @@ module LibraryLocalStateTests =
                     readOperations db before.RepositoryId
                     |> Array.find (fun operation -> operation.OperationId = request.OperationId)
 
-                Assert.That(
-                    (LibraryOperation.rejection kept).IsSome
-                    && not kept.Terminal,
-                    Is.True
-                )
+                Assert.That((LibraryOperation.rejection kept).IsSome && not kept.Terminal, Is.True)
             | "unrelated" ->
                 retireRejection configuration before.RepositoryId request
 
@@ -1390,10 +1402,8 @@ module LibraryLocalStateTests =
             Assert.That(blocked.State, Is.EqualTo("blocked"))
 
             Assert.That(
-                LibrarySynchronization.rejectedRenameLeftBlocked
-                    blocked
-                    (fun () -> readSyncFailure db before.RepositoryId)
-                    (fun () -> readOperations db before.RepositoryId),
+                LibrarySynchronization.rejectedRenameLeftBlocked blocked (fun () -> readSyncFailure db before.RepositoryId) (fun () ->
+                    readOperations db before.RepositoryId),
                 Is.False
             )
         }
@@ -1406,22 +1416,15 @@ module LibraryLocalStateTests =
             Assert.That(before.State, Is.EqualTo("current"))
 
             Assert.That(
-                LibrarySynchronization.rejectedRenameLeftBlocked
-                    before
-                    (fun () -> failwith "A healthy rename attempt read the failure record.")
-                    (fun () -> failwith "A healthy rename attempt read the operations."),
+                LibrarySynchronization.rejectedRenameLeftBlocked before (fun () -> failwith "A healthy rename attempt read the failure record.") (fun () ->
+                    failwith "A healthy rename attempt read the operations."),
                 Is.False
             )
         }
 
     /// Answers the rename command's catalog reads with the copy's own catalog, so no server is needed.
     let private copyCatalog (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) () =
-        task {
-            return
-                (readRepository configuration.GraceStatusFile configuration.RepositoryId)
-                    .Value
-                    .Catalog
-        }
+        task { return (readRepository configuration.GraceStatusFile configuration.RepositoryId).Value.Catalog }
 
     /// Stands in for the normal sync on the rename command path. It runs under the real shared root lease and its
     /// proceed recheck, records how many explicit renames existed when it ran, and records success as a completed run
@@ -1436,8 +1439,7 @@ module LibraryLocalStateTests =
 
         fun (proceed: RepositoryState -> bool) ->
             task {
-                pending.Value
-                |> Option.iter (fun action -> action ())
+                pending.Value |> Option.iter (fun action -> action ())
 
                 pending.Value <- None
 
@@ -1473,8 +1475,8 @@ module LibraryLocalStateTests =
                         Threading.CancellationToken.None
 
                 return Ok result
-            with
-            | ex -> return Error ex.Message
+            with ex ->
+                return Error ex.Message
         }
 
     /// On the real command path, a rejection that left the copy blocked makes the rename sync before it selects again:
@@ -1506,33 +1508,14 @@ module LibraryLocalStateTests =
                         AtUnixTicks = blockedBy.AtUnixTicks + 1L
                     }
 
-                Assert.That(
-                    (readHealth db before.RepositoryId)
-                        .LastFailure
-                        .Value
-                        .Source,
-                    Is.EqualTo(SyncFailureSource.Catalog)
-                )
+                Assert.That((readHealth db before.RepositoryId).LastFailure.Value.Source, Is.EqualTo(SyncFailureSource.Catalog))
 
-            Assert.That(
-                (readRepository db before.RepositoryId)
-                    .Value
-                    .State,
-                Is.EqualTo("blocked")
-            )
+            Assert.That((readRepository db before.RepositoryId).Value.State, Is.EqualTo("blocked"))
 
             let events = Collections.Generic.List<string>()
             let! outcome = renameOffline configuration (standInSync configuration events ignore)
 
-            Assert.That(
-                events.ToArray(),
-                Is.EqualTo<string array>(
-                    [|
-                        "sync with 1 explicit rename(s)"
-                        "sync with 2 explicit rename(s)"
-                    |]
-                )
-            )
+            Assert.That(events.ToArray(), Is.EqualTo<string array>([| "sync with 1 explicit rename(s)"; "sync with 2 explicit rename(s)" |]))
 
             match outcome with
             | Ok result -> Assert.That(result.OperationId, Is.Not.EqualTo(request.OperationId))
@@ -1563,23 +1546,14 @@ module LibraryLocalStateTests =
             Assert.That(
                 outcome,
                 Is.EqualTo(
-                    Error "Library rename requires completed onboarding and no incompatible pending work. Resume the existing operation first.": Result<LibrarySynchronization.RenameResult, string>
+                    Error "Library rename requires completed onboarding and no incompatible pending work. Resume the existing operation first."
+                    : Result<LibrarySynchronization.RenameResult, string>
                 )
             )
 
-            Assert.That(
-                (readRepository db before.RepositoryId)
-                    .Value
-                    .State,
-                Is.EqualTo("blocked")
-            )
+            Assert.That((readRepository db before.RepositoryId).Value.State, Is.EqualTo("blocked"))
 
-            Assert.That(
-                (readSyncFailure db before.RepositoryId)
-                    .Value
-                    .Message,
-                Is.EqualTo("unrelated failure")
-            )
+            Assert.That((readSyncFailure db before.RepositoryId).Value.Message, Is.EqualTo("unrelated failure"))
 
             Assert.That(
                 readOperations db before.RepositoryId
@@ -1613,7 +1587,7 @@ module LibraryLocalStateTests =
             enable db state
             insertOperation db state.RepositoryId pending
 
-            throws<InvalidOperationException> (fun () ->
+            throws<InvalidOperationException>(fun () ->
                 completeWith
                     (fun connection transaction ->
                         use command = connection.CreateCommand()
@@ -1650,12 +1624,7 @@ module LibraryLocalStateTests =
             use connection = openConnection db
             use command = connection.CreateCommand()
 
-            for pragma, expected in
-                [
-                    "synchronous", "2"
-                    "foreign_keys", "1"
-                    "journal_mode", "wal"
-                ] do
+            for pragma, expected in [ "synchronous", "2"; "foreign_keys", "1"; "journal_mode", "wal" ] do
                 command.CommandText <- $"PRAGMA {pragma};"
                 Assert.That(string (command.ExecuteScalar()), Is.EqualTo(expected))
 
@@ -1668,15 +1637,9 @@ module LibraryLocalStateTests =
                 invalid.CommandText <- "INSERT INTO library_items(repository_id,item_id,item_json) VALUES('unknown','invalid','{}');"
                 invalid.ExecuteNonQuery() |> ignore
 
-            throws<SqliteException> (fun () -> completeWith fail db state pending)
-            |> ignore
+            throws<SqliteException>(fun () -> completeWith fail db state pending) |> ignore
 
-            Assert.That(
-                (readRepository db state.RepositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(state.AppliedCursor)
-            )
+            Assert.That((readRepository db state.RepositoryId).Value.AppliedCursor, Is.EqualTo(state.AppliedCursor))
 
             Assert.That((readItems db state.RepositoryId).Length, Is.Zero)
 
@@ -1685,12 +1648,7 @@ module LibraryLocalStateTests =
 
             complete db state pending
 
-            Assert.That(
-                (readRepository db state.RepositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo("opaque-after")
-            )
+            Assert.That((readRepository db state.RepositoryId).Value.AppliedCursor, Is.EqualTo("opaque-after"))
 
             let itemsAfter = readItems db state.RepositoryId
             Assert.That(itemsAfter[0].ContentRevision.Value, Is.EqualTo("opaque-after"))
@@ -1698,8 +1656,7 @@ module LibraryLocalStateTests =
             let operationsAfter = readOperations db state.RepositoryId
             Assert.That(operationsAfter[0].Terminal, Is.True)
 
-            throws<InvalidOperationException> (fun () -> complete db state pending)
-            |> ignore
+            throws<InvalidOperationException>(fun () -> complete db state pending) |> ignore
         }
 
     /// Rejects stale predecessor/catalog and replacement of frozen saved bytes or request identity.
@@ -1714,36 +1671,31 @@ module LibraryLocalStateTests =
 
             let changedObject =
                 match pending.Work with
-                | OperationWork.SavedFile (intent, progress) ->
+                | OperationWork.SavedFile(intent, progress) ->
                     { pending with Work = OperationWork.SavedFile({ intent with Object = objectReference [| 42uy |] }, progress) }
                 | _ -> invalidOp "Expected a saved file fixture."
 
-            throws<InvalidOperationException> (fun () -> updateOperation db state.RepositoryId pending changedObject)
+            throws<InvalidOperationException>(fun () -> updateOperation db state.RepositoryId pending changedObject)
             |> ignore
 
             let changedRequest =
                 match pending.Work with
-                | OperationWork.SavedFile (intent, SavedFileProgress.Accepted (_, receipt, progress)) ->
+                | OperationWork.SavedFile(intent, SavedFileProgress.Accepted(_, receipt, progress)) ->
                     { pending with Work = OperationWork.SavedFile(intent, SavedFileProgress.Accepted("replacement-request", receipt, progress)) }
                 | _ -> invalidOp "Expected an accepted saved file fixture."
 
-            throws<InvalidOperationException> (fun () -> updateOperation db state.RepositoryId pending changedRequest)
+            throws<InvalidOperationException>(fun () -> updateOperation db state.RepositoryId pending changedRequest)
             |> ignore
 
-            throws<InvalidOperationException> (fun () -> complete db { state with AppliedCursor = "unrelated-predecessor" } pending)
+            throws<InvalidOperationException>(fun () -> complete db { state with AppliedCursor = "unrelated-predecessor" } pending)
             |> ignore
 
-            throws<InvalidOperationException> (fun () -> complete db { state with Catalog = { state.Catalog with Version = Guid.NewGuid() } } pending)
+            throws<InvalidOperationException>(fun () -> complete db { state with Catalog = { state.Catalog with Version = Guid.NewGuid() } } pending)
             |> ignore
 
             Assert.That((readItems db state.RepositoryId).Length, Is.Zero)
 
-            Assert.That(
-                (readRepository db state.RepositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(state.AppliedCursor)
-            )
+            Assert.That((readRepository db state.RepositoryId).Value.AppliedCursor, Is.EqualTo(state.AppliedCursor))
         }
 
     /// Consumes the latest completed echo once even when earlier publications contain the same bytes.
@@ -1789,11 +1741,7 @@ module LibraryLocalStateTests =
             Assert.That(retained.Length, Is.EqualTo(1))
             Assert.That(retained[0].Accepted.Value.Item.LastChangeCursor, Is.EqualTo(current.AppliedCursor))
 
-            Assert.That(
-                retained
-                |> Array.forall (fun operation -> not operation.EchoPending),
-                Is.True
-            )
+            Assert.That(retained |> Array.forall (fun operation -> not operation.EchoPending), Is.True)
         }
 
     /// Exercises more than 128 coalesced Y/X pairs through actual SQLite completion and echo classification.
@@ -1802,8 +1750,7 @@ module LibraryLocalStateTests =
         task {
             let root, db = location ()
 
-            Directory.CreateDirectory(Path.Combine(root, "Library"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "Library")) |> ignore
 
             let target = Path.Combine(root, "Library", "item.bin")
             let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
@@ -1858,10 +1805,7 @@ module LibraryLocalStateTests =
             let mutable last = first
 
             for ordinal in 1..260 do
-                let bytes =
-                    [|
-                        if ordinal % 2 = 0 then 88uy else 89uy
-                    |]
+                let bytes = [| if ordinal % 2 = 0 then 88uy else 89uy |]
 
                 let content = LibraryFilesystem.content bytes
                 let operationId = Guid.NewGuid()
@@ -1916,12 +1860,7 @@ module LibraryLocalStateTests =
 
             let retained = readOperations db initial.RepositoryId
 
-            Assert.That(
-                retained
-                |> Array.filter (fun operation -> operation.Terminal)
-                |> Array.length,
-                Is.LessThanOrEqualTo(131)
-            )
+            Assert.That(retained |> Array.filter (fun operation -> operation.Terminal) |> Array.length, Is.LessThanOrEqualTo(131))
 
             Assert.That(
                 retained
@@ -1931,17 +1870,13 @@ module LibraryLocalStateTests =
 
             Assert.That(
                 retained
-                |> Array.exists (fun operation ->
-                    operation.OperationId = first.OperationId
-                    && operation.Terminal),
+                |> Array.exists (fun operation -> operation.OperationId = first.OperationId && operation.Terminal),
                 Is.True
             )
 
             Assert.That(
                 retained
-                |> Array.exists (fun operation ->
-                    operation.OperationId = last.OperationId
-                    && operation.Terminal),
+                |> Array.exists (fun operation -> operation.OperationId = last.OperationId && operation.Terminal),
                 Is.True
             )
 
@@ -1961,9 +1896,7 @@ module LibraryLocalStateTests =
 
                 let captured =
                     readOperations db initial.RepositoryId
-                    |> Array.find (fun operation ->
-                        not operation.Terminal
-                        && operation.OperationId <> dependent.OperationId)
+                    |> Array.find (fun operation -> not operation.Terminal && operation.OperationId <> dependent.OperationId)
 
                 Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration captured.SourceObject.Value), Is.EqualTo<byte array>(laterBytes))
                 Assert.That(captured.MaterializedBase, Is.EqualTo(Some last.Accepted.Value.Item))
@@ -2001,7 +1934,7 @@ module LibraryLocalStateTests =
                 "CREATE TRIGGER fail_echo_cursor BEFORE UPDATE OF applied_cursor ON library_repository_state BEGIN SELECT RAISE(ABORT, 'echo rollback'); END;"
 
             command.ExecuteNonQuery() |> ignore
-            throws<SqliteException> (fun () -> complete db current next)
+            throws<SqliteException>(fun () -> complete db current next)
 
             Assert.That(
                 (readOperations db initial.RepositoryId
@@ -2147,17 +2080,13 @@ module LibraryLocalStateTests =
 
             Assert.That(
                 remaining
-                |> Array.exists (fun operation ->
-                    operation.OperationId = unrelatedId
-                    && operation.EchoPending),
+                |> Array.exists (fun operation -> operation.OperationId = unrelatedId && operation.EchoPending),
                 Is.True
             )
 
             Assert.That(
                 remaining
-                |> Array.exists (fun operation ->
-                    operation.OperationId = moveId
-                    && operation.EchoPending),
+                |> Array.exists (fun operation -> operation.OperationId = moveId && operation.EchoPending),
                 Is.True
             )
 
@@ -2189,8 +2118,8 @@ module LibraryLocalStateTests =
             try
                 use! unexpected = branch
                 Assert.Fail("Branch entered the Library publication exclusion.")
-            with
-            | :? OperationCanceledException -> ()
+            with :? OperationCanceledException ->
+                ()
 
             (library :> IDisposable).Dispose()
             use! restarted = WorkingDirectoryUpdateCoordination.Lease.acquire scope System.Threading.CancellationToken.None
@@ -2203,7 +2132,7 @@ module LibraryLocalStateTests =
         let kind = LibraryOperation.kindFromWire wire
         Assert.That(LibraryOperation.kindToWire kind, Is.EqualTo(wire))
         Assert.That((kind = Grace.Types.Common.ItemKind.File), Is.EqualTo((wire = "file")))
-        throws<InvalidOperationException> (fun () -> LibraryOperation.kindFromWire "unknown" |> ignore)
+        throws<InvalidOperationException>(fun () -> LibraryOperation.kindFromWire "unknown" |> ignore)
 
     /// Rejects changing operation families or advancing without genuine acceptance, and keeps receipt replay idempotent.
     [<Test>]
@@ -2219,11 +2148,11 @@ module LibraryLocalStateTests =
             let changed =
                 { accepted with Work = OperationWork.Incoming(accepted.Accepted.Value, accepted.SourcePath, None, ApplicationProgress.Prepared checkpoint) }
 
-            throws<InvalidOperationException> (fun () -> updateOperation db state.RepositoryId accepted changed)
+            throws<InvalidOperationException>(fun () -> updateOperation db state.RepositoryId accepted changed)
 
             let drifted =
                 match accepted.Work with
-                | OperationWork.SavedFile (intent, SavedFileProgress.Accepted (request, receipt, _)) ->
+                | OperationWork.SavedFile(intent, SavedFileProgress.Accepted(request, receipt, _)) ->
                     { accepted with
                         Work =
                             OperationWork.SavedFile(
@@ -2233,16 +2162,14 @@ module LibraryLocalStateTests =
                     }
                 | _ -> invalidOp "Expected an accepted saved file."
 
-            throws<InvalidOperationException> (fun () -> updateOperation db state.RepositoryId accepted drifted)
+            throws<InvalidOperationException>(fun () -> updateOperation db state.RepositoryId accepted drifted)
             Assert.That(LibraryOperation.receive accepted.Receipt.Value accepted, Is.EqualTo(accepted))
 
-            throws<InvalidOperationException> (fun () ->
+            throws<InvalidOperationException>(fun () ->
                 LibraryOperation.receive { accepted.Receipt.Value with Outcome = "rejected" } accepted
                 |> ignore)
 
-            throws<InvalidOperationException> (fun () ->
-                LibraryOperation.freezeRequest "replacement" accepted
-                |> ignore)
+            throws<InvalidOperationException>(fun () -> LibraryOperation.freezeRequest "replacement" accepted |> ignore)
 
             Assert.That(readOperations db state.RepositoryId, Is.EqualTo<PendingOperation>([| accepted |]))
         }
@@ -2256,22 +2183,16 @@ module LibraryLocalStateTests =
             let state, accepted = prepared ()
             enable db state
 
-            let terminal =
-                accepted
-                |> LibraryOperation.setEcho true
-                |> LibraryOperation.complete
+            let terminal = accepted |> LibraryOperation.setEcho true |> LibraryOperation.complete
 
             let intent =
                 match accepted.Work with
-                | OperationWork.SavedFile (intent, _) -> intent
+                | OperationWork.SavedFile(intent, _) -> intent
                 | _ -> invalidOp "Expected a saved file."
 
             let captured = { accepted with Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
 
-            let uploaded =
-                captured
-                |> LibraryOperation.freezeRequest "frozen"
-                |> LibraryOperation.uploaded
+            let uploaded = captured |> LibraryOperation.freezeRequest "frozen" |> LibraryOperation.uploaded
 
             let rejection =
                 {
@@ -2299,15 +2220,7 @@ module LibraryLocalStateTests =
             Assert.That(serialize chained, Does.Contain("\"pendingSave\""))
             Assert.That(chained.MaterializedBase, Is.EqualTo(Some accepted.Accepted.Value.Item))
 
-            for operation in
-                [
-                    captured
-                    chained
-                    uploaded
-                    rejected
-                    accepted
-                    terminal
-                ] do
+            for operation in [ captured; chained; uploaded; rejected; accepted; terminal ] do
                 let json = serialize operation
                 use document = System.Text.Json.JsonDocument.Parse json
 
@@ -2315,31 +2228,14 @@ module LibraryLocalStateTests =
                     document.RootElement.EnumerateObject()
                     |> Seq.map (fun property -> property.Name)
                     |> Seq.toArray,
-                    Is.EquivalentTo(
-                        [|
-                            "OperationId"
-                            "CreatedAtTicks"
-                            "Work"
-                        |]
-                    )
+                    Is.EquivalentTo([| "OperationId"; "CreatedAtTicks"; "Work" |])
                 )
 
                 Assert.That(deserialize<PendingOperation> json, Is.EqualTo(operation))
                 Assert.That(json, Does.Not.Contain("SourceBytes"))
 
                 if operation.Accepted.IsSome then
-                    Assert.That(
-                        System
-                            .Text
-                            .RegularExpressions
-                            .Regex
-                            .Matches(
-                                json,
-                                "\"AcceptedAt\""
-                            )
-                            .Count,
-                        Is.EqualTo(1)
-                    )
+                    Assert.That(System.Text.RegularExpressions.Regex.Matches(json, "\"AcceptedAt\"").Count, Is.EqualTo(1))
 
             Assert.That(rejected.Terminal, Is.False)
             Assert.That(rejected.SourceObject, Is.EqualTo(captured.SourceObject))
@@ -2351,7 +2247,7 @@ module LibraryLocalStateTests =
             Assert.That(command.ExecuteScalar(), Is.EqualTo("local:1:1"))
             command.CommandText <- "UPDATE library_operations SET echo_pending=0;"
             command.ExecuteNonQuery() |> ignore
-            throws<InvalidOperationException> (fun () -> readOperations db state.RepositoryId |> ignore)
+            throws<InvalidOperationException>(fun () -> readOperations db state.RepositoryId |> ignore)
         }
 
     /// Restarts capture from SQLite alone after the insert committed, then keeps a later save distinct.
@@ -2366,7 +2262,7 @@ module LibraryLocalStateTests =
             let source = Path.Combine(configuration.RootDirectory, "Library/item.bin")
             File.WriteAllBytes(source, Array.init 196609 (fun index -> byte (index % 251)))
 
-            throws<OperationCanceledException> (fun () ->
+            throws<OperationCanceledException>(fun () ->
                 LibrarySynchronization.captureSavedWith (fun _ -> raise (OperationCanceledException())) configuration
                 |> ignore)
 
@@ -2414,7 +2310,7 @@ module LibraryLocalStateTests =
             let source = Path.Combine(configuration.RootDirectory, relative)
             let identity = LibraryFilesystem.stableIdentity source
 
-            throws<OperationCanceledException> (fun () ->
+            throws<OperationCanceledException>(fun () ->
                 LibraryFilesystem.captureObjectWith (fun _ -> raise (OperationCanceledException())) configuration relative identity
                 |> ignore)
 
@@ -2426,7 +2322,7 @@ module LibraryLocalStateTests =
             File.Move(source, Path.Combine(configuration.RootDirectory, "Library/renamed.bin"))
             use verified = LibraryFilesystem.openObject configuration reference
             Assert.That(verified.Length, Is.EqualTo(identity.Size))
-            throws<IOException> (fun () -> File.WriteAllText(locator, "must not replace leased content"))
+            throws<IOException>(fun () -> File.WriteAllText(locator, "must not replace leased content"))
             pruneClassified configuration.GraceStatusFile before.RepositoryId 0
             Assert.That(File.Exists(locator), Is.True)
             Assert.That(Directory.GetFiles(configuration.ObjectDirectory, "library-capture-*.tmp"), Is.Empty)
@@ -2469,7 +2365,7 @@ module LibraryLocalStateTests =
             if failure = "corrupt" then
                 File.WriteAllText(source, "frozen saved content")
 
-                throws<InvalidOperationException> (fun () ->
+                throws<InvalidOperationException>(fun () ->
                     LibraryFilesystem.captureObject configuration "Library/item.bin" pending.SourceObject.Value.Content
                     |> ignore)
 
@@ -2487,14 +2383,14 @@ module LibraryLocalStateTests =
         let staged = Path.Combine(root, "staged.tmp")
         File.WriteAllBytes(target, [| 1uy |])
 
-        throws<InvalidOperationException> (fun () ->
+        throws<InvalidOperationException>(fun () ->
             LibraryFilesystem.stableReadWith (fun () -> File.WriteAllBytes(target, [| 2uy |])) target
             |> ignore)
         |> ignore
 
         let expected = LibraryFilesystem.fingerprint target
 
-        throws<InvalidOperationException> (fun () ->
+        throws<InvalidOperationException>(fun () ->
             LibraryFilesystem.publishAtomic (fun () -> File.WriteAllBytes(target, [| 3uy |])) (Guid.NewGuid()) staged target expected [| 4uy |] root)
         |> ignore
 
@@ -2503,13 +2399,7 @@ module LibraryLocalStateTests =
 
         LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) [| 0uy; 255uy |] root
 
-        Assert.That(
-            File
-                .ReadAllBytes(target)
-                .AsSpan()
-                .SequenceEqual([| 0uy; 255uy |]),
-            Is.True
-        )
+        Assert.That(File.ReadAllBytes(target).AsSpan().SequenceEqual([| 0uy; 255uy |]), Is.True)
 
     /// Runs an action with an editor's save landing just after sync's last check of a path and just before sync displaces
     /// it, the window #1122 closes, then restores the seam.
@@ -2530,10 +2420,7 @@ module LibraryLocalStateTests =
         folder, Path.Combine(root, "staged.tmp")
 
     /// Lists the file names in a folder, sorted, so a test can say exactly what's left in it.
-    let private namesIn folder =
-        Directory.GetFiles(folder)
-        |> Array.map Path.GetFileName
-        |> Array.sort
+    let private namesIn folder = Directory.GetFiles(folder) |> Array.map Path.GetFileName |> Array.sort
 
     /// #1122: a file that appears where an incoming create expected nothing, after sync's last check, stops the
     /// publication and keeps the file.
@@ -2546,7 +2433,7 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
 
         withSaveBeforeDisplace "saved by an editor" (fun () ->
-            throws<InvalidOperationException> (fun () ->
+            throws<InvalidOperationException>(fun () ->
                 LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target None "incoming"B (Path.GetDirectoryName folder)))
 
         Assert.That(File.ReadAllText(target), Is.EqualTo("saved by an editor"))
@@ -2604,8 +2491,7 @@ module LibraryLocalStateTests =
         finally
             LibraryFilesystem.beforeDisplace <- previous
 
-            editor.Value
-            |> Option.iter (fun stream -> stream.Dispose())
+            editor.Value |> Option.iter (fun stream -> stream.Dispose())
 
         Assert.That(File.ReadAllText(target), Is.EqualTo("second"))
         Assert.That(File.ReadAllText(copy), Is.EqualTo("first"))
@@ -2664,27 +2550,18 @@ module LibraryLocalStateTests =
         withSaveBeforeDisplace "saved by an editor" (fun () ->
             LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
 
-        let copy =
-            namesIn deep
-            |> Array.except [| name |]
-            |> Array.exactlyOne
+        let copy = namesIn deep |> Array.except [| name |] |> Array.exactlyOne
 
         let copyRelative = deepRelative + "/" + copy
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
                 Assert.That(File.ReadAllText(Path.Combine(deep, copy)), Is.EqualTo("saved by an editor"))
                 Assert.That(Text.Encoding.UTF8.GetByteCount copyRelative, Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes))
                 Assert.That(copy, Does.StartWith("nnnn"))
 
-                Assert.That(
-                    copy,
-                    Does.EndWith(
-                        $".conflict-{operationId:N}".Substring(0, 19)
-                        + ".txt"
-                    )
-                )
+                Assert.That(copy, Does.EndWith($".conflict-{operationId:N}".Substring(0, 19) + ".txt"))
 
                 Assert.That(copy, Is.EqualTo(Grace.Shared.Validation.Library.conflictName deepRelative name operationId 0)))
         )
@@ -2707,13 +2584,10 @@ module LibraryLocalStateTests =
         withSaveBeforeDisplace "saved by an editor" (fun () ->
             LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
 
-        let copy =
-            namesIn deep
-            |> Array.except [| name |]
-            |> Array.exactlyOne
+        let copy = namesIn deep |> Array.except [| name |] |> Array.exactlyOne
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(File.ReadAllText(Path.Combine(deep, copy)), Is.EqualTo("saved by an editor"))
                 Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + copy), Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes))
                 Assert.That(copy, Does.StartWith("Console.aaa")))
@@ -2747,13 +2621,13 @@ module LibraryLocalStateTests =
 
             let outcome = ref Unchecked.defaultof<LibrarySynchronization.CaptureOutcome>
 
-            Assert.DoesNotThrow (fun () ->
+            Assert.DoesNotThrow(fun () ->
                 outcome.Value <- LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration)
 
             let outcome = outcome.Value
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(outcome.LeftForNextCapture, Is.False)
                     Assert.That(File.ReadAllText(Path.Combine(crowded, name)), Is.EqualTo("kept on this copy"))
 
@@ -2791,7 +2665,7 @@ module LibraryLocalStateTests =
             let deferred = deferred.Value
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(deferred.LeftForNextCapture, Is.True)
 
                     Assert.That(
@@ -2880,12 +2754,7 @@ module LibraryLocalStateTests =
         Assert.That(kept, Is.True)
         Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
 
-        Assert.That(
-            File
-                .GetAttributes(target)
-                .HasFlag(FileAttributes.ReparsePoint),
-            Is.True
-        )
+        Assert.That(File.GetAttributes(target).HasFlag(FileAttributes.ReparsePoint), Is.True)
 
     /// #1123 review: a Library file swapped for a symbolic link just before sync removes it can't lead sync to delete
     /// the file the link points to, outside the Library. Creating a file link needs Developer Mode or an elevated
@@ -2957,7 +2826,8 @@ module LibraryLocalStateTests =
     [<TestCase(@"\\.\C:\repo\Library\plan.txt", @"\\?\C:\repo\Library\plan.txt")>]
     [<TestCase(@"\\?\C:\repo\Library\plan.txt", @"\\?\C:\repo\Library\plan.txt")>]
     let ``a displaced file is opened by the extended-length form of its path`` (path: string) (expected: string) =
-        if not (OperatingSystem.IsWindows()) then Assert.Ignore("Windows path forms.")
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows path forms.")
 
         Assert.That(LibraryWin32.extendedPath path, Is.EqualTo(expected))
 
@@ -2965,9 +2835,7 @@ module LibraryLocalStateTests =
     let private adding (current: RepositoryState) (libraries: string array) =
         { current.Catalog with
             Version = Guid.NewGuid()
-            Libraries =
-                Array.append current.Catalog.Libraries libraries
-                |> Array.sort
+            Libraries = Array.append current.Catalog.Libraries libraries |> Array.sort
             PreviousVersion = Some current.Catalog.Version
         }
 
@@ -2982,8 +2850,8 @@ module LibraryLocalStateTests =
 
             try
                 do! operation
-            with
-            | :? LibrarySynchronization.LibrarySyncFailureException as ex -> failure <- Some ex
+            with :? LibrarySynchronization.LibrarySyncFailureException as ex ->
+                failure <- Some ex
 
             Assert.That(failure.IsSome, Is.True, "The catalog switch must stop with a failure that status can show.")
             return failure.Value
@@ -3011,8 +2879,8 @@ module LibraryLocalStateTests =
                     try
                         do! adopt (fun () -> raise (OperationCanceledException())) configuration latest
                         return false
-                    with
-                    | :? OperationCanceledException -> return true
+                    with :? OperationCanceledException ->
+                        return true
                 }
 
             Assert.That(crashed, Is.True)
@@ -3023,7 +2891,7 @@ module LibraryLocalStateTests =
             do! adopt ignore configuration latest
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((readRepository db repository).Value, Is.EqualTo({ before with Catalog = latest }))
                     Assert.That(Directory.Exists(folder), Is.True)
                     Assert.That(readOperations db repository, Is.EqualTo(box operations))
@@ -3049,7 +2917,7 @@ module LibraryLocalStateTests =
             let! failure = stopsWith (adopt ignore configuration latest)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(failure.Path, Is.EqualTo(Some "Added"))
                     Assert.That(failure.NextStep, Does.Contain("Move the files out of 'Added'"))
                     Assert.That((readRepository db repository).Value, Is.EqualTo(before))
@@ -3077,11 +2945,7 @@ module LibraryLocalStateTests =
             let! failure = stopsWith (adopt ignore configuration moved)
             Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.catalogChangedNextStep))
 
-            Assert.That(
-                (readRepository configuration.GraceStatusFile configuration.RepositoryId)
-                    .Value,
-                Is.EqualTo(before)
-            )
+            Assert.That((readRepository configuration.GraceStatusFile configuration.RepositoryId).Value, Is.EqualTo(before))
         }
 
     /// A missing Library folder that still holds synced files isn't recreated empty, because the next pass would then
@@ -3105,7 +2969,7 @@ module LibraryLocalStateTests =
             let! failure = stopsWith (adopt ignore configuration latest)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(failure.Path, Is.EqualTo(Some "Library"))
                     Assert.That(failure.NextStep, Does.Contain("Restore 'Library'"))
                     Assert.That(Directory.Exists(library), Is.False))
@@ -3140,10 +3004,7 @@ module LibraryLocalStateTests =
     /// Lists every entry name under a copy's Library folder, as written on disk.
     let private libraryNames (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) =
         Directory.GetFileSystemEntries(Path.Combine(configuration.RootDirectory, "Library"), "*", SearchOption.AllDirectories)
-        |> Array.map (fun path ->
-            Path
-                .GetRelativePath(configuration.RootDirectory, path)
-                .Replace('\\', '/'))
+        |> Array.map (fun path -> Path.GetRelativePath(configuration.RootDirectory, path).Replace('\\', '/'))
         |> Array.sort
 
     /// Creates an empty folder outside any working copy, for a junction to point at.
@@ -3158,13 +3019,12 @@ module LibraryLocalStateTests =
         try
             if
                 Directory.Exists(link)
-                && File
-                    .GetAttributes(link)
-                    .HasFlag(FileAttributes.ReparsePoint)
+                && File.GetAttributes(link).HasFlag(FileAttributes.ReparsePoint)
             then
                 Directory.Delete(link)
         finally
-            if Directory.Exists(target) then Directory.Delete(target, true)
+            if Directory.Exists(target) then
+                Directory.Delete(target, true)
 
     /// #1133: a crash after Grace gives a decomposed name its composed spelling, but before capture records anything,
     /// leaves a name the next capture reads like any other. Nothing durable ever names the decomposed spelling.
@@ -3178,13 +3038,12 @@ module LibraryLocalStateTests =
             let! configuration, before, _ = renameCopy ()
             let library = Path.Combine(configuration.RootDirectory, "Library")
 
-            Directory.CreateDirectory(Path.Combine(library, decomposedCafe))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(library, decomposedCafe)) |> ignore
 
             File.WriteAllText(Path.Combine(library, decomposedCafe + ".txt"), "saved with a decomposed name")
             let retained = readOperations configuration.GraceStatusFile before.RepositoryId
 
-            throws<OperationCanceledException> (fun () -> LibrarySynchronization.composeNamesWith (fun _ -> raise (OperationCanceledException())) configuration)
+            throws<OperationCanceledException>(fun () -> LibrarySynchronization.composeNamesWith (fun _ -> raise (OperationCanceledException())) configuration)
 
             Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
             Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
@@ -3192,9 +3051,12 @@ module LibraryLocalStateTests =
             Assert.That(
                 libraryNames configuration,
                 Is.EqualTo<string array>(
-                    Array.sort [| "Library/item.bin"
-                                  $"Library/{composedCafe}"
-                                  $"Library/{composedCafe}.txt" |]
+                    Array.sort
+                        [|
+                            "Library/item.bin"
+                            $"Library/{composedCafe}"
+                            $"Library/{composedCafe}.txt"
+                        |]
                 )
             )
 
@@ -3207,8 +3069,11 @@ module LibraryLocalStateTests =
             Assert.That(
                 captured,
                 Is.EqualTo<(string * string) array>(
-                    Array.sort [| $"Library/{composedCafe}", composedCafe
-                                  $"Library/{composedCafe}.txt", composedCafe + ".txt" |]
+                    Array.sort
+                        [|
+                            $"Library/{composedCafe}", composedCafe
+                            $"Library/{composedCafe}.txt", composedCafe + ".txt"
+                        |]
                 )
             )
         }
@@ -3241,9 +3106,7 @@ module LibraryLocalStateTests =
             try
                 let failure =
                     Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
-                        Action (fun () ->
-                            LibrarySynchronization.captureSaved configuration
-                            |> ignore)
+                        Action(fun () -> LibrarySynchronization.captureSaved configuration |> ignore)
                     )
 
                 Assert.That(failure.Path, Is.EqualTo(Some $"Library/{entry}"))
@@ -3274,18 +3137,7 @@ module LibraryLocalStateTests =
         Assert.That(LibrarySynchronization.spellOut (string (char 0x212B) + ".txt"), Is.EqualTo("U+212B + '.txt'"))
         Assert.That(LibrarySynchronization.spellOut ("x" + Text.Rune(0x1D165).ToString()), Is.EqualTo("'x' + U+1D165"))
 
-        Assert.That(
-            LibrarySynchronization.spellOut (
-                String(
-                    [|
-                        char 0x1112
-                        char 0x1161
-                        char 0x11AB
-                    |]
-                )
-            ),
-            Is.EqualTo("U+1112 + U+1161 + U+11AB")
-        )
+        Assert.That(LibrarySynchronization.spellOut (String([| char 0x1112; char 0x1161; char 0x11AB |])), Is.EqualTo("U+1112 + U+1161 + U+11AB"))
 
     /// #1133: the folder changes while Grace composes names. An entry removed after the listing is skipped, because there's
     /// nothing left to rename. A composed name that appears after the listing stops capture as two spellings of one
@@ -3299,11 +3151,7 @@ module LibraryLocalStateTests =
             let! configuration, _, _ = renameCopy ()
             let library = Path.Combine(configuration.RootDirectory, "Library")
 
-            let resume =
-                "re"
-                + string (char 0x0301)
-                + "sume"
-                + string (char 0x0301)
+            let resume = "re" + string (char 0x0301) + "sume" + string (char 0x0301)
 
             for name in [ decomposedCafe; resume ] do
                 File.WriteAllText(Path.Combine(library, name + ".txt"), name)
@@ -3315,24 +3163,10 @@ module LibraryLocalStateTests =
 
                     if
                         File.Exists(waiting)
-                        && not (
-                            String.Equals(
-                                Path.GetFileName(renamed),
-                                name.Normalize(Text.NormalizationForm.FormC)
-                                + ".txt",
-                                StringComparison.Ordinal
-                            )
-                        )
+                        && not (String.Equals(Path.GetFileName(renamed), name.Normalize(Text.NormalizationForm.FormC) + ".txt", StringComparison.Ordinal))
                     then
                         if composedAppears then
-                            File.WriteAllText(
-                                Path.Combine(
-                                    library,
-                                    name.Normalize(Text.NormalizationForm.FormC)
-                                    + ".txt"
-                                ),
-                                "made meanwhile"
-                            )
+                            File.WriteAllText(Path.Combine(library, name.Normalize(Text.NormalizationForm.FormC) + ".txt"), "made meanwhile")
                         else
                             File.Delete(waiting)
 
@@ -3416,11 +3250,7 @@ module LibraryLocalStateTests =
             File.WriteAllText(composed, "the other spelling")
 
             let failure =
-                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
-                    Action (fun () ->
-                        LibrarySynchronization.captureSaved configuration
-                        |> ignore)
-                )
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(Action(fun () -> LibrarySynchronization.captureSaved configuration |> ignore))
 
             Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
             Assert.That(File.Exists(empty), Is.True)
@@ -3451,11 +3281,7 @@ module LibraryLocalStateTests =
             let! configuration, _, _ = renameCopy ()
             let library = Path.Combine(configuration.RootDirectory, "Library")
 
-            let resume =
-                "re"
-                + string (char 0x0301)
-                + "sume"
-                + string (char 0x0301)
+            let resume = "re" + string (char 0x0301) + "sume" + string (char 0x0301)
 
             for name in [ decomposedCafe; resume ] do
                 File.WriteAllText(Path.Combine(library, name + ".txt"), name)
@@ -3504,11 +3330,7 @@ module LibraryLocalStateTests =
             Assert.That(outcome.LeftForNextCapture, Is.True)
 
             let failure =
-                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
-                    Action (fun () ->
-                        LibrarySynchronization.captureSaved configuration
-                        |> ignore)
-                )
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(Action(fun () -> LibrarySynchronization.captureSaved configuration |> ignore))
 
             Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
             Assert.That(File.Exists(empty), Is.True)
@@ -3538,11 +3360,7 @@ module LibraryLocalStateTests =
             Assert.That(outcome.LeftForNextCapture, Is.True)
 
             let failure =
-                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
-                    Action (fun () ->
-                        LibrarySynchronization.captureSaved configuration
-                        |> ignore)
-                )
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(Action(fun () -> LibrarySynchronization.captureSaved configuration |> ignore))
 
             Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
             Assert.That(File.Exists(combining) && File.Exists(angstrom), Is.True)
@@ -3632,9 +3450,7 @@ module LibraryLocalStateTests =
                                 DeletedBy = "library-test"
                                 DeleteCursor = "notes-deleted"
                                 LastNamespace = notes.Namespace.Value
-                                LastContentVersionId =
-                                    notes.Content
-                                    |> Option.map (fun content -> content.ContentVersionId)
+                                LastContentVersionId = notes.Content |> Option.map (fun content -> content.ContentVersionId)
                             }
                 }
 
@@ -3684,11 +3500,7 @@ module LibraryLocalStateTests =
                                 ApplicationProgress.Prepared
                                     {
                                         ExpectedCursor = current.AppliedCursor
-                                        ExpectedAncestry =
-                                            [|
-                                                stored other.ItemId
-                                                stored folder.ItemId
-                                            |]
+                                        ExpectedAncestry = [| stored other.ItemId; stored folder.ItemId |]
                                         ExpectedTarget = LibraryOperation.targetObservation (LibraryFilesystem.fingerprint kept)
                                         SourcePath = "Library/Archive/other.txt"
                                         TargetPath = "Library/Archive/notes.txt"
@@ -3734,22 +3546,12 @@ module LibraryLocalStateTests =
 
             let captured =
                 readOperations configuration.GraceStatusFile configuration.RepositoryId
-                |> Array.filter (fun operation ->
-                    not (
-                        before
-                        |> Array.exists (fun prior -> prior.OperationId = operation.OperationId)
-                    ))
+                |> Array.filter (fun operation -> not (before |> Array.exists (fun prior -> prior.OperationId = operation.OperationId)))
                 |> Array.exactlyOne
 
             Assert.That(captured.SourcePath, Is.EqualTo("Library/Archive/notes.txt"))
 
-            Assert.That(
-                captured.SourceObject.Value.Content,
-                Is.EqualTo(
-                    (objectReference (Text.Encoding.UTF8.GetBytes("first save")))
-                        .Content
-                )
-            )
+            Assert.That(captured.SourceObject.Value.Content, Is.EqualTo((objectReference (Text.Encoding.UTF8.GetBytes("first save"))).Content))
         }
 
     /// #1151: a rename or move of a file finds this copy's accepted save of it by its item, even where a folder rename has
@@ -3811,7 +3613,7 @@ module LibraryLocalStateTests =
         Assert.That(acceptedSave.SourcePath, Is.EqualTo("Library/Drafts/notes.txt"))
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(LibrarySynchronization.isAcceptedSaveOf original.ItemId actual acceptedSave, Is.True, "the accepted save, found by its item")
                 Assert.That(LibrarySynchronization.isAcceptedSaveOf (Guid.NewGuid()) actual acceptedSave, Is.False, "another item")
 
@@ -3874,7 +3676,7 @@ module LibraryLocalStateTests =
             try
                 Junction.create link realRoot
                 configuration.RootDirectory <- link
-                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                throws<InvalidOperationException>(fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
                 Assert.That(File.Exists(decomposed), Is.True)
                 Assert.That(File.Exists(Path.Combine(realRoot, "Library", composedCafe + ".txt")), Is.False)
             finally
@@ -3883,9 +3685,7 @@ module LibraryLocalStateTests =
                 // Removes only the junction; the working copy it points at stays.
                 if
                     Directory.Exists(link)
-                    && File
-                        .GetAttributes(link)
-                        .HasFlag(FileAttributes.ReparsePoint)
+                    && File.GetAttributes(link).HasFlag(FileAttributes.ReparsePoint)
                 then
                     Directory.Delete(link)
         }
@@ -3900,11 +3700,7 @@ module LibraryLocalStateTests =
 
             let! configuration, before, _ = renameCopy ()
 
-            let resume =
-                "re"
-                + string (char 0x0301)
-                + "sume"
-                + string (char 0x0301)
+            let resume = "re" + string (char 0x0301) + "sume" + string (char 0x0301)
 
             let folder = Path.Combine(configuration.RootDirectory, "Library", resume)
             Directory.CreateDirectory(folder) |> ignore
@@ -3914,11 +3710,7 @@ module LibraryLocalStateTests =
             let retained = readOperations configuration.GraceStatusFile before.RepositoryId
 
             let failure =
-                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
-                    Action (fun () ->
-                        LibrarySynchronization.captureSaved configuration
-                        |> ignore)
-                )
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(Action(fun () -> LibrarySynchronization.captureSaved configuration |> ignore))
 
             Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
             Assert.That(failure.Path, Is.EqualTo(Some $"Library/{resume}/{decomposedCafe}.txt"))
@@ -3943,14 +3735,10 @@ module LibraryLocalStateTests =
 
             try
                 Junction.create library outside
-                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                throws<InvalidOperationException>(fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
                 Assert.That(File.Exists(stranger), Is.True)
 
-                Assert.That(
-                    Directory.GetFiles(outside)
-                    |> Array.map Path.GetFileName,
-                    Is.EqualTo<string array>([| decomposedCafe + ".txt" |])
-                )
+                Assert.That(Directory.GetFiles(outside) |> Array.map Path.GetFileName, Is.EqualTo<string array>([| decomposedCafe + ".txt" |]))
             finally
                 removeJunction library outside
         }
@@ -3972,11 +3760,7 @@ module LibraryLocalStateTests =
             File.WriteAllText(Path.Combine(second, decomposedCafe + ".txt"), "decomposed")
 
             let failure =
-                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
-                    Action (fun () ->
-                        LibrarySynchronization.captureSaved configuration
-                        |> ignore)
-                )
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(Action(fun () -> LibrarySynchronization.captureSaved configuration |> ignore))
 
             Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
             Assert.That(File.Exists(first), Is.True)
@@ -4036,25 +3820,16 @@ module LibraryLocalStateTests =
             let swapSecond (renamed: string) =
                 if
                     renamed.StartsWith(library, StringComparison.OrdinalIgnoreCase)
-                    && not (
-                        File
-                            .GetAttributes(second)
-                            .HasFlag(FileAttributes.ReparsePoint)
-                    )
+                    && not (File.GetAttributes(second).HasFlag(FileAttributes.ReparsePoint))
                 then
                     Directory.Delete(second, true)
                     Junction.create second outside
 
             try
-                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith swapSecond configuration)
+                throws<InvalidOperationException>(fun () -> LibrarySynchronization.composeNamesWith swapSecond configuration)
                 Assert.That(File.Exists(stranger), Is.True)
 
-                Assert.That(
-                    File
-                        .GetAttributes(second)
-                        .HasFlag(FileAttributes.ReparsePoint),
-                    Is.True
-                )
+                Assert.That(File.GetAttributes(second).HasFlag(FileAttributes.ReparsePoint), Is.True)
             finally
                 removeJunction second outside
         }
@@ -4082,7 +3857,7 @@ module LibraryLocalStateTests =
             Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
             File.WriteAllBytes(source, [| 2uy |])
 
-            throws<OperationCanceledException> (fun () ->
+            throws<OperationCanceledException>(fun () ->
                 LibrarySynchronization.captureSavedWith (fun _ -> raise (OperationCanceledException())) configuration
                 |> ignore)
 
@@ -4285,8 +4060,8 @@ module LibraryLocalStateTests =
                     try
                         let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None failing [| first; chained |]
                         return None
-                    with
-                    | ex -> return Some ex
+                    with ex ->
+                        return Some ex
                 }
 
             Assert.That(failure.IsSome, Is.True)
@@ -4305,8 +4080,11 @@ module LibraryLocalStateTests =
             let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
 
             let versions =
-                dict [ first.OperationId, fileItem itemId "notes.txt" [| 1uy |] "opaque-v1"
-                       chained.OperationId, fileItem itemId "notes.txt" [| 2uy |] "opaque-v2" ]
+                dict
+                    [
+                        first.OperationId, fileItem itemId "notes.txt" [| 1uy |] "opaque-v1"
+                        chained.OperationId, fileItem itemId "notes.txt" [| 2uy |] "opaque-v2"
+                    ]
 
             let calls = ResizeArray<Guid>()
 
@@ -4322,12 +4100,7 @@ module LibraryLocalStateTests =
 
             Assert.That(
                 calls,
-                Is.EqualTo(
-                    [
-                        first.OperationId
-                        chained.OperationId
-                    ]
-                ),
+                Is.EqualTo([ first.OperationId; chained.OperationId ]),
                 "The chained save didn't submit in the pass that accepted its predecessor."
             )
         }
@@ -4355,25 +4128,10 @@ module LibraryLocalStateTests =
 
             let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None server [| first; second; third |]
 
-            Assert.That(
-                calls,
-                Is.EqualTo(
-                    [
-                        first.OperationId
-                        second.OperationId
-                        third.OperationId
-                    ]
-                )
-            )
+            Assert.That(calls, Is.EqualTo([ first.OperationId; second.OperationId; third.OperationId ]))
 
             Assert.That(
-                LibrarySynchronization.editBase
-                    [|
-                        stored[first.OperationId]
-                        stored[second.OperationId]
-                        third
-                    |]
-                    third,
+                LibrarySynchronization.editBase [| stored[first.OperationId]; stored[second.OperationId]; third |] third,
                 Is.EqualTo((Ok(Some stored[second.OperationId].Accepted.Value.Item): Result<LibraryItemDto option, Guid>))
             )
 
@@ -4503,13 +4261,7 @@ module LibraryLocalStateTests =
             Assert.That(
                 readOperations db initial.RepositoryId
                 |> Array.map (fun operation -> operation.OperationId),
-                Is.EquivalentTo(
-                    [|
-                        first.OperationId
-                        chained.OperationId
-                        later.OperationId
-                    |]
-                )
+                Is.EquivalentTo([| first.OperationId; chained.OperationId; later.OperationId |])
             )
         }
 
@@ -4557,10 +4309,13 @@ module LibraryLocalStateTests =
             let prepare (p: PrepareLibraryContentParameters) =
                 Assert.That(p.OperationId, Is.EqualTo save.OperationId)
                 replies <- replies + 1
-                if replies = 1 then raise (IOException "lost Prepare")
+
+                if replies = 1 then
+                    raise (IOException "lost Prepare")
+
                 let error = GraceError.Create "gone" "test"
-                error.Properties[ "StatusCode" ] <- "Gone"
-                error.Properties[ "ReasonCode" ] <- if replies = 2 then "other" else RejectionReason.PreparedContentExpired
+                error.Properties["StatusCode"] <- "Gone"
+                error.Properties["ReasonCode"] <- if replies = 2 then "other" else RejectionReason.PreparedContentExpired
                 Task.FromResult(Error error)
 
             /// Check the server's known session identity and drop the first receipt.
@@ -4568,10 +4323,12 @@ module LibraryLocalStateTests =
                 Assert.That(request.UploadSessionId.Value, Is.EqualTo(Guid.Parse "33cc4a90-bb3f-fc5a-9e8d-150b2e25fb2a"))
                 Assert.That(request.OperationId, Is.EqualTo save.OperationId)
                 requests <- serialize request :: requests
-                if requests.Length = 1 then raise (IOException "lost receipt")
+
+                if requests.Length = 1 then
+                    raise (IOException "lost receipt")
 
                 match Grace.Shared.Validation.Library.toChangeCommand repo request with
-                | LibraryChangeCommand.CreateFile (_, hash, _, _, _) ->
+                | LibraryChangeCommand.CreateFile(_, hash, _, _, _) ->
                     Task.FromResult(Ok(GraceReturnValue.Create { expiredReceipt save with RequestHash = hash } "test"))
                 | _ -> failwith "Expected CreateFile."
 
@@ -4586,10 +4343,10 @@ module LibraryLocalStateTests =
                     (read ())
                 |> fun work -> work.GetAwaiter().GetResult()
 
-            throws<IOException> (run >> ignore)
-            throws<InvalidOperationException> (run >> ignore)
+            throws<IOException>(run >> ignore)
+            throws<InvalidOperationException>(run >> ignore)
             Assert.That(read (), Is.EqualTo save)
-            throws<IOException> (run >> ignore)
+            throws<IOException>(run >> ignore)
             let frozen = (read ()).RequestJson.Value
             let retired = run ()
 
@@ -4616,9 +4373,7 @@ module LibraryLocalStateTests =
     /// The operations still live for one saved object: not terminal, and holding exactly that object.
     let private liveFor (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) (saved: SavedObject) =
         readOperations configuration.GraceStatusFile configuration.RepositoryId
-        |> Array.filter (fun operation ->
-            not operation.Terminal
-            && operation.SourceObject = Some saved)
+        |> Array.filter (fun operation -> not operation.Terminal && operation.SourceObject = Some saved)
 
     /// #1145 "Crash during the swap": a save of a new file is rejected as preparedContentExpired. The copy crashes after
     /// retiring it and before inserting its replacement, or after inserting the replacement and before the swap commits,
@@ -4644,11 +4399,11 @@ module LibraryLocalStateTests =
 
             match crashPoint with
             | "after-retire" ->
-                throws<IOException> (fun () ->
+                throws<IOException>(fun () ->
                     LibrarySynchronization.recordReceiptWith crash none configuration uploaded (expiredReceipt uploaded)
                     |> ignore)
             | "after-insert" ->
-                throws<IOException> (fun () ->
+                throws<IOException>(fun () ->
                     LibrarySynchronization.recordReceiptWith none crash configuration uploaded (expiredReceipt uploaded)
                     |> ignore)
             | _ ->
@@ -4673,12 +4428,12 @@ module LibraryLocalStateTests =
                 |> Array.find (fun operation -> operation.OperationId = save.OperationId)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(live.OperationId, Is.Not.EqualTo save.OperationId, "The save is carried by a new operation.")
                     Assert.That(live.CreatedAtTicks, Is.EqualTo save.CreatedAtTicks, "The replacement keeps the save's place.")
 
                     match live.Work, save.Work with
-                    | OperationWork.SavedFile (replaced, progress), OperationWork.SavedFile (original, _) ->
+                    | OperationWork.SavedFile(replaced, progress), OperationWork.SavedFile(original, _) ->
                         Assert.That(replaced, Is.EqualTo original, "The replacement has the save's intent.")
                         Assert.That(progress, Is.EqualTo SavedFileProgress.Captured, "The replacement prepares its upload again.")
                     | _ -> Assert.Fail("The replacement isn't a saved file.")
@@ -4716,9 +4471,7 @@ module LibraryLocalStateTests =
             let retired = LibrarySynchronization.recordReceipt configuration uploaded (expiredReceipt uploaded)
             let operations = readOperations db initial.RepositoryId
 
-            let replacement =
-                LibraryOperation.carrying operations create.OperationId
-                |> Option.get
+            let replacement = LibraryOperation.carrying operations create.OperationId |> Option.get
 
             Assert.That(replacement.OperationId, Is.Not.EqualTo create.OperationId)
             Assert.That(LibraryOperation.replacementOf retired, Is.EqualTo(Some replacement.OperationId))
@@ -4781,10 +4534,9 @@ module LibraryLocalStateTests =
             let afterApply = readOperations db initial.RepositoryId
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(
-                        afterApply
-                        |> Array.map (fun operation -> operation.OperationId),
+                        afterApply |> Array.map (fun operation -> operation.OperationId),
                         Is.EquivalentTo(
                             [|
                                 create.OperationId
@@ -4841,7 +4593,5 @@ module LibraryLocalStateTests =
 
             let contentChanged = { expiredReceipt frozen with ReasonCode = Some RejectionReason.ContentChanged }
 
-            throws<InvalidOperationException> (fun () ->
-                LibraryOperation.receive contentChanged frozen
-                |> ignore)
+            throws<InvalidOperationException>(fun () -> LibraryOperation.receive contentChanged frozen |> ignore)
         }
