@@ -92,15 +92,11 @@ type BranchAnnotateHistoryTests() =
         let store path (text: string) =
             let bytes = Encoding.UTF8.GetBytes text
 
-            let sha256 =
-                (SHA256.HashData bytes |> Convert.ToHexString)
-                    .ToLowerInvariant()
+            let sha256 = (SHA256.HashData bytes |> Convert.ToHexString).ToLowerInvariant()
 
             let file = FileVersion.CreateWithHashes path sha256 (ContentAddress.computeBlake3Hex bytes) String.Empty false (int64 bytes.Length)
 
-            storage.Files[
-                $"/{repositoryId}/{StorageKeys.wholeFileContentObjectKey file}"
-            ] <- bytes
+            storage.Files[$"/{repositoryId}/{StorageKeys.wholeFileContentObjectKey file}"] <- bytes
 
             file
 
@@ -108,26 +104,25 @@ type BranchAnnotateHistoryTests() =
         let folder (path: string) (children: Guid list) (files: FileVersion list) =
             let id = Guid.NewGuid()
 
-            folders[id] <- DirectoryVersion.CreateWithHashes
-                               id
-                               ownerId
-                               organizationId
-                               repositoryId
-                               (RelativePath path)
-                               (Sha256Hash $"sha-{id}")
-                               (Blake3Hash $"b3-{id}")
-                               (List<DirectoryVersionId> children)
-                               (List<FileVersion> files)
-                               0L
+            folders[id] <-
+                DirectoryVersion.CreateWithHashes
+                    id
+                    ownerId
+                    organizationId
+                    repositoryId
+                    (RelativePath path)
+                    (Sha256Hash $"sha-{id}")
+                    (Blake3Hash $"b3-{id}")
+                    (List<DirectoryVersionId> children)
+                    (List<FileVersion> files)
+                    0L
 
             id
 
         /// A folder and everything below it, as the recursive listing returns them.
         let rec listing id : DirectoryVersionDto list =
             { DirectoryVersionDto.Default with DirectoryVersion = folders[id] }
-            :: (folders[id].Directories
-                |> Seq.toList
-                |> List.collect listing)
+            :: (folders[id].Directories |> Seq.toList |> List.collect listing)
 
         let first = "a\nb\n"
 
@@ -143,13 +138,7 @@ type BranchAnnotateHistoryTests() =
                     | _ -> ()
 
                     // The changed neighbor's name starts with the annotated folder's name.
-                    let neighbor =
-                        folder
-                            "src/app2"
-                            []
-                            [
-                                store "src/app2/other.txt" $"{index}"
-                            ]
+                    let neighbor = folder "src/app2" [] [ store "src/app2/other.txt" $"{index}" ]
 
                     let root = folder "." [ folder "src" [ neighbor; app ] [] ] []
 
@@ -161,10 +150,7 @@ type BranchAnnotateHistoryTests() =
                         BranchId = branchId
                         DirectoryId = root
                         ReferenceType = ReferenceType.Save
-                        CreatedAt =
-                            Instant
-                                .FromUtc(2026, 1, 1, 0, 0)
-                                .Plus(Duration.FromMinutes(float index))
+                        CreatedAt = Instant.FromUtc(2026, 1, 1, 0, 0).Plus(Duration.FromMinutes(float index))
                     }
             |]
 
@@ -198,7 +184,7 @@ type BranchAnnotateHistoryTests() =
         let mutable listingsRead = 0
 
         let directoryVersionActor id =
-            ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "Get" when foldersAreReadable -> box (Task.FromResult { DirectoryVersionDto.Default with DirectoryVersion = folders[id] })
                 | "Get" -> box (Task.FromException<DirectoryVersionDto>(TimeoutException "The folder's state could not be read."))
@@ -214,15 +200,13 @@ type BranchAnnotateHistoryTests() =
                 if grainInterface = typeof<IDirectoryVersionActor> then
                     box (directoryVersionActor key)
                 elif grainInterface = typeof<IRepositoryActor> then
-                    box (ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ -> box (Task.FromResult repository)))
+                    box (ActorTestHarness.dispatchProxy<IRepositoryActor>(fun _ _ -> box (Task.FromResult repository)))
                 elif grainInterface = typeof<IBranchActor> then
-                    box (ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ -> box (Task.FromResult branch)))
+                    box (ActorTestHarness.dispatchProxy<IBranchActor>(fun _ _ -> box (Task.FromResult branch)))
                 elif grainInterface = typeof<IReferenceActor> then
-                    let reference =
-                        references
-                        |> Array.find (fun reference -> reference.ReferenceId = key)
+                    let reference = references |> Array.find (fun reference -> reference.ReferenceId = key)
 
-                    box (ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ -> box (Task.FromResult reference)))
+                    box (ActorTestHarness.dispatchProxy<IReferenceActor>(fun _ _ -> box (Task.FromResult reference)))
                 else
                     failwith $"Unexpected grain {grainInterface.Name} {key}.")
 
@@ -277,9 +261,9 @@ type BranchAnnotateHistoryTests() =
                     context.Request.ContentType <- "application/json"
                     context.Request.Body <- new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
                     context.Response.Body <- new MemoryStream()
-                    context.Items[ Constants.CorrelationId ] <- "annotate-history"
+                    context.Items[Constants.CorrelationId] <- "annotate-history"
 
-                    context.Items[ nameof GraceIds ] <-
+                    context.Items[nameof GraceIds] <-
                         { GraceIds.Default with
                             OwnerId = ownerId
                             OwnerIdString = $"{ownerId}"
@@ -292,15 +276,7 @@ type BranchAnnotateHistoryTests() =
                             CorrelationId = "annotate-history"
                         }
 
-                    context.User <-
-                        ClaimsPrincipal(
-                            ClaimsIdentity(
-                                [
-                                    Claim(PrincipalMapper.GraceUserIdClaim, "reader")
-                                ],
-                                "test"
-                            )
-                        )
+                    context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "reader") ], "test"))
 
                     let! _ = Branch.Annotate (fun context -> Task.FromResult(Some context)) context
 
@@ -308,12 +284,7 @@ type BranchAnnotateHistoryTests() =
                     Assert.That(context.Response.StatusCode, Is.EqualTo 200, body)
 
                     let annotation =
-                        JsonSerializer
-                            .Deserialize<GraceReturnValue<Annotation.BranchAnnotationDto>>(
-                                body,
-                                Constants.JsonSerializerOptions
-                            )
-                            .ReturnValue
+                        JsonSerializer.Deserialize<GraceReturnValue<Annotation.BranchAnnotationDto>>(body, Constants.JsonSerializerOptions).ReturnValue
 
                     let writerOfEachLine =
                         [
