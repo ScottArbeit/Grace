@@ -692,7 +692,7 @@ type NormalFileMaterializationServerTests() =
             let mutable starts = 0
             let mutable writes = 0
 
-            let read index bytes token =
+            let read index bytes (token: CancellationToken) =
                 task {
                     Assert.That(token, Is.EqualTo(cancellation.Token))
                     Interlocked.Increment(&starts) |> ignore
