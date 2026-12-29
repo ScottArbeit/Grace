@@ -805,18 +805,53 @@ param([switch]$Isolated, [switch]$Validation)
                 param($Run, $StateDirectory)
                 Wait-Started $StateDirectory 1
                 $progressFile = Join-Path $StateDirectory 'flood.progress'
-                $readings = [Collections.Generic.List[long]]::new()
-                $deadline = [DateTime]::UtcNow.AddSeconds(30)
+                # The job contains the shim, runner and fake child. Once the child stops, only teardown remains.
+                $childStopped = $null
+                $pairs = 0L
+                $samples = 0
+                $first = $last = [DateTime]::UtcNow
+                $maxGap = 0
+                $deadline = $first.AddSeconds(30)
                 while (-not $Run.Process.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+                    if ([GraceRunBoundedTestJob]::ActiveProcesses($Run.Job) -lt 3) {
+                        $childStopped = [DateTime]::UtcNow
+                        break
+                    }
                     $reading = Read-FloodProgress $progressFile
-                    if ($null -ne $reading -and ($readings.Count -eq 0 -or $reading -gt $readings[$readings.Count - 1])) { $readings.Add($reading) }
+                    if ($reading -gt $pairs) {
+                        $written = [IO.File]::GetLastWriteTimeUtc($progressFile)
+                        if ($samples -eq 0) { $first = $written }
+                        else { $maxGap = [Math]::Max([double]$maxGap, ($written - $last).TotalMilliseconds) }
+                        $last = $written
+                        $pairs = $reading
+                        $samples++
+                    }
                     Start-Sleep -Milliseconds 250
                 }
 
-                $script:floodObservation = @{ ExitedInTime = $Run.Process.HasExited; Flowing = $readings.Count -ge 2 }
+                # The shim exits immediately after the runner. Its exit time includes teardown and the final pipe drain.
+                $remaining = [Math]::Max(0, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                $exited = $Run.Process.WaitForExit($remaining)
+                $end = if ($exited) { $Run.Process.ExitTime.ToUniversalTime() } else { [DateTime]::UtcNow }
+                $span = ($last - $first).TotalMilliseconds
+                $tail = ($end - $last).TotalMilliseconds
+                $activeTail = if ($null -eq $childStopped) { $tail } else { ($childStopped - $last).TotalMilliseconds }
+                $script:measurements['FLOODFOREVER.activeTailMs'] = $activeTail
+                $script:measurements['FLOODFOREVER.pairs'] = $pairs
+                $script:measurements['FLOODFOREVER.samples'] = $samples
+                $script:measurements['FLOODFOREVER.spanMs'] = $span
+                $script:measurements['FLOODFOREVER.maxGapMs'] = $maxGap
+                $script:measurements['FLOODFOREVER.tailMs'] = $tail
+                # A burst can fill the 1,024-line queue without a reader. Require continued advances beyond that burst,
+                # spanning at least a second. Allow six polls without progress while the child is alive, plus the
+                # runner's two-second drain budget from the last advance to exit.
+                $flowing = $pairs -gt 512 -and $samples -ge 3 -and $span -ge 1000 -and $maxGap -le 1500 -and
+                    $activeTail -ge 0 -and $activeTail -le 1500 -and $tail -ge 0 -and $tail -le 3500
+                $script:floodObservation = @{ ExitedInTime = $exited -and $end -le $deadline; Flowing = $flowing }
             }
             Use-Evidence $result
-            Assert-That 'FLOODFOREVER.deadline' $script:floodObservation.ExitedInTime 'the runner was still running 30s after the child started, past its 5s limit' ($result.Started -and $script:floodObservation.Flowing)
+            Assert-That 'FLOODFOREVER.deadline' $script:floodObservation.ExitedInTime 'the runner did not exit within 30s of child startup' ($result.Started -and (-not $script:floodObservation.ExitedInTime -or $script:floodObservation.Flowing))
+            Assert-That 'FLOODFOREVER.sustained' $script:floodObservation.Flowing 'output did not keep advancing near exit; see FLOODFOREVER measurements'
             Assert-That 'FLOODFOREVER.exit' ($result.ExitCode -eq 124) "returned $($result.ExitCode), not 124"
             Assert-AllContained 'FLOODFOREVER.reason' $result.Stderr @('run-bounded: stopped: the time limit was reached.')
             Assert-Memory 'FLOODFOREVER.memory' $result

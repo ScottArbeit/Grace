@@ -153,14 +153,14 @@ switch ($Mode) {
         exit 1
     }
     "flood-forever" {
-        # Writes as fast as the reader allows, on both streams, until it is stopped. Every 2,000 lines it records how
+        # Writes as fast as the reader allows, on both streams, until it is stopped. Every 128 pairs of lines it records how
         # many it has written in flood.progress, so the test can see that output is still flowing.
         $line = "noise: " + ("y" * 200)
         $progress = Join-Path $StateDirectory "flood.progress"
         for ($written = 1L; ; $written++) {
             [Console]::Out.WriteLine($line)
             [Console]::Error.WriteLine($line)
-            if ($written % 2000 -eq 0) {
+            if ($written % 128 -eq 0) {
                 try { [IO.File]::WriteAllText($progress, "$written") } catch [IO.IOException] { }
             }
         }
