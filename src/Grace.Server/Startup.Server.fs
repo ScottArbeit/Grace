@@ -31,7 +31,6 @@ open Microsoft.AspNetCore.Authorization
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Hosting
 open Microsoft.AspNetCore.Http
-open Microsoft.AspNetCore.HttpLogging
 open Microsoft.AspNetCore.Mvc
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.Configuration
@@ -2358,7 +2357,6 @@ module Application =
                 .AddHostedService<Notification.Subscriber.GraceEventSubscriptionService>()
                 .AddSingleton<WebhookDispatch.IOutboundWebhookTransport, WebhookDispatch.HttpOutboundWebhookTransport>()
                 .AddHostedService<WebhookRetryHostedService>()
-                .AddHttpLogging()
                 .AddOrleans(fun siloBuilder ->
                     siloBuilder.Services.AddSerializer(fun serializerBuilder -> serializerBuilder.AddNodaTimeSerializers() |> ignore)
                     |> ignore)
