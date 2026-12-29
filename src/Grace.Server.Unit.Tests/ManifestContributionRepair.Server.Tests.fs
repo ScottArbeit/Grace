@@ -134,9 +134,6 @@ type ManifestContributionRepairServerTests() =
     let referenceRelationship =
         ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = rootDirectoryVersionId; ReferenceId = referenceId }
 
-    /// Creates the shared logical counter tuple used by diagnosis and repair.
-    let counterTuple () = { RepositoryId = repositoryId; StoragePoolId = storagePoolId; ManifestAddress = manifestAddress }
-
     /// Creates a completed physical contribution workflow for the source manifest ranges.
     let completedWorkflow counterRevision =
         let operationId = ManifestContributionWorkflowOperationId "repair-completed"

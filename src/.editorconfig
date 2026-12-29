@@ -18,7 +18,7 @@ fsharp_max_function_binding_width = 160
 fsharp_max_if_then_else_short_width = 80
 fsharp_max_record_width = 160
 fsharp_max_value_binding_width = 160
-fsharp_multiline_block_brackets_on_same_column = true
+fsharp_multiline_bracket_style = aligned
 fsharp_align_function_signature_to_indentation = true
 
 [*.{cs,csproj}]

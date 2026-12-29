@@ -862,7 +862,8 @@ module LibraryLocalStateTests =
             let stale = LibrarySynchronization.runFromWatch configuration "stale-watch" System.Threading.CancellationToken.None
             setPaused configuration.GraceStatusFile before true
             (held :> IDisposable).Dispose()
-            do! stale
+            let! retryPaths = stale
+            Assert.That(retryPaths, Is.Empty)
 
             Assert.That(
                 (readRepository configuration.GraceStatusFile configuration.RepositoryId)

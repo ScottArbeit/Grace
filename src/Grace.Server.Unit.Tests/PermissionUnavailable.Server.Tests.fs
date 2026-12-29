@@ -266,7 +266,8 @@ type PermissionUnavailableTests() =
             let repositoryDto =
                 { Grace.Types.Repository.RepositoryDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = hiddenRepositoryId }
 
-            let! unavailable = Branch.buildEffectiveHistory (createContext true None) repositoryDto "file.txt" referenceDto.ReferenceId [| referenceDto |]
+            let reader = Branch.AnnotationPathReader(repositoryDto, "file.txt", "permission-unavailable-test", System.Threading.CancellationToken.None)
+            let! unavailable = Branch.buildEffectiveHistory (createContext true None) reader "file.txt" referenceDto.ReferenceId [| referenceDto |]
 
             match unavailable with
             | Error (Branch.AnnotationPermissionUnavailable (resource, ex)) ->
@@ -274,7 +275,7 @@ type PermissionUnavailableTests() =
                 Assert.That(ex, Is.TypeOf<TimeoutException>())
             | other -> Assert.Fail($"Expected the history to fail as unavailable, but got {other}.")
 
-            let! denied = Branch.buildEffectiveHistory (createContext false None) repositoryDto "file.txt" referenceDto.ReferenceId [| referenceDto |]
+            let! denied = Branch.buildEffectiveHistory (createContext false None) reader "file.txt" referenceDto.ReferenceId [| referenceDto |]
 
             match denied with
             | Ok history ->
@@ -654,6 +655,105 @@ type PermissionUnavailableTests() =
                 .Trim(),
             Is.EqualTo registration
         )
+
+    /// Fail before any actor call and check the actual file entry, including any request scopes the logger appends.
+    [<TestCase("/diff/getDiff", false, "aB3dE6gH9jK0")>]
+    [<TestCase("/owner/listOrganizations", false, "client-id.1767")>]
+    [<TestCase("/owner/listOrganizations", true, "client-id_1767")>]
+    [<TestCase("/owner/get", true, "owner-query-1767")>]
+    [<TestCase("/owner/get", true, "Bearer private-token")>]
+    member _.``a failed query logs one correlated Error without request details``(route: string, inner: bool, id: string) =
+        task {
+            use output = new MemoryStream()
+            use writer = new StreamWriter(output, UTF8Encoding(false))
+            let scopes = LoggerExternalScopeProvider() :> IExternalScopeProvider
+            use scope = scopes.Push("private-scope")
+            let expectedActivity = ref (null: System.Diagnostics.Activity)
+            let loggedActivity = ref (null: System.Diagnostics.Activity)
+
+            /// Inspect the ambient activity when FileLogger writes the entry.
+            let currentScopes () =
+                loggedActivity.Value <- System.Diagnostics.Activity.Current
+                scopes
+
+            use factory =
+                { new ILoggerFactory with
+                    member _.AddProvider _ = ()
+                    member _.CreateLogger name = Program.FileLogger(name, LogLevel.Error, writer, currentScopes) :> ILogger
+                    member _.Dispose() = ()
+                }
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<ILoggerFactory>(factory)
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Response.Body <- new MemoryStream()
+            context.Request.Method <- "POST"
+            context.Request.Path <- PathString("/private-path")
+            context.Request.ContentType <- "application/json"
+            context.Request.Headers[ "Authorization" ] <- Microsoft.Extensions.Primitives.StringValues("Bearer private-credential")
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes """{"private-body":""")
+            context.Items[ Constants.CorrelationId ] <- id
+
+            if route <> "/diff/getDiff" then
+                context.Request.Headers[ Constants.CorrelationIdHeaderKey ] <- Microsoft.Extensions.Primitives.StringValues(id)
+
+            /// Stop inside the shared Owner query processor before it creates an actor proxy.
+            let failValidation (_: Grace.Shared.Parameters.Owner.GetOwnerParameters) =
+                expectedActivity.Value <- System.Diagnostics.Activity.Current
+                raise (InvalidOperationException "private-exception")
+
+            let handler: HttpHandler =
+                fun next context ->
+                    expectedActivity.Value <- System.Diagnostics.Activity.Current
+
+                    if inner then
+                        let query = if route = "/owner/get" then Owner.processQuery else Owner.processRawQuery
+                        query context (Grace.Shared.Parameters.Owner.GetOwnerParameters()) failValidation 1 (fun _ _ _ -> Task.FromResult "unreachable")
+                    elif route = "/diff/getDiff" then
+                        Diff.GetDiff next context
+                    else
+                        Owner.ListOrganizations next context
+
+            let! status, body = run handler context
+            Assert.That(status, Is.EqualTo 500)
+            use response = JsonDocument.Parse body
+
+            Assert.That(
+                response
+                    .RootElement
+                    .GetProperty("CorrelationId")
+                    .GetString(),
+                Is.EqualTo id
+            )
+
+            let entry = Encoding.UTF8.GetString(output.ToArray())
+
+            Assert.That(
+                entry
+                    .Split(
+                        Environment.NewLine,
+                        StringSplitOptions.RemoveEmptyEntries
+                    )
+                    .Length,
+                Is.EqualTo 1
+            )
+
+            Assert.That(entry, Does.Contain "[Error]")
+            Assert.That(entry, Does.Contain route)
+            Assert.That(entry, Does.Not.Contain "private-")
+            if inner then Assert.That(entry, Does.Contain "InvalidOperationException")
+            let expectedId = if id = "Bearer private-token" then "[redacted]" else id
+            Assert.That(entry, Does.Contain $"CorrelationId: {expectedId}")
+            Assert.That(loggedActivity.Value, Is.Not.Null)
+            Assert.That(loggedActivity.Value.TraceId, Is.EqualTo expectedActivity.Value.TraceId)
+            Assert.That(loggedActivity.Value.SpanId, Is.EqualTo expectedActivity.Value.SpanId)
+        }
 
 /// Covers how an exception that escapes a handler is described (Issue #1767). The exception is made up.
 [<NonParallelizable>]

@@ -58,20 +58,31 @@ module Artifact =
         && artifact.DeletedAt = Some reminderState.DeletedAt
         && artifact.PhysicalDeletionAt = Some reminderState.PhysicalDeletionAt
 
+    /// Returns the reviewer type used for logical deletion and removal by type without changing the stored Artifact.
+    let internal tryGetOwnedReviewerAttachmentType (artifact: ArtifactMetadata) =
+        if artifact.WorkItemId.IsNone then
+            None
+        else
+            /// Matches the spelling stored in an Other case without rewriting the event.
+            let matches kind name = String.Equals(kind, name, StringComparison.OrdinalIgnoreCase)
+
+            match artifact.ArtifactType with
+            | ArtifactType.AgentSummary
+            | ArtifactType.Prompt
+            | ArtifactType.ReviewNotes -> Some artifact.ArtifactType
+            | ArtifactType.Other kind when
+                matches kind "summary"
+                || matches kind "agentsummary"
+                ->
+                Some ArtifactType.AgentSummary
+            | ArtifactType.Other kind when matches kind "prompt" -> Some ArtifactType.Prompt
+            | ArtifactType.Other kind when matches kind "notes" || matches kind "reviewnotes" -> Some ArtifactType.ReviewNotes
+            | _ -> None
+
     /// Reports whether metadata represents a work-item-owned reviewer attachment governed by the deletion lifecycle.
     let isOwnedReviewerAttachment (artifact: ArtifactMetadata) =
-        artifact.WorkItemId.IsSome
-        && match artifact.ArtifactType with
-           | ArtifactType.AgentSummary
-           | ArtifactType.Prompt
-           | ArtifactType.ReviewNotes -> true
-           | ArtifactType.Other kind ->
-               kind.Equals("summary", StringComparison.OrdinalIgnoreCase)
-               || kind.Equals("agentsummary", StringComparison.OrdinalIgnoreCase)
-               || kind.Equals("prompt", StringComparison.OrdinalIgnoreCase)
-               || kind.Equals("notes", StringComparison.OrdinalIgnoreCase)
-               || kind.Equals("reviewnotes", StringComparison.OrdinalIgnoreCase)
-           | _ -> false
+        tryGetOwnedReviewerAttachmentType artifact
+        |> Option.isSome
 
     /// Revalidates the exact owning WorkItem link from the actor snapshot used at the Artifact mutation boundary.
     let hasCurrentWorkItemLink (artifact: ArtifactMetadata) (workItemId: WorkItemId) (workItem: WorkItemDto) =
@@ -80,6 +91,43 @@ module Artifact =
         && workItem.RepositoryId = artifact.RepositoryId
         && (workItem.ArtifactIds
             |> List.contains artifact.ArtifactId)
+
+    /// "True" when the delete call reported that it removed the Blob. "False" when it reported that no Blob was there, so
+    /// an earlier attempt whose reply or saved event was lost may have removed it.
+    [<Literal>]
+    let BlobDeleteRemovedProperty = "ArtifactBlobDeleteRemoved"
+
+    /// When Grace started the delete call that returned the recorded result.
+    [<Literal>]
+    let BlobDeleteStartedAtProperty = "ArtifactBlobDeleteStartedAt"
+
+    /// When Grace received that call's result.
+    [<Literal>]
+    let BlobDeleteFinishedAtProperty = "ArtifactBlobDeleteFinishedAt"
+
+    /// Records one completed Blob delete call in the metadata of the BlobDeleted event.
+    let internal recordBlobDelete (removed: bool) (startedAt: Instant) (finishedAt: Instant) (metadata: EventMetadata) =
+        metadata.Properties[ BlobDeleteRemovedProperty ] <- $"{removed}"
+        metadata.Properties[ BlobDeleteStartedAtProperty ] <- NodaTime.Text.InstantPattern.ExtendedIso.Format startedAt
+        metadata.Properties[ BlobDeleteFinishedAtProperty ] <- NodaTime.Text.InstantPattern.ExtendedIso.Format finishedAt
+
+    /// Copies this deletion's saved Blob delete record to the unlink event. Cleanup clears the Artifact's own events, while
+    /// the WorkItem keeps its unlink event. A BlobDeleted event saved without the record copies nothing.
+    let internal copyBlobDelete (deletionGeneration: Guid) (events: seq<ArtifactEvent>) (metadata: EventMetadata) =
+        events
+        |> Seq.tryFindBack (fun event ->
+            event.Event = ArtifactEventNames.BlobDeleted
+            && event.DeletionGeneration = deletionGeneration)
+        |> Option.iter (fun event ->
+            for name in
+                [
+                    BlobDeleteRemovedProperty
+                    BlobDeleteStartedAtProperty
+                    BlobDeleteFinishedAtProperty
+                ] do
+                match event.Metadata.Properties.TryGetValue name with
+                | true, value -> metadata.Properties[ name ] <- value
+                | _ -> ())
 
     /// Implements the Orleans grain for artifact actor.
     type ArtifactActor([<PersistentState(StateName.Artifact, Constants.GraceActorStorage)>] eventState: IPersistentState<List<ArtifactEvent>>) =
@@ -118,7 +166,7 @@ module Artifact =
                         |> ArtifactMetadata.UpdateDto artifactEvent
 
                     eventState.State.Add(artifactEvent)
-                    do! writeStateOrRetireActivation eventState (fun () -> this.DeactivateActorOnIdle())
+                    do! eventState.WriteStateAsync()
 
                     artifact <- updatedArtifact
 
@@ -232,10 +280,14 @@ module Artifact =
                             let mutable cleanupError: GraceError option = None
 
                             if not artifact.BlobDeleted then
+                                let deleteStartedAt = getCurrentInstant ()
+
                                 match! deleteArtifactBlobIfExists repositoryDto artifact.BlobPath reminder.CorrelationId with
                                 | Error graceError -> cleanupError <- Some graceError
-                                | Ok _ ->
+                                | Ok removed ->
+                                    let deleteFinishedAt = getCurrentInstant ()
                                     let cleanupMetadata = EventMetadata.New $"{reminderState.DeletionGeneration:N}:artifact-blob-deleted" GraceSystemUser
+                                    recordBlobDelete removed deleteStartedAt deleteFinishedAt cleanupMetadata
 
                                     match! this.ApplyCleanupProgress(ArtifactEventNames.BlobDeleted, { artifact with BlobDeleted = true }, cleanupMetadata) with
                                     | Error graceError -> cleanupError <- Some graceError
@@ -249,6 +301,7 @@ module Artifact =
                                    |> List.contains artifact.ArtifactId then
                                     let unlinkCorrelationId = $"{reminderState.DeletionGeneration:N}:artifact-physical-unlink"
                                     let unlinkMetadata = EventMetadata.New unlinkCorrelationId GraceSystemUser
+                                    copyBlobDelete reminderState.DeletionGeneration eventState.State unlinkMetadata
 
                                     match! workItemActorProxy.Handle (WorkItemCommand.UnlinkArtifact artifact.ArtifactId) unlinkMetadata with
                                     | Error graceError -> cleanupError <- Some graceError
@@ -292,10 +345,6 @@ module Artifact =
                                 this.DeactivateActorOnIdle()
                                 return Ok()
             }
-
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Artifact actor state.
-            member this.GetRepositoryId correlationId = artifact.RepositoryId |> returnTask
 
         interface IArtifactActor with
             /// Schedules an Artifact reminder through the shared durable reminder actor.
@@ -420,11 +469,7 @@ module Artifact =
                                     || artifactCommand.DeletionGeneration = Guid.Empty
                                     || artifactCommand.DeletedAtUnixTimeTicks <= 0L
                                     || artifactCommand.PhysicalDeletionAtUnixTimeTicks < artifactCommand.DeletedAtUnixTimeTicks
-                                    || (match artifact.ArtifactType with
-                                        | ArtifactType.AgentSummary
-                                        | ArtifactType.Prompt
-                                        | ArtifactType.ReviewNotes -> false
-                                        | _ -> true))
+                                    || not (isOwnedReviewerAttachment artifact))
                                 ->
                                 return Error(GraceError.Create "Artifact ownership or delete reason is invalid." eventMetadata.CorrelationId)
                             | command when

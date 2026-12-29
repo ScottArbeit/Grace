@@ -10,6 +10,15 @@ module internal ArgumentText =
     [<Literal>]
     let Separator = "--"
 
+    /// Checks whether a global option takes the next argument as its value.
+    let isOptionWithValue (comparison: StringComparison) (token: string) =
+        token.Equals(OptionName.Output, comparison)
+        || token.Equals("-o", comparison)
+        || token.Equals(OptionName.CorrelationId, comparison)
+        || token.Equals("-c", comparison)
+        || token.Equals(OptionName.Source, comparison)
+        || token.Equals(OptionName.Select, comparison)
+
     /// Counts the arguments before the first standalone `--`.
     let private optionTokenCount (args: string array) =
         match Array.IndexOf(args, Separator) with

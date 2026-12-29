@@ -50,25 +50,29 @@ module internal LibraryBaseline =
 
         path
 
-    /// Checks ordinary physical directories through the working root immediately before an affected filesystem decision.
-    let private requireParents (configuration: GraceConfiguration) (path: string) =
+    /// Checks each parent up to and including the working root.
+    let requireParentsWith directoryExists (getAttributes: string -> FileAttributes) (rootDirectory: string) (path: string) =
         let root =
             Path
-                .GetFullPath(configuration.RootDirectory)
+                .GetFullPath(rootDirectory)
                 .TrimEnd(Path.DirectorySeparatorChar)
 
         let mutable parent = Path.GetDirectoryName(path)
 
-        while parent.Length >= root.Length do
+        while not (isNull parent)
+              && parent.Length >= root.Length do
             if
-                not (Directory.Exists(parent))
-                || File
-                    .GetAttributes(parent)
+                not (directoryExists parent)
+                || (getAttributes parent)
                     .HasFlag(FileAttributes.ReparsePoint)
             then
                 invalidOp "Library baseline filesystem ancestry changed."
 
             parent <- Path.GetDirectoryName(parent)
+
+    /// Reads the current filesystem immediately before each baseline decision.
+    let private requireParents (configuration: GraceConfiguration) path =
+        requireParentsWith Directory.Exists File.GetAttributes configuration.RootDirectory path
 
     /// Keeps initial acquisition restricted to empty ordinary local folders for every Library in the repository, and
     /// returns their full paths.
