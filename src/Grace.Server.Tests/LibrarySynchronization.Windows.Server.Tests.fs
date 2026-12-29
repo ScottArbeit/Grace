@@ -526,7 +526,7 @@ module LibrarySynchronizationWindowsServerTests =
     /// Counts durable WDU completions to prove Library synchronization did not create a fourth caller.
     let private countWduCompletions root =
         let path = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
-        use connection = new SqliteConnection($"Data Source={path};Mode=ReadOnly")
+        use connection = new SqliteConnection($"Data Source={path};Mode=ReadOnly;Pooling=False")
         connection.Open()
         use command = connection.CreateCommand()
         command.CommandText <- "SELECT COUNT(*) FROM working_directory_update_completions;"
@@ -546,6 +546,16 @@ module LibrarySynchronizationWindowsServerTests =
 
     /// Locates the existing shared local database for assertions against a disposable copy.
     let private localDb root = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
+
+    /// Match LocalStateDb.openConnection's pool key so an in-process rename releases only this copy's handles.
+    let private clearRenamePool root =
+        let builder = SqliteConnectionStringBuilder()
+        builder.DataSource <- Path.GetFullPath(localDb root)
+        builder.Mode <- SqliteOpenMode.ReadWriteCreate
+        builder.Pooling <- true
+        builder.DefaultTimeout <- 30
+        use connection = new SqliteConnection(builder.ToString())
+        SqliteConnection.ClearPool(connection)
 
     /// Pauses through a fresh CLI and verifies restart preserves every repository and operation field except pause.
     let private pauseRetainingAsync root repositoryId (proxy: AuthenticatedProxy) =
@@ -1317,6 +1327,7 @@ module LibrarySynchronizationWindowsServerTests =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, previousUri)
                             Directory.SetCurrentDirectory(previousDirectory)
                             resetConfiguration ()
+                            clearRenamePool copyA
                     }
                 else
                     runGraceAsync copyA proxy.BaseAddress command
@@ -1574,6 +1585,7 @@ module LibrarySynchronizationWindowsServerTests =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, previousUri)
                             Directory.SetCurrentDirectory(previousDirectory)
                             resetConfiguration ()
+                            clearRenamePool copyA
                     }
                 else
                     proxy.BeforeNextChangesGet(fun () -> File.WriteAllText(targetA, obstructionBytes))
@@ -3195,7 +3207,9 @@ module LibrarySynchronizationWindowsServerTests =
 
             for copy in [ copyA; copyB ] do
                 use connection =
-                    new SqliteConnection($"Data Source={Path.Combine(copy, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)};Mode=ReadOnly")
+                    new SqliteConnection(
+                        $"Data Source={Path.Combine(copy, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)};Mode=ReadOnly;Pooling=False"
+                    )
 
                 connection.Open()
                 use command = connection.CreateCommand()
