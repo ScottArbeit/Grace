@@ -612,6 +612,9 @@ type IncompleteTreeFixture() =
     /// The submitted tree's `src` directory.
     member _.InputSource = inputSource
 
+    /// The grandchild of the submitted root.
+    member _.InputDeep = inputDeep
+
     /// The Reference at the submitted tree's root.
     member _.InputReferenceId = inputPromotion.ReferenceId
 
@@ -1126,6 +1129,46 @@ type IncompleteTreeTests() =
                 let! status, body = listDirectories fixture
                 Assert.That(status, Is.EqualTo 200, body)
                 Assert.That(directoriesIn body, Is.EqualTo fixture.InputDirectoryCount)
+            })
+
+    /// /branch/listContents must fail on an unreadable descendant and return the entire Reference on retry.
+    [<TestCase("submitted child", false)>]
+    [<TestCase("submitted grandchild", false)>]
+    [<TestCase("submitted child", true)>]
+    [<TestCase("submitted grandchild", true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ListContentsFailsThenReturnsTheWholeTree(fault: string, forceRecompute: bool) =
+        let fixture = IncompleteTreeFixture()
+        let parameters = listContents fixture
+        parameters.ForceRecompute <- forceRecompute
+        let path = fixture.ListingPath fixture.InputRoot
+
+        fixture.Run(fun () ->
+            task {
+                // A forced read must reach the failing descendant even with a complete listing available.
+                if forceRecompute then
+                    let! _ = fixture.ReadListing fixture.InputRoot
+                    Assert.That((fixture.Blobs.StoredLength path).IsSome, Is.True)
+
+                fixture.Break fault
+                let! status, body = fixture.Send Grace.Server.Branch.ListContents parameters
+                TestContext.Out.WriteLine $"{fault}, ForceRecompute={forceRecompute}. First response {status}: {body}"
+                Assert.That(status, Is.EqualTo 500, body)
+
+                if not forceRecompute then
+                    Assert.That((fixture.Blobs.StoredLength path).IsNone, Is.True, "The failed read cached a listing.")
+
+                fixture.Recover()
+                let! status, body = fixture.Send Grace.Server.Branch.ListContents parameters
+                Assert.That(status, Is.EqualTo 200, body)
+                let listing = Json.JsonSerializer.Deserialize<GraceReturnValue<DirectoryVersionDto array>>(body, Constants.JsonSerializerOptions)
+
+                let ids =
+                    listing.ReturnValue
+                    |> Array.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
+
+                TestContext.Out.WriteLine $"Retry {status}: %A{ids}"
+                Assert.That(ids, Is.EquivalentTo [| fixture.InputRoot; fixture.InputSource; fixture.InputDeep |])
             })
 
     /// A tree whose recursive listing is already saved is still served whole while one of its directories can't be read.
