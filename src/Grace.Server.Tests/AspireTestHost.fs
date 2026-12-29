@@ -2158,7 +2158,10 @@ module AspireTestHost =
             // The factory's pooled handler, behind a guard that stops every request once a restart leaves the shared host unready.
             let client =
                 new HttpClient(
-                    new SharedServerUnreadyGuard((fun () -> sharedServerUnready), app.Services.GetRequiredService<IHttpMessageHandlerFactory>().CreateHandler()),
+                    new SharedServerUnreadyGuard(
+                        (fun () -> sharedServerUnready),
+                        new PublishedAnswerCheck(app.Services.GetRequiredService<IHttpMessageHandlerFactory>().CreateHandler())
+                    ),
                     disposeHandler = false
                 )
 
