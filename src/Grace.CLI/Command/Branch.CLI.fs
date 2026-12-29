@@ -6159,11 +6159,6 @@ module Branch =
             |> Seq.map (fun b -> (ago b.CreatedAt).Length)
             |> Seq.max
 
-        /// Coordinates aligned behavior for this CLI command path.
-        let aligned (s: string) =
-            let space = " "
-            $"{String.replicate (longestAgoLength - s.Length) space}{s}"
-
         /// Coordinates permissions behavior for this CLI command path.
         let permissions (branchDto: BranchDto) =
             let sb = stringBuilderPool.Get()

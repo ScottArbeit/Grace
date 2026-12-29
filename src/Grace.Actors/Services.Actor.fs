@@ -141,9 +141,6 @@ module Services =
         /// Stores the reminder payload returned from reminder lookup storage.
         member val public Reminder: ReminderDto = ReminderDto.Default with get, set
 
-    /// Dictionary for caching blob container clients
-    let containerClients = new ConcurrentDictionary<string, BlobContainerClient>()
-
     /// Shared key credential for Azure Storage when available.
     let private sharedKeyCredential =
         lazy
@@ -5382,12 +5379,6 @@ module Services =
         match RequestContext.Get(Constants.CurrentCommandProperty) with
         | :? string as s -> s
         | _ -> String.Empty
-
-    /// Gets the OrganizationId from an Orleans grain's RequestContext.
-    let getOrganizationId () =
-        match RequestContext.Get(nameof OrganizationId) with
-        | :? OrganizationId as organizationId -> organizationId
-        | _ -> Guid.Empty
 
     /// Gets the RepositoryId that the caller's actor proxy set in the Orleans RequestContext. A missing value raises,
     ///   because an empty RepositoryId would silently read and write state in the wrong partition.
