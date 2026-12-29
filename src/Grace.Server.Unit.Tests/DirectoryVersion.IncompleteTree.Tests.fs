@@ -47,11 +47,7 @@ type InMemoryBlobContentHandler() =
 
     /// The value of one query parameter, or an empty string.
     let queryValue (request: HttpRequestMessage) name =
-        System
-            .Web
-            .HttpUtility
-            .ParseQueryString(request.RequestUri.Query)
-            .Get(name: string)
+        System.Web.HttpUtility.ParseQueryString(request.RequestUri.Query).Get(name: string)
         |> Option.ofObj
         |> Option.defaultValue String.Empty
 
@@ -83,9 +79,7 @@ type InMemoryBlobContentHandler() =
     let tagsAreValid (request: HttpRequestMessage) =
         let allowed (text: string) =
             text
-            |> Seq.forall (fun character ->
-                Char.IsAsciiLetterOrDigit character
-                || " +-./:=_".Contains character)
+            |> Seq.forall (fun character -> Char.IsAsciiLetterOrDigit character || " +-./:=_".Contains character)
 
         match request.Headers.TryGetValues "x-ms-tags" with
         | true, values ->
@@ -126,11 +120,7 @@ type InMemoryBlobContentHandler() =
             if isNull request.Content then
                 Array.empty
             else
-                request
-                    .Content
-                    .ReadAsByteArrayAsync()
-                    .GetAwaiter()
-                    .GetResult()
+                request.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
 
         let respond (status: HttpStatusCode) (errorCode: string option) (content: byte array) =
             let response = new HttpResponseMessage(status, RequestMessage = request, Content = new ByteArrayContent(content))
@@ -147,8 +137,7 @@ type InMemoryBlobContentHandler() =
         let busy () = respond HttpStatusCode.ServiceUnavailable (Some "ServerBusy") Array.empty
 
         if request.Method = HttpMethod.Put then
-            if body.Length > 0
-               && this.FailingWrites.ContainsKey path then
+            if body.Length > 0 && this.FailingWrites.ContainsKey path then
                 busy ()
             elif not (tagsAreValid request) then
                 respond HttpStatusCode.BadRequest Option.None Array.empty
@@ -156,17 +145,12 @@ type InMemoryBlobContentHandler() =
                 match comp with
                 | "block" -> stagedBlocks[(path, queryValue request "blockid")] <- body
                 | "blocklist" ->
-                    let blockIds =
-                        System
-                            .Xml
-                            .Linq
-                            .XDocument
-                            .Parse(Encoding.UTF8.GetString(body).TrimStart('\uFEFF'))
-                            .Root.Elements()
+                    let blockIds = System.Xml.Linq.XDocument.Parse(Encoding.UTF8.GetString(body).TrimStart('\uFEFF')).Root.Elements()
 
-                    blobs[path] <- blockIds
-                                   |> Seq.map (fun blockId -> stagedBlocks[(path, blockId.Value)])
-                                   |> Array.concat
+                    blobs[path] <-
+                        blockIds
+                        |> Seq.map (fun blockId -> stagedBlocks[(path, blockId.Value)])
+                        |> Array.concat
                 | _ -> blobs[path] <- body
 
                 respond HttpStatusCode.Created Option.None Array.empty
@@ -179,7 +163,7 @@ type InMemoryBlobContentHandler() =
             | true, content ->
                 match requestedRange request content.Length with
                 | Option.None -> respond HttpStatusCode.OK Option.None content
-                | Some (first, last) ->
+                | Some(first, last) ->
                     let response = respond HttpStatusCode.PartialContent Option.None content[first..last]
                     response.Content.Headers.ContentRange <- Headers.ContentRangeHeaderValue(int64 first, int64 last, int64 content.Length)
                     response
@@ -232,8 +216,7 @@ type IncompleteTreeFixture() =
         let created: DirectoryVersionEvent = { Event = DirectoryVersionEventType.Created directoryVersion; Metadata = EventMetadata.New "create" "alice" }
         (directoryVersionDocument directoryVersion.DirectoryVersionId).Document <- Some(box (List<DirectoryVersionEvent>([ created ])))
 
-        activations.TryRemove directoryVersion.DirectoryVersionId
-        |> ignore
+        activations.TryRemove directoryVersion.DirectoryVersionId |> ignore
 
     /// Each DirectoryVersion's hashes are a number, so equal hashes always mean the same stored directory.
     let mutable directoryCount = 0
@@ -268,40 +251,19 @@ type IncompleteTreeFixture() =
     let root = string Constants.RootDirectoryPath
 
     // The tree the submitter started from.
-    let baseDeep =
-        directory
-            "src/deep"
-            [
-                "src/deep/c.txt", "3"
-                "src/deep/d.txt", "4"
-            ]
-            []
+    let baseDeep = directory "src/deep" [ "src/deep/c.txt", "3"; "src/deep/d.txt", "4" ] []
 
     let baseSource = directory "src" [ "src/a.txt", "1"; "src/b.txt", "2" ] [ baseDeep ]
     let baseDocs = directory "docs" [ "docs/old.txt", "5" ] []
     let baseRoot = directory root [ "shared.txt", "6" ] [ baseSource; baseDocs ]
 
     // The receiving Branch has since added main.txt and docs/new.txt.
-    let mainDocs =
-        directory
-            "docs"
-            [
-                "docs/new.txt", "7"
-                "docs/old.txt", "5"
-            ]
-            []
+    let mainDocs = directory "docs" [ "docs/new.txt", "7"; "docs/old.txt", "5" ] []
 
     let mainRoot = directory root [ "main.txt", "8"; "shared.txt", "6" ] [ baseSource; mainDocs ]
 
     // The submitter changed src/a.txt and src/deep/d.txt, added input.txt, and really deleted docs/old.txt.
-    let inputDeep =
-        directory
-            "src/deep"
-            [
-                "src/deep/c.txt", "3"
-                "src/deep/d.txt", "b"
-            ]
-            []
+    let inputDeep = directory "src/deep" [ "src/deep/c.txt", "3"; "src/deep/d.txt", "b" ] []
 
     let inputSource = directory "src" [ "src/a.txt", "a"; "src/b.txt", "2" ] [ inputDeep ]
     let inputRoot = directory root [ "input.txt", "9"; "shared.txt", "6" ] [ inputSource ]
@@ -325,34 +287,14 @@ type IncompleteTreeFixture() =
     let basePromotion = promotion [] baseRoot branchId
     let mainPromotion = promotion [] mainRoot branchId
 
-    let inputPromotion =
-        promotion
-            [
-                ReferenceLinkType.BasedOn basePromotion.ReferenceId
-            ]
-            inputRoot
-            (Guid.NewGuid())
+    let inputPromotion = promotion [ ReferenceLinkType.BasedOn basePromotion.ReferenceId ] inputRoot (Guid.NewGuid())
 
     // A second submitter, who started from the same tree, only added tools/build.txt.
     let secondInputTools = directory "tools" [ "tools/build.txt", "c" ] []
 
-    let secondInputRoot =
-        directory
-            root
-            [ "shared.txt", "6" ]
-            [
-                baseSource
-                baseDocs
-                secondInputTools
-            ]
+    let secondInputRoot = directory root [ "shared.txt", "6" ] [ baseSource; baseDocs; secondInputTools ]
 
-    let secondInputPromotion =
-        promotion
-            [
-                ReferenceLinkType.BasedOn basePromotion.ReferenceId
-            ]
-            secondInputRoot
-            (Guid.NewGuid())
+    let secondInputPromotion = promotion [ ReferenceLinkType.BasedOn basePromotion.ReferenceId ] secondInputRoot (Guid.NewGuid())
 
     let branch =
         { BranchDto.Default with
@@ -366,7 +308,7 @@ type IncompleteTreeFixture() =
         }
 
     let noRelationships =
-        ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ -> failwith $"Unexpected relationship call {methodInfo.Name}.")
+        ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ -> failwith $"Unexpected relationship call {methodInfo.Name}.")
 
     /// The real grain for one DirectoryVersion, activated from its stored events and kept until those are replaced.
     let activation directoryVersionId =
@@ -376,18 +318,12 @@ type IncompleteTreeFixture() =
                 fun _ ->
                     lazy
                         (let grain =
-                            Grace.Actors.DirectoryVersion.DirectoryVersionActor(
-                                (directoryVersionDocument directoryVersionId)
-                                    .Activate(),
-                                noRelationships
-                            )
+                            Grace.Actors.DirectoryVersion.DirectoryVersionActor((directoryVersionDocument directoryVersionId).Activate(), noRelationships)
 
                          let grainId = GrainId.Create(GrainType.Create "directoryversion", GrainIdKeyExtensions.CreateGuidKey directoryVersionId)
                          ActorTestHarness.attachGrain grain grainId factory.Value ignore
 
-                         (grain.OnActivateAsync CancellationToken.None)
-                             .GetAwaiter()
-                             .GetResult()
+                         (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                          grain :> IDirectoryVersionActor)
             )
@@ -395,7 +331,7 @@ type IncompleteTreeFixture() =
 
     /// Passes a DirectoryVersion's calls to its real grain, unless its reads are failing.
     let directoryVersionGrain directoryVersionId =
-        ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo arguments ->
             grainCalls.Enqueue methodInfo.Name
 
             if failingDirectoryVersions.ContainsKey directoryVersionId then
@@ -404,7 +340,7 @@ type IncompleteTreeFixture() =
             match methodInfo.Name, arguments with
             | "Handle", [| :? DirectoryVersionCommand as command; _ |] when command.IsCreate ->
                 match command with
-                | DirectoryVersionCommand.Create (directoryVersion, _) ->
+                | DirectoryVersionCommand.Create(directoryVersion, _) ->
                     store directoryVersion
                     createdDirectoryVersions.Enqueue directoryVersionId
                     box (Task.FromResult(Ok(GraceReturnValue.Create "Created." "create"): GraceResult<string>))
@@ -412,14 +348,14 @@ type IncompleteTreeFixture() =
             | _ ->
                 try
                     methodInfo.Invoke(activation directoryVersionId, arguments)
-                with
-                | :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException)
+                with :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) ->
+                    raise ex.InnerException)
 
     // The receiving Branch calls back into the activation that is waiting for publication.
     let mutable activePromotionSet = Unchecked.defaultof<IPromotionSetActor>
 
     let branchGrain =
-        ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo arguments ->
             match methodInfo.Name with
             | "Exists" -> box (Task.FromResult true)
             | "Get" -> box (Task.FromResult branch)
@@ -435,19 +371,19 @@ type IncompleteTreeFixture() =
             | name -> failwith $"Unexpected Branch call {name}.")
 
     let repositoryGrain =
-        ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IRepositoryActor>(fun methodInfo _ ->
             match methodInfo.Name with
             | "Exists" -> box (Task.FromResult true)
             | "Get" -> box (Task.FromResult repository)
             | name -> failwith $"Unexpected Repository call {name}.")
 
     let referenceGrain referenceId =
-        ActorTestHarness.dispatchProxy<IReferenceActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IReferenceActor>(fun methodInfo arguments ->
             match methodInfo.Name with
             | "Get" -> box (Task.FromResult references[referenceId])
             | "Handle" ->
                 match unbox<ReferenceCommand> arguments[0] with
-                | ReferenceCommand.Create (id, _, _, _, onBranch, directoryVersionId, _, _, referenceType, _, links, _) ->
+                | ReferenceCommand.Create(id, _, _, _, onBranch, directoryVersionId, _, _, referenceType, _, links, _) ->
                     let created =
                         { ReferenceDto.Default with
                             ReferenceId = id
@@ -463,36 +399,39 @@ type IncompleteTreeFixture() =
             | name -> failwith $"Unexpected Reference call {name}.")
 
     let reminderGrain =
-        ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IReminderActor>(fun methodInfo _ ->
             match methodInfo.Name with
             | "Create" when failReminders.Value -> raise (TimeoutException "Simulated: the Reminder could not be saved.")
             | "Create" -> box Task.CompletedTask
             | name -> failwith $"Unexpected Reminder call {name}.")
 
     let queueGrain =
-        ActorTestHarness.dispatchProxy<IPromotionQueueActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IPromotionQueueActor>(fun methodInfo _ ->
             match methodInfo.Name with
             | "Exists" -> box (Task.FromResult false)
             | name -> failwith $"Unexpected Queue call {name}.")
 
     /// The caller administers the Repository, so no answer here depends on what the caller may read.
     let accessControlGrain =
-        ActorTestHarness.dispatchProxy<IAccessControlActor> (fun _ _ ->
+        ActorTestHarness.dispatchProxy<IAccessControlActor>(fun _ _ ->
             box (
-                Task.FromResult [ {
-                                      Principal = { PrincipalType = PrincipalType.User; PrincipalId = "alice" }
-                                      Scope = Scope.Repository(ownerId, organizationId, repositoryId)
-                                      RoleId = "RepositoryAdmin"
-                                      Source = "test"
-                                      SourceDetail = Option.None
-                                      CreatedAt = Utilities.getCurrentInstant ()
-                                  } ]
+                Task.FromResult
+                    [
+                        {
+                            Principal = { PrincipalType = PrincipalType.User; PrincipalId = "alice" }
+                            Scope = Scope.Repository(ownerId, organizationId, repositoryId)
+                            RoleId = "RepositoryAdmin"
+                            Source = "test"
+                            SourceDetail = Option.None
+                            CreatedAt = Utilities.getCurrentInstant ()
+                        }
+                    ]
             ))
 
-    let repositoryPermissionGrain = ActorTestHarness.dispatchProxy<IRepositoryPermissionActor> (fun _ _ -> box (Task.FromResult List.empty<PathPermission>))
+    let repositoryPermissionGrain = ActorTestHarness.dispatchProxy<IRepositoryPermissionActor>(fun _ _ -> box (Task.FromResult List.empty<PathPermission>))
 
     let libraryGrain =
-        ActorTestHarness.dispatchProxy<IRepositoryLibraryActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IRepositoryLibraryActor>(fun methodInfo _ ->
             match methodInfo.Name with
             | "GetAnchoredCatalog" ->
                 let catalog: Grace.Types.Library.LibraryCatalogDto =
@@ -625,9 +564,7 @@ type IncompleteTreeFixture() =
     member _.InputDirectoryCount = 3
 
     /// Replaces the PromotionSet with one that has two steps: the submitted tree, then the second submitter's.
-    member _.SubmitTwoSteps() =
-        submit [ inputPromotion
-                 secondInputPromotion ]
+    member _.SubmitTwoSteps() = submit [ inputPromotion; secondInputPromotion ]
 
     /// Stores a directory of one-byte text files and returns its id.
     member _.StoreDirectory(path, files, children) = directory path files children
@@ -646,9 +583,7 @@ type IncompleteTreeFixture() =
 
     /// The events stored for one DirectoryVersion.
     member _.StoredEvents directoryVersionId =
-        (directoryVersionDocument directoryVersionId)
-            .Activate()
-            .State
+        (directoryVersionDocument directoryVersionId).Activate().State
         |> Seq.map (fun item -> item.Event)
         |> Seq.toList
 
@@ -657,10 +592,7 @@ type IncompleteTreeFixture() =
 
     /// Reads one DirectoryVersion's recursive listing, as a caller of its grain does.
     member _.ReadListing directoryVersionId =
-        (factory.Value.GetGrain<IDirectoryVersionActor>(directoryVersionId: Guid))
-            .GetRecursiveDirectoryVersions
-            false
-            "warm"
+        (factory.Value.GetGrain<IDirectoryVersionActor>(directoryVersionId: Guid)).GetRecursiveDirectoryVersions false "warm"
 
     /// Makes one read or write fail, by name, until `Recover`.
     member this.Break(fault: string) =
@@ -671,8 +603,8 @@ type IncompleteTreeFixture() =
         | "base child" -> failingDirectoryVersions[baseDocs] <- ()
         | "second submitted child" -> failingDirectoryVersions[secondInputTools] <- ()
         | "cleanup Reminder" -> failReminders.Value <- true
-        | "saved listing read" -> this.Blobs.FailingReads[ this.ListingPath inputRoot ] <- ()
-        | "new listing write" -> this.Blobs.FailingWrites[ this.ListingPath inputRoot ] <- ()
+        | "saved listing read" -> this.Blobs.FailingReads[this.ListingPath inputRoot] <- ()
+        | "new listing write" -> this.Blobs.FailingWrites[this.ListingPath inputRoot] <- ()
         | other -> failwith $"Unknown fault {other}."
 
     /// Every read and write works again.
@@ -725,19 +657,11 @@ type IncompleteTreeFixture() =
             context.Request.ContentType <- "application/json"
             context.Request.Body <- new MemoryStream(Json.JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
             context.Response.Body <- new MemoryStream()
-            context.Items[ Constants.CorrelationId ] <- "incomplete-tree"
+            context.Items[Constants.CorrelationId] <- "incomplete-tree"
 
-            context.User <-
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [
-                            Claim(PrincipalMapper.GraceUserIdClaim, "alice")
-                        ],
-                        "test"
-                    )
-                )
+            context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "alice") ], "test"))
 
-            context.Items[ nameof GraceIds ] <-
+            context.Items[nameof GraceIds] <-
                 { GraceIds.Default with
                     OwnerId = ownerId
                     OwnerIdString = string ownerId
@@ -837,10 +761,7 @@ type IncompleteTreeTests() =
     let directoriesIn (body: string) =
         use document = Json.JsonDocument.Parse body
 
-        document
-            .RootElement
-            .GetProperty("ReturnValue")
-            .GetArrayLength()
+        document.RootElement.GetProperty("ReturnValue").GetArrayLength()
 
     /// What an Apply answered, for messages.
     let describe (result: GraceResult<string>) =
@@ -864,7 +785,7 @@ type IncompleteTreeTests() =
 
     /// Checks that an Apply failed with the retry message, left its steps ComputeFailed, and created no Promotion.
     let assertRetryable (fixture: IncompleteTreeFixture) (failed: GraceResult<string>) (afterFailure: PromotionSetDto) =
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Result.isError failed, Is.True, "An Apply without a complete tree must report an error.")
             Assert.That(describe failed, Does.EndWith "could not be read completely. Try again.")
             Assert.That(afterFailure.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
@@ -874,20 +795,13 @@ type IncompleteTreeTests() =
     let numberIn (body: string) =
         use document = Json.JsonDocument.Parse body
 
-        document
-            .RootElement
-            .GetProperty("ReturnValue")
-            .GetInt64()
+        document.RootElement.GetProperty("ReturnValue").GetInt64()
 
     /// The DirectoryVersions an error answer names as missing.
     let missingIdsIn (body: string) =
         use document = Json.JsonDocument.Parse body
 
-        document
-            .RootElement
-            .GetProperty("Properties")
-            .GetProperty("MissingDirectoryVersionIds")
-            .EnumerateArray()
+        document.RootElement.GetProperty("Properties").GetProperty("MissingDirectoryVersionIds").EnumerateArray()
         |> Seq.map (fun item -> item.GetGuid())
         |> Seq.toArray
 
@@ -907,7 +821,7 @@ type IncompleteTreeTests() =
         let fixture = IncompleteTreeFixture()
 
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 if fault = "saved listing read" then
                     let! saved = fixture.ReadListing fixture.InputRoot
@@ -921,11 +835,11 @@ type IncompleteTreeTests() =
                 TestContext.Out.WriteLine $"Fault: {fault}. Apply reported {reported}. {describe failed}"
                 TestContext.Out.WriteLine $"PromotionSet: {afterFailure.Status}, steps {afterFailure.StepsComputationStatus}"
 
-                TestContext.Out.WriteLine $"Created: {fixture.CreatedDirectoryVersions.Length} DirectoryVersions, {fixture.CreatedReferences.Length} References"
+                TestContext.Out.WriteLine
+                    $"Created: {fixture.CreatedDirectoryVersions.Length} DirectoryVersions, {fixture.CreatedReferences.Length} References"
 
                 for step in afterFailure.Steps do
-                    if step.AppliedDirectoryVersionId
-                       <> DirectoryVersionId.Empty then
+                    if step.AppliedDirectoryVersionId <> DirectoryVersionId.Empty then
                         let applied = fixture.Files step.AppliedDirectoryVersionId
                         TestContext.Out.WriteLine $"Applied files:    %A{applied}"
                         TestContext.Out.WriteLine $"Missing files:    %A{List.except applied merged}"
@@ -948,7 +862,7 @@ type IncompleteTreeTests() =
     member _.ApplyCreatesNoPromotionWhenALaterStepCannotBeRead() =
         let fixture = IncompleteTreeFixture()
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 fixture.SubmitTwoSteps()
                 fixture.Break "second submitted child"
@@ -969,8 +883,7 @@ type IncompleteTreeTests() =
                 Assert.That(
                     fixture.CreatedReferences
                     |> Array.map (fun promotion -> fixture.Files promotion.DirectoryId),
-                    Is.EqualTo [| merged
-                                  List.sort (("tools/build.txt", "c") :: merged) |]
+                    Is.EqualTo [| merged; List.sort (("tools/build.txt", "c") :: merged) |]
                 )
             })
 
@@ -983,11 +896,9 @@ type IncompleteTreeTests() =
         let fixture = IncompleteTreeFixture()
 
         /// Whether the submitted tree's listing is saved.
-        let isSaved () =
-            (fixture.Blobs.StoredLength(fixture.ListingPath fixture.InputRoot))
-                .IsSome
+        let isSaved () = (fixture.Blobs.StoredLength(fixture.ListingPath fixture.InputRoot)).IsSome
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 fixture.Break fault
                 let! promotionSet = fixture.ActivatePromotionSet()
@@ -1013,7 +924,7 @@ type IncompleteTreeTests() =
     member _.AListingIsSavedWhateverItsFoldersAreCalled(parentPath: string, path: string) =
         let fixture = IncompleteTreeFixture()
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 let folder = fixture.StoreDirectory(path, [ $"{path}/a.txt", "1" ], [])
                 let parent = fixture.StoreDirectory(parentPath, [], [ folder ])
@@ -1026,20 +937,10 @@ type IncompleteTreeTests() =
 
                 TestContext.Out.WriteLine $"Returned: %A{returned}"
 
-                Assert.That(
-                    returned,
-                    Is.EquivalentTo [ string Constants.RootDirectoryPath
-                                      parentPath
-                                      path ]
-                )
+                Assert.That(returned, Is.EquivalentTo [ string Constants.RootDirectoryPath; parentPath; path ])
 
                 for directoryVersionId in [ root; parent; folder ] do
-                    Assert.That(
-                        (fixture.Blobs.StoredLength(fixture.ListingPath directoryVersionId))
-                            .IsSome,
-                        Is.True,
-                        "The listing is saved."
-                    )
+                    Assert.That((fixture.Blobs.StoredLength(fixture.ListingPath directoryVersionId)).IsSome, Is.True, "The listing is saved.")
             })
 
     /// A submitted tree names a directory that truly doesn't exist, so no read fails. Its files must not be treated as
@@ -1048,7 +949,7 @@ type IncompleteTreeTests() =
     member _.ApplyFailsWhenASubmittedDirectoryDoesNotExist() =
         let fixture = IncompleteTreeFixture()
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 fixture.Remove fixture.InputSource
                 let! promotionSet = fixture.ActivatePromotionSet()
@@ -1056,16 +957,11 @@ type IncompleteTreeTests() =
                 let! afterFailure = promotionSet.Get "read"
                 TestContext.Out.WriteLine $"Apply answered {describe failed}"
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(Result.isError failed, Is.True, "An Apply without a complete tree must report an error.")
                     Assert.That(afterFailure.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
 
-                    Assert.That(
-                        (fixture.Blobs.StoredLength(fixture.ListingPath fixture.InputRoot))
-                            .IsNone,
-                        Is.True,
-                        "No incomplete listing is saved."
-                    )
+                    Assert.That((fixture.Blobs.StoredLength(fixture.ListingPath fixture.InputRoot)).IsNone, Is.True, "No incomplete listing is saved.")
 
                     Assert.That(fixture.CreatedDirectoryVersions, Is.Empty, "No merged DirectoryVersion is created.")
                     Assert.That(fixture.CreatedReferences, Is.Empty, "No Promotion is created."))
@@ -1087,7 +983,7 @@ type IncompleteTreeTests() =
                 | DirectoryVersionEventType.RecursiveSizeSet size -> Some size
                 | _ -> Option.None)
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 if fault = "missing directory" then
                     fixture.Remove fixture.InputSource
@@ -1098,7 +994,7 @@ type IncompleteTreeTests() =
                 TestContext.Out.WriteLine $"Fault: {fault}. The route answered {status}: {body}"
                 TestContext.Out.WriteLine $"Stored sizes: %A{storedSizes ()}"
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(status, Is.EqualTo 500)
                     Assert.That(storedSizes (), Is.Empty, "No size is stored."))
 
@@ -1117,7 +1013,7 @@ type IncompleteTreeTests() =
     member _.RecursiveListingRouteAnswersTheWholeTreeOrAnError(fault: string) =
         let fixture = IncompleteTreeFixture()
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 fixture.Break fault
                 let! status, body = listDirectories fixture
@@ -1194,7 +1090,7 @@ type IncompleteTreeTests() =
                 TestContext.Out.WriteLine $"Cost of the {label} read: grain calls [{count fixture.GrainCalls}]; Blob requests [{count fixture.Blobs.Requests}]"
             }
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 do! countRead "first"
                 do! countRead "second"
@@ -1212,7 +1108,7 @@ type IncompleteTreeTests() =
     member _.CreatingAReferenceNamesOnlyADirectoryThatDoesNotExist(fault: string, expectedStatus: int) =
         let fixture = IncompleteTreeFixture()
 
-        fixture.Run (fun () ->
+        fixture.Run(fun () ->
             task {
                 if fault = "missing directory" then
                     fixture.Remove fixture.InputSource
@@ -1231,7 +1127,7 @@ type IncompleteTreeTests() =
                 let! status, body = fixture.Send Grace.Server.Branch.Save parameters
                 TestContext.Out.WriteLine $"Fault: {fault}. The route answered {status}: {body}"
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(status, Is.EqualTo expectedStatus)
                     Assert.That(fixture.BranchCommands, Is.Empty, "The Branch receives no command.")
 
