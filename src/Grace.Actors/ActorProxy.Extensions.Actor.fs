@@ -4,7 +4,6 @@ open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Interfaces
-open Grace.Actors.Timing
 open Grace.Actors.Types
 open Grace.Shared
 open Grace.Types.Common
@@ -19,9 +18,6 @@ open System.Text
 
 /// Groups Orleans actor helpers for actor proxy keys, proxies, state, or workflow transitions.
 module ActorProxy =
-
-    /// Formats the Orleans grain type and key for diagnostics and proxy tracing.
-    let getGrainIdentity (grainId: GrainId) = $"{grainId.Type}/{grainId.Key}"
 
     /// Coordinates scoped upload session actor id logic for the ActorProxy Extensions actor.
     let private scopedUploadSessionActorId (repositoryId: RepositoryId) (uploadSessionId: UploadSessionId) =
@@ -164,7 +160,7 @@ module ActorProxy =
     module OwnerName =
         /// Creates an ActorProxy for an OwnerName actor with the correlationId.
         let CreateActorProxy (ownerName: OwnerName) (correlationId: string) =
-            orleansClient.CreateActorProxyWithCorrelationId<IOwnerNameActor>(ownerName, correlationId)
+            orleansClient.CreateActorProxyWithCorrelationId<IOwnerNameActor>(normalizeNameForKey ownerName, correlationId)
 
     /// Groups Orleans actor helpers for personal access token keys, proxies, state, or workflow transitions.
     module PersonalAccessToken =
@@ -195,9 +191,6 @@ module ActorProxy =
 
     /// Groups Orleans actor helpers for repository name keys, proxies, state, or workflow transitions.
     module RepositoryName =
-        /// Gets an ActorId for a RepositoryName actor.
-        let GetPrimaryKey (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: RepositoryName) = $"{repositoryName}|{ownerId}|{organizationId}"
-
         /// Creates an ActorProxy for a RepositoryName actor with the correlationId.
         let CreateActorProxy (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: RepositoryName) (correlationId: string) =
             orleansClient.CreateActorProxyWithCorrelationId<IRepositoryNameActor>(

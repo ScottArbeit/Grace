@@ -87,7 +87,7 @@ type LibraryMemoryTestStorage() =
     member _.All<'T>(grainType: string) =
         records
         |> Seq.filter (fun entry -> entry.Key.StartsWith(grainType + "|", StringComparison.Ordinal))
-        |> Seq.map (fun entry -> unbox<'T> (fst entry.Value))
+        |> Seq.map (fun entry -> unbox<'T>(fst entry.Value))
         |> Seq.toArray
 
     /// Counts the actor's reads of one record type.
@@ -152,8 +152,7 @@ type LibraryMemoryTestStorage() =
         member _.ClearStateAsync<'T>(grainType, grainId, _: IGrainState<'T>) =
             writeCount <- writeCount + 1
 
-            records.Remove(storageKey grainType grainId)
-            |> ignore
+            records.Remove(storageKey grainType grainId) |> ignore
 
             Task.CompletedTask
 
@@ -196,7 +195,7 @@ type LibraryTestGrainFactory() =
     static member Register(repositoryId: Guid, upload: UploadSessionDto) =
         let preimage = $"grace.upload-session.v1\n{repositoryId}\n{upload.UploadSessionId:N}"
         let hash = Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(preimage))
-        LibraryTestGrainFactory.Uploads[ Guid(hash |> Array.take 16) ] <- upload
+        LibraryTestGrainFactory.Uploads[Guid(hash |> Array.take 16)] <- upload
 
     /// The process's one test grain factory, installed as the actors' Orleans client on first use. An upload no test
     /// registered still fails, so a path that must not read one still can't. Only the #1144 child process installs it
@@ -258,7 +257,7 @@ type LibraryTestGrainFactory() =
                     let address = values[3] :?> ManifestAddress
                     let ranges = values[5] :?> ManifestContributionWorkflowRange array
 
-                    LibraryTestGrainFactory.Workflows[ key ] <-
+                    LibraryTestGrainFactory.Workflows[key] <-
                         { ManifestContributionWorkflowDto.Default with
                             RepositoryId = repositoryId
                             StoragePoolId = pool
@@ -317,9 +316,7 @@ type LibraryActorTests() =
                 FileContentHash(ContentAddress.computeBlake3Hex bytes),
                 int64 bytes.Length,
                 StoragePoolId "pool-library",
-                [
-                    ContentBlock.Create(blockAddress, 0L, int64 bytes.Length)
-                ]
+                [ ContentBlock.Create(blockAddress, 0L, int64 bytes.Length) ]
             )
 
         { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
@@ -422,13 +419,7 @@ type LibraryActorTests() =
         let storage = LibraryReplayTestStorage()
         storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), control)
 
-        storage.Store(
-            "Grace.Library.Receipt.v2",
-            LibraryRecords.key [ repositoryId.ToString("D")
-                                 "operation"
-                                 receipt.OperationId.ToString("D") ],
-            receipt
-        )
+        storage.Store("Grace.Library.Receipt.v2", LibraryRecords.key [ repositoryId.ToString("D"); "operation"; receipt.OperationId.ToString("D") ], receipt)
 
         let services = ServiceCollection()
 
@@ -440,33 +431,23 @@ type LibraryActorTests() =
                 LibraryRecords.ReceiptsStorageName
                 LibraryRecords.BaselinesStorageName
             |] do
-            services.AddKeyedSingleton<IGrainStorage>(storageName, storage)
-            |> ignore
+            services.AddKeyedSingleton<IGrainStorage>(storageName, storage) |> ignore
 
         let provider = services.BuildServiceProvider()
         let mutable authorizationCalls = 0
 
         let authorize =
-            Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>> (fun _ _ _ ->
+            Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>(fun _ _ _ ->
                 authorizationCalls <- authorizationCalls + 1
                 Task.FromResult permission)
 
         let actor = RepositoryLibraryActor(provider, null, authorize, Array.create 32 7uy)
         let context = DispatchProxy.Create<IGrainContext, LibraryTestGrainContextProxy>()
 
-        (context :?> LibraryTestGrainContextProxy).GrainId <- GrainId.Create(
-            GrainType.Create("Grace.RepositoryLibraryActor"),
-            GrainIdKeyExtensions.CreateGuidKey(repositoryId)
-        )
+        (context :?> LibraryTestGrainContextProxy).GrainId <-
+            GrainId.Create(GrainType.Create("Grace.RepositoryLibraryActor"), GrainIdKeyExtensions.CreateGuidKey(repositoryId))
 
-        typeof<Grain>
-            .GetProperty(
-                "GrainContext",
-                BindingFlags.Instance
-                ||| BindingFlags.Public
-                ||| BindingFlags.NonPublic
-            )
-            .SetValue(actor, context)
+        typeof<Grain>.GetProperty("GrainContext", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic).SetValue(actor, context)
 
         actor :> Grace.Actors.Interfaces.IRepositoryLibraryActor, storage, provider, (fun () -> authorizationCalls), catalog
 
@@ -490,13 +471,9 @@ type LibraryActorTests() =
         startInfo.ArgumentList.Add("library-folder-restore")
         startInfo.ArgumentList.Add(scenario)
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.DebugEnvironment
-        ] <- "Local"
+        startInfo.Environment[Constants.EnvironmentVariables.DebugEnvironment] <- "Local"
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.AzureStorageConnectionString
-        ] <- "UseDevelopmentStorage=true"
+        startInfo.Environment[Constants.EnvironmentVariables.AzureStorageConnectionString] <- "UseDevelopmentStorage=true"
 
         use child = Diagnostics.Process.Start(startInfo)
         let standardOutput = child.StandardOutput.ReadToEndAsync()
@@ -548,8 +525,7 @@ type LibraryActorTests() =
                 LibraryRecords.ReceiptsStorageName
                 LibraryRecords.BaselinesStorageName
             |] do
-            services.AddKeyedSingleton<IGrainStorage>(storageName, storage)
-            |> ignore
+            services.AddKeyedSingleton<IGrainStorage>(storageName, storage) |> ignore
 
         let provider = services.BuildServiceProvider()
 
@@ -559,19 +535,10 @@ type LibraryActorTests() =
         let actor = RepositoryLibraryActor(provider, grainFactory, authorize, tokenKey)
         let context = DispatchProxy.Create<IGrainContext, LibraryTestGrainContextProxy>()
 
-        (context :?> LibraryTestGrainContextProxy).GrainId <- GrainId.Create(
-            GrainType.Create("Grace.RepositoryLibraryActor"),
-            GrainIdKeyExtensions.CreateGuidKey(repositoryId)
-        )
+        (context :?> LibraryTestGrainContextProxy).GrainId <-
+            GrainId.Create(GrainType.Create("Grace.RepositoryLibraryActor"), GrainIdKeyExtensions.CreateGuidKey(repositoryId))
 
-        typeof<Grain>
-            .GetProperty(
-                "GrainContext",
-                BindingFlags.Instance
-                ||| BindingFlags.Public
-                ||| BindingFlags.NonPublic
-            )
-            .SetValue(actor, context)
+        typeof<Grain>.GetProperty("GrainContext", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic).SetValue(actor, context)
 
         actor :> Grace.Actors.Interfaces.IRepositoryLibraryActor, provider
 
@@ -587,9 +554,7 @@ type LibraryActorTests() =
     let seedItem (storage: LibraryMemoryTestStorage) (item: LibraryItemDto) =
         storage.Store(
             "Grace.Library.Item.v2",
-            LibraryRecords.key [ repositoryId.ToString("D")
-                                 "item"
-                                 item.ItemId.ToString("D") ],
+            LibraryRecords.key [ repositoryId.ToString("D"); "item"; item.ItemId.ToString("D") ],
             { SchemaVersion = 1; Item = item; LastCursor = 1L }
         )
 
@@ -597,9 +562,12 @@ type LibraryActorTests() =
     let seedSlot (storage: LibraryMemoryTestStorage) (slot: LibraryNamespaceSlotDto) =
         storage.Store(
             "Grace.Library.Slot.v2",
-            LibraryRecords.key [ repositoryId.ToString("D")
-                                 "slot"
-                                 LibraryDecision.slotKey slot.Parent slot.Name ],
+            LibraryRecords.key
+                [
+                    repositoryId.ToString("D")
+                    "slot"
+                    LibraryDecision.slotKey slot.Parent slot.Name
+                ],
             { SchemaVersion = 1; Slot = slot; LastCursor = 1L }
         )
 
@@ -630,13 +598,7 @@ type LibraryActorTests() =
         seedSlot storage { Parent = item.Namespace.Value.Parent; Name = item.Namespace.Value.Name; OccupantItemId = Some item.ItemId }
 
     /// Reads the actor's control record back for assertions.
-    let storedControl (storage: LibraryMemoryTestStorage) =
-        storage
-            .TryGet<LibraryControlDocument>(
-                "Grace.Library.Control.v2",
-                repositoryId.ToString("D")
-            )
-            .Value
+    let storedControl (storage: LibraryMemoryTestStorage) = storage.TryGet<LibraryControlDocument>("Grace.Library.Control.v2", repositoryId.ToString("D")).Value
 
     /// Submits a content-bearing CreateFile again under an operation whose permanent receipt is already stored, and
     /// returns the answer with the store, so a test can check what the retry read and wrote. The store has no upload
@@ -650,9 +612,7 @@ type LibraryActorTests() =
                 memoryActor (controlWith catalog 1L 1 1) (fun storage ->
                     storage.Store(
                         "Grace.Library.Receipt.v2",
-                        LibraryRecords.key [ repositoryId.ToString("D")
-                                             "operation"
-                                             operationId.ToString("D") ],
+                        LibraryRecords.key [ repositoryId.ToString("D"); "operation"; operationId.ToString("D") ],
                         receipt
                     )
 
@@ -674,12 +634,7 @@ type LibraryActorTests() =
         }
 
     /// The Library record types a replay must not read: the current item, its name slot, and stored content.
-    let currentRecordTypes =
-        [
-            "Grace.Library.Item.v2"
-            "Grace.Library.Slot.v2"
-            "Grace.Library.Content.v2"
-        ]
+    let currentRecordTypes = [ "Grace.Library.Item.v2"; "Grace.Library.Slot.v2"; "Grace.Library.Content.v2" ]
 
     /// Verifies current denial prevents both permanent catalog and item receipt disclosure inside the actor turn.
     [<Test>]
@@ -861,7 +816,7 @@ type LibraryActorTests() =
             let! answer, storage, _ = replayContentChange stored ignore
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(answer, Is.EqualTo(Ok rejected: Result<LibraryOperationReceiptDto, string>), "The recorded rejection")
                     Assert.That(storage.WriteCount, Is.Zero, "No writes")
                     Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo 1, "One control read (repairPending)")
@@ -923,7 +878,7 @@ type LibraryActorTests() =
                 }
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(answer, Is.EqualTo(Ok expected: Result<LibraryOperationReceiptDto, string>), "The original accepted receipt")
                     Assert.That(storage.WriteCount, Is.Zero, "No writes")
                     Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo 1, "One control read (repairPending)")
@@ -938,16 +893,13 @@ type LibraryActorTests() =
     /// Conflict names stay portable for Unicode input, huge extensions, and numbered retries.
     [<Test>]
     member _.ConflictNamesRemainBoundedAndDeterministicAcrossRetries() =
-        let original =
-            String.replicate 100 "😀"
-            + "."
-            + String.replicate 300 "x"
+        let original = String.replicate 100 "😀" + "." + String.replicate 300 "x"
 
         let first = Grace.Shared.Validation.Library.conflictName "Library" original operationId 0
         let second = Grace.Shared.Validation.Library.conflictName "Library" original operationId 12
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(Encoding.UTF8.GetByteCount first, Is.LessThanOrEqualTo(Library.MaximumSegmentBytes))
                 Assert.That(Encoding.UTF8.GetByteCount second, Is.LessThanOrEqualTo(Library.MaximumSegmentBytes))
                 Assert.That(first, Does.EndWith(".conflict-6aa16ee48"))
@@ -968,7 +920,7 @@ type LibraryActorTests() =
         let second = Grace.Shared.Validation.Library.conflictName "Library" original operationId 1
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(Library.normalizeName original, Is.EqualTo(Ok original: Result<string, string>))
                 Assert.That(Library.normalizeName first, Is.EqualTo(Ok first: Result<string, string>))
                 Assert.That(Library.normalizeName second, Is.EqualTo(Ok second: Result<string, string>))
@@ -988,26 +940,14 @@ type LibraryActorTests() =
         let retryPath = parent + "/" + retry
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.EqualTo(1010))
                 Assert.That(Encoding.UTF8.GetByteCount firstPath, Is.EqualTo(Library.MaximumPathBytes))
                 Assert.That(Encoding.UTF8.GetByteCount retryPath, Is.EqualTo(Library.MaximumPathBytes))
 
-                Assert.That(
-                    first,
-                    Is.EqualTo(
-                        String.replicate 100 "n"
-                        + ".conflict-6aa16ee48.txt"
-                    )
-                )
+                Assert.That(first, Is.EqualTo(String.replicate 100 "n" + ".conflict-6aa16ee48.txt"))
 
-                Assert.That(
-                    retry,
-                    Is.EqualTo(
-                        String.replicate 97 "n"
-                        + ".conflict-6aa16ee48.12.txt"
-                    )
-                )
+                Assert.That(retry, Is.EqualTo(String.replicate 97 "n" + ".conflict-6aa16ee48.12.txt"))
 
                 Assert.That(Library.normalizeRepositoryRelativePath firstPath, Is.EqualTo(Ok firstPath: Result<string, string>))
                 Assert.That(Library.normalizeRepositoryRelativePath retryPath, Is.EqualTo(Ok retryPath: Result<string, string>)))
@@ -1021,24 +961,16 @@ type LibraryActorTests() =
     member _.ConflictCopyNearThePathLimitCutsOnACharacterBoundary(character: string, characterBytes: int) =
         let parent = folderOfBytes 899
 
-        let name =
-            String.replicate (120 / characterBytes) character
-            + ".txt"
+        let name = String.replicate (120 / characterBytes) character + ".txt"
 
         let copy = Library.conflictName parent name operationId 0
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(Encoding.UTF8.GetByteCount(character), Is.EqualTo(characterBytes))
                 Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
 
-                Assert.That(
-                    copy,
-                    Is.EqualTo(
-                        String.replicate (101 / characterBytes) character
-                        + ".conflict-6aa16ee48.txt"
-                    )
-                )
+                Assert.That(copy, Is.EqualTo(String.replicate (101 / characterBytes) character + ".conflict-6aa16ee48.txt"))
 
                 Assert.That(copy.Contains("�", StringComparison.Ordinal), Is.False)
                 Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + copy), Is.LessThanOrEqualTo(Library.MaximumPathBytes)))
@@ -1057,7 +989,7 @@ type LibraryActorTests() =
         let keptPath = crowded + "/" + kept
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(fits, Is.EqualTo(".conflict-6aa16ee48.txt"))
                 Assert.That(Encoding.UTF8.GetByteCount(roomy + "/" + fits), Is.EqualTo(Library.MaximumPathBytes))
                 Assert.That(Encoding.UTF8.GetByteCount(crowded + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
@@ -1065,11 +997,7 @@ type LibraryActorTests() =
                 Assert.That(kept, Is.EqualTo("a.conflict-6aa16ee48.txt"))
                 Assert.That(Encoding.UTF8.GetByteCount keptPath, Is.GreaterThan(Library.MaximumPathBytes))
 
-                Assert.That(
-                    Library.normalizeRepositoryRelativePath keptPath
-                    |> Result.isError,
-                    Is.True
-                ))
+                Assert.That(Library.normalizeRepositoryRelativePath keptPath |> Result.isError, Is.True))
         )
 
     /// #1126: when the path limit cuts a stem to a Windows device name, the stem loses one more character instead, so
@@ -1080,7 +1008,7 @@ type LibraryActorTests() =
         let copy = Library.conflictName parent "Console.txt" operationId 0
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(copy, Is.EqualTo("Co.conflict-6aa16ee48.txt"))
                 Assert.That(Library.normalizeRepositoryRelativePath (parent + "/" + copy), Is.EqualTo(Ok(parent + "/" + copy): Result<string, string>)))
         )
@@ -1096,17 +1024,10 @@ type LibraryActorTests() =
         let copyPath = parent + "/" + copy
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.EqualTo(1014))
 
-                Assert.That(
-                    copy,
-                    Is.EqualTo(
-                        "Console."
-                        + String.replicate 223 "a"
-                        + ".conflict-6aa16ee48"
-                    )
-                )
+                Assert.That(copy, Is.EqualTo("Console." + String.replicate 223 "a" + ".conflict-6aa16ee48"))
 
                 Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.EqualTo(Library.MaximumPathBytes))
                 Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>)))
@@ -1122,7 +1043,7 @@ type LibraryActorTests() =
         let copyPath = parent + "/" + copy
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(Encoding.UTF8.GetByteCount(parent + "/CON .txt"), Is.EqualTo(1007))
                 Assert.That(copy, Is.EqualTo("CO.conflict-6aa16ee48.txt"))
                 Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.EqualTo(Library.MaximumPathBytes))
@@ -1136,14 +1057,8 @@ type LibraryActorTests() =
     [<Test>]
     member _.GeneralNameValidationStillAcceptsADeviceNameAndASpace() =
         Assert.Multiple(
-            Action (fun () ->
-                for name in
-                    [
-                        "CON .txt"
-                        "Con   .txt"
-                        "COM¹ .txt"
-                        "LPT9 .txt"
-                    ] do
+            Action(fun () ->
+                for name in [ "CON .txt"; "Con   .txt"; "COM¹ .txt"; "LPT9 .txt" ] do
                     Assert.That(Library.normalizeName name, Is.EqualTo(Ok name: Result<string, string>), name))
         )
 
@@ -1157,11 +1072,11 @@ type LibraryActorTests() =
 
         let librariesOf result =
             match result with
-            | Ok (catalog: LibraryCatalogDto) -> catalog.Libraries
+            | Ok(catalog: LibraryCatalogDto) -> catalog.Libraries
             | Error reason -> [| $"refused: %A{reason}" |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(librariesOf added, Is.EqualTo([| "CON .txt"; "Notes" |]))
                 Assert.That(librariesOf removed, Is.EqualTo(Array.empty<string>)))
         )
@@ -1186,21 +1101,10 @@ type LibraryActorTests() =
         let copy = Library.conflictName parent name operationId 0
         let copyPath = parent + "/" + copy
 
-        let expectedStem =
-            Globalization
-                .StringInfo(device)
-                .SubstringByTextElements(
-                    0,
-                    Globalization
-                        .StringInfo(
-                            device
-                        )
-                        .LengthInTextElements
-                    - 1
-                )
+        let expectedStem = Globalization.StringInfo(device).SubstringByTextElements(0, Globalization.StringInfo(device).LengthInTextElements - 1)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
                 Assert.That(copy, Is.EqualTo(expectedStem + ".conflict-6aa16ee48.txt"))
                 Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.LessThanOrEqualTo(Library.MaximumPathBytes))
@@ -1260,7 +1164,7 @@ type LibraryActorTests() =
             |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(LibraryDecision.subtreeRejection catalog "Media" movingId "moved" validDocuments, Is.EqualTo(None))
 
                 Assert.That(LibraryDecision.subtreeRejection catalog "Media" movingId "moved" oversizedDocuments, Is.EqualTo(Some RejectionReason.PathTooLong))
@@ -1310,7 +1214,7 @@ type LibraryActorTests() =
             let! status = LibraryQueries.readStatus provider repositoryId
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(status.State, Is.EqualTo("repairing"))
                     Assert.That(status.PendingOperationCount, Is.EqualTo(1))
                     Assert.That(storage.WriteCount, Is.Zero, "Reading status must not write anything."))
@@ -1327,7 +1231,7 @@ type LibraryActorTests() =
             let! catalog = actor.GetCatalog "catalog-read"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(catalog, Is.EqualTo(longRootCatalog))
                     Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo(1)))
             )
@@ -1351,17 +1255,12 @@ type LibraryActorTests() =
             let stored = storage.TryGet<LibraryControlDocument>("Grace.Library.Control.v2", repositoryId.ToString("D"))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(catalog.Libraries, Is.EqualTo([| "Shared" |]))
                     Assert.That(catalog.Version, Is.EqualTo(chosenVersion))
                     Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo(2), "One read to find the decision, one after finishing it.")
 
-                    Assert.That(
-                        stored
-                        |> Option.exists (fun control -> control.Pending.IsNone),
-                        Is.True,
-                        "The saved decision is finished."
-                    ))
+                    Assert.That(stored |> Option.exists (fun control -> control.Pending.IsNone), Is.True, "The saved decision is finished."))
             )
         }
 
@@ -1380,18 +1279,13 @@ type LibraryActorTests() =
             let! anchored = actor.GetAnchoredCatalog "anchor-read"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(LibraryTokens.tryCursor tokenKey repositoryId change.Item.LastChangeCursor, Is.EqualTo(Some 1L))
                     Assert.That(anchored.Anchor.CommittedCursor, Is.EqualTo(1L))
                     Assert.That(anchored.Anchor.CatalogVersion, Is.EqualTo(longRootCatalog.Version))
                     Assert.That(anchored.Catalog, Is.EqualTo(longRootCatalog))
 
-                    Assert.That(
-                        storage.ReadCount "Grace.Library.Control.v2"
-                        - readsBefore,
-                        Is.EqualTo(1),
-                        "The anchor costs no read beyond the catalog."
-                    ))
+                    Assert.That(storage.ReadCount "Grace.Library.Control.v2" - readsBefore, Is.EqualTo(1), "The anchor costs no read beyond the catalog."))
             )
         }
 
@@ -1416,7 +1310,7 @@ type LibraryActorTests() =
             let! after = actor.GetAnchoredCatalog "anchor-after"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(added.Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That(before.Anchor.CommittedCursor, Is.EqualTo(1L))
                     Assert.That(after.Anchor.CommittedCursor, Is.EqualTo(before.Anchor.CommittedCursor))
@@ -1439,7 +1333,7 @@ type LibraryActorTests() =
             let! missing = actor.GetChanges null 100 "corr-null"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(ahead, Is.EqualTo(Error LibraryCursorError.AheadOfServer: Result<LibraryChangePageDto, string>))
                     Assert.That(foreign, Is.EqualTo(Error LibraryCursorError.NotIssuedHere: Result<LibraryChangePageDto, string>))
                     Assert.That(unreadable, Is.EqualTo(Error LibraryCursorError.NotIssuedHere: Result<LibraryChangePageDto, string>))
@@ -1464,11 +1358,7 @@ type LibraryActorTests() =
 
                 let stored = storage.TryGet<LibraryControlDocument>("Grace.Library.Control.v2", repositoryId.ToString("D"))
 
-                Assert.That(
-                    stored
-                    |> Option.map (fun control -> control.Catalog),
-                    Is.EqualTo(Some added.LibraryCatalog)
-                )
+                Assert.That(stored |> Option.map (fun control -> control.Catalog), Is.EqualTo(Some added.LibraryCatalog))
             | Error reason -> Assert.Fail($"Adding a Library failed: {reason}")
         }
 
@@ -1483,7 +1373,7 @@ type LibraryActorTests() =
             let! fits = actor.Submit (createDirectory (Guid.NewGuid()) (String.replicate 100 "n")) "user:test" authorization "corr-fits"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((receiptOf tooLong).ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
                     Assert.That((receiptOf fits).Outcome, Is.EqualTo(OutcomeKind.Accepted)))
             )
@@ -1497,23 +1387,9 @@ type LibraryActorTests() =
         task {
             let segment letter = String.replicate 80 letter
 
-            let catalogRoot =
-                [
-                    segment "ⱥ"
-                    segment "ⱥ"
-                    segment "ⱥ"
-                    segment "ⱥ"
-                ]
-                |> String.concat "/"
+            let catalogRoot = [ segment "ⱥ"; segment "ⱥ"; segment "ⱥ"; segment "ⱥ" ] |> String.concat "/"
 
-            let callerRoot =
-                [
-                    segment "Ⱥ"
-                    segment "Ⱥ"
-                    segment "Ⱥ"
-                    segment "Ⱥ"
-                ]
-                |> String.concat "/"
+            let callerRoot = [ segment "Ⱥ"; segment "Ⱥ"; segment "Ⱥ"; segment "Ⱥ" ] |> String.concat "/"
 
             Assume.That(String.Equals(catalogRoot, callerRoot, StringComparison.OrdinalIgnoreCase), Is.True)
 
@@ -1530,7 +1406,7 @@ type LibraryActorTests() =
             let accepted = receiptOf fits
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((receiptOf tooLong).ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
                     Assert.That(accepted.Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That(accepted.Change.Value.Item.Namespace.Value.Parent, Is.EqualTo(storedParent)))
@@ -1554,7 +1430,7 @@ type LibraryActorTests() =
             let! outside = actor.Submit (create gone "outside") "user:test" authorization "corr-outside"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((receiptOf kept).Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That((receiptOf outside).ReasonCode, Is.EqualTo(Some OutcomeKind.StalePolicy)))
             )
@@ -1624,7 +1500,7 @@ type LibraryActorTests() =
         let full = LibraryDecision.MaximumRecordCount
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(LibraryDecision.exceedsRecordCapacity full 0 true false, Is.True)
                 Assert.That(LibraryDecision.exceedsRecordCapacity 0 full false true, Is.True)
                 Assert.That(LibraryDecision.exceedsRecordCapacity 0 full true false, Is.False)
@@ -1647,7 +1523,7 @@ type LibraryActorTests() =
             let! reused = actor.Submit (createDirectory (Guid.NewGuid()) reusedName) "user:test" authorization "corr-reused"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(Result.isError newSlot, Is.True, "A new slot record past the limit must be refused.")
                     Assert.That((receiptOf reused).Outcome, Is.EqualTo(OutcomeKind.Accepted)))
             )
@@ -1675,7 +1551,7 @@ type LibraryActorTests() =
             let control = storedControl storage
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That(change.OperationId, Is.EqualTo(operation))
                     Assert.That(change.ChangeKind, Is.EqualTo(ChangeKind.CreateDirectory))
@@ -1714,7 +1590,7 @@ type LibraryActorTests() =
             let control = storedControl storage
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy))
                     Assert.That(receipt.Change.Value.ChangeKind, Is.EqualTo(ChangeKind.CreateDirectory))
                     Assert.That(item.ItemKind, Is.EqualTo(ItemKind.Directory))
@@ -1744,7 +1620,7 @@ type LibraryActorTests() =
         let key = LibraryDecision.slotKey
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(key media "ſ", Is.Not.EqualTo(key media "S"))
                 Assert.That(key media "ı", Is.Not.EqualTo(key media "I"))
                 Assert.That(key media "PHOTOS", Is.EqualTo(key media "Photos"))
@@ -1774,7 +1650,7 @@ type LibraryActorTests() =
         let codePoints = pairs |> Array.map fst
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(LibraryNameIdentityTable.RuleVersion, Is.EqualTo(1))
                 Assert.That(LibraryNameIdentityTable.UnicodeVersion, Is.EqualTo("17.0.0"))
                 Assert.That(LibraryNameIdentityTable.SourceFile, Is.EqualTo("https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt"))
@@ -1790,11 +1666,7 @@ type LibraryActorTests() =
                     Is.Empty
                 )
 
-                Assert.That(
-                    pairs
-                    |> Array.filter (fun (codePoint, upper) -> codePoint = upper),
-                    Is.Empty
-                )
+                Assert.That(pairs |> Array.filter (fun (codePoint, upper) -> codePoint = upper), Is.Empty)
 
                 Assert.That(codePoints, Does.Not.Contain(0x017F))
                 Assert.That(codePoints, Does.Not.Contain(0x0131))
@@ -1806,9 +1678,7 @@ type LibraryActorTests() =
 
     /// #1134: checks every Unicode scalar value that makes a valid one-character name, not a sample. Two such names share
     /// a slot key exactly when the pinned table gives them the same identity. The rule maps one code point at a time, so
-    /// longer names follow. The test also lists every group of names that the host's OrdinalIgnoreCase, the comparison
-    /// slot keys used before, judges differently from the pinned rule. That list depends on the host's ICU; the keys
-    /// don't.
+    /// longer names follow.
     [<Test>]
     member _.EveryOneCharacterNameSharesAKeyExactlyWithTheNamesThePinnedRuleCallsEqual() =
         let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
@@ -1829,10 +1699,7 @@ type LibraryActorTests() =
         let media = rootParent "Media"
         let keyByIdentity = Dictionary<string, string>(StringComparer.Ordinal)
         let identityByKey = Dictionary<string, string>(StringComparer.Ordinal)
-        let firstByOrdinalIgnoreCase = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        let firstByIdentity = Dictionary<string, string>(StringComparer.Ordinal)
         let mismatches = List<string>()
-        let oldRuleDisagreements = List<string>()
         let mutable checkedNames = 0
 
         // Normalization throws, rather than returning an error, for some code points such as noncharacters. Those can't
@@ -1840,13 +1707,8 @@ type LibraryActorTests() =
         let tryNormalizeName text =
             try
                 Library.normalizeName text
-            with
-            | :? ArgumentException as ex -> Error ex.Message
-
-        let codePoints (name: string) =
-            name.EnumerateRunes()
-            |> Seq.map (fun rune -> $"U+{rune.Value:X4}")
-            |> String.concat " "
+            with :? ArgumentException as ex ->
+                Error ex.Message
 
         for scalar in 0..0x10FFFF do
             if Rune.IsValid scalar then
@@ -1865,27 +1727,10 @@ type LibraryActorTests() =
                     | true, other when other <> identity -> mismatches.Add($"U+{scalar:X4} shares a key with a name the table calls different.")
                     | true, _ -> ()
                     | false, _ -> identityByKey[key] <- identity
-
-                    match firstByOrdinalIgnoreCase.TryGetValue name with
-                    | true, first when pinnedIdentity first <> identity ->
-                        oldRuleDisagreements.Add($"{codePoints first} = {codePoints name} to OrdinalIgnoreCase, different to the rule")
-                    | true, _ -> ()
-                    | false, _ -> firstByOrdinalIgnoreCase[name] <- name
-
-                    match firstByIdentity.TryGetValue identity with
-                    | true, first when not (String.Equals(first, name, StringComparison.OrdinalIgnoreCase)) ->
-                        oldRuleDisagreements.Add($"{codePoints first} = {codePoints name} to the rule, different to OrdinalIgnoreCase")
-                    | true, _ -> ()
-                    | false, _ -> firstByIdentity[identity] <- name
                 | Error _ -> ()
 
-        TestContext.Out.WriteLine($"{oldRuleDisagreements.Count} groups where this host's OrdinalIgnoreCase and the pinned rule disagree:")
-
-        for disagreement in oldRuleDisagreements do
-            TestContext.Out.WriteLine(disagreement)
-
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(checkedNames, Is.GreaterThan(1000000))
                 Assert.That(mismatches, Is.Empty, $"{mismatches.Count} characters don't follow the pinned rule."))
         )
@@ -1921,7 +1766,7 @@ type LibraryActorTests() =
             ]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for label, parent, name, expected in cases do
                     let actual = LibraryDecision.slotKey parent name
                     TestContext.Out.WriteLine($"{label} {actual}")
@@ -1937,18 +1782,7 @@ type LibraryActorTests() =
     member _.SlotKeysDontDependOnTheCurrentCulture(cultureName: string) =
         let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
 
-        let names =
-            [
-                "Photos"
-                "IMAGE"
-                "image"
-                "ıI"
-                "İi"
-                "ſS"
-                "ΣΑΣ"
-                "σας"
-                "\u019B\uA7DC"
-            ]
+        let names = [ "Photos"; "IMAGE"; "image"; "ıI"; "İi"; "ſS"; "ΣΑΣ"; "σας"; "\u019B\uA7DC" ]
 
         let media = rootParent "Media"
         let underInvariant = names |> List.map (LibraryDecision.slotKey media)
@@ -1956,8 +1790,7 @@ type LibraryActorTests() =
         let culture =
             try
                 Globalization.CultureInfo.GetCultureInfo(cultureName)
-            with
-            | :? Globalization.CultureNotFoundException ->
+            with :? Globalization.CultureNotFoundException ->
                 Assert.Inconclusive($"This process can't create the {cultureName} culture.")
                 Globalization.CultureInfo.InvariantCulture
 
@@ -1995,7 +1828,7 @@ type LibraryActorTests() =
             |> fun value -> value.ToLowerInvariant()
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(identity, Does.StartWith(encodedVersion))
                 Assert.That(keyUnder LibraryNameIdentityTable.RuleVersion, Is.EqualTo(LibraryDecision.slotKey media "Photos"))
                 Assert.That(keyUnder 2, Is.Not.EqualTo(LibraryDecision.slotKey media "Photos"))
@@ -2015,9 +1848,12 @@ type LibraryActorTests() =
 
                 storage.Store(
                     "Grace.Library.Slot.v2",
-                    LibraryRecords.key [ repositoryId.ToString("D")
-                                         "slot"
-                                         LibraryDecision.slotKey longRootParent "S" ],
+                    LibraryRecords.key
+                        [
+                            repositoryId.ToString("D")
+                            "slot"
+                            LibraryDecision.slotKey longRootParent "S"
+                        ],
                     { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = "ſ"; OccupantItemId = Some longS.ItemId }; LastCursor = 1L }
                 )
 
@@ -2029,14 +1865,14 @@ type LibraryActorTests() =
                     try
                         let! _ = actor.Submit (createDirectory (Guid.NewGuid()) "S") "user:test" authorization "corr-folded-record"
                         return None
-                    with
-                    | ex -> return Some ex
+                    with ex ->
+                        return Some ex
                 }
 
             let control = storedControl storage
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(failure.IsSome, Is.True, "The create must fail.")
                     Assert.That(failure.Value.Message, Does.Contain("slot hash collision"))
                     Assert.That(control.CommittedCursor, Is.EqualTo(1L))
@@ -2060,7 +1896,7 @@ type LibraryActorTests() =
             let control = storedControl storage
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((receiptOf upper).Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That((receiptOf longS).Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That((receiptOf lower).Outcome, Is.EqualTo(OutcomeKind.Accepted))
@@ -2100,7 +1936,7 @@ type LibraryActorTests() =
             let! photos, photosControl = rename "Photos" "PHOTOS"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(lambda.ReasonCode, Is.EqualTo(Some RejectionReason.SlotOccupied))
                     Assert.That(lambdaControl.SlotRecordCount, Is.EqualTo(1))
                     Assert.That(lambdaControl.CommittedCursor, Is.EqualTo(1L))
@@ -2127,7 +1963,7 @@ type LibraryActorTests() =
             let control = storedControl storage
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((receiptOf first).Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That((receiptOf second).Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That(control.SlotRecordCount, Is.EqualTo(1))
@@ -2165,7 +2001,7 @@ type LibraryActorTests() =
             let! longS = add "ſ"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(lambda.Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That(alias.ReasonCode, Is.EqualTo(Some CatalogRejectionReason.LibraryOverlap), "U+A7DC is U+019B under the rule.")
                     Assert.That(inside.ReasonCode, Is.EqualTo(Some CatalogRejectionReason.LibraryOverlap), "U+A7DC/Photos is inside U+019B.")
@@ -2197,7 +2033,7 @@ type LibraryActorTests() =
             let control = storedControl storage
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(viaAlias.Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That(viaAlias.Change.Value.Item.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some "ƛ"))
                     Assert.That(viaCatalog.Outcome, Is.EqualTo(OutcomeKind.Accepted))
@@ -2218,27 +2054,15 @@ type LibraryActorTests() =
             let legacySlotKey (root: string) (name: string) =
                 let encode (value: string) = $"{Encoding.UTF8.GetByteCount value}:{value}"
 
-                encode (
-                    "root:"
-                    + root
-                        .Normalize(NormalizationForm.FormC)
-                        .ToUpperInvariant()
-                )
-                + encode (
-                    name
-                        .Normalize(NormalizationForm.FormC)
-                        .ToUpperInvariant()
-                )
+                encode ("root:" + root.Normalize(NormalizationForm.FormC).ToUpperInvariant())
+                + encode (name.Normalize(NormalizationForm.FormC).ToUpperInvariant())
                 |> Encoding.UTF8.GetBytes
                 |> Security.Cryptography.SHA256.HashData
                 |> Convert.ToHexString
                 |> fun value -> value.ToLowerInvariant()
 
             let slotRecord key =
-                let storageKey =
-                    LibraryRecords.key [ repositoryId.ToString("D")
-                                         "slot"
-                                         key ]
+                let storageKey = LibraryRecords.key [ repositoryId.ToString("D"); "slot"; key ]
 
                 fun (storage: LibraryMemoryTestStorage) -> storage.TryGet<LibraryCurrentSlotDocument>("Grace.Library.Slot.v2", storageKey)
 
@@ -2258,9 +2082,7 @@ type LibraryActorTests() =
 
                 storage.Store(
                     "Grace.Library.Slot.v2",
-                    LibraryRecords.key [ repositoryId.ToString("D")
-                                         "slot"
-                                         legacyKey ],
+                    LibraryRecords.key [ repositoryId.ToString("D"); "slot"; legacyKey ],
                     { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = "Photos"; OccupantItemId = Some legacy.ItemId }; LastCursor = 1L }
                 )
 
@@ -2289,13 +2111,11 @@ type LibraryActorTests() =
             let duplicate =
                 storage.TryGet<LibraryCurrentItemDocument>(
                     "Grace.Library.Item.v2",
-                    LibraryRecords.key [ repositoryId.ToString("D")
-                                         "item"
-                                         duplicateId.ToString("D") ]
+                    LibraryRecords.key [ repositoryId.ToString("D"); "item"; duplicateId.ToString("D") ]
                 )
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(legacyKey, Is.Not.EqualTo(currentKey))
                     // Lookup: the legacy name looks vacant, so the create makes a second item named Photos.
                     Assert.That(created.Outcome, Is.EqualTo(OutcomeKind.Accepted))
@@ -2306,23 +2126,11 @@ type LibraryActorTests() =
                     // Delete by item ID: the legacy item's delete vacates the duplicate's slot; the duplicate stays live.
                     Assert.That(deleted.Outcome, Is.EqualTo(OutcomeKind.Accepted), $"%A{deleted.ReasonCode}")
 
-                    Assert.That(
-                        currentSlot
-                        |> Option.map (fun record -> record.Slot.OccupantItemId),
-                        Is.EqualTo(Some(None: LibraryItemId option))
-                    )
+                    Assert.That(currentSlot |> Option.map (fun record -> record.Slot.OccupantItemId), Is.EqualTo(Some(None: LibraryItemId option)))
 
-                    Assert.That(
-                        duplicate
-                        |> Option.map (fun record -> record.Item.Tombstone.IsNone),
-                        Is.EqualTo(Some true)
-                    )
+                    Assert.That(duplicate |> Option.map (fun record -> record.Item.Tombstone.IsNone), Is.EqualTo(Some true))
                     // The legacy record is never touched.
-                    Assert.That(
-                        legacySlot
-                        |> Option.map (fun record -> record.Slot.OccupantItemId),
-                        Is.EqualTo(Some(Some legacy.ItemId))
-                    ))
+                    Assert.That(legacySlot |> Option.map (fun record -> record.Slot.OccupantItemId), Is.EqualTo(Some(Some legacy.ItemId))))
             )
         }
 
@@ -2383,7 +2191,7 @@ type LibraryActorTests() =
             let! underRuleEqualSpelling = restoreUnder "Ƛ"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(describe underSameSpelling, Does.Contain("capacity"), "Control: the root is configured as deleted.")
                     Assert.That(describe underRuleEqualSpelling, Does.Contain("capacity"), "U+A7DC is the deleted file's root under the rule."))
             )
@@ -2398,7 +2206,7 @@ type LibraryActorTests() =
         let catalog = { longRootCatalog with Libraries = [| "ƛ"; "Ƛ" |] }
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for spelling in [ "ƛ"; "Ƛ" ] do
                     let target = Library.libraryToRemove catalog spelling
                     let label = $"U+{int spelling[0]:X4}"
@@ -2406,9 +2214,7 @@ type LibraryActorTests() =
 
                     match Library.removeLibrary catalog.Version (Guid.NewGuid()) spelling timestamp "user:test" catalog with
                     | Ok after ->
-                        let expected =
-                            catalog.Libraries
-                            |> Array.filter (fun library -> Some library <> target)
+                        let expected = catalog.Libraries |> Array.filter (fun library -> Some library <> target)
 
                         Assert.That(after.Libraries, Is.EqualTo(expected), label)
                     | Error reason -> Assert.Fail($"{label}: removal failed: {reason}"))
@@ -2433,7 +2239,7 @@ type LibraryActorTests() =
             let control = storedControl storage
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(repaired.Libraries, Is.EqualTo([| "ƛ" |]), "U+019B stays; U+A7DC, the checked entry, is removed.")
                     Assert.That(control.Pending, Is.EqualTo(None)))
             )
@@ -2452,13 +2258,7 @@ type LibraryActorTests() =
             let! first = firstActor.Submit (createDirectory operation "Photos") "user:test" authorization "corr-merge"
             let expected = receiptOf first
 
-            let saved =
-                firstStorage
-                    .TryGet<LibraryAcceptedChangeRecord>(
-                        LibraryRecords.changeType,
-                        LibraryRecords.changeKey repositoryId 2L
-                    )
-                    .Value
+            let saved = firstStorage.TryGet<LibraryAcceptedChangeRecord>(LibraryRecords.changeType, LibraryRecords.changeKey repositoryId 2L).Value
 
             let crashed = { controlWith longRootCatalog 1L 1 1 with Pending = Some(LibraryPendingDecision.ItemChange saved) }
             let actor, storage, provider = memoryActor crashed (fun storage -> seedOccupant storage folder)
@@ -2470,14 +2270,17 @@ type LibraryActorTests() =
                 storage
                     .TryGet<LibraryCurrentSlotDocument>(
                         "Grace.Library.Slot.v2",
-                        LibraryRecords.key [ repositoryId.ToString("D")
-                                             "slot"
-                                             LibraryDecision.slotKey longRootParent "Photos" ]
+                        LibraryRecords.key
+                            [
+                                repositoryId.ToString("D")
+                                "slot"
+                                LibraryDecision.slotKey longRootParent "Photos"
+                            ]
                     )
                     .Value
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receiptOf repaired, Is.EqualTo(expected))
                     Assert.That(control.Pending, Is.EqualTo(None: LibraryPendingDecision option))
                     Assert.That(control.CommittedCursor, Is.EqualTo(2L))
@@ -2519,7 +2322,7 @@ type LibraryActorTests() =
             let receipt = receiptOf result
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That(receipt.Change.Value.Item.ItemId, Is.EqualTo(LibraryDecision.deterministicGuid repositoryId operation "item"))
                     Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo("Photos")))
@@ -2541,7 +2344,7 @@ type LibraryActorTests() =
             let receipt = receiptOf result
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
                     let placed = receipt.Change.Value.Item.Namespace.Value.Name
                     Assert.That(placed, Is.EqualTo(Grace.Shared.Validation.Library.conflictName longRoot name operation 0))
@@ -2592,7 +2395,7 @@ type LibraryActorTests() =
             Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     let placed = receipt.Change.Value.Item.Namespace.Value.Name
                     Assert.That(placed, Is.EqualTo(Grace.Shared.Validation.Library.conflictName root name operation 0))
                     Assert.That(Encoding.UTF8.GetByteCount(root + "/" + placed), Is.LessThanOrEqualTo(Library.MaximumPathBytes)))
@@ -2641,9 +2444,12 @@ type LibraryActorTests() =
             let file = { liveItem fileId ItemKind.File longRootParent name namespaceVersion with Content = Some content; ContentRevision = Some "cursor-1" }
 
             let slotRecordKey =
-                LibraryRecords.key [ repositoryId.ToString("D")
-                                     "slot"
-                                     LibraryActorTests.CapturedDeviceNameSlotKey ]
+                LibraryRecords.key
+                    [
+                        repositoryId.ToString("D")
+                        "slot"
+                        LibraryActorTests.CapturedDeviceNameSlotKey
+                    ]
 
             let seed (storage: LibraryMemoryTestStorage) =
                 seedItem storage file
@@ -2668,20 +2474,12 @@ type LibraryActorTests() =
                     try
                         let! result = actor.Submit command "user:test" authorization "corr-device"
 
-                        return
-                            result
-                            |> Result.map (fun receipt -> receipt.Outcome)
-                    with
-                    | ex -> return Error ex.Message
+                        return result |> Result.map (fun receipt -> receipt.Outcome)
+                    with ex ->
+                        return Error ex.Message
                 }
 
-            let oldSlot =
-                storage
-                    .TryGet<LibraryCurrentSlotDocument>(
-                        "Grace.Library.Slot.v2",
-                        slotRecordKey
-                    )
-                    .Value
+            let oldSlot = storage.TryGet<LibraryCurrentSlotDocument>("Grace.Library.Slot.v2", slotRecordKey).Value
 
             return outcome, storedControl storage, oldSlot
         }
@@ -2690,7 +2488,7 @@ type LibraryActorTests() =
     /// cleared, and the old name's slot is vacant.
     static member private AssertFinished(outcome: Result<string, string>, control: LibraryControlDocument, oldSlot: LibraryCurrentSlotDocument) =
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(outcome, Is.EqualTo(Ok OutcomeKind.Accepted: Result<string, string>), $"%A{outcome}")
                 Assert.That(control.CommittedCursor, Is.EqualTo(2L))
                 Assert.That(control.Pending, Is.EqualTo(None: LibraryPendingDecision option))
@@ -2703,7 +2501,7 @@ type LibraryActorTests() =
     member this.AnAcceptedDeviceNameAndASpaceCanBeRenamed() =
         task {
             let! finished =
-                this.ChangeOfAcceptedDeviceNameAndASpace (fun fileId precondition _ ->
+                this.ChangeOfAcceptedDeviceNameAndASpace(fun fileId precondition _ ->
                     LibraryChangeCommand.Rename(Guid.NewGuid(), "rename-device", fileId, precondition, "Notes.txt"))
 
             LibraryActorTests.AssertFinished finished
@@ -2714,7 +2512,7 @@ type LibraryActorTests() =
     member this.AnAcceptedDeviceNameAndASpaceCanBeDeleted() =
         task {
             let! finished =
-                this.ChangeOfAcceptedDeviceNameAndASpace (fun fileId precondition contentPrecondition ->
+                this.ChangeOfAcceptedDeviceNameAndASpace(fun fileId precondition contentPrecondition ->
                     LibraryChangeCommand.Delete(Guid.NewGuid(), "delete-device", fileId, precondition, Some contentPrecondition))
 
             LibraryActorTests.AssertFinished finished
@@ -2738,7 +2536,7 @@ type LibraryActorTests() =
             let receipt = receiptOf result
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy))
 
                     Assert.That(
@@ -2766,22 +2564,11 @@ type LibraryActorTests() =
                         Task.FromResult false)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(visible, Is.False)
                     Assert.That(checks.Value, Is.EqualTo(7), "One check before the first wait and one after each wait.")
 
-                    Assert.That(
-                        waits
-                        |> Seq.map (fun value -> value.TotalMilliseconds),
-                        Is.EqualTo(
-                            box [| 250.0
-                                   500.0
-                                   750.0
-                                   1000.0
-                                   1500.0
-                                   2000.0 |]
-                        )
-                    ))
+                    Assert.That(waits |> Seq.map (fun value -> value.TotalMilliseconds), Is.EqualTo(box [| 250.0; 500.0; 750.0; 1000.0; 1500.0; 2000.0 |])))
             )
         }
 
@@ -2803,15 +2590,11 @@ type LibraryActorTests() =
                         Task.FromResult(checks.Value = 3))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(visible, Is.True)
                     Assert.That(checks.Value, Is.EqualTo(3))
 
-                    Assert.That(
-                        waits
-                        |> Seq.map (fun value -> value.TotalMilliseconds),
-                        Is.EqualTo(box [| 250.0; 500.0 |])
-                    ))
+                    Assert.That(waits |> Seq.map (fun value -> value.TotalMilliseconds), Is.EqualTo(box [| 250.0; 500.0 |])))
             )
         }
 
@@ -2823,20 +2606,12 @@ type LibraryActorTests() =
         let initialPage, initialPosition, initialHasMore = LibraryQueries.changePageWindow 199L 201L 10 (first.ToArray())
         let retry = ResizeArray<LibraryAcceptedChangeRecord>()
 
-        let retryCursor, retryGap =
-            LibraryQueries.appendContiguousChanges
-                200L
-                10
-                retry
-                [|
-                    acceptedRecord 200L
-                    acceptedRecord 201L
-                |]
+        let retryCursor, retryGap = LibraryQueries.appendContiguousChanges 200L 10 retry [| acceptedRecord 200L; acceptedRecord 201L |]
 
         let retryPage, retryPosition, retryHasMore = LibraryQueries.changePageWindow 199L 201L 10 (retry.ToArray())
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(first, Is.Empty)
                 Assert.That(firstCursor, Is.EqualTo(200L))
                 Assert.That(firstGap, Is.True)
@@ -2865,10 +2640,10 @@ type LibraryActorTests() =
         let atBoundary = LibraryTransfer.validatePreparedUpload deadline repositoryId operationId "user:test" upload
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 match before with
                 | Error reason -> Assert.Fail($"Expected valid preparation before expiry, got {reason}.")
-                | Ok (binding, manifest) ->
+                | Ok(binding, manifest) ->
                     Assert.That(binding, Is.EqualTo(upload.LibraryPreparation.Value))
                     Assert.That(manifest, Is.EqualTo(upload.FinalizedManifest.Value))
 
@@ -2882,7 +2657,7 @@ type LibraryActorTests() =
     member _.ACompletedUploadWithoutCompletedAtIsAnInvariantFailure() =
         let upload = { preparedUpload timestamp with CompletedAt = None }
 
-        Assert.Throws<InvalidOperationException> (fun () ->
+        Assert.Throws<InvalidOperationException>(fun () ->
             LibraryTransfer.validatePreparedUpload timestamp repositoryId operationId "user:test" upload
             |> ignore)
         |> ignore
@@ -2906,13 +2681,13 @@ type LibraryActorTests() =
     [<Test>]
     member _.ACleanedUpUploadSessionOfAnotherOperationIsStillAMismatch() =
         let validate (upload: UploadSessionDto) =
-            Assert.Throws<InvalidOperationException> (fun () ->
+            Assert.Throws<InvalidOperationException>(fun () ->
                 LibraryTransfer.validatePreparedUpload timestamp repositoryId operationId "user:test" upload
                 |> ignore)
             |> ignore
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 validate (cleanedUpUpload (Guid.NewGuid()))
                 validate { cleanedUpUpload operationId with RepositoryId = Guid.NewGuid() }
                 validate UploadSessionDto.Default)
@@ -2949,7 +2724,7 @@ type LibraryActorTests() =
             let! observedAt, returnedUpload, result = validation
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(clockCalls, Is.EqualTo(1))
                     Assert.That(observedAt, Is.EqualTo(timestamp))
                     Assert.That(returnedUpload, Is.EqualTo(upload))
@@ -2997,8 +2772,8 @@ type LibraryActorTests() =
         let reused =
             try
                 Ok(LibraryUploadContent.location (Some stored) later (RelativePath "Library/second-upload") uploaded)
-            with
-            | :? InvalidOperationException as ex -> Error ex.Message
+            with :? InvalidOperationException as ex ->
+                Error ex.Message
 
         Assert.That(storedManifest.ManifestAddress, Is.Not.EqualTo(uploaded.ManifestAddress), "The two layouts must differ.")
 
@@ -3030,7 +2805,7 @@ type LibraryActorTests() =
         let stored = { SchemaVersion = 1; Content = storedContent; AuthorizedScope = RelativePath "Library/first-upload"; Manifest = uploaded }
 
         let refused =
-            Assert.Throws<InvalidOperationException> (fun () ->
+            Assert.Throws<InvalidOperationException>(fun () ->
                 LibraryUploadContent.location (Some stored) content (RelativePath "Library/second-upload") uploaded
                 |> ignore)
 
@@ -3082,16 +2857,13 @@ type LibraryActorTests() =
                 CompletedRanges = completedRanges
                 LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
                 StartOperationId = Some $"{counterOperationId}:fanout"
-                LastOperationId =
-                    completedRanges
-                    |> Array.tryLast
-                    |> Option.map (fun value -> value.OperationId)
+                LastOperationId = completedRanges |> Array.tryLast |> Option.map (fun value -> value.OperationId)
                 CounterRevision = 7L
                 Revision = 2L
             }
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(LibraryTransfer.workflowCompletedForTrackedManifest repositoryId counterOperationId manifest ranges completed, Is.True)
 
                 Assert.That(LibraryTransfer.workflowCompletedForTrackedManifest repositoryId "different-operation" manifest ranges completed, Is.False)
@@ -3125,42 +2897,22 @@ type LibraryActorTests() =
             + (if content.EndsWith("A", StringComparison.Ordinal) then "B" else "A")
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(LibraryTokens.tryCursor key repositoryId cursor, Is.EqualTo(Some 17L))
 
-                Assert.That(
-                    (LibraryTokens.tryCursor key (Guid.NewGuid()) cursor)
-                        .IsNone,
-                    Is.True
-                )
+                Assert.That((LibraryTokens.tryCursor key (Guid.NewGuid()) cursor).IsNone, Is.True)
 
                 Assert.That(LibraryTokens.tryPage key "baseline" repositoryId 199L page, Is.EqualTo(Some("baseline-id", 3)))
 
-                Assert.That(
-                    (LibraryTokens.tryPage key "bootstrap" repositoryId 199L page)
-                        .IsNone,
-                    Is.True
-                )
+                Assert.That((LibraryTokens.tryPage key "bootstrap" repositoryId 199L page).IsNone, Is.True)
 
-                Assert.That(
-                    (LibraryTokens.tryPage key "baseline" repositoryId 200L page)
-                        .IsNone,
-                    Is.True
-                )
+                Assert.That((LibraryTokens.tryPage key "baseline" repositoryId 200L page).IsNone, Is.True)
 
                 Assert.That(LibraryTokens.tryContentRead key 199L content, Is.EqualTo(Some(repositoryId, itemId, contentVersionId, "cursor-17")))
 
-                Assert.That(
-                    (LibraryTokens.tryContentRead key 200L content)
-                        .IsNone,
-                    Is.True
-                )
+                Assert.That((LibraryTokens.tryContentRead key 200L content).IsNone, Is.True)
 
-                Assert.That(
-                    (LibraryTokens.tryContentRead key 199L tamperedContent)
-                        .IsNone,
-                    Is.True
-                ))
+                Assert.That((LibraryTokens.tryContentRead key 199L tamperedContent).IsNone, Is.True))
         )
 
     /// The production baseline packer streams the full item limit into deterministic byte-bounded shards, including tombstones.
@@ -3172,9 +2924,7 @@ type LibraryActorTests() =
         let item index =
             let idBytes = Array.zeroCreate<byte> 16
 
-            BitConverter
-                .GetBytes(index + 1)
-                .CopyTo(idBytes, 0)
+            BitConverter.GetBytes(index + 1).CopyTo(idBytes, 0)
 
             let id = Guid idBytes
 
@@ -3226,7 +2976,9 @@ type LibraryActorTests() =
             for index in 0..99_999 do
                 let value = item index
                 itemCount <- itemCount + 1
-                if value.Tombstone.IsSome then tombstoneCount <- tombstoneCount + 1
+
+                if value.Tombstone.IsSome then
+                    tombstoneCount <- tombstoneCount + 1
 
                 let nextBytes, completed = LibraryQueries.appendBaselineItem current currentBytes value
                 currentBytes <- nextBytes
@@ -3251,7 +3003,7 @@ type LibraryActorTests() =
         )
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(firstCount, Is.EqualTo(100_000))
                 Assert.That(firstTombstones, Is.EqualTo(100))
                 Assert.That(first.Length, Is.GreaterThan(1))
@@ -3270,15 +3022,8 @@ type LibraryActorTests() =
     /// the configured root and the spelling of it the tree was deleted under, the outer folder's name, the name of the
     /// folder or file another copy put there, and the file's name.
     member private this.DeletedTree
-        (
-            depth: int,
-            occupant: string,
-            ?configuredRoot: string,
-            ?deletedRoot: string,
-            ?outerName: string,
-            ?occupantName: string,
-            ?fileName: string
-        ) =
+        (depth: int, occupant: string, ?configuredRoot: string, ?deletedRoot: string, ?outerName: string, ?occupantName: string, ?fileName: string)
+        =
         let configuredRoot = defaultArg configuredRoot "Shared"
         let configuredParent = { this.SharedRoot with LibraryPath = Some configuredRoot }
         let deletedParent = { this.SharedRoot with LibraryPath = Some(defaultArg deletedRoot configuredRoot) }
@@ -3295,6 +3040,9 @@ type LibraryActorTests() =
 
         let fileId = LibraryDecision.deterministicGuid repositoryId itemId "file"
         let occupantId = LibraryDecision.deterministicGuid repositoryId itemId "occupant"
+
+        // The same on every call, so two seeded trees compare equal.
+        let seededVersion name = LibraryDecision.deterministicGuid repositoryId itemId $"{name}-namespace"
 
         let parentOf level =
             if level = 0 then
@@ -3320,16 +3068,14 @@ type LibraryActorTests() =
                                 DeletedBy = "user:other"
                                 DeleteCursor = LibraryTokens.cursor tokenKey repositoryId cursor
                                 LastNamespace = ns
-                                LastContentVersionId =
-                                    item.Content
-                                    |> Option.map (fun content -> content.ContentVersionId)
+                                LastContentVersionId = item.Content |> Option.map (fun content -> content.ContentVersionId)
                             }
                 }
 
             seedSlot storage { Parent = ns.Parent; Name = ns.Name; OccupantItemId = None }
 
         let file =
-            { liveItem fileId ItemKind.File (parentOf depth) fileName (Guid.NewGuid()) with
+            { liveItem fileId ItemKind.File (parentOf depth) fileName (seededVersion "file") with
                 Content =
                     Some
                         {
@@ -3346,7 +3092,10 @@ type LibraryActorTests() =
 
         for level in depth .. -1 .. 1 do
             let name = if level = 1 then outerName else $"F{level}"
-            seedDeleted (liveItem folderIds[level - 1] ItemKind.Directory (parentOf (level - 1)) name (Guid.NewGuid())) (int64 (3 + depth - level))
+
+            seedDeleted
+                (liveItem folderIds[level - 1] ItemKind.Directory (parentOf (level - 1)) name (seededVersion $"folder-{level}"))
+                (int64 (3 + depth - level))
 
         match occupant with
         | "folder" -> seedOccupant storage (liveItem occupantId ItemKind.Directory configuredParent occupantName (Guid.NewGuid()))
@@ -3360,9 +3109,8 @@ type LibraryActorTests() =
         storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), controlWith catalog 10L items (depth + 1))
         storage, folderIds, fileId, occupantId
 
-    /// #1144: an edit of `fileId` from a copy that never saw it deleted, with its upload registered for the fake grains.
-    member private _.EditOf(fileId: Guid) =
-        let operation = Guid.NewGuid()
+    /// Registers a finished upload for `operation` with the fake grains, and returns its session.
+    member private _.UploadFor(operation: Guid) =
         let upload = preparedUpload (timestamp.Plus(Duration.FromDays 36500))
 
         let upload =
@@ -3374,6 +3122,11 @@ type LibraryActorTests() =
             }
 
         LibraryTestGrainFactory.Register(repositoryId, upload)
+        upload.UploadSessionId
+
+    /// #1144: an edit of `fileId` from a copy that never saw it deleted, with its upload registered for the fake grains.
+    member private this.EditOf(fileId: Guid) =
+        let operation = Guid.NewGuid()
 
         LibraryChangeCommand.UpdateContent(
             operation,
@@ -3381,28 +3134,30 @@ type LibraryActorTests() =
             fileId,
             None,
             { ItemId = fileId; ExpectedContentVersionId = contentVersionId; ExpectedContentRevision = "before-delete" },
-            upload.UploadSessionId
+            this.UploadFor operation
         )
+
+    /// #1687: a new file or folder named `name` inside `folderId`, from a copy that never saw that folder deleted.
+    member private this.CreateIn (itemKind: string) (folderId: Guid) (name: string) =
+        let operation = Guid.NewGuid()
+        let parent = { Kind = "item"; LibraryPath = None; ItemId = Some folderId }
+
+        if itemKind = ItemKind.File then
+            LibraryChangeCommand.CreateFile(operation, $"create-{operation:N}", parent, name, this.UploadFor operation)
+        else
+            LibraryChangeCommand.CreateDirectory(operation, $"create-{operation:N}", parent, name)
 
     /// Reads one current item back.
     member private _.ItemIn (storage: LibraryMemoryTestStorage) (id: Guid) =
         storage
-            .TryGet<LibraryCurrentItemDocument>(
-                "Grace.Library.Item.v2",
-                LibraryRecords.key [ repositoryId.ToString("D")
-                                     "item"
-                                     id.ToString("D") ]
-            )
-            .Value
-            .Item
+            .TryGet<LibraryCurrentItemDocument>("Grace.Library.Item.v2", LibraryRecords.key [ repositoryId.ToString("D"); "item"; id.ToString("D") ])
+            .Value.Item
 
     /// Reads the occupant of one slot back.
     member private _.OccupantIn (storage: LibraryMemoryTestStorage) parent name =
         storage.TryGet<LibraryCurrentSlotDocument>(
             "Grace.Library.Slot.v2",
-            LibraryRecords.key [ repositoryId.ToString("D")
-                                 "slot"
-                                 LibraryDecision.slotKey parent name ]
+            LibraryRecords.key [ repositoryId.ToString("D"); "slot"; LibraryDecision.slotKey parent name ]
         )
         |> Option.bind (fun record -> record.Slot.OccupantItemId)
 
@@ -3416,9 +3171,7 @@ type LibraryActorTests() =
     member private _.HasReceipt (storage: LibraryMemoryTestStorage) (operation: Guid) =
         (storage.TryGet<LibraryReceiptDocument>(
             "Grace.Library.Receipt.v2",
-            LibraryRecords.key [ repositoryId.ToString("D")
-                                 "operation"
-                                 operation.ToString("D") ]
+            LibraryRecords.key [ repositoryId.ToString("D"); "operation"; operation.ToString("D") ]
         ))
             .IsSome
 
@@ -3436,7 +3189,7 @@ type LibraryActorTests() =
             let journaled = this.Journaled storage
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Change.Value.Item.ItemId, Is.EqualTo fileId)
                     Assert.That(receipt.Change.Value.ChangeKind, Is.EqualTo ChangeKind.UpdateContent)
                     Assert.That(receipt.Change.Value.Item.Namespace.Value.Parent.ItemId, Is.EqualTo(Some folderIds[depth - 1]))
@@ -3444,12 +3197,7 @@ type LibraryActorTests() =
                     Assert.That(
                         journaled
                         |> Array.map (fun record -> record.Change.ChangeKind, record.Change.Item.ItemId),
-                        Is.EqualTo(
-                            Array.append
-                                (folderIds
-                                 |> Array.map (fun id -> ChangeKind.CreateDirectory, id))
-                                [| ChangeKind.UpdateContent, fileId |]
-                        ),
+                        Is.EqualTo(Array.append (folderIds |> Array.map (fun id -> ChangeKind.CreateDirectory, id)) [| ChangeKind.UpdateContent, fileId |]),
                         "Each folder comes back top down, then the file."
                     )
 
@@ -3487,18 +3235,12 @@ type LibraryActorTests() =
             let file = this.ItemIn storage fileId
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(file.Tombstone.IsNone, Is.True)
                     Assert.That(file.Namespace.Value.Parent.ItemId, Is.EqualTo(Some occupantId))
                     Assert.That(file.Namespace.Value.Name, Is.EqualTo "notes.txt")
 
-                    Assert.That(
-                        (this.ItemIn storage folderIds[0])
-                            .Tombstone
-                            .IsSome,
-                        Is.True,
-                        "The deleted folder stays deleted."
-                    )
+                    Assert.That((this.ItemIn storage folderIds[0]).Tombstone.IsSome, Is.True, "The deleted folder stays deleted.")
 
                     Assert.That(this.OccupantIn storage this.SharedRoot "F1", Is.EqualTo(Some occupantId))
                     Assert.That((this.Journaled storage).Length, Is.EqualTo 1, "Only the file's change is journaled.")
@@ -3524,7 +3266,7 @@ type LibraryActorTests() =
             let expectedName = Validation.Library.conflictName "Shared" "F1" (LibraryDecision.operationId edit) 0
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(folder.Tombstone.IsNone, Is.True)
                     Assert.That(folder.Namespace.Value.Name, Is.EqualTo expectedName)
                     Assert.That(folder.Namespace.Value.Parent, Is.EqualTo this.SharedRoot)
@@ -3545,10 +3287,13 @@ type LibraryActorTests() =
     /// between any two of their writes. For every write, this fails it, starts a new actor over the same storage (as a
     /// restarted silo would) and resubmits the same edit. Each run ends exactly as a run without the crash does: each
     /// folder restored once, and the edit's receipt naming the file's change. On main, the edit is rejected.
-    member private this.CrashBetweenSteps() =
+    member private this.CrashBetweenSteps() = this.CrashAtEveryWrite(fun _ fileId -> this.EditOf fileId)
+
+    /// Runs the crash story above for the change `submitted` builds from the inner deleted folder and the deleted file.
+    member private this.CrashAtEveryWrite(submitted: Guid -> Guid -> LibraryChangeCommand) =
         task {
             let baseline, folderIds, fileId, _ = this.DeletedTree(2, "none")
-            let edit = this.EditOf fileId
+            let edit = submitted folderIds[1] fileId
             let baselineActor, _ = actorOver baseline LibraryTestGrainFactory.Instance.Value
             let before = baseline.WriteCount
             let! expected = baselineActor.Submit edit "user:test" authorization "corr-baseline"
@@ -3597,8 +3342,8 @@ type LibraryActorTests() =
                         try
                             let! _ = crashing.Submit edit "user:test" authorization "corr-crash"
                             return false
-                        with
-                        | _ -> return true
+                        with _ ->
+                            return true
                     }
 
                 Assert.That(crashed, Is.True, $"Write {write} of {writes} didn't fail the edit.")
@@ -3608,7 +3353,7 @@ type LibraryActorTests() =
                 let state, control = snapshot storage
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(
                             timelessChange resubmitted.Change,
                             Is.EqualTo(timelessChange expected.Change),
@@ -3631,34 +3376,32 @@ type LibraryActorTests() =
 
     /// #1144: an edit of a file in one deleted folder, crashed at the first write that leaves the folder back and the file
     /// still deleted, and repaired. Returns the edit, its storage, the folder and the file.
-    member private this.FolderBackFileDeleted() =
+    member private this.FolderBackFileDeleted() = this.FolderBackOnly(fun _ fileId -> this.EditOf fileId)
+
+    /// Finds the crash above for the change `submitted` builds from the deleted folder and the deleted file.
+    member private this.FolderBackOnly(submitted: Guid -> Guid -> LibraryChangeCommand) =
         // Tries each write in turn until a crash there leaves that state.
         let rec find write =
             let storage, folderIds, fileId, _ = this.DeletedTree(1, "none")
-            let edit = this.EditOf fileId
+            let edit = submitted folderIds[0] fileId
             let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
             storage.FailWrite write
 
             try
-                (actor.Submit edit "user:test" authorization "corr-crash")
-                    .GetAwaiter()
-                    .GetResult()
+                (actor.Submit edit "user:test" authorization "corr-crash").GetAwaiter().GetResult()
                 |> ignore
-            with
-            | _ -> ()
+            with _ ->
+                ()
 
-            (fst (actorOver storage LibraryTestGrainFactory.Instance.Value))
-                .Repair("corr-repair")
-                .GetAwaiter()
-                .GetResult()
+            (fst (actorOver storage LibraryTestGrainFactory.Instance.Value)).Repair("corr-repair").GetAwaiter().GetResult()
 
-            if (this.ItemIn storage folderIds[0])
-                .Tombstone
-                .IsNone
-               && (this.ItemIn storage fileId).Tombstone.IsSome then
+            if
+                (this.ItemIn storage folderIds[0]).Tombstone.IsNone
+                && (this.Journaled storage).Length = 1
+            then
                 edit, storage, folderIds[0], fileId
             elif write > 40 then
-                failwith "No crash left the folder back and the file deleted."
+                failwith "No crash left only the folder back."
             else
                 find (write + 1)
 
@@ -3672,68 +3415,7 @@ type LibraryActorTests() =
         let edit, storage, folderId, fileId = this.FolderBackFileDeleted()
 
         task {
-            // Another copy deletes the restored, empty folder: its tombstone, its vacated slot, its journal record.
-            let control = storedControl storage
-            let cursor = control.CommittedCursor + 1L
-            let folder = this.ItemIn storage folderId
-            let publicCursor = LibraryTokens.cursor tokenKey repositoryId cursor
-
-            let deletedAgain =
-                { folder with
-                    LastChangeCursor = publicCursor
-                    Namespace = None
-                    Tombstone =
-                        Some
-                            {
-                                DeletedAt = timestamp
-                                DeletedBy = "user:other"
-                                DeleteCursor = publicCursor
-                                LastNamespace = folder.Namespace.Value
-                                LastContentVersionId = None
-                            }
-                }
-
-            storage.Store(
-                "Grace.Library.Item.v2",
-                LibraryRecords.key [ repositoryId.ToString("D")
-                                     "item"
-                                     folderId.ToString("D") ],
-                { SchemaVersion = 1; Item = deletedAgain; LastCursor = cursor }
-            )
-
-            storage.Store(
-                "Grace.Library.Slot.v2",
-                LibraryRecords.key [ repositoryId.ToString("D")
-                                     "slot"
-                                     LibraryDecision.slotKey this.SharedRoot "F1" ],
-                { SchemaVersion = 1; Slot = { Parent = this.SharedRoot; Name = "F1"; OccupantItemId = None }; LastCursor = cursor }
-            )
-
-            storage.Store(
-                LibraryRecords.changeType,
-                LibraryRecords.changeKey repositoryId cursor,
-                {
-                    SchemaVersion = 1
-                    Cursor = cursor
-                    RequestHash = "delete-again"
-                    CorrelationId = "corr-delete-again"
-                    Change =
-                        {
-                            OperationId = Guid.NewGuid()
-                            ChangeKind = ChangeKind.Delete
-                            AcceptedAt = timestamp
-                            AcceptedBy = "user:other"
-                            LibraryCatalogVersion = control.Catalog.Version
-                            Item = deletedAgain
-                            Conflict = None
-                        }
-                    PriorNamespace = folder.Namespace
-                    AddedItemRecord = false
-                    AddedSlotRecord = false
-                }
-            )
-
-            storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), { control with CommittedCursor = cursor })
+            this.DeleteAgain storage folderId
 
             let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
             let! receipt = actor.Submit edit "user:test" authorization "corr-resubmit"
@@ -3747,18 +3429,11 @@ type LibraryActorTests() =
                     && record.Change.ChangeKind = ChangeKind.CreateDirectory)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Change.Value.Item.ItemId, Is.EqualTo fileId)
                     Assert.That((this.ItemIn storage folderId).Tombstone.IsNone, Is.True, "The folder is back again.")
 
-                    Assert.That(
-                        (this.ItemIn storage fileId)
-                            .Namespace
-                            .Value
-                            .Parent
-                            .ItemId,
-                        Is.EqualTo(Some folderId)
-                    )
+                    Assert.That((this.ItemIn storage fileId).Namespace.Value.Parent.ItemId, Is.EqualTo(Some folderId))
 
                     Assert.That(restores.Length, Is.EqualTo 2, "The folder is restored once for each delete.")
                     Assert.That(restores[0].Change.OperationId, Is.Not.EqualTo restores[1].Change.OperationId)
@@ -3767,6 +3442,72 @@ type LibraryActorTests() =
                         Assert.That(this.HasReceipt storage restore.Change.OperationId, Is.True))
             )
         }
+
+    /// Another copy deletes the restored, empty folder: its tombstone, its vacated slot, its journal record.
+    member private this.DeleteAgain (storage: LibraryMemoryTestStorage) (folderId: Guid) =
+        let control = storedControl storage
+        let cursor = control.CommittedCursor + 1L
+        let folder = this.ItemIn storage folderId
+        let publicCursor = LibraryTokens.cursor tokenKey repositoryId cursor
+
+        let deletedAgain =
+            { folder with
+                LastChangeCursor = publicCursor
+                Namespace = None
+                Tombstone =
+                    Some
+                        {
+                            DeletedAt = timestamp
+                            DeletedBy = "user:other"
+                            DeleteCursor = publicCursor
+                            LastNamespace = folder.Namespace.Value
+                            LastContentVersionId = None
+                        }
+            }
+
+        storage.Store(
+            "Grace.Library.Item.v2",
+            LibraryRecords.key [ repositoryId.ToString("D"); "item"; folderId.ToString("D") ],
+            { SchemaVersion = 1; Item = deletedAgain; LastCursor = cursor }
+        )
+
+        storage.Store(
+            "Grace.Library.Slot.v2",
+            LibraryRecords.key
+                [
+                    repositoryId.ToString("D")
+                    "slot"
+                    LibraryDecision.slotKey this.SharedRoot "F1"
+                ],
+            { SchemaVersion = 1; Slot = { Parent = this.SharedRoot; Name = "F1"; OccupantItemId = None }; LastCursor = cursor }
+        )
+
+        storage.Store(
+            LibraryRecords.changeType,
+            LibraryRecords.changeKey repositoryId cursor,
+            {
+                SchemaVersion = 1
+                Cursor = cursor
+                RequestHash = "delete-again"
+                CorrelationId = "corr-delete-again"
+                Change =
+                    {
+                        OperationId = Guid.NewGuid()
+                        ChangeKind = ChangeKind.Delete
+                        AcceptedAt = timestamp
+                        AcceptedBy = "user:other"
+                        LibraryCatalogVersion = control.Catalog.Version
+                        Item = deletedAgain
+                        Conflict = None
+                    }
+                PriorNamespace = folder.Namespace
+                AddedItemRecord = false
+                AddedSlotRecord = false
+            }
+        )
+
+        storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), { control with CommittedCursor = cursor })
+
 
     /// Registers `edit`'s upload again as finished one window before `deadline`, so its deadline moves there.
     member private _.MoveDeadline (edit: LibraryChangeCommand) (deadline: Instant) =
@@ -3795,12 +3536,7 @@ type LibraryActorTests() =
                     reads.Value <- reads.Value + 1
 
                     if reads.Value = 2 then
-                        this.MoveDeadline
-                            edit
-                            (SystemClock
-                                .Instance
-                                .GetCurrentInstant()
-                                .Minus(Duration.FromSeconds 1.0))
+                        this.MoveDeadline edit (SystemClock.Instance.GetCurrentInstant().Minus(Duration.FromSeconds 1.0))
 
             let! receipt = actor.Submit edit "user:test" authorization "corr-deadline"
             LibraryTestGrainFactory.BeforeUploadRead <- ignore
@@ -3808,48 +3544,25 @@ type LibraryActorTests() =
             Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
 
             Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(
-                        (this.ItemIn storage folderIds[0])
-                            .Tombstone
-                            .IsNone,
-                        Is.True,
-                        "The folder is back."
-                    )
+                Action(fun () ->
+                    Assert.That((this.ItemIn storage folderIds[0]).Tombstone.IsNone, Is.True, "The folder is back.")
 
                     Assert.That((this.ItemIn storage fileId).Tombstone.IsNone, Is.True, "The file is back.")
 
-                    Assert.That(
-                        (this.ItemIn storage fileId)
-                            .Namespace
-                            .Value
-                            .Parent
-                            .ItemId,
-                        Is.EqualTo(Some folderIds[0])
-                    ))
+                    Assert.That((this.ItemIn storage fileId).Namespace.Value.Parent.ItemId, Is.EqualTo(Some folderIds[0])))
             )
 
             // A separate submit isn't part of that call: a crash left the folder back and the file deleted, and once the
             // deadline has passed, the resubmit is validated again and refused.
             let edit, storage, _, crashedFileId = this.FolderBackFileDeleted()
 
-            this.MoveDeadline
-                edit
-                (SystemClock
-                    .Instance
-                    .GetCurrentInstant()
-                    .Minus(Duration.FromSeconds 1.0))
+            this.MoveDeadline edit (SystemClock.Instance.GetCurrentInstant().Minus(Duration.FromSeconds 1.0))
 
             let resubmitting, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
             let! resubmitted = resubmitting.Submit edit "user:test" authorization "corr-resubmit-expired"
             Assert.That((receiptOf resubmitted).ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
 
-            Assert.That(
-                (this.ItemIn storage crashedFileId)
-                    .Tombstone
-                    .IsSome,
-                Is.True
-            )
+            Assert.That((this.ItemIn storage crashedFileId).Tombstone.IsSome, Is.True)
         }
 
     /// #1144 review: when a receipt already holds the operation a planned folder restore would use, the edit is refused
@@ -3878,25 +3591,13 @@ type LibraryActorTests() =
             let! result = actor.Submit edit "user:test" authorization "corr-refused"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(result, Is.EqualTo(Error RejectionReason.OperationIdentityMismatch: Result<LibraryOperationReceiptDto, string>))
                     Assert.That(storage.WriteCount, Is.EqualTo before, "The refusal wrote nothing.")
 
-                    Assert.That(
-                        (this.ItemIn storage folderIds[0])
-                            .Tombstone
-                            .IsSome,
-                        Is.True,
-                        "The outer folder stays deleted."
-                    )
+                    Assert.That((this.ItemIn storage folderIds[0]).Tombstone.IsSome, Is.True, "The outer folder stays deleted.")
 
-                    Assert.That(
-                        (this.ItemIn storage folderIds[1])
-                            .Tombstone
-                            .IsSome,
-                        Is.True,
-                        "The inner folder stays deleted."
-                    )
+                    Assert.That((this.ItemIn storage folderIds[1]).Tombstone.IsSome, Is.True, "The inner folder stays deleted.")
 
                     Assert.That((storedControl storage).Pending.IsNone, Is.True)
                     Assert.That(this.HasReceipt storage operationId, Is.False))
@@ -3914,14 +3615,7 @@ type LibraryActorTests() =
             let outerName = String.replicate 60 "a"
             let deeperName = String.replicate 235 "b"
 
-            let names =
-                [|
-                    outerName
-                    deeperName
-                    deeperName
-                    deeperName
-                    deeperName
-                |]
+            let names = [| outerName; deeperName; deeperName; deeperName; deeperName |]
 
             // Gives each deleted folder its long last name, with its vacated slot.
             for index in 0 .. folderIds.Length - 1 do
@@ -3971,7 +3665,7 @@ type LibraryActorTests() =
             LibraryTestGrainFactory.BeforeUploadRead <- ignore
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(
                         result,
                         Is.EqualTo(Error RejectionReason.OperationIdentityMismatch: Result<LibraryOperationReceiptDto, string>),
@@ -4006,19 +3700,12 @@ type LibraryActorTests() =
             let firstChange = (Array.head (this.Journaled storage)).Change.Item
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(outer.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some configuredRoot), "Stored outer folder")
                     Assert.That(firstChange.ItemId, Is.EqualTo folderIds[0])
                     Assert.That(firstChange.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some configuredRoot), "Journaled outer folder")
 
-                    Assert.That(
-                        (this.ItemIn storage fileId)
-                            .Namespace
-                            .Value
-                            .Parent
-                            .ItemId,
-                        Is.EqualTo(Some folderIds[1])
-                    )
+                    Assert.That((this.ItemIn storage fileId).Namespace.Value.Parent.ItemId, Is.EqualTo(Some folderIds[1]))
 
                     Assert.That((storedControl storage).SlotRecordCount, Is.EqualTo 3, "Restoring at free names adds no record."))
             )
@@ -4036,7 +3723,7 @@ type LibraryActorTests() =
             let receipt = receiptOf result
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
 
                     for folderId in folderIds do
@@ -4079,12 +3766,10 @@ type LibraryActorTests() =
             let receipt = receiptOf result
             let file = this.ItemIn storage fileId
 
-            let placed =
-                file.Namespace
-                |> Option.bind (fun ns -> ns.Parent.ItemId)
+            let placed = file.Namespace |> Option.bind (fun ns -> ns.Parent.ItemId)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     if tooLong then
                         Assert.That(
                             receipt.ReasonCode,
@@ -4130,11 +3815,7 @@ type LibraryActorTests() =
 
             let operation = Guid.NewGuid()
 
-            let completedAt =
-                SystemClock
-                    .Instance
-                    .GetCurrentInstant()
-                    .Minus(finishedToSubmit)
+            let completedAt = SystemClock.Instance.GetCurrentInstant().Minus(finishedToSubmit)
 
             let upload =
                 { preparedUpload completedAt with
@@ -4180,7 +3861,7 @@ type LibraryActorTests() =
             let! receipt, storage, fileId, operation = this.SubmitThroughTheWindow (Duration.FromMinutes 1L) (Duration.FromMinutes 61L) "corr-window-passed"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Rejected, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
                     Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
                     Assert.That(this.HasReceipt storage operation, Is.True, "The rejection keeps its receipt.")
@@ -4196,7 +3877,7 @@ type LibraryActorTests() =
             let! receipt, storage, fileId, operation = this.SubmitThroughTheWindow (Duration.FromMinutes 40L) (Duration.FromMinutes 30L) "corr-long-upload"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
                     Assert.That(this.HasReceipt storage operation, Is.True, "The acceptance keeps its receipt.")
                     Assert.That((this.ItemIn storage fileId).ContentRevision, Is.Not.EqualTo(Some "before-edit"), "The file changed."))
@@ -4250,20 +3931,19 @@ type LibraryActorTests() =
 
             let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
 
-            if scenario <> "cleaned-up-session"
-               && scenario <> "expired" then
+            if scenario <> "cleaned-up-session" && scenario <> "expired" then
                 if scenario <> "abandoned" then
                     try
                         let! _ = actor.PrepareContent (startFor upload operation) "corr-invalid-prepare"
                         Assert.Fail("Prepare must reject a different descriptor before reporting expiry.")
-                    with
-                    | :? InvalidOperationException -> ()
+                    with :? InvalidOperationException ->
+                        ()
 
                 try
                     let! _ = actor.Submit edit "user:test" authorization "corr-invalid"
                     Assert.Fail("An invalid upload must fail validation.")
-                with
-                | :? InvalidOperationException -> Assert.That(this.HasReceipt storage operation, Is.False)
+                with :? InvalidOperationException ->
+                    Assert.That(this.HasReceipt storage operation, Is.False)
             else
                 return! this.CheckExpiryReceipt actor storage edit operation fileId
         }
@@ -4278,7 +3958,7 @@ type LibraryActorTests() =
             let! replayed = restarted.Submit edit "user:test" authorization "corr-expiry-replay"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Rejected, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
                     Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
                     Assert.That(this.HasReceipt storage operation, Is.True, "The rejection keeps its receipt.")
@@ -4295,9 +3975,7 @@ type LibraryActorTests() =
             let actor, _ = actorOver (LibraryMemoryTestStorage()) LibraryTestGrainFactory.Instance.Value
             let! prepared = actor.PrepareContent (startFor upload operation) "corr-prepare-again"
 
-            let description =
-                prepared
-                |> Result.map (fun session -> session.LifecycleState)
+            let description = prepared |> Result.map (fun session -> session.LifecycleState)
 
             Assert.That(prepared, Is.EqualTo expected, sprintf "PrepareContent returned %A." description)
         }
@@ -4311,7 +3989,9 @@ type LibraryActorTests() =
         let factory =
             ActorTestHarness.grainFactory (fun kind key ->
                 if kind = typeof<Grace.Actors.Interfaces.IUploadSessionActor> then
-                    if replay then failwith "Receipt replay reopened the upload."
+                    if replay then
+                        failwith "Receipt replay reopened the upload."
+
                     box upload.Actor
                 elif kind = typeof<Grace.Actors.Interfaces.IReminderActor> then
                     box (upload.Reminders.Reminder(unbox<Guid> key))
@@ -4373,6 +4053,192 @@ type LibraryActorTests() =
             }
             :> Task)
 
+    /// #1687: a new file or folder inside folders another copy deleted brings each folder back as the same item, top down,
+    /// then is created inside them under its own operation. Resubmitting it after a restart returns the same receipt and
+    /// writes nothing. On f50f376f6, the actor threw and the copy that sent it stayed blocked.
+    member private this.NewItemFreeName(itemKind: string, depth: int) =
+        task {
+            let storage, folderIds, _, _ = this.DeletedTree(depth, "none")
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let create = this.CreateIn itemKind folderIds[depth - 1] "new"
+            let! receipt = actor.Submit create "user:test" authorization "corr-new"
+            let receipt = receiptOf receipt
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            let created = receipt.Change.Value.Item
+            let journaled = this.Journaled storage
+
+            Assert.Multiple(
+                Action(fun () ->
+                    Assert.That(created.ItemKind, Is.EqualTo itemKind)
+                    Assert.That(created.Namespace.Value.Name, Is.EqualTo "new")
+                    Assert.That(created.Namespace.Value.Parent.ItemId, Is.EqualTo(Some folderIds[depth - 1]))
+                    Assert.That(created.Content.IsSome, Is.EqualTo((itemKind = ItemKind.File)))
+
+                    Assert.That(
+                        journaled |> Array.map (fun record -> record.Change.Item.ItemId),
+                        Is.EqualTo(Array.append folderIds [| created.ItemId |]),
+                        "Each folder comes back top down, then the new item."
+                    )
+
+                    for level in 1..depth do
+                        let folder = this.ItemIn storage folderIds[level - 1]
+                        Assert.That(folder.Tombstone.IsNone, Is.True, $"F{level} is still deleted.")
+                        Assert.That(folder.Namespace.Value.Name, Is.EqualTo $"F{level}")
+                        Assert.That(this.HasReceipt storage journaled[level - 1].Change.OperationId, Is.True)
+
+                    // The seeded tree has a record and a slot for each folder and the deleted file; only the new item adds one.
+                    Assert.That((storedControl storage).ItemRecordCount, Is.EqualTo(depth + 2))
+                    Assert.That((storedControl storage).SlotRecordCount, Is.EqualTo(depth + 2)))
+            )
+
+            let writes = storage.WriteCount
+            let restarted, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! again = restarted.Submit create "user:test" authorization "corr-new-again"
+            Assert.That(receiptOf again, Is.EqualTo receipt)
+            Assert.That(storage.WriteCount, Is.EqualTo writes, "Resubmitting wrote something.")
+        }
+
+    /// #1687: another copy took the deleted folder's name. A live folder there takes the new item in and the deleted
+    /// folder stays deleted. A file there keeps the name, and the folder comes back at its conflict-copy name.
+    member private this.NewItemNameTaken(occupant: string) =
+        task {
+            let storage, folderIds, _, occupantId = this.DeletedTree(1, occupant)
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let create = this.CreateIn ItemKind.File folderIds[0] "new"
+            let! receipt = actor.Submit create "user:test" authorization "corr-new-taken"
+            let receipt = receiptOf receipt
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            let folder = this.ItemIn storage folderIds[0]
+            let parentId = receipt.Change.Value.Item.Namespace.Value.Parent.ItemId
+
+            Assert.Multiple(
+                Action(fun () ->
+                    Assert.That(this.OccupantIn storage this.SharedRoot "F1", Is.EqualTo(Some occupantId))
+
+                    if occupant = "folder" then
+                        Assert.That(folder.Tombstone.IsSome, Is.True, "The deleted folder stays deleted.")
+                        Assert.That(parentId, Is.EqualTo(Some occupantId))
+                    else
+                        let expectedName = Validation.Library.conflictName "Shared" "F1" (LibraryDecision.operationId create) 0
+                        Assert.That(folder.Tombstone.IsNone, Is.True)
+                        Assert.That(folder.Namespace.Value.Name, Is.EqualTo expectedName)
+                        Assert.That(parentId, Is.EqualTo(Some folderIds[0])))
+            )
+        }
+
+    /// #1687: a create refused for its path, its upload, a record limit or a taken restore operation brings no folder back.
+    member private this.NewItemRefused(cause: string) =
+        task {
+            let configuredRoot = if cause = "path" then longRoot else "Shared"
+            let storage, folderIds, _, _ = this.DeletedTree(2, "none", configuredRoot = configuredRoot)
+            let name = if cause = "path" then String.replicate 200 "n" else "new"
+            let create = this.CreateIn ItemKind.File folderIds[1] name
+            let control = storedControl storage
+            let full = LibraryDecision.MaximumRecordCount
+
+            match cause with
+            | "upload" -> this.MoveDeadline create (SystemClock.Instance.GetCurrentInstant().Minus(Duration.FromSeconds 1.0))
+            | "items" -> storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), { control with ItemRecordCount = full })
+            | "slots" -> storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), { control with SlotRecordCount = full })
+            | "operation" ->
+                let inner = this.ItemIn storage folderIds[1]
+
+                let taken =
+                    LibraryDecision.restoreFolderOperationId repositoryId (LibraryDecision.operationId create) inner.ItemId inner.Tombstone.Value.DeleteCursor
+
+                let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+
+                let! unrelated =
+                    actor.Submit (LibraryChangeCommand.CreateDirectory(taken, "unrelated", this.SharedRoot, "unrelated")) "user:test" authorization "corr-taken"
+
+                Assert.That((receiptOf unrelated).Outcome, Is.EqualTo OutcomeKind.Accepted)
+            | _ -> ()
+
+            let before = storedControl storage
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! result = actor.Submit create "user:test" authorization "corr-refused"
+
+            Assert.Multiple(
+                Action(fun () ->
+                    match cause with
+                    | "path" -> Assert.That((receiptOf result).ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
+                    | "upload" -> Assert.That((receiptOf result).ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+                    | "operation" ->
+                        Assert.That(result, Is.EqualTo(Error RejectionReason.OperationIdentityMismatch: Result<LibraryOperationReceiptDto, string>))
+                    | _ -> Assert.That(Result.isError result, Is.True, "A create past the record limit must be refused.")
+
+                    Assert.That(storedControl storage, Is.EqualTo before, "Nothing was committed.")
+
+                    for id in folderIds do
+                        Assert.That((this.ItemIn storage id).Tombstone.IsSome, Is.True, "The folder stays deleted."))
+            )
+        }
+
+    /// #1687: a create crashed after its folder came back, and another copy deleted the folder again. Resubmitting the
+    /// create restores the folder again under a new operation and creates one item.
+    member private this.NewItemFolderDeletedAgain() =
+        let create, storage, folderId, _ = this.FolderBackOnly(fun folderId _ -> this.CreateIn ItemKind.File folderId "new")
+
+        task {
+            this.DeleteAgain storage folderId
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! receipt = actor.Submit create "user:test" authorization "corr-resubmit"
+            let receipt = receiptOf receipt
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+
+            let restores =
+                this.Journaled storage
+                |> Array.filter (fun record ->
+                    record.Change.Item.ItemId = folderId
+                    && record.Change.ChangeKind = ChangeKind.CreateDirectory)
+
+            Assert.Multiple(
+                Action(fun () ->
+                    Assert.That(receipt.Change.Value.Item.Namespace.Value.Parent.ItemId, Is.EqualTo(Some folderId))
+
+                    Assert.That((this.ItemIn storage folderId).Tombstone.IsNone, Is.True, "The folder is back again.")
+
+                    Assert.That(restores.Length, Is.EqualTo 2, "The folder is restored once for each delete.")
+                    Assert.That((this.Journaled storage).Length, Is.EqualTo 4, "Two restores, one delete and one create."))
+            )
+        }
+
+    /// #1687: a move into a deleted folder gets a permanent itemTombstoned receipt, and nothing moves or comes back. On
+    /// f50f376f6, the actor threw.
+    member private this.MoveIntoDeletedFolder() =
+        task {
+            let storage, folderIds, _, occupantId = this.DeletedTree(1, "none")
+            let moving = liveItem occupantId ItemKind.File this.SharedRoot "moving.txt" (Guid.NewGuid())
+            seedOccupant storage moving
+            let before = storedControl storage
+
+            let move =
+                LibraryChangeCommand.Move(
+                    Guid.NewGuid(),
+                    "move-into-deleted",
+                    occupantId,
+                    { ItemId = occupantId; ExpectedNamespaceVersion = moving.Namespace.Value.NamespaceVersion },
+                    { Kind = "item"; LibraryPath = None; ItemId = Some folderIds[0] }
+                )
+
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! receipt = actor.Submit move "user:test" authorization "corr-move"
+            let receipt = receiptOf receipt
+            let restarted, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! again = restarted.Submit move "user:test" authorization "corr-move-again"
+
+            Assert.Multiple(
+                Action(fun () ->
+                    Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned))
+                    Assert.That(receiptOf again, Is.EqualTo receipt)
+                    Assert.That(this.ItemIn storage occupantId, Is.EqualTo moving, "The item stays where it was.")
+
+                    Assert.That((this.ItemIn storage folderIds[0]).Tombstone.IsSome, Is.True, "The folder stays deleted.")
+
+                    Assert.That(storedControl storage, Is.EqualTo before))
+            )
+        }
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with
@@ -4408,34 +4274,39 @@ type LibraryActorTests() =
         | "prepare-after-window" ->
             let operation = Guid.NewGuid()
 
-            let finished =
-                SystemClock.Instance.GetCurrentInstant()
-                - Duration.FromMinutes 61L
+            let finished = SystemClock.Instance.GetCurrentInstant() - Duration.FromMinutes 61L
 
             this.PrepareAgain (operationUpload operation finished) operation (Error RejectionReason.PreparedContentExpired) :> Task
         | "prepare-within-window" ->
             let operation = Guid.NewGuid()
 
-            let upload =
-                operationUpload
-                    operation
-                    (SystemClock.Instance.GetCurrentInstant()
-                     - Duration.FromMinutes 16L)
+            let upload = operationUpload operation (SystemClock.Instance.GetCurrentInstant() - Duration.FromMinutes 16L)
 
             this.PrepareAgain upload operation (Ok upload) :> Task
+        | "new-file-1" -> this.NewItemFreeName(ItemKind.File, 1) :> Task
+        | "new-file-2" -> this.NewItemFreeName(ItemKind.File, 2) :> Task
+        | "new-folder-1" -> this.NewItemFreeName(ItemKind.Directory, 1) :> Task
+        | "new-folder-2" -> this.NewItemFreeName(ItemKind.Directory, 2) :> Task
+        | "new-file-name-taken-by-folder" -> this.NewItemNameTaken "folder" :> Task
+        | "new-file-name-taken-by-file" -> this.NewItemNameTaken "file" :> Task
+        | "new-file-crash" -> this.CrashAtEveryWrite(fun folderId _ -> this.CreateIn ItemKind.File folderId "new") :> Task
+        | "new-folder-crash" -> this.CrashAtEveryWrite(fun folderId _ -> this.CreateIn ItemKind.Directory folderId "new") :> Task
+        | "new-file-refused-path" -> this.NewItemRefused "path" :> Task
+        | "new-file-refused-upload" -> this.NewItemRefused "upload" :> Task
+        | "new-file-refused-items" -> this.NewItemRefused "items" :> Task
+        | "new-file-refused-slots" -> this.NewItemRefused "slots" :> Task
+        | "new-file-refused-operation" -> this.NewItemRefused "operation" :> Task
+        | "new-file-deleted-again" -> this.NewItemFolderDeletedAgain() :> Task
+        | "move-into-deleted" -> this.MoveIntoDeletedFolder() :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
 
     /// The child process's entry: runs one story and prints why it failed, if it did.
     static member RunFolderRestoreChild(scenario: string) =
         try
-            LibraryActorTests()
-                .RunFolderRestore(scenario)
-                .GetAwaiter()
-                .GetResult()
+            LibraryActorTests().RunFolderRestore(scenario).GetAwaiter().GetResult()
 
             0
-        with
-        | ex ->
+        with ex ->
             Console.WriteLine(ex.ToString())
             1
 
@@ -4488,6 +4359,111 @@ type LibraryActorTests() =
     /// #1134: an edit that goes into another copy's live folder checks its path by that folder's own name.
     [<TestCase("live-folder-same-length"); TestCase("live-folder-too-long")>]
     member _.AnEditIntoAnotherCopysFolderChecksThePathByThatFoldersName(scenario: string) = folderRestoreInChild scenario
+
+    /// #1687: a new item inside deleted folders is kept, by the rules an edit follows, whatever took the folder's name
+    /// and wherever a crash lands. A create that's refused, and any move into a deleted folder, brings nothing back.
+    [<TestCase("new-file-1");
+      TestCase("new-file-2");
+      TestCase("new-folder-1");
+      TestCase("new-folder-2");
+      TestCase("new-file-name-taken-by-folder");
+      TestCase("new-file-name-taken-by-file");
+      TestCase("new-file-crash");
+      TestCase("new-folder-crash");
+      TestCase("new-file-refused-path");
+      TestCase("new-file-refused-upload");
+      TestCase("new-file-refused-items");
+      TestCase("new-file-refused-slots");
+      TestCase("new-file-refused-operation");
+      TestCase("new-file-deleted-again");
+      TestCase("move-into-deleted")>]
+    member _.ANewItemOrMoveUnderADeletedFolder(scenario: string) = folderRestoreInChild scenario
+
+    /// #1687: a parent that never existed, or that is a file, isn't a deleted folder. A create or move into one throws the
+    /// error it threw before #1687 and saves nothing, so submitting it again gets the same error and no receipt.
+    [<TestCase("create-file", "missing");
+      TestCase("create-file", "file");
+      TestCase("create-directory", "missing");
+      TestCase("create-directory", "file");
+      TestCase("move", "missing");
+      TestCase("move", "file")>]
+    member this.AParentThatWasNeverAFolderKeepsItsErrorAndSavesNoReceipt(change: string, parentState: string) =
+        task {
+
+
+            let operation = Guid.NewGuid()
+            let parentId = Guid.NewGuid()
+            let parent = { Kind = "item"; LibraryPath = None; ItemId = Some parentId }
+            let moving = liveItem (Guid.NewGuid()) ItemKind.File longRootParent "moving.txt" (Guid.NewGuid())
+
+            let actor, storage, provider =
+                memoryActor (controlWith longRootCatalog 1L 2 2) (fun storage ->
+                    seedOccupant storage moving
+
+                    if parentState = "file" then
+                        seedOccupant storage (liveItem parentId ItemKind.File longRootParent "parent.txt" (Guid.NewGuid())))
+
+            use _provider = provider
+
+            let command =
+                match change with
+                | "create-file" -> LibraryChangeCommand.CreateFile(operation, change, parent, "new", Guid.NewGuid())
+                | "create-directory" -> LibraryChangeCommand.CreateDirectory(operation, change, parent, "new")
+                | _ ->
+                    LibraryChangeCommand.Move(
+                        operation,
+                        change,
+                        moving.ItemId,
+                        { ItemId = moving.ItemId; ExpectedNamespaceVersion = moving.Namespace.Value.NamespaceVersion },
+                        parent
+                    )
+
+            let before = storedControl storage
+            let writes = storage.WriteCount
+
+            for attempt in 1..2 do
+                let! error =
+                    Assert.ThrowsAsync<InvalidOperationException>(
+                        Func<Task>(fun () -> actor.Submit command "user:test" authorization $"corr-{attempt}" :> Task)
+                    )
+
+                Assert.That(error.Message, Is.EqualTo "The Library parent does not identify a live directory.")
+
+            Assert.Multiple(
+                Action(fun () ->
+                    Assert.That(this.HasReceipt storage operation, Is.False, "No receipt is saved.")
+                    Assert.That(storage.WriteCount, Is.EqualTo writes, "Nothing is written.")
+                    Assert.That(storedControl storage, Is.EqualTo before)
+                    Assert.That(this.ItemIn storage moving.ItemId, Is.EqualTo moving))
+            )
+
+        }
+
+    /// #1687: a create into a known deleted folder whose Library is gone can't bring the folder back, so it still gets a
+    /// saved itemTombstoned receipt, as an edit of a deleted file there does.
+    [<Test>]
+    member this.ACreateInADeletedFolderWhoseLibraryIsGoneIsRejectedOnce() =
+        task {
+            let storage, folderIds, _, _ = this.DeletedTree(1, "none", deletedRoot = "Gone")
+            let actor, provider = actorOver storage null
+            use _provider = provider
+            let create = this.CreateIn ItemKind.Directory folderIds[0] "new"
+            let! first = actor.Submit create "user:test" authorization "corr-gone"
+            let writes = storage.WriteCount
+            let! again = actor.Submit create "user:test" authorization "corr-gone-again"
+
+            Assert.Multiple(
+                Action(fun () ->
+                    Assert.That((receiptOf first).ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned))
+                    Assert.That(receiptOf again, Is.EqualTo(receiptOf first))
+                    Assert.That(this.HasReceipt storage (LibraryDecision.operationId create), Is.True)
+                    Assert.That(storage.WriteCount, Is.EqualTo writes, "Resubmitting wrote something.")
+
+                    Assert.That((this.ItemIn storage folderIds[0]).Tombstone.IsSome, Is.True)
+
+                    Assert.That(this.Journaled storage, Is.Empty))
+            )
+        }
 
     /// #1145 "Long upload": a submit 61 minutes after its upload finished is rejected as expired by the window alone,
     /// while the session is still RetentionPending with its binding and manifest.

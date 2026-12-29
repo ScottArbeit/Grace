@@ -124,10 +124,7 @@ module CurrentStateCaptureCliTests =
             relativePath
             (Services.computeSha256ForDirectoryEntries relativePath entries)
             (Services.computeBlake3ForDirectory relativePath entries)
-            (List<DirectoryVersionId>(
-                directoryArray
-                |> Seq.map (fun directory -> directory.DirectoryVersionId)
-            ))
+            (List<DirectoryVersionId>(directoryArray |> Seq.map (fun directory -> directory.DirectoryVersionId)))
             (List<LocalFileVersion>(fileArray))
             (entries |> Seq.sumBy (fun entry -> entry.Size))
             DateTime.UtcNow
@@ -151,8 +148,7 @@ module CurrentStateCaptureCliTests =
         let index = GraceIndex()
 
         for directoryVersion in directories do
-            index.TryAdd(directoryVersion.DirectoryVersionId, directoryVersion)
-            |> ignore
+            index.TryAdd(directoryVersion.DirectoryVersionId, directoryVersion) |> ignore
 
         { GraceStatus.Default with
             Index = index
@@ -199,9 +195,7 @@ module CurrentStateCaptureCliTests =
                 RabinChunking.SuiteName,
                 FileContentHash(ContentAddress.computeBlake3Hex bytes),
                 int64 bytes.Length,
-                [
-                    ContentBlock.Create(blockAddress, 0L, int64 bytes.Length)
-                ]
+                [ ContentBlock.Create(blockAddress, 0L, int64 bytes.Length) ]
             )
 
         FileContentReference.FileManifest { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
@@ -220,8 +214,7 @@ module CurrentStateCaptureCliTests =
         configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
         configuration.ConfigurationDirectory <- configuration.GraceDirectory
 
-        Directory.CreateDirectory(configuration.ConfigurationDirectory)
-        |> ignore
+        Directory.CreateDirectory(configuration.ConfigurationDirectory) |> ignore
 
         saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
         resetConfiguration ()
@@ -257,8 +250,7 @@ module CurrentStateCaptureCliTests =
         use command = connection.CreateCommand()
         command.CommandText <- commandText
 
-        command.Parameters.Add(parameterName, SqliteType.Text)
-        |> ignore
+        command.Parameters.Add(parameterName, SqliteType.Text) |> ignore
 
         command.Parameters[parameterName].Value <- parameterValue
         Convert.ToInt32(command.ExecuteScalar())
@@ -282,7 +274,7 @@ module CurrentStateCaptureCliTests =
             let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot; src; nested |]
 
             match LocalStateDb.validateCompleteStatusTree previousStatus with
-            | Ok () -> ()
+            | Ok() -> ()
             | Error error -> Assert.Fail($"Prior status fixture must be production-valid: {error}")
 
             let differences =
@@ -293,9 +285,7 @@ module CurrentStateCaptureCliTests =
                     |]
                 )
 
-            let updatedStatus, newDirectoryVersions =
-                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                    .Result
+            let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).Result
 
             let rebuiltNested =
                 newDirectoryVersions
@@ -318,20 +308,14 @@ module CurrentStateCaptureCliTests =
             |> should equal Array.empty
 
             match LocalStateDb.validateCompleteStatusTree updatedStatus with
-            | Ok () -> ()
+            | Ok() -> ()
             | Error error -> Assert.Fail($"Updated status must be one complete rooted graph: {error}"))
 
     /// Builds the directory versions a branch save would upload, through the same scan and merge steps as the save command.
     let private buildSaveDirectoryVersions (previousStatus: GraceStatus) (savedDirectoryVersions: DirectoryVersion array) =
-        let differences =
-            (scanForDifferences previousStatus)
-                .GetAwaiter()
-                .GetResult()
+        let differences = (scanForDifferences previousStatus).GetAwaiter().GetResult()
 
-        let updatedStatus, newDirectoryVersions =
-            (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                .GetAwaiter()
-                .GetResult()
+        let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).GetAwaiter().GetResult()
 
         let uploadedDirectoryVersions =
             applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions Array.empty<FileVersion> savedDirectoryVersions newDirectoryVersions
@@ -346,38 +330,26 @@ module CurrentStateCaptureCliTests =
             File.WriteAllText(path, contents)
             File.SetLastWriteTimeUtc(path, lastWriteTimeUtc)
 
-        Directory.CreateDirectory(Path.Combine(root, "src"))
-        |> ignore
+        Directory.CreateDirectory(Path.Combine(root, "src")) |> ignore
 
         let firstWrite = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
         write "edited.txt" "first" firstWrite
         write "unchanged.txt" "unchanged" (firstWrite.AddMinutes(1.0))
 
-        let previousStatus =
-            (createNewGraceStatusFile GraceStatus.Default parseResult)
-                .GetAwaiter()
-                .GetResult()
+        let previousStatus = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
 
         write "edited.txt" "second" (firstWrite.AddMinutes(2.0))
 
-        let differences =
-            (scanForDifferences previousStatus)
-                .GetAwaiter()
-                .GetResult()
+        let differences = (scanForDifferences previousStatus).GetAwaiter().GetResult()
 
-        let updatedStatus, newDirectoryVersions =
-            (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                .GetAwaiter()
-                .GetResult()
+        let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).GetAwaiter().GetResult()
 
         duringUpload ()
 
         applyUploadedFileVersionsToDirectoryVersions Array.empty<FileVersion> newDirectoryVersions
         |> ignore
 
-        (writeGraceStatusFile (syncGraceStatusRootDirectoryHash updatedStatus))
-            .GetAwaiter()
-            .GetResult()
+        (writeGraceStatusFile (syncGraceStatusRootDirectoryHash updatedStatus)).GetAwaiter().GetResult()
         |> ignore
 
         (readGraceStatusFile ()).GetAwaiter().GetResult()
@@ -394,10 +366,7 @@ module CurrentStateCaptureCliTests =
                 Libraries = Array.empty
             }
 
-        match (scanWorkingTreeForDifferencesReadOnly scanInput status)
-            .GetAwaiter()
-            .GetResult()
-            with
+        match (scanWorkingTreeForDifferencesReadOnly scanInput status).GetAwaiter().GetResult() with
         | Ok differences ->
             differences
             |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
@@ -421,14 +390,7 @@ module CurrentStateCaptureCliTests =
 
             File.WriteAllText(unchanged, "edited later")
 
-            Assert.That(
-                scanReadOnly configuration status,
-                Is.EqualTo<_ array>(
-                    [|
-                        DifferenceType.Change, RelativePath "src/unchanged.txt"
-                    |]
-                )
-            ))
+            Assert.That(scanReadOnly configuration status, Is.EqualTo<_ array>([| DifferenceType.Change, RelativePath "src/unchanged.txt" |])))
 
     /// Edits made while a save uploads aren't in that save, so the next scan must find them.
     [<Test>]
@@ -452,9 +414,7 @@ module CurrentStateCaptureCliTests =
     /// Scans with the scan that `useSaveScan` chooses: the one a save uses, or the read-only one Watch and Doctor use.
     let private scanWith useSaveScan configuration status =
         if useSaveScan then
-            (scanForDifferences status)
-                .GetAwaiter()
-                .GetResult()
+            (scanForDifferences status).GetAwaiter().GetResult()
             |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
             |> Seq.toArray
         else
@@ -471,14 +431,7 @@ module CurrentStateCaptureCliTests =
             File.WriteAllText(path, "second, and longer")
             File.SetLastWriteTimeUtc(path, lastWriteTimeUtc)
 
-            Assert.That(
-                scanWith useSaveScan configuration status,
-                Is.EqualTo<_ array>(
-                    [|
-                        DifferenceType.Change, RelativePath "src/edited.txt"
-                    |]
-                )
-            ))
+            Assert.That(scanWith useSaveScan configuration status, Is.EqualTo<_ array>([| DifferenceType.Change, RelativePath "src/edited.txt" |])))
 
     /// Editing the file a link points to changes neither the link's own write time nor its size, so a scan must read it. A link whose file is
     /// gone can't be read, and must not make the scan fail.
@@ -490,32 +443,17 @@ module CurrentStateCaptureCliTests =
             File.WriteAllText(content, "first")
 
             try
-                File.CreateSymbolicLink(Path.Combine(root, "link.txt"), content)
-                |> ignore
-            with
-            | :? IOException as ex when
-                OperatingSystem.IsWindows()
-                && ex.HResult = 0x80070522
-                ->
+                File.CreateSymbolicLink(Path.Combine(root, "link.txt"), content) |> ignore
+            with :? IOException as ex when OperatingSystem.IsWindows() && ex.HResult = 0x80070522 ->
                 Assert.Ignore("Windows requires permission to create file symlinks.")
 
-            let status =
-                (createNewGraceStatusFile GraceStatus.Default parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
 
             Assert.That(scanWith useSaveScan configuration status, Is.Empty)
 
             File.WriteAllText(content, "other")
 
-            Assert.That(
-                scanWith useSaveScan configuration status,
-                Is.EqualTo<_ array>(
-                    [|
-                        DifferenceType.Change, RelativePath "link.txt"
-                    |]
-                )
-            )
+            Assert.That(scanWith useSaveScan configuration status, Is.EqualTo<_ array>([| DifferenceType.Change, RelativePath "link.txt" |]))
 
             File.Delete content
             Assert.That(scanWith useSaveScan configuration status, Is.Empty))
@@ -535,10 +473,7 @@ module CurrentStateCaptureCliTests =
             Assert.That(fileInfo.Exists, Is.True)
             File.SetLastWriteTimeUtc(path, before.AddMinutes(1.0))
 
-            match (createLocalFileVersion fileInfo)
-                .GetAwaiter()
-                .GetResult()
-                with
+            match (createLocalFileVersion fileInfo).GetAwaiter().GetResult() with
             | Some file -> Assert.That(file.LastWriteTimeUtc, Is.EqualTo(before))
             | None -> Assert.Fail("The file could not be read."))
 
@@ -553,13 +488,8 @@ module CurrentStateCaptureCliTests =
 
             if useLink then
                 try
-                    File.CreateSymbolicLink(Path.Combine(root, "link.txt"), path)
-                    |> ignore
-                with
-                | :? IOException as ex when
-                    OperatingSystem.IsWindows()
-                    && ex.HResult = 0x80070522
-                    ->
+                    File.CreateSymbolicLink(Path.Combine(root, "link.txt"), path) |> ignore
+                with :? IOException as ex when OperatingSystem.IsWindows() && ex.HResult = 0x80070522 ->
                     Assert.Ignore("Windows requires permission to create file symlinks.")
 
             let relativePath = if useLink then RelativePath "link.txt" else RelativePath "content.txt"
@@ -586,11 +516,7 @@ module CurrentStateCaptureCliTests =
 
             try
                 File.CreateSymbolicLink(link, content) |> ignore
-            with
-            | :? IOException as ex when
-                OperatingSystem.IsWindows()
-                && ex.HResult = 0x80070522
-                ->
+            with :? IOException as ex when OperatingSystem.IsWindows() && ex.HResult = 0x80070522 ->
                 Assert.Ignore("Windows requires permission to create file symlinks.")
 
             let empty = (readGraceStatusFile ()).GetAwaiter().GetResult()
@@ -601,8 +527,7 @@ module CurrentStateCaptureCliTests =
             for file in directory.Files do
                 let local = file.ToLocalFileVersion DateTime.UtcNow
 
-                Directory.CreateDirectory(Path.GetDirectoryName(local.FullObjectPath))
-                |> ignore
+                Directory.CreateDirectory(Path.GetDirectoryName(local.FullObjectPath)) |> ignore
 
                 File.Copy(local.FullName, local.FullObjectPath, true)
 
@@ -610,7 +535,8 @@ module CurrentStateCaptureCliTests =
             let previous, _ = buildSaveDirectoryVersions empty Array.empty
             let dto = { DirectoryVersionDto.Default with DirectoryVersion = directory }
 
-            if removeContent then File.Delete(content)
+            if removeContent then
+                File.Delete(content)
 
             updateWorkingDirectory previous incoming [| dto |] ReferenceId.Empty correlationId
             |> fun task -> task.GetAwaiter().GetResult()
@@ -637,8 +563,7 @@ module CurrentStateCaptureCliTests =
     [<Test>]
     let ``issue1142 first save in a new repository builds every directory version with the configured identity`` () =
         withTempRepo (fun root configuration ->
-            Directory.CreateDirectory(Path.Combine(root, "docs", "nested"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "docs", "nested")) |> ignore
 
             File.WriteAllText(Path.Combine(root, "first.txt"), "first save")
             File.WriteAllText(Path.Combine(root, "docs", "nested", "second.txt"), "nested first save")
@@ -650,10 +575,7 @@ module CurrentStateCaptureCliTests =
 
             // With no previous root, the save command asks for no saved directory versions and makes no server call.
             let savedDirectoryVersions =
-                match (getSavedDirectoryVersionsForRootDirectory previousStatus.RootDirectoryId correlationId)
-                    .GetAwaiter()
-                    .GetResult()
-                    with
+                match (getSavedDirectoryVersionsForRootDirectory previousStatus.RootDirectoryId correlationId).GetAwaiter().GetResult() with
                 | Ok saved -> saved
                 | Error error -> failwith $"Expected no saved directory versions for a new repository, got: {error.Error}"
 
@@ -665,13 +587,7 @@ module CurrentStateCaptureCliTests =
             |> Seq.map (fun directoryVersion -> string directoryVersion.RelativePath)
             |> Seq.sort
             |> Seq.toArray
-            |> should
-                equal
-                [|
-                    Constants.RootDirectoryPath
-                    "docs"
-                    "docs/nested"
-                |]
+            |> should equal [| Constants.RootDirectoryPath; "docs"; "docs/nested" |]
 
             assertConfiguredIdentity configuration uploadedDirectoryVersions
 
@@ -690,10 +606,7 @@ module CurrentStateCaptureCliTests =
             uploadedDirectoryVersions
             |> Seq.filter (fun directoryVersion -> directoryVersion.RelativePath = RelativePath "docs/nested")
             |> Seq.exactlyOne
-            |> fun nested ->
-                nested.Files
-                |> Seq.map (fun file -> string file.RelativePath)
-                |> Seq.toArray
+            |> fun nested -> nested.Files |> Seq.map (fun file -> string file.RelativePath) |> Seq.toArray
             |> should equal [| "docs/nested/second.txt" |]
 
             for localDirectoryVersion in reachableDirectoryVersions updatedStatus do
@@ -704,7 +617,7 @@ module CurrentStateCaptureCliTests =
                 )
 
             match LocalStateDb.validateCompleteStatusTree updatedStatus with
-            | Ok () -> ()
+            | Ok() -> ()
             | Error error -> Assert.Fail($"First-save status must be one complete rooted graph: {error}"))
 
     /// Verifies that a save in an already-initialized repository keeps the configured identity on new and rebuilt directory versions.
@@ -713,18 +626,14 @@ module CurrentStateCaptureCliTests =
         withTempRepo (fun root configuration ->
             File.WriteAllText(Path.Combine(root, "existing.txt"), "already saved")
 
-            let initializedStatus =
-                (createNewGraceStatusFile GraceStatus.Default parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            let initializedStatus = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
 
             Assert.That(initializedStatus.RootDirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
 
             for localDirectoryVersion in initializedStatus.Index.Values do
                 Assert.That(localDirectoryVersion.RepositoryId, Is.EqualTo(configuration.RepositoryId))
 
-            Directory.CreateDirectory(Path.Combine(root, "added"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "added")) |> ignore
 
             File.WriteAllText(Path.Combine(root, "added", "new.txt"), "added after initialization")
 
@@ -735,27 +644,21 @@ module CurrentStateCaptureCliTests =
             |> Seq.map (fun directoryVersion -> string directoryVersion.RelativePath)
             |> Seq.sort
             |> Seq.toArray
-            |> should
-                equal
-                [|
-                    Constants.RootDirectoryPath
-                    "added"
-                |]
+            |> should equal [| Constants.RootDirectoryPath; "added" |]
 
             assertConfiguredIdentity configuration uploadedDirectoryVersions
 
             Assert.That(updatedStatus.RootDirectoryId, Is.Not.EqualTo(initializedStatus.RootDirectoryId), "Adding a directory rebuilds the root.")
 
             match LocalStateDb.validateCompleteStatusTree updatedStatus with
-            | Ok () -> ()
+            | Ok() -> ()
             | Error error -> Assert.Fail($"Updated status must be one complete rooted graph: {error}"))
 
     /// Verifies that directory delete removes subtree reference from nearest surviving parent.
     [<Test>]
     let ``directory delete removes subtree reference from nearest surviving parent`` () =
         withTempRepo (fun root configuration ->
-            Directory.CreateDirectory(Path.Combine(root, "src"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "src")) |> ignore
 
             let rootId = Guid.NewGuid()
             let srcId = Guid.NewGuid()
@@ -767,15 +670,7 @@ module CurrentStateCaptureCliTests =
             let src = directoryVersion configuration srcId (RelativePath "src") [| deletedId |] Seq.empty
             let previousRoot = directoryVersion configuration rootId Constants.RootDirectoryPath [| srcId |] Seq.empty
 
-            let previousStatus =
-                graceStatusFromDirectories
-                    previousRoot
-                    [|
-                        previousRoot
-                        src
-                        deleted
-                        nestedDeleted
-                    |]
+            let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot; src; deleted; nestedDeleted |]
 
             let differences =
                 List<FileSystemDifference>(
@@ -787,9 +682,7 @@ module CurrentStateCaptureCliTests =
                 )
 
             /// Builds updated status test data used to exercise CLI current State Capture behavior.
-            let updatedStatus, newDirectoryVersions =
-                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                    .Result
+            let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).Result
 
             updatedStatus.Index.Values
             |> Seq.exists (fun directoryVersion -> directoryVersion.RelativePath = RelativePath "src/old")
@@ -801,40 +694,29 @@ module CurrentStateCaptureCliTests =
 
             let updatedRoot = updatedStatus.Index[updatedStatus.RootDirectoryId]
 
-            updatedRoot.DirectoryVersionId
-            |> should not' (equal rootId)
+            updatedRoot.DirectoryVersionId |> should not' (equal rootId)
 
             updatedRoot.Directories.Count |> should equal 1
 
             let updatedSrc = updatedStatus.Index[updatedRoot.Directories[0]]
 
-            updatedSrc.RelativePath
-            |> should equal (RelativePath "src")
+            updatedSrc.RelativePath |> should equal (RelativePath "src")
 
-            updatedSrc.DirectoryVersionId
-            |> should not' (equal srcId)
+            updatedSrc.DirectoryVersionId |> should not' (equal srcId)
 
             updatedSrc.Directories
-            |> Seq.exists (fun directoryId ->
-                directoryId = deletedId
-                || directoryId = nestedDeletedId)
+            |> Seq.exists (fun directoryId -> directoryId = deletedId || directoryId = nestedDeletedId)
             |> should equal false
 
             newDirectoryVersions
             |> Seq.map (fun directoryVersion -> directoryVersion.RelativePath)
-            |> should
-                equivalent
-                [
-                    RelativePath "src"
-                    Constants.RootDirectoryPath
-                ])
+            |> should equivalent [ RelativePath "src"; Constants.RootDirectoryPath ])
 
     /// Verifies that directory delete preserves sibling that differs only by case.
     [<Test>]
     let ``directory delete preserves sibling that differs only by case`` () =
         withTempRepo (fun root configuration ->
-            Directory.CreateDirectory(Path.Combine(root, "src"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "src")) |> ignore
 
             let rootId = Guid.NewGuid()
             let srcId = Guid.NewGuid()
@@ -847,16 +729,7 @@ module CurrentStateCaptureCliTests =
             let src = directoryVersion configuration srcId (RelativePath "src") [| deletedId; survivingId |] Seq.empty
             let previousRoot = directoryVersion configuration rootId Constants.RootDirectoryPath [| srcId |] Seq.empty
 
-            let previousStatus =
-                graceStatusFromDirectories
-                    previousRoot
-                    [|
-                        previousRoot
-                        src
-                        deleted
-                        deletedNested
-                        surviving
-                    |]
+            let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot; src; deleted; deletedNested; surviving |]
 
             let differences =
                 List<FileSystemDifference>(
@@ -867,9 +740,7 @@ module CurrentStateCaptureCliTests =
                 )
 
             /// Builds updated status test data used to exercise CLI current State Capture behavior.
-            let updatedStatus, newDirectoryVersions =
-                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                    .Result
+            let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).Result
 
             updatedStatus.Index.Values
             |> Seq.exists (fun directoryVersion -> directoryVersion.RelativePath = RelativePath "src/Foo")
@@ -879,16 +750,14 @@ module CurrentStateCaptureCliTests =
             |> Seq.exists (fun directoryVersion -> directoryVersion.RelativePath = RelativePath "src/Foo/nested")
             |> should equal false
 
-            updatedStatus.Index.ContainsKey(survivingId)
-            |> should equal true
+            updatedStatus.Index.ContainsKey(survivingId) |> should equal true
 
             let updatedRoot = updatedStatus.Index[updatedStatus.RootDirectoryId]
             updatedRoot.Directories.Count |> should equal 1
 
             let updatedSrc = updatedStatus.Index[updatedRoot.Directories[0]]
 
-            updatedSrc.RelativePath
-            |> should equal (RelativePath "src")
+            updatedSrc.RelativePath |> should equal (RelativePath "src")
 
             updatedSrc.Directories
             |> Seq.map (fun directoryId -> updatedStatus.Index[directoryId].RelativePath)
@@ -896,12 +765,7 @@ module CurrentStateCaptureCliTests =
 
             newDirectoryVersions
             |> Seq.map (fun directoryVersion -> directoryVersion.RelativePath)
-            |> should
-                equivalent
-                [
-                    RelativePath "src"
-                    Constants.RootDirectoryPath
-                ])
+            |> should equivalent [ RelativePath "src"; Constants.RootDirectoryPath ])
 
     /// Verifies that directory delete for unknown path is ignored without changing root.
     [<Test>]
@@ -919,12 +783,9 @@ module CurrentStateCaptureCliTests =
                 )
 
             /// Builds updated status test data used to exercise CLI current State Capture behavior.
-            let updatedStatus, newDirectoryVersions =
-                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                    .Result
+            let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).Result
 
-            updatedStatus.RootDirectoryId
-            |> should equal previousStatus.RootDirectoryId
+            updatedStatus.RootDirectoryId |> should equal previousStatus.RootDirectoryId
 
             updatedStatus.RootDirectorySha256Hash
             |> should equal previousStatus.RootDirectorySha256Hash
@@ -932,8 +793,7 @@ module CurrentStateCaptureCliTests =
             updatedStatus.RootDirectoryBlake3Hash
             |> should equal previousStatus.RootDirectoryBlake3Hash
 
-            updatedStatus.Index.Count
-            |> should equal previousStatus.Index.Count
+            updatedStatus.Index.Count |> should equal previousStatus.Index.Count
 
             newDirectoryVersions.Count |> should equal 0)
 
@@ -954,20 +814,16 @@ module CurrentStateCaptureCliTests =
                 )
 
             /// Builds updated status test data used to exercise CLI current State Capture behavior.
-            let updatedStatus, newDirectoryVersions =
-                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                    .Result
+            let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).Result
 
             let updatedRoot = updatedStatus.Index[updatedStatus.RootDirectoryId]
 
-            updatedRoot.DirectoryVersionId
-            |> should not' (equal rootId)
+            updatedRoot.DirectoryVersionId |> should not' (equal rootId)
 
             updatedRoot.Files.Count |> should equal 0
             newDirectoryVersions.Count |> should equal 1
 
-            newDirectoryVersions[0].RelativePath
-            |> should equal Constants.RootDirectoryPath)
+            newDirectoryVersions[0].RelativePath |> should equal Constants.RootDirectoryPath)
 
     /// Verifies that empty directory delete removes child reference from root.
     [<Test>]
@@ -987,9 +843,7 @@ module CurrentStateCaptureCliTests =
                 )
 
             /// Builds updated status test data used to exercise CLI current State Capture behavior.
-            let updatedStatus, newDirectoryVersions =
-                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                    .Result
+            let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).Result
 
             updatedStatus.Index.Values
             |> Seq.exists (fun directoryVersion -> directoryVersion.RelativePath = RelativePath "empty")
@@ -997,14 +851,12 @@ module CurrentStateCaptureCliTests =
 
             let updatedRoot = updatedStatus.Index[updatedStatus.RootDirectoryId]
 
-            updatedRoot.DirectoryVersionId
-            |> should not' (equal rootId)
+            updatedRoot.DirectoryVersionId |> should not' (equal rootId)
 
             updatedRoot.Directories.Count |> should equal 0
             newDirectoryVersions.Count |> should equal 1
 
-            newDirectoryVersions[0].RelativePath
-            |> should equal Constants.RootDirectoryPath)
+            newDirectoryVersions[0].RelativePath |> should equal Constants.RootDirectoryPath)
 
     /// Verifies that empty directory additions create directory-version status without uploaded files.
     [<Test>]
@@ -1025,9 +877,7 @@ module CurrentStateCaptureCliTests =
                     |]
                 )
 
-            let updatedStatus, newDirectoryVersions =
-                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                    .Result
+            let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).Result
 
             let emptyDirectory =
                 updatedStatus.Index.Values
@@ -1075,15 +925,7 @@ module CurrentStateCaptureCliTests =
             let oldRoot = directoryVersion configuration oldRootId oldRootRelativePath [| oldContentId; oldEmptyChildId |] Seq.empty
             let previousRoot = directoryVersion configuration rootId Constants.RootDirectoryPath [| oldRootId |] Seq.empty
 
-            let previousStatus =
-                graceStatusFromDirectories
-                    previousRoot
-                    [|
-                        previousRoot
-                        oldRoot
-                        oldContent
-                        oldEmptyChild
-                    |]
+            let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot; oldRoot; oldContent; oldEmptyChild |]
 
             let differences =
                 List<FileSystemDifference>(
@@ -1095,9 +937,7 @@ module CurrentStateCaptureCliTests =
                     |]
                 )
 
-            let updatedStatus, newDirectoryVersions =
-                (getNewGraceStatusAndDirectoryVersions previousStatus differences)
-                    .Result
+            let updatedStatus, newDirectoryVersions = (getNewGraceStatusAndDirectoryVersions previousStatus differences).Result
 
             updatedStatus.Index.Values
             |> Seq.exists (fun directoryVersion -> directoryVersion.RelativePath = oldRootRelativePath)
@@ -1121,12 +961,7 @@ module CurrentStateCaptureCliTests =
 
             newRoot.Directories
             |> Seq.map (fun directoryId -> updatedStatus.Index[directoryId].RelativePath)
-            |> should
-                equivalent
-                [|
-                    newContentRelativePath
-                    newEmptyChildRelativePath
-                |]
+            |> should equivalent [| newContentRelativePath; newEmptyChildRelativePath |]
 
             let newContent =
                 updatedStatus.Index.Values
@@ -1156,23 +991,17 @@ module CurrentStateCaptureCliTests =
             let root = directoryVersion configuration rootId Constants.RootDirectoryPath [| emptyId |] Seq.empty
             let status = graceStatusFromDirectories root [| root; empty |]
 
-            (writeGraceStatusFile status)
-                .GetAwaiter()
-                .GetResult()
+            (writeGraceStatusFile status).GetAwaiter().GetResult()
 
-            (upsertObjectCache status.Index.Values)
-                .GetAwaiter()
-                .GetResult()
+            (upsertObjectCache status.Index.Values).GetAwaiter().GetResult()
 
             let readBack = (readGraceStatusFile ()).GetAwaiter().GetResult()
 
-            readBack.Index.ContainsKey(emptyId)
-            |> should equal true
+            readBack.Index.ContainsKey(emptyId) |> should equal true
 
             let readBackEmpty = readBack.Index[emptyId]
 
-            readBackEmpty.RelativePath
-            |> should equal (RelativePath "empty")
+            readBackEmpty.RelativePath |> should equal (RelativePath "empty")
 
             readBackEmpty.Directories.Count |> should equal 0
             readBackEmpty.Files.Count |> should equal 0
@@ -1210,17 +1039,13 @@ module CurrentStateCaptureCliTests =
         let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
 
         try
-            Directory.CreateDirectory(Path.Combine(root, "empty"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "empty")) |> ignore
 
-            Directory.CreateDirectory(Path.Combine(root, "ignored"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "ignored")) |> ignore
 
-            Directory.CreateDirectory(Path.Combine(root, "library"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
 
-            Directory.CreateDirectory(graceDirectory)
-            |> ignore
+            Directory.CreateDirectory(graceDirectory) |> ignore
 
             let previousRoot = rootDirectoryVersion rootDirectoryId rootSha
             let previousStatus = graceStatusFromDirectories previousRoot [| previousRoot |]
@@ -1235,20 +1060,15 @@ module CurrentStateCaptureCliTests =
                     Libraries = [| "library" |]
                 }
 
-            match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus)
-                .Result
-                with
+            match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus).Result with
             | Error error -> Assert.Fail($"Expected scan success, got: {error}")
             | Ok differences ->
                 differences
                 |> Seq.map (fun difference -> difference.DifferenceType, difference.FileSystemEntryType, difference.RelativePath)
-                |> should
-                    equal
-                    [|
-                        DifferenceType.Add, FileSystemEntryType.Directory, RelativePath "empty"
-                    |]
+                |> should equal [| DifferenceType.Add, FileSystemEntryType.Directory, RelativePath "empty" |]
         finally
-            if Directory.Exists(root) then Directory.Delete(root, true)
+            if Directory.Exists(root) then
+                Directory.Delete(root, true)
 
     /// Verifies that materialization creates empty directories carried by directory-version DTOs.
     [<Test>]
@@ -1307,12 +1127,11 @@ module CurrentStateCaptureCliTests =
     let ``capture refuses unreadable edits and additions before copying`` (tracked: bool) =
         withTempRepo (fun root _ ->
             let path = Path.Combine(root, "locked.txt")
-            if tracked then File.WriteAllText(path, "original")
 
-            let status =
-                (createNewGraceStatusFile GraceStatus.Default parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            if tracked then
+                File.WriteAllText(path, "original")
+
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
 
             File.WriteAllText(path, "changed and longer")
             use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
@@ -1325,10 +1144,7 @@ module CurrentStateCaptureCliTests =
                     CreateSaveReference = fun _ _ -> failwith "Created a partial Save."
                 }
 
-            match (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .GetAwaiter()
-                .GetResult()
-                with
+            match (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).GetAwaiter().GetResult() with
             | Error error -> Assert.That(error.Error, Does.Contain("locked.txt"))
             | Ok _ -> Assert.Fail("Capture succeeded with an unreadable file."))
 
@@ -1338,27 +1154,21 @@ module CurrentStateCaptureCliTests =
     let ``building DirectoryVersions refuses a file locked after scanning`` (tracked: bool) =
         withTempRepo (fun root _ ->
             let path = Path.Combine(root, "late.txt")
-            if tracked then File.WriteAllText(path, "original")
 
-            let status =
-                (createNewGraceStatusFile GraceStatus.Default parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            if tracked then
+                File.WriteAllText(path, "original")
+
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
 
             File.WriteAllText(path, "changed and longer")
 
-            let differences =
-                (scanForDifferences status)
-                    .GetAwaiter()
-                    .GetResult()
+            let differences = (scanForDifferences status).GetAwaiter().GetResult()
 
             use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
             let error =
-                Assert.Catch<IOException> (fun () ->
-                    (getNewGraceStatusAndDirectoryVersions status differences)
-                        .GetAwaiter()
-                        .GetResult()
+                Assert.Catch<IOException>(fun () ->
+                    (getNewGraceStatusAndDirectoryVersions status differences).GetAwaiter().GetResult()
                     |> ignore)
 
             Assert.That(error.Message, Does.Contain("late.txt")))
@@ -1366,30 +1176,24 @@ module CurrentStateCaptureCliTests =
     /// A copy failure must include the underlying filesystem reason even when the command collects diagnostics.
     [<Test>]
     let ``capture copy retains the operating system error`` () =
-        withTempRepo (fun root _ ->
+        withTempRepo (fun root configuration ->
+            // Grace refuses to copy files for a storage provider it can't upload to.
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
             let path = Path.Combine(root, "edit.txt")
 
-            let status =
-                (createNewGraceStatusFile GraceStatus.Default parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
 
             File.WriteAllText(path, "changed")
 
-            let changes =
-                (scanForDifferences status)
-                    .GetAwaiter()
-                    .GetResult()
+            let changes = (scanForDifferences status).GetAwaiter().GetResult()
 
             File.Delete(path)
             let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
             use _collect = collectFileErrors errors
 
             let failure =
-                Assert.Catch<IOException> (fun () ->
-                    (copyUpdatedFilesToObjectCacheWithoutProgress changes)
-                        .GetAwaiter()
-                        .GetResult()
+                Assert.Catch<IOException>(fun () ->
+                    (copyUpdatedFilesToObjectCacheWithoutProgress changes).GetAwaiter().GetResult()
                     |> ignore)
 
             Assert.That(failure.Message, Does.Contain("edit.txt"))
@@ -1400,18 +1204,15 @@ module CurrentStateCaptureCliTests =
     let private failOnTwoChangedFiles (step: string) (quiet: bool) =
         let mutable failure: exn = null
 
-        withTempRepo (fun root _ ->
-            let paths =
-                [ "first.txt"; "second.txt" ]
-                |> List.map (fun name -> Path.Combine(root, name))
+        withTempRepo (fun root configuration ->
+            // Grace refuses to copy files for a storage provider it can't upload to.
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            let paths = [ "first.txt"; "second.txt" ] |> List.map (fun name -> Path.Combine(root, name))
 
             for path in paths do
                 File.WriteAllText(path, "original")
 
-            let status =
-                (createNewGraceStatusFile GraceStatus.Default parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
 
             for path in paths do
                 File.WriteAllText(path, "changed and longer")
@@ -1425,12 +1226,10 @@ module CurrentStateCaptureCliTests =
             /// Runs a step the way `grace branch save` does.
             let run (action: unit -> Task<'T>) =
                 try
-                    (stopOnFailedRead (fun () -> Grace.CLI.Command.Branch.stopSaveOnFileErrors "save" correlationId errors) action)
-                        .GetAwaiter()
-                        .GetResult()
+                    (stopOnFailedRead (fun () -> Grace.CLI.Command.Branch.stopSaveOnFileErrors "save" correlationId errors) action).GetAwaiter().GetResult()
                     |> ignore
-                with
-                | ex -> failure <- ex
+                with ex ->
+                    failure <- ex
 
             if step = "scan" then
                 let held =
@@ -1477,12 +1276,7 @@ module CurrentStateCaptureCliTests =
         | error ->
             Assert.That(error.Error, Does.StartWith("No save was created."))
 
-            Assert.That(
-                error.Error,
-                Does
-                    .Contain("first.txt")
-                    .And.Contain("second.txt")
-            )
+            Assert.That(error.Error, Does.Contain("first.txt").And.Contain("second.txt"))
 
     /// Normal output gathers nothing, so the step's own error names every file.
     [<TestCase("scan")>]
@@ -1492,12 +1286,7 @@ module CurrentStateCaptureCliTests =
         let failure = failOnTwoChangedFiles step false
         Assert.That(failure, Is.InstanceOf<IOException>())
 
-        Assert.That(
-            failure.Message,
-            Does
-                .Contain("first.txt")
-                .And.Contain("second.txt")
-        )
+        Assert.That(failure.Message, Does.Contain("first.txt").And.Contain("second.txt"))
 
     /// The new index shares its LocalDirectoryVersions with the earlier Grace Status, so a build that fails on a later file must not
     /// have applied an earlier one. The same Grace Status must then work once the file can be read.
@@ -1507,17 +1296,9 @@ module CurrentStateCaptureCliTests =
             for name in [ "first.txt"; "second.txt" ] do
                 File.WriteAllText(Path.Combine(root, name), "original")
 
-            let status =
-                (createNewGraceStatusFile GraceStatus.Default parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
 
-            for name in
-                [
-                    "first.txt"
-                    "second.txt"
-                    "third.txt"
-                ] do
+            for name in [ "first.txt"; "second.txt"; "third.txt" ] do
                 File.WriteAllText(Path.Combine(root, name), "changed and longer")
 
             let differences =
@@ -1538,18 +1319,14 @@ module CurrentStateCaptureCliTests =
                 |> Seq.toList
 
             /// Builds the new DirectoryVersions from the same Grace Status each time.
-            let build () =
-                (getNewGraceStatusAndDirectoryVersions status differences)
-                    .GetAwaiter()
-                    .GetResult()
+            let build () = (getNewGraceStatusAndDirectoryVersions status differences).GetAwaiter().GetResult()
 
             let before = contents status
 
             do
                 use _held = new FileStream(Path.Combine(root, "second.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
-                Assert.Catch<IOException>(fun () -> build () |> ignore)
-                |> ignore
+                Assert.Catch<IOException>(fun () -> build () |> ignore) |> ignore
 
             Assert.That((contents status = before), Is.True, $"{contents status}")
             let updated, _ = build ()
@@ -1562,10 +1339,8 @@ module CurrentStateCaptureCliTests =
             let previous = Dictionary<RelativePath, LocalDirectoryVersion>()
 
             let error =
-                Assert.Catch<IOException> (fun () ->
-                    (collectDirectoriesAndFiles (RelativePath "vanished") previous GraceStatus.Default parseResult)
-                        .GetAwaiter()
-                        .GetResult()
+                Assert.Catch<IOException>(fun () ->
+                    (collectDirectoriesAndFiles (RelativePath "vanished") previous GraceStatus.Default parseResult).GetAwaiter().GetResult()
                     |> ignore)
 
             Assert.That(error.Message, Does.Contain("vanished")))
@@ -1626,10 +1401,7 @@ module CurrentStateCaptureCliTests =
 
             Task.FromResult(Ok(GraceReturnValue.Create response request.CorrelationId))
 
-        let result =
-            (Grace.CLI.Command.Branch.annotateHandlerWith annotate resolve lookup parsed)
-                .GetAwaiter()
-                .GetResult()
+        let result = (Grace.CLI.Command.Branch.annotateHandlerWith annotate resolve lookup parsed).GetAwaiter().GetResult()
 
         match result with
         | Error error -> Assert.Fail(error.Error)
@@ -1666,16 +1438,7 @@ module CurrentStateCaptureCliTests =
             let referenceId = Guid.NewGuid()
 
             let request, saves =
-                runBranchAnnotate
-                    configuration
-                    ReferenceDto.Default
-                    unexpectedLookup
-                    [|
-                        "--branch-name"
-                        "main"
-                        "--reference-id"
-                        string referenceId
-                    |]
+                runBranchAnnotate configuration ReferenceDto.Default unexpectedLookup [| "--branch-name"; "main"; "--reference-id"; string referenceId |]
 
             Assert.That(saves, Is.Empty)
             Assert.That(request.BranchName, Is.EqualTo("main"))
@@ -1704,13 +1467,7 @@ module CurrentStateCaptureCliTests =
             let selectors =
                 match selection with
                 | "id" -> [| "--branch-id"; string selectedId |]
-                | "other repository" ->
-                    [|
-                        "--repository-name"
-                        "other"
-                        "-b"
-                        selectedName
-                    |]
+                | "other repository" -> [| "--repository-name"; "other"; "-b"; selectedName |]
                 | _ -> [| "--branch-name"; selectedName |]
 
             let latest =
@@ -1743,7 +1500,7 @@ module CurrentStateCaptureCliTests =
 
             let request, saves = runBranchAnnotate configuration localReference lookup selectors
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(saves, Is.Empty)
                 Assert.That(request.TargetReferenceId, Is.EqualTo(latest.ReferenceId))
                 Assert.That(request.BranchId, Is.EqualTo(string selectedId))
@@ -1783,14 +1540,11 @@ module CurrentStateCaptureCliTests =
                         Task.FromResult(Ok(GraceReturnValue.Create BranchDto.Default correlationId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations (Some explicitReferenceId) branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations (Some explicitReferenceId) branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal explicitReferenceId
+            captured.TargetReferenceId |> should equal explicitReferenceId
 
             captured.Source |> should equal ExplicitReference
             captured.CreatedSaveMessage |> should equal None
@@ -1834,20 +1588,15 @@ module CurrentStateCaptureCliTests =
                         Task.FromResult(graceStatus rootDirectoryId rootSha)
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal savedReferenceId
+            captured.TargetReferenceId |> should equal savedReferenceId
 
-            captured.RootDirectoryId
-            |> should equal rootDirectoryId
+            captured.RootDirectoryId |> should equal rootDirectoryId
 
-            captured.RootDirectoryBlake3Hash
-            |> should equal rootBlake3
+            captured.RootDirectoryBlake3Hash |> should equal rootBlake3
 
             captured.Source |> should equal GraceWatch
             readStatusCalled |> should equal false
@@ -1870,23 +1619,17 @@ module CurrentStateCaptureCliTests =
                         Task.FromResult(Ok(Guid.NewGuid()))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal savedReferenceId
+            captured.TargetReferenceId |> should equal savedReferenceId
 
-            captured.RootDirectoryId
-            |> should equal rootDirectoryId
+            captured.RootDirectoryId |> should equal rootDirectoryId
 
-            captured.RootDirectorySha256Hash
-            |> should equal rootSha
+            captured.RootDirectorySha256Hash |> should equal rootSha
 
-            captured.RootDirectoryBlake3Hash
-            |> should equal rootBlake3
+            captured.RootDirectoryBlake3Hash |> should equal rootBlake3
 
             captured.Source |> should equal ExistingReference
             createSaveCalled |> should equal false
@@ -1910,33 +1653,25 @@ module CurrentStateCaptureCliTests =
                         Task.FromResult(Ok(createdSaveId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
+            captured.TargetReferenceId |> should equal createdSaveId
 
-            captured.TargetReferenceId
-            |> should not' (equal staleReferenceId)
+            captured.TargetReferenceId |> should not' (equal staleReferenceId)
 
-            captured.RootDirectoryId
-            |> should equal rootDirectoryId
+            captured.RootDirectoryId |> should equal rootDirectoryId
 
-            captured.RootDirectorySha256Hash
-            |> should equal rootSha
+            captured.RootDirectorySha256Hash |> should equal rootSha
 
-            captured.RootDirectoryBlake3Hash
-            |> should equal rootBlake3
+            captured.RootDirectoryBlake3Hash |> should equal rootBlake3
 
             captured.Source |> should equal CreatedSave
 
             createdSaveRoot.Sha256Hash |> should equal rootSha
 
-            createdSaveRoot.Blake3Hash
-            |> should equal rootBlake3
+            createdSaveRoot.Blake3Hash |> should equal rootBlake3
         | Error error -> Assert.Fail($"Expected mismatched BLAKE3 reference to create a new save, got: {error.Error}")
 
     /// Verifies that unchanged child branch does not use parent based on reference.
@@ -1957,30 +1692,150 @@ module CurrentStateCaptureCliTests =
                     fun rootDirectoryVersion _ ->
                         createdSave <- true
 
-                        rootDirectoryVersion.DirectoryVersionId
-                        |> should equal rootDirectoryId
+                        rootDirectoryVersion.DirectoryVersionId |> should equal rootDirectoryId
 
-                        rootDirectoryVersion.Sha256Hash
-                        |> should equal rootSha
+                        rootDirectoryVersion.Sha256Hash |> should equal rootSha
 
-                        rootDirectoryVersion.Blake3Hash
-                        |> should equal rootBlake3
+                        rootDirectoryVersion.Blake3Hash |> should equal rootBlake3
 
                         Task.FromResult(Ok(createdSaveId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
+            captured.TargetReferenceId |> should equal createdSaveId
 
             captured.Source |> should equal CreatedSave
             createdSave |> should equal true
         | Error error -> Assert.Fail($"Expected implicit Save success, got: {error.Error}")
+
+    /// A switch may prepare a rename in either order, but may not start building a colliding tree.
+    [<TestCase("collision")>]
+    [<TestCase("addFirst")>]
+    [<TestCase("deleteFirst")>]
+    let SwitchSaveSiblings (scenario: string) =
+        let status = graceStatus rootDirectoryId rootSha
+
+        status.Index[rootDirectoryId].Files.Add(fileVersion "Foo.fs" "old")
+
+        let add = FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File "foo.fs"
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+
+        let changes =
+            match scenario with
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+
+        let mutable built = false
+        let build _ _ = built <- true
+        let command = System.CommandLine.Command("switch")
+        command.Options.Add(Common.Options.output)
+        let parsed = command.Parse([| "--output"; "Json" |])
+
+        let result =
+            try
+                Grace.CLI.Command.Branch.prepareSwitchSave correlationId build status (List<FileSystemDifference>(changes))
+            with :? InvalidOperationException as ex ->
+                Assert.Fail($"Switch preflight threw instead of returning GraceError: {ex.Message}")
+                reraise ()
+
+        if scenario = "collision" then
+            Assert.That(built, Is.False)
+            use output = new StringWriter()
+            let original = Console.Out
+
+            try
+                Console.SetOut(output)
+
+                match result with
+                | Ok _ -> Assert.Fail("Allowed a colliding switch Save.")
+                | Error error ->
+                    let exitCode = Grace.CLI.Command.Branch.reportSwitchError parsed error
+                    Assert.That(exitCode, Is.EqualTo(-1))
+            finally
+                Console.SetOut(original)
+
+            use document = System.Text.Json.JsonDocument.Parse(output.ToString())
+            let root = document.RootElement
+            Assert.That(root.GetProperty("CorrelationId").GetString(), Is.EqualTo(correlationId))
+            Assert.That(root.GetProperty("Error").GetString(), Does.Contain("colliding").And.Contain("foo.fs"))
+            Assert.That(output.ToString(), Does.Not.Contain("Stack trace"))
+        else
+            Assert.That(Result.isOk result, Is.True)
+            Assert.That(built, Is.True)
+
+    /// All update-index output modes must validate the newly scanned status before replacing local state.
+    [<TestCase("foo.fs", false)>]
+    [<TestCase("Other.fs", true)>]
+    let UpdateIndexSiblings (second: string, allowed: bool) =
+        let status = graceStatus rootDirectoryId rootSha
+        let files = status.Index[rootDirectoryId].Files
+        files.Add(fileVersion "Foo.fs" "first")
+        files.Add(fileVersion second "second")
+        let mutable written = false
+        let write () = Grace.CLI.Command.Maintenance.writeUpdatedIndexStatus (fun _ -> written <- true) status
+
+        try
+            write ()
+        with :? InvalidOperationException as ex when not allowed ->
+            Assert.That(ex.Message, Does.Contain("colliding"))
+
+        Assert.That(written, Is.EqualTo(allowed))
+
+    /// Exercise the last point before cache writes, including a repair and both rename orders.
+    [<TestCase("collision", false)>]
+    [<TestCase("directory", false)>]
+    [<TestCase("repair", true)>]
+    [<TestCase("addFirst", true)>]
+    [<TestCase("deleteFirst", true)>]
+    let SiblingPreflight (scenario: string, allowed: bool) =
+        let status = graceStatus rootDirectoryId rootSha
+        let files = status.Index[rootDirectoryId].Files
+        files.Add(fileVersion "Foo.fs" "existing")
+
+        if scenario = "repair" then
+            files.Add(fileVersion "foo.fs" "other")
+
+        let kind =
+            if scenario = "directory" then
+                FileSystemEntryType.Directory
+            else
+                FileSystemEntryType.File
+
+        let add = FileSystemDifference.Create DifferenceType.Add kind "foo.fs"
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+
+        let changes =
+            match scenario with
+            | "repair" -> [ remove ]
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+
+        let mutable cached = false
+
+        let operations =
+            { defaultOperations (branch true ReferenceDto.Default) with
+                ReadGraceStatus = fun () -> Task.FromResult(status)
+                ScanForDifferences = fun _ -> Task.FromResult(List<FileSystemDifference>(changes))
+                CopyUpdatedFilesToObjectCache =
+                    fun _ ->
+                        cached <- true
+                        Task.FromResult(Seq.empty<LocalFileVersion>)
+                UploadFileVersions = fun _ -> Task.FromResult(Error(GraceError.Create "Reached upload" correlationId))
+            }
+
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
+
+        Assert.That(cached, Is.EqualTo(allowed), "Unexpected cache write decision")
+
+        match result with
+        | Error error when allowed -> Assert.That(error.Error, Is.EqualTo("Reached upload"))
+        | Error error -> Assert.That(error.Error, Does.Contain("colliding"))
+        | Ok _ -> Assert.Fail("Unexpected Save.")
 
     /// Verifies that local changes auto create save with annotate message.
     [<Test>]
@@ -2026,35 +1881,97 @@ module CurrentStateCaptureCliTests =
                         Task.FromResult(Ok(createdSaveId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
+            captured.TargetReferenceId |> should equal createdSaveId
 
-            captured.RootDirectoryId
-            |> should equal updatedRootId
+            captured.RootDirectoryId |> should equal updatedRootId
 
-            captured.RootDirectoryBlake3Hash
-            |> should equal createdSaveRoot.Blake3Hash
+            captured.RootDirectoryBlake3Hash |> should equal createdSaveRoot.Blake3Hash
 
-            createdSaveRoot.Blake3Hash
-            |> should not' (equal (Blake3Hash String.Empty))
+            createdSaveRoot.Blake3Hash |> should not' (equal (Blake3Hash String.Empty))
 
             captured.Source |> should equal CreatedSave
 
             captured.CreatedSaveMessage
             |> should equal (Some branchAnnotateImplicitSaveMessage)
 
-            saveMessage
-            |> should equal branchAnnotateImplicitSaveMessage
+            saveMessage |> should equal branchAnnotateImplicitSaveMessage
 
             uploadedDirectories |> should equal true
             appliedStatus |> should equal true
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
+
+    /// Annotate's implicit Save must preserve the times of both uploaded files and unchanged siblings for the next scan.
+    [<Test>]
+    let ``scan after annotate skips unchanged files and finds edits to either size or write time`` () =
+        withTempRepo (fun root configuration ->
+            let sibling = Path.Combine(root, "sibling.txt")
+            let added = Path.Combine(root, "added.txt")
+            let firstWrite = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+            File.WriteAllText(sibling, "first")
+            File.SetLastWriteTimeUtc(sibling, firstWrite)
+
+            let previousStatus = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            let savedRoot = (getRootDirectoryVersion previousStatus).ToDirectoryVersion
+
+            File.WriteAllText(added, "second")
+            File.SetLastWriteTimeUtc(added, firstWrite.AddMinutes(1.0))
+            let siblingTime = File.GetLastWriteTimeUtc sibling
+            let addedTime = File.GetLastWriteTimeUtc added
+            let mutable appliedStatus = GraceStatus.Default
+            let mutable appliedRoot = LocalDirectoryVersion.Default
+
+            let operations =
+                { defaultOperations (branch true ReferenceDto.Default) with
+                    ReadGraceStatus = fun () -> Task.FromResult(previousStatus)
+                    ScanForDifferences = scanForDifferences
+                    BuildUpdatedGraceStatus = getNewGraceStatusAndDirectoryVersions
+                    UploadFileVersions = fun files -> Task.FromResult(Ok(files |> Seq.map (fun file -> file.ToFileVersion) |> Seq.toArray))
+                    GetSavedDirectoryVersions = fun _ -> Task.FromResult(Ok [| savedRoot |])
+                    ApplyGraceStatusIncremental =
+                        fun status versions _ ->
+                            appliedStatus <- status
+                            appliedRoot <- Seq.exactlyOne versions
+                            Task.FromResult(())
+                }
+
+            match (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).GetAwaiter().GetResult() with
+            | Error error -> Assert.Fail(error.Error)
+            | Ok captured -> Assert.That(captured.Source, Is.EqualTo(CreatedSave))
+
+            for directory in [ appliedRoot; getRootDirectoryVersion appliedStatus ] do
+                let times =
+                    directory.Files
+                    |> Seq.map (fun file -> file.RelativePath, file.LastWriteTimeUtc)
+                    |> dict
+
+                Assert.That(times[RelativePath "added.txt"], Is.EqualTo(addedTime))
+                Assert.That(times[RelativePath "sibling.txt"], Is.EqualTo(siblingTime))
+
+            let whileLocked =
+                use _added = new FileStream(added, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                use _sibling = new FileStream(sibling, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                scanReadOnly configuration appliedStatus
+
+            Assert.That(whileLocked, Is.Empty)
+            File.WriteAllText(added, "edited")
+            File.SetLastWriteTimeUtc(added, addedTime.AddMinutes(1.0))
+            File.WriteAllText(sibling, "longer")
+            File.SetLastWriteTimeUtc(sibling, siblingTime)
+
+            Assert.That(
+                scanReadOnly configuration appliedStatus,
+                Is.EquivalentTo(
+                    [|
+                        DifferenceType.Change, RelativePath "added.txt"
+                        DifferenceType.Change, RelativePath "sibling.txt"
+                    |]
+                )
+            ))
 
     /// Verifies that delete only file changes create save after directory upload and then apply local status.
     [<Test>]
@@ -2118,36 +2035,27 @@ module CurrentStateCaptureCliTests =
                         Task.FromResult(())
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None saveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None saveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
+            captured.TargetReferenceId |> should equal createdSaveId
 
             captured.Source |> should equal CreatedSave
 
-            captured.RootDirectoryId
-            |> should equal updatedRootId
+            captured.RootDirectoryId |> should equal updatedRootId
 
-            uploadedFileVersions
-            |> Seq.isEmpty
-            |> should equal true
+            uploadedFileVersions |> Seq.isEmpty |> should equal true
 
             savedDirectoryVersions.Count |> should equal 1
 
-            savedDirectoryVersions[0].DirectoryVersionId
-            |> should equal updatedRootId
+            savedDirectoryVersions[0].DirectoryVersionId |> should equal updatedRootId
 
-            createdSaveRoot.DirectoryVersionId
-            |> should equal updatedRootId
+            createdSaveRoot.DirectoryVersionId |> should equal updatedRootId
 
             createdSaveMessage |> should equal saveMessage
 
-            appliedStatus.RootDirectoryId
-            |> should equal updatedRootId
+            appliedStatus.RootDirectoryId |> should equal updatedRootId
 
             appliedDirectoryVersions
             |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
@@ -2163,13 +2071,7 @@ module CurrentStateCaptureCliTests =
 
             operationOrder
             |> Seq.toArray
-            |> should
-                equal
-                [|
-                    "upload-directories"
-                    "create-save"
-                    "apply-status"
-                |]
+            |> should equal [| "upload-directories"; "create-save"; "apply-status" |]
         | Error error -> Assert.Fail($"Expected delete-only auto-save success, got: {error.Error}")
 
     /// Verifies that changed file upload selection comes from updated directory versions.
@@ -2182,7 +2084,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 changedPath
                 (Sha256Hash "changed-file-sha")
-                (Blake3Hash "changed-file-blake3")
+                (Blake3Hash(String.replicate 64 "a"))
                 true
                 42L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2193,7 +2095,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
                 (Sha256Hash "unchanged-file-sha")
-                (Blake3Hash "unchanged-file-blake3")
+                (Blake3Hash(String.replicate 64 "b"))
                 true
                 43L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2238,7 +2140,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 changedPath
                 (Sha256Hash "changed-file-sha")
-                (Blake3Hash "changed-file-blake3")
+                (Blake3Hash(String.replicate 64 "a"))
                 false
                 12L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2290,22 +2192,17 @@ module CurrentStateCaptureCliTests =
                 CreateSaveReference = fun _ _ -> Task.FromResult(Ok(createdSaveId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
+            captured.TargetReferenceId |> should equal createdSaveId
 
             uploadedFiles.Count |> should equal 1
 
-            uploadedFiles[0].RelativePath
-            |> should equal changedPath
+            uploadedFiles[0].RelativePath |> should equal changedPath
 
-            uploadedFiles[0].Sha256Hash
-            |> should equal changedFile.Sha256Hash
+            uploadedFiles[0].Sha256Hash |> should equal changedFile.Sha256Hash
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
 
     /// Verifies that local changes save directory versions with enriched uploaded file versions.
@@ -2370,32 +2267,25 @@ module CurrentStateCaptureCliTests =
                 CreateSaveReference = fun _ _ -> Task.FromResult(Ok(createdSaveId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
+            captured.TargetReferenceId |> should equal createdSaveId
 
             savedDirectoryFiles.Count |> should equal 1
 
-            savedDirectoryFiles[0].Blake3Hash
-            |> should equal uploadedFile.Blake3Hash
+            savedDirectoryFiles[0].Blake3Hash |> should equal uploadedFile.Blake3Hash
 
-            savedDirectoryFiles[0]
-                .ContentReference
-                .ReferenceType
+            savedDirectoryFiles[0].ContentReference.ReferenceType
             |> should equal FileContentReferenceType.FileManifest
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
 
-    /// Verifies that local changes preserve trusted manifest reference when unchanged sibling blake3 is unknown.
+    /// An unchanged file without BLAKE3 cannot borrow a saved manifest using only its path and SHA-256.
     [<Test>]
-    let ``local changes preserve trusted manifest reference when unchanged sibling BLAKE3 is unknown`` () =
+    let ``local changes refuse an unchanged sibling without BLAKE3 before saving`` () =
         let updatedRootId = Guid.NewGuid()
         let updatedRootSha = Sha256Hash "updated-root-sha"
-        let createdSaveId = Guid.NewGuid()
         let changedPath = RelativePath "src/changed.txt"
         let unchangedPath = RelativePath "src/unknown-blake3-large.bin"
         let changedPayload = Encoding.UTF8.GetBytes("changed whole-file payload")
@@ -2412,17 +2302,6 @@ module CurrentStateCaptureCliTests =
                 true
                 DateTime.UtcNow
 
-        let unchangedLocalFile =
-            LocalFileVersion.CreateWithHashes
-                unchangedPath
-                (sha256Hash unchangedPayload)
-                (Blake3Hash String.Empty)
-                true
-                (int64 unchangedPayload.Length)
-                (Grace.Shared.Utilities.getCurrentInstant ())
-                true
-                DateTime.UtcNow
-
         let trustedUnchangedFile =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
@@ -2435,6 +2314,7 @@ module CurrentStateCaptureCliTests =
                 DateTime.UtcNow
 
         let uploadedChangedFile = changedFile.ToFileVersion
+        let unchangedLocalFile = { trustedUnchangedFile with Blake3Hash = String.Empty }
         let savedManifestFile = trustedUnchangedFile.ToFileVersion
         savedManifestFile.ContentReference <- manifestReferenceFor unchangedPayload
 
@@ -2451,8 +2331,6 @@ module CurrentStateCaptureCliTests =
                 (List<FileVersion>([| savedManifestFile |]))
                 trustedUnchangedFile.Size
 
-        /// Tracks saved Directory Files changes so this scenario can assert the resulting side effect explicitly.
-        let mutable savedDirectoryFiles = List<FileVersion>()
 
         let differences =
             List<FileSystemDifference>(
@@ -2483,32 +2361,16 @@ module CurrentStateCaptureCliTests =
                 BuildUpdatedGraceStatus = fun _ _ -> Task.FromResult(updatedStatus, List<LocalDirectoryVersion>([| updatedRoot |]))
                 UploadFileVersions = fun _ -> Task.FromResult(Ok [| uploadedChangedFile |])
                 GetSavedDirectoryVersions = fun _ -> Task.FromResult(Ok [| savedRoot |])
-                UploadDirectoryVersions =
-                    fun directoryVersions ->
-                        savedDirectoryFiles <- directoryVersions[0].Files
-                        Task.FromResult(Ok())
-                CreateSaveReference = fun _ _ -> Task.FromResult(Ok(createdSaveId))
+                UploadDirectoryVersions = fun _ -> failwith "Uploaded a DirectoryVersion with an invalid file."
+                CreateSaveReference = fun _ _ -> failwith "Created a Save with an invalid file."
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let error =
+            Assert.Throws<ArgumentException>(fun () ->
+                (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).GetAwaiter().GetResult()
+                |> ignore)
 
-        match result with
-        | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
-
-            let unchangedSavedFile =
-                savedDirectoryFiles
-                |> Seq.find (fun fileVersion -> fileVersion.RelativePath = unchangedPath)
-
-            unchangedSavedFile.Blake3Hash
-            |> should equal trustedUnchangedFile.Blake3Hash
-
-            unchangedSavedFile.ContentReference.ReferenceType
-            |> should equal FileContentReferenceType.FileManifest
-        | Error error -> Assert.Fail($"Expected unknown local BLAKE3 manifest preservation success, got: {error.Error}")
+        Assert.That(error.ParamName, Is.EqualTo "blake3Hash")
 
     /// Verifies that local changes do not preserve trusted manifest reference when populated blake3 conflicts.
     [<Test>]
@@ -2536,7 +2398,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
                 (sha256Hash unchangedPayload)
-                (Blake3Hash "conflicting-local-blake3")
+                (Blake3Hash(String.replicate 64 "c"))
                 true
                 (int64 unchangedPayload.Length)
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2610,21 +2472,17 @@ module CurrentStateCaptureCliTests =
                 CreateSaveReference = fun _ _ -> Task.FromResult(Ok(createdSaveId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
+            captured.TargetReferenceId |> should equal createdSaveId
 
             let unchangedSavedFile =
                 savedDirectoryFiles
                 |> Seq.find (fun fileVersion -> fileVersion.RelativePath = unchangedPath)
 
-            unchangedSavedFile.Blake3Hash
-            |> should equal conflictingLocalFile.Blake3Hash
+            unchangedSavedFile.Blake3Hash |> should equal conflictingLocalFile.Blake3Hash
 
             unchangedSavedFile.ContentReference.ReferenceType
             |> should equal FileContentReferenceType.WholeFileContent
@@ -2732,40 +2590,32 @@ module CurrentStateCaptureCliTests =
                         Task.FromResult(Ok(createdSaveId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
+            captured.TargetReferenceId |> should equal createdSaveId
 
-            captured.RootDirectoryId
-            |> should equal updatedRootId
+            captured.RootDirectoryId |> should equal updatedRootId
 
             savedDirectoryVersions.Count |> should equal 1
 
             let savedDirectoryVersion = savedDirectoryVersions[0]
 
-            savedDirectoryVersion.Files.Count
-            |> should equal 2
+            savedDirectoryVersion.Files.Count |> should equal 2
 
             let unchangedSavedFile =
                 savedDirectoryVersion.Files
                 |> Seq.find (fun fileVersion -> fileVersion.RelativePath = unchangedPath)
 
-            unchangedSavedFile.Blake3Hash
-            |> should equal savedManifestFile.Blake3Hash
+            unchangedSavedFile.Blake3Hash |> should equal savedManifestFile.Blake3Hash
 
             unchangedSavedFile.ContentReference.ReferenceType
             |> should equal FileContentReferenceType.FileManifest
 
-            createdSaveRoot.Sha256Hash
-            |> should equal savedDirectoryVersion.Sha256Hash
+            createdSaveRoot.Sha256Hash |> should equal savedDirectoryVersion.Sha256Hash
 
-            createdSaveRoot.Blake3Hash
-            |> should equal savedDirectoryVersion.Blake3Hash
+            createdSaveRoot.Blake3Hash |> should equal savedDirectoryVersion.Blake3Hash
 
             appliedStatus.RootDirectorySha256Hash
             |> should equal savedDirectoryVersion.Sha256Hash
@@ -2777,11 +2627,9 @@ module CurrentStateCaptureCliTests =
                 appliedDirectoryVersions
                 |> Seq.find (fun directoryVersion -> directoryVersion.DirectoryVersionId = updatedRootId)
 
-            appliedRoot.Sha256Hash
-            |> should equal savedDirectoryVersion.Sha256Hash
+            appliedRoot.Sha256Hash |> should equal savedDirectoryVersion.Sha256Hash
 
-            appliedRoot.Blake3Hash
-            |> should equal savedDirectoryVersion.Blake3Hash
+            appliedRoot.Blake3Hash |> should equal savedDirectoryVersion.Blake3Hash
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
 
     /// Verifies that local changes do not apply local status when save reference creation fails.
@@ -2813,15 +2661,12 @@ module CurrentStateCaptureCliTests =
                 CreateSaveReference = fun _ _ -> Task.FromResult(Error(GraceError.Create "save reference failed" correlationId))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured -> Assert.Fail($"Expected save-reference failure, got: {captured}")
         | Error error ->
-            error.Error
-            |> should contain "save reference failed"
+            error.Error |> should contain "save reference failed"
 
             appliedStatus |> should equal false
 
@@ -2836,8 +2681,7 @@ module CurrentStateCaptureCliTests =
         try
             Directory.CreateDirectory(root) |> ignore
 
-            Directory.CreateDirectory(graceDirectory)
-            |> ignore
+            Directory.CreateDirectory(graceDirectory) |> ignore
 
             let payload = Encoding.UTF8.GetBytes("same sha, different blake3")
             File.WriteAllBytes(filePath, payload)
@@ -2848,7 +2692,7 @@ module CurrentStateCaptureCliTests =
                 LocalFileVersion.CreateWithHashes
                     relativePath
                     (sha256Hash payload)
-                    (Blake3Hash "stale-or-wrong-blake3")
+                    (Blake3Hash(String.replicate 64 "d"))
                     false
                     fileInfo.Length
                     (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2862,8 +2706,7 @@ module CurrentStateCaptureCliTests =
 
             let index = GraceIndex()
 
-            index.TryAdd(rootDirectoryId, previousRoot)
-            |> ignore
+            index.TryAdd(rootDirectoryId, previousRoot) |> ignore
 
             let previousStatus =
                 { GraceStatus.Default with
@@ -2883,20 +2726,17 @@ module CurrentStateCaptureCliTests =
                     Libraries = Array.empty
                 }
 
-            match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus)
-                .Result
-                with
+            match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus).Result with
             | Error error -> Assert.Fail($"Expected scan success, got: {error}")
             | Ok differences ->
                 differences.Count |> should equal 1
 
-                differences[0].DifferenceType
-                |> should equal DifferenceType.Change
+                differences[0].DifferenceType |> should equal DifferenceType.Change
 
-                differences[0].RelativePath
-                |> should equal relativePath
+                differences[0].RelativePath |> should equal relativePath
         finally
-            if Directory.Exists(root) then Directory.Delete(root, true)
+            if Directory.Exists(root) then
+                Directory.Delete(root, true)
 
     /// Verifies that update working directory replaces same sha file when blake3 changes.
     [<Test>]
@@ -2904,8 +2744,8 @@ module CurrentStateCaptureCliTests =
         withTempRepo (fun root configuration ->
             let relativePath = RelativePath "collision.txt"
             let sharedSha256Hash = Sha256Hash "same-sha256"
-            let previousBlake3Hash = Blake3Hash "previous-blake3"
-            let updatedBlake3Hash = Blake3Hash "updated-blake3"
+            let previousBlake3Hash = Blake3Hash(String.replicate 64 "e")
+            let updatedBlake3Hash = Blake3Hash(String.replicate 64 "f")
             let previousBytes = Encoding.UTF8.GetBytes("old-bytes")
             let updatedBytes = Encoding.UTF8.GetBytes("new-bytes")
             let workingFilePath = Path.Combine(root, string relativePath)
@@ -2939,8 +2779,7 @@ module CurrentStateCaptureCliTests =
 
             let previousIndex = GraceIndex()
 
-            previousIndex.TryAdd(rootDirectoryId, previousRoot)
-            |> ignore
+            previousIndex.TryAdd(rootDirectoryId, previousRoot) |> ignore
 
             let previousStatus = { GraceStatus.Default with Index = previousIndex; RootDirectoryId = rootDirectoryId; RootDirectorySha256Hash = rootSha }
 
@@ -2966,11 +2805,9 @@ module CurrentStateCaptureCliTests =
             let previousObjectPath = previousFile.FullObjectPath
             let updatedObjectPath = updatedLocalFile.FullObjectPath
 
-            previousObjectPath
-            |> should not' (equal updatedObjectPath)
+            previousObjectPath |> should not' (equal updatedObjectPath)
 
-            Directory.CreateDirectory(Path.GetDirectoryName(previousObjectPath))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(previousObjectPath)) |> ignore
 
             File.WriteAllBytes(previousObjectPath, previousBytes)
 
@@ -2984,8 +2821,7 @@ module CurrentStateCaptureCliTests =
             updateWorkingDirectory previousStatus updatedStatus [| updatedDto |] ReferenceId.Empty correlationId
             |> fun task -> task.GetAwaiter().GetResult()
 
-            File.ReadAllBytes(workingFilePath)
-            |> should equal updatedBytes)
+            File.ReadAllBytes(workingFilePath) |> should equal updatedBytes)
 
     /// Verifies that read only current state scan treats missing stored blake3 as unknown when sha 256 still matches.
     [<Test>]
@@ -2998,25 +2834,25 @@ module CurrentStateCaptureCliTests =
         try
             Directory.CreateDirectory(root) |> ignore
 
-            Directory.CreateDirectory(graceDirectory)
-            |> ignore
+            Directory.CreateDirectory(graceDirectory) |> ignore
 
             let payload = Encoding.UTF8.GetBytes("same sha, missing blake3")
             File.WriteAllBytes(filePath, payload)
 
             let fileInfo = FileInfo(filePath)
 
-            let priorFile =
+            let recordedFile =
                 LocalFileVersion.CreateWithHashes
                     relativePath
                     (sha256Hash payload)
-                    (Blake3Hash String.Empty)
+                    (ContentAddress.computeBlake3Hex payload)
                     false
                     fileInfo.Length
                     (Grace.Shared.Utilities.getCurrentInstant ())
                     true
                     (fileInfo.LastWriteTimeUtc.AddSeconds(-10.0))
 
+            let priorFile = { recordedFile with Blake3Hash = String.Empty }
             let previousRoot = rootDirectoryVersion rootDirectoryId rootSha
 
             previousRoot.Files <- List<LocalFileVersion>([| priorFile |])
@@ -3024,8 +2860,7 @@ module CurrentStateCaptureCliTests =
 
             let index = GraceIndex()
 
-            index.TryAdd(rootDirectoryId, previousRoot)
-            |> ignore
+            index.TryAdd(rootDirectoryId, previousRoot) |> ignore
 
             let previousStatus =
                 { GraceStatus.Default with
@@ -3045,13 +2880,12 @@ module CurrentStateCaptureCliTests =
                     Libraries = Array.empty
                 }
 
-            match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus)
-                .Result
-                with
+            match (scanWorkingTreeForDifferencesReadOnly scanInput previousStatus).Result with
             | Error error -> Assert.Fail($"Expected scan success, got: {error}")
             | Ok differences -> differences.Count |> should equal 0
         finally
-            if Directory.Exists(root) then Directory.Delete(root, true)
+            if Directory.Exists(root) then
+                Directory.Delete(root, true)
 
     /// Verifies that created save reference id is parsed from response properties.
     [<Test>]
@@ -3093,15 +2927,12 @@ module CurrentStateCaptureCliTests =
                         Task.FromResult(Ok(Guid.NewGuid()))
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let result = (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).Result
 
         match result with
         | Ok captured -> Assert.Fail($"Expected Save-disabled failure, got: {captured}")
         | Error error ->
-            error.Error
-            |> should contain "Save is disabled on this branch"
+            error.Error |> should contain "Save is disabled on this branch"
 
             uploadedFiles |> should equal false
             createdSave |> should equal false

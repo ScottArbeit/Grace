@@ -27,7 +27,7 @@ module Synthetic =
 
     let v1 = tag "v1" 1L
     let v2 = tag "v2" 2L
-    let previousV1 = tag "v1" 0L
+    let previousV1 = tag "V1" 0L
     let mutable jsonOutput = false
     let mutable watchRunning = true
     let recordedRootId = Guid.NewGuid()
@@ -54,6 +54,7 @@ module Synthetic =
         | ByBlake3 of string * string
 
     let requests = ResizeArray<Request>()
+    let tagRequests = ResizeArray<string * int>()
     let mutable rejectDiff = false
 
     /// Equal roots have no differences. Distinct roots differ by one file.
@@ -62,12 +63,16 @@ module Synthetic =
 
         match request with
         | _ when rejectDiff -> Task.FromResult(Error(GraceError.Create "comparison rejected" "selectors"))
-        | ById (left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
+        | ById(left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
         | _ ->
             let diff =
                 { DiffDto.Default with
                     HasDifferences = true
-                    Differences = List [ FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-diff.txt" ]
+                    Differences =
+                        List
+                            [
+                                FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-diff.txt"
+                            ]
                 }
 
             Task.FromResult(Ok(GraceReturnValue.Create diff "selectors"))
@@ -87,10 +92,15 @@ module Diff =
 
 /// Return the current Reference at the instant of each lookup.
 module Branch =
-    /// Select the newest Tags, then return the selected window in creation order.
+    /// Record the selector and apply the name before limiting the newest Tags.
     let GetTags (p: GetReferencesParameters) : Task<GraceResult<ReferenceDto array>> =
+        tagRequests.Add((p.TagName, p.MaxCount))
+
         let tags =
             [| v2; v1; previousV1 |]
+            |> Array.filter (fun tag ->
+                isNull p.TagName
+                || String.Equals(tag.ReferenceText, p.TagName, StringComparison.OrdinalIgnoreCase))
             |> Array.truncate p.MaxCount
             |> Array.rev
 
@@ -175,6 +185,9 @@ module Services =
             member _.Dispose() = ()
         }
 
+    /// Let a failed step's own error reach the handler, because this comparison gathers no file errors to report instead.
+    let stopOnFailedRead (_: unit -> unit) (step: unit -> Task<'T>) = step ()
+
     /// Supply the current root only when the synthetic Watch is running.
     let getGraceWatchStatus () =
         recordWorkingTreeAccess ()
@@ -192,12 +205,16 @@ module Services =
     /// Supply an in-memory status only when Watch is stopped.
     let readGraceStatusFile () =
         recordWorkingTreeAccess ()
-        if watchRunning then unexpected ()
+
+        if watchRunning then
+            unexpected ()
+
         Task.FromResult { GraceStatus.Default with RootDirectoryId = statusRoot }
 
     /// Report one pending edit until Grace Status records the new root.
     let scanForDifferences _ =
-        if watchRunning then unexpected ()
+        if watchRunning then
+            unexpected ()
 
         if rejectRead then
             Task.FromException<bool>(System.IO.IOException("Unreadable edit"))
@@ -205,17 +222,12 @@ module Services =
             Task.FromResult(Option.defaultWith unexpected editPending)
 
     /// Supply a changed file without using an object cache.
-    let copyUpdatedFilesToObjectCache _ changed =
-        Task.FromResult [| if changed then
-                               LocalFileVersion.CreateWithHashes
-                                   "from-diff.txt"
-                                   rootHash
-                                   rootHash
-                                   false
-                                   1L
-                                   NodaTime.Instant.MinValue
-                                   false
-                                   System.DateTime.MinValue |]
+    let copyUpdatedFilesToObjectCache _ _ changed =
+        Task.FromResult
+            [|
+                if changed then
+                    LocalFileVersion.CreateWithHashes "from-diff.txt" rootHash rootHash false 1L NodaTime.Instant.MinValue false System.DateTime.MinValue
+            |]
 
     /// Rebuild only the root containing the edit.
     let getNewGraceStatusAndDirectoryVersions status changed =
@@ -226,13 +238,17 @@ module Services =
 
     /// Record only uploads with a payload.
     let uploadFilesToObjectStorage (parameters: Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters) : Task<GraceResult<unit>> =
-        if parameters.FileVersions.Length > 0 then requests.Add UploadFiles
+        if parameters.FileVersions.Length > 0 then
+            requests.Add UploadFiles
+
         Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
 
     /// Prepare the in-memory batch.
     let directoryWriteParameters _ _ = SaveDirectoryVersionsParameters()
     /// The stand-in needs no previously uploaded files.
-    let getSavedDirectoryVersionsForRootDirectory _ _ : Task<GraceResult<unit>> = Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+    let getSavedDirectoryVersionsForSave _ _ _ _ : Task<GraceResult<unit>> = Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+    /// The selector stand-in stores only root identities.
+    let retainSavedReferences _ _ = ()
     /// Preserve the rebuilt root.
     let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ versions = versions
     /// The test compares roots by ID.
@@ -291,10 +307,7 @@ module Common =
     /// Keep progress separate from the captured diff.
     let progressColumns: ProgressColumn array = [| TaskDescriptionColumn() |]
 
-    let progress =
-        AnsiConsole
-            .Create(AnsiConsoleSettings(Out = AnsiConsoleOutput System.IO.TextWriter.Null))
-            .Progress(AutoRefresh = false)
+    let progress = AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput System.IO.TextWriter.Null)).Progress(AutoRefresh = false)
 
     /// Discard progress in either output mode.
     let progressForOutput _ = progress
@@ -304,7 +317,8 @@ module Common =
 
     /// Record the envelope handed to the JSON renderer without loading the CLI.
     let renderOutput _ (result: GraceResult<'T>) =
-        if not jsonOutput then failwith "Unexpected structured output."
+        if not jsonOutput then
+            failwith "Unexpected structured output."
 
         match result with
         | Ok value ->

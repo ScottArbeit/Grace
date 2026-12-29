@@ -6,7 +6,9 @@ open Grace.Shared.Client.Configuration
 open NUnit.Framework
 open Spectre.Console
 open System
+open System.CommandLine.Parsing
 open System.IO
+open System.Text.Json
 
 /// Groups agent command coverage for the CLI test project.
 [<NonParallelizable>]
@@ -29,18 +31,15 @@ module AgentCommandTests =
             |]
 
     /// Runs the supplied action with ids and silent applied.
-    let private withIdsAndSilent (args: string array) =
-        args
-        |> Array.append [| "--output"; "Silent" |]
-        |> withIds
+    let private withIdsAndSilent (args: string array) = args |> Array.append [| "--output"; "Silent" |] |> withIds
 
     /// Invokes the parsed CLI command for test scenarios.
     let private invoke (args: string array) =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse(args)
         parseResult.Invoke()
 
-    /// Runs the public CLI entry point while capturing output for test assertions.
-    let private runWithCapturedOutput (args: string array) =
+    /// Captures plain text and Spectre output for a command action.
+    let private captureOutput (action: unit -> int) =
         use writer = new StringWriter()
         let originalOut = Console.Out
         let settings = AnsiConsoleSettings()
@@ -50,7 +49,7 @@ module AgentCommandTests =
         try
             Console.SetOut(writer)
             AnsiConsole.Console <- AnsiConsole.Create(settings)
-            let exitCode = GraceCommand.main args
+            let exitCode = action ()
             exitCode, writer.ToString()
         finally
             Console.SetOut(originalOut)
@@ -73,15 +72,14 @@ module AgentCommandTests =
             if Directory.Exists(tempDir) then
                 try
                     Directory.Delete(tempDir, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
 
     /// Writes local state needed by the test scenario.
     let private writeLocalState (root: string) (agentId: Guid) (sessionId: string) (workItemId: string) =
         let graceDirectory = Path.Combine(root, ".grace")
 
-        Directory.CreateDirectory(graceDirectory)
-        |> ignore
+        Directory.CreateDirectory(graceDirectory) |> ignore
 
         let json =
             sprintf
@@ -109,12 +107,15 @@ module AgentCommandTests =
 
         let exitCode =
             invoke (
-                withIdsAndSilent [| "agent"
-                                    "add-summary"
-                                    "--work-item-id"
-                                    "not-a-guid"
-                                    "--summary-file"
-                                    missingSummary |]
+                withIdsAndSilent
+                    [|
+                        "agent"
+                        "add-summary"
+                        "--work-item-id"
+                        "not-a-guid"
+                        "--summary-file"
+                        missingSummary
+                    |]
             )
 
         exitCode |> should equal -1
@@ -126,12 +127,15 @@ module AgentCommandTests =
 
         let exitCode =
             invoke (
-                withIdsAndSilent [| "agent"
-                                    "add-summary"
-                                    "--work-item-id"
-                                    Guid.NewGuid().ToString()
-                                    "--summary-file"
-                                    missingSummary |]
+                withIdsAndSilent
+                    [|
+                        "agent"
+                        "add-summary"
+                        "--work-item-id"
+                        Guid.NewGuid().ToString()
+                        "--summary-file"
+                        missingSummary
+                    |]
             )
 
         exitCode |> should equal -1
@@ -143,32 +147,219 @@ module AgentCommandTests =
             let agentId = Guid.NewGuid()
 
             let exitCode =
-                invoke [| "agent"
-                          "bootstrap"
-                          "--agent-id"
-                          agentId.ToString()
-                          "--display-name"
-                          "Codex"
-                          "--output"
-                          "Silent" |]
+                invoke
+                    [|
+                        "agent"
+                        "bootstrap"
+                        "--agent-id"
+                        agentId.ToString()
+                        "--display-name"
+                        "Codex"
+                        "--output"
+                        "Silent"
+                    |]
 
             exitCode |> should equal 0
 
             File.Exists(Path.Combine(root, ".grace", "agent-session-state.json"))
             |> should equal true)
 
+    /// Writes the configuration of a directory that is connected to a made-up Repository.
+    let private writeConnectedConfiguration (root: string) =
+        let graceDirectory = Path.Combine(root, ".grace")
+
+        Directory.CreateDirectory(graceDirectory) |> ignore
+
+        GraceConfiguration(
+            OwnerId = ownerId,
+            OwnerName = "guide-owner",
+            OrganizationId = organizationId,
+            OrganizationName = "guide-organization",
+            RepositoryId = repositoryId,
+            RepositoryName = "guide-repository",
+            BranchId = Guid.NewGuid(),
+            BranchName = "guide-branch"
+        )
+        |> saveConfigFile (Path.Combine(graceDirectory, "graceconfig.json"))
+
+    /// Reads the content of every file outside .grace, by path.
+    let private filesOutsideGrace (root: string) =
+        Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+        |> Array.map (fun path -> Path.GetRelativePath(root, path), File.ReadAllText(path))
+        |> Array.filter (fun (path, _) -> not (path.StartsWith($".grace{Path.DirectorySeparatorChar}", StringComparison.Ordinal)))
+        |> Array.sort
+
+    /// Captures the public CLI entry point for existing command tests.
+    let private runWithCapturedOutput args = captureOutput (fun () -> TestUserDirectory.runMain args)
+
+    /// Exercises the bootstrap action in a temporary directory without starting the CLI or running startup services.
+    let private captureBootstrap (args: string array) =
+        let parsed = GraceCommand.fullRootCommand.Value.Parse(args)
+        Assert.That(parsed.Errors, Is.Empty)
+
+        captureOutput (fun () ->
+            (Grace.CLI.Command.AgentCommand.Bootstrap()).InvokeAsync(parsed, System.Threading.CancellationToken.None).GetAwaiter().GetResult())
+
+    /// Runs bootstrap with JSON output and returns its ReturnValue. Fails if stdout holds anything but one JSON document.
+    let private bootstrapJson (args: string array) =
+        let exitCode, output = captureBootstrap (Array.append [| "agent"; "bootstrap"; "--output"; "Json" |] args)
+
+        exitCode |> should equal 0
+        use document = JsonDocument.Parse(output)
+
+        document.RootElement.GetProperty("ReturnValue").Clone()
+
+    /// Splits a guide into its command lines and its prose.
+    let private commandsAndProse (guide: string) =
+        guide.Split(Environment.NewLine)
+        |> Array.partition (fun line -> line.TrimStart().StartsWith("grace ", StringComparison.Ordinal))
+
+    /// Verifies the guide names where the agent is, stays short, and leaves the working directory alone.
+    [<Test; Category("BootstrapGuide")>]
+    let ``agent bootstrap prints a short guide and changes no files outside .grace`` () =
+        withTempDir (fun root ->
+            writeConnectedConfiguration root
+            File.WriteAllText(Path.Combine(root, "AGENTS.md"), "Project instructions")
+            let before = filesOutsideGrace root
+
+            let exitCode, output = captureBootstrap [| "agent"; "bootstrap" |]
+
+            exitCode |> should equal 0
+
+            for name in [ "guide-owner"; "guide-organization"; "guide-repository"; "guide-branch" ] do
+                output |> should contain name
+
+            output.TrimEnd().Split(Environment.NewLine).Length
+            |> should be (lessThanOrEqualTo 60)
+
+            filesOutsideGrace root |> should equal before
+
+            File.Exists(Path.Combine(root, ".grace", "agent-session-state.json"))
+            |> should equal false)
+
+    /// Verifies the CLI accepts every command and option in both guides, and that the guide covers the promised work.
+    [<Test; Category("BootstrapGuide")>]
+    let ``every command and option in the agent guides exists`` () =
+        withTempDir (fun root ->
+            let notConnectedGuide = (bootstrapJson [||]).GetProperty("Guide").GetString()
+
+            writeConnectedConfiguration root
+
+            let connectedGuide = (bootstrapJson [||]).GetProperty("Guide").GetString()
+
+            let rootCommand = GraceCommand.fullRootCommand.Value
+
+            /// Parses every command line in a guide, and returns the full names of the commands.
+            let commandsIn guide =
+                let commands, prose = commandsAndProse guide
+
+                for word in prose |> Array.collect (fun line -> line.Split(' ')) do
+                    if word.StartsWith("--", StringComparison.Ordinal) then
+                        rootCommand.Options
+                        |> Seq.map (fun option -> option.Name)
+                        |> Seq.toArray
+                        |> should contain word
+
+                commands
+                |> Array.map (fun line ->
+                    let args = CommandLineParser.SplitCommandLine(line) |> Seq.skip 1 |> Seq.toArray
+
+                    let parseResult = rootCommand.Parse(GraceCommand.normalizeArguments args false)
+
+                    let errors = String.Join("; ", parseResult.Errors |> Seq.map (fun error -> error.Message))
+
+                    Assert.That(errors, Is.Empty, line)
+
+                    let rec path (result: CommandResult) =
+                        match result.Parent with
+                        | :? CommandResult as parent -> path parent @ [ result.Command.Name ]
+                        | _ -> []
+
+                    String.Join(" ", path parseResult.CommandResult))
+
+            let connected = commandsIn connectedGuide
+
+            for command in
+                [
+                    "branch status"
+                    "branch save"
+                    "branch commit"
+                    "diff commit"
+                    "branch rebase"
+                    "branch promote"
+                    "workitem link ref"
+                ] do
+                connected |> should contain command
+
+            commandsIn notConnectedGuide |> should contain "connect")
+
+    /// Verifies that saving an identity also returns the guide, in one JSON document that keeps the existing fields.
+    [<Test; Category("BootstrapGuide")>]
+    let ``agent bootstrap with an identity saves it and returns the guide`` () =
+        withTempDir (fun root ->
+            writeConnectedConfiguration root
+            let before = filesOutsideGrace root
+            let agentId = Guid.NewGuid().ToString()
+
+            let result =
+                bootstrapJson
+                    [|
+                        "--agent-id"
+                        agentId
+                        "--display-name"
+                        "Example agent"
+                        "--source"
+                        "example"
+                    |]
+
+            result.GetProperty("Guide").GetString() |> should contain "guide-repository"
+
+            result.GetProperty("Session").GetProperty("AgentId").GetString()
+            |> should equal agentId
+
+            use state = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, ".grace", "agent-session-state.json")))
+
+            state.RootElement.GetProperty("AgentId").GetString() |> should equal agentId
+
+            state.RootElement.GetProperty("AgentDisplayName").GetString()
+            |> should equal "Example agent"
+
+            state.RootElement.GetProperty("Source").GetString() |> should equal "example"
+
+            filesOutsideGrace root |> should equal before)
+
+    /// Verifies that bootstrap outside a Repository says so, shows how to connect, and creates nothing.
+    [<Test; Category("BootstrapGuide")>]
+    let ``agent bootstrap shows how to connect when the directory is not connected`` () =
+        withTempDir (fun root ->
+            let exitCode, output = captureBootstrap [| "agent"; "bootstrap" |]
+
+            exitCode |> should equal 0
+
+            output |> should contain "isn't connected to a Grace Repository"
+
+            output |> should contain "grace connect "
+
+            Directory.GetFileSystemEntries(root) |> should be Empty)
+
+    /// Verifies that bootstrap still rejects part of an identity instead of ignoring it.
+    [<Category("BootstrapGuide")>]
+    [<TestCase("--agent-id", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("--display-name", "Example agent")>]
+    [<TestCase("--source", "example")>]
+    let ``agent bootstrap rejects a partial identity`` (option: string) (value: string) =
+        withTempDir (fun root ->
+            let parsed = GraceCommand.fullRootCommand.Value.Parse([| "agent"; "bootstrap"; option; value |])
+
+            Assert.That(parsed.Errors, Is.Not.Empty)
+
+            Directory.GetFileSystemEntries(root) |> should be Empty)
+
     /// Verifies that agent work start reports actionable missing config.
     [<Test>]
     let ``agent work start reports actionable missing config`` () =
         withTempDir (fun _ ->
-            let exitCode, output =
-                runWithCapturedOutput [| "agent"
-                                         "work"
-                                         "start"
-                                         "--work-item-id"
-                                         "42"
-                                         "--output"
-                                         "Silent" |]
+            let exitCode, output = runWithCapturedOutput [| "agent"; "work"; "start"; "--work-item-id"; "42"; "--output"; "Silent" |]
 
             exitCode |> should equal -1
             output |> should contain "graceconfig.json")
@@ -179,14 +370,7 @@ module AgentCommandTests =
         withTempDir (fun root ->
             writeLocalState root (Guid.NewGuid()) "session-1" "41"
 
-            let exitCode =
-                invoke (
-                    withIdsAndSilent [| "agent"
-                                        "work"
-                                        "start"
-                                        "--work-item-id"
-                                        "42" |]
-                )
+            let exitCode = invoke (withIdsAndSilent [| "agent"; "work"; "start"; "--work-item-id"; "42" |])
 
             exitCode |> should equal -1)
 
@@ -196,14 +380,7 @@ module AgentCommandTests =
         withTempDir (fun root ->
             writeLocalState root (Guid.NewGuid()) "session-1" "42"
 
-            let exitCode =
-                invoke (
-                    withIdsAndSilent [| "agent"
-                                        "work"
-                                        "start"
-                                        "--work-item-id"
-                                        "42" |]
-                )
+            let exitCode = invoke (withIdsAndSilent [| "agent"; "work"; "start"; "--work-item-id"; "42" |])
 
             exitCode |> should equal 0)
 
@@ -212,23 +389,21 @@ module AgentCommandTests =
     let ``agent work stop is idempotent when no active local session exists`` () =
         withTempDir (fun _ ->
             let bootstrapExitCode =
-                invoke [| "agent"
-                          "bootstrap"
-                          "--agent-id"
-                          Guid.NewGuid().ToString()
-                          "--display-name"
-                          "Codex"
-                          "--output"
-                          "Silent" |]
+                invoke
+                    [|
+                        "agent"
+                        "bootstrap"
+                        "--agent-id"
+                        Guid.NewGuid().ToString()
+                        "--display-name"
+                        "Codex"
+                        "--output"
+                        "Silent"
+                    |]
 
             bootstrapExitCode |> should equal 0
 
-            let stopExitCode =
-                invoke (
-                    withIdsAndSilent [| "agent"
-                                        "work"
-                                        "stop" |]
-                )
+            let stopExitCode = invoke (withIdsAndSilent [| "agent"; "work"; "stop" |])
 
             stopExitCode |> should equal 0)
 
@@ -238,13 +413,6 @@ module AgentCommandTests =
         withTempDir (fun root ->
             writeLocalState root (Guid.NewGuid()) "session-1" "42"
 
-            let exitCode =
-                invoke (
-                    withIdsAndSilent [| "agent"
-                                        "work"
-                                        "status"
-                                        "--session-id"
-                                        "session-2" |]
-                )
+            let exitCode = invoke (withIdsAndSilent [| "agent"; "work"; "status"; "--session-id"; "session-2" |])
 
             exitCode |> should equal -1)

@@ -63,7 +63,7 @@ type RepositoryPublicationTests() =
                                 BranchEventType.Created(
                                     id,
                                     name,
-                                    Guid.Empty,
+                                    Grace.Shared.Constants.DefaultParentBranchId,
                                     Guid.Empty,
                                     owner,
                                     org,
@@ -133,6 +133,7 @@ type RepositoryPublicationTests() =
                                     else
                                         context.Invoke())
 
+                            RequestContext.Set(nameof RepositoryId, repo)
                             let delete = branch.Handle (BranchCommand.DeleteLogical(false, "delete default", false, None)) (metadata "delete")
                             do! reading.Task.WaitAsync(limit)
                             let publish = repository.Handle (RepositoryCommand.SetRepositoryType RepositoryType.Public) (metadata "publish")

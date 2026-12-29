@@ -29,10 +29,8 @@ open Microsoft.AspNetCore.Mvc
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NodaTime
-open OpenTelemetry.Trace
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Threading.Tasks
@@ -44,8 +42,6 @@ module Repository =
 
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> RepositoryParameters> = 'T -> ValueTask<Result<unit, RepositoryError>> array
-
-    let activitySource = new ActivitySource("Repository")
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Repository.Server")
 
@@ -79,7 +75,6 @@ module Repository =
         (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         =
         task {
-            use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
             let graceIds = getGraceIds context
             let parameterDictionary = Dictionary<string, obj>()
 
@@ -234,7 +229,6 @@ module Repository =
         (query: QueryResult<IRepositoryActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -826,11 +820,10 @@ module Repository =
                     let! parameters = context |> parse<RepositoryParameters>
                     let actorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
-                    // ValidateIds resolved a request without an ID by its name. Its name cache can outlive the repository,
-                    // so read the record only if it was created with that name, as a cold lookup requires.
+                    // A cached name can outlive the repository. Check the resolved record's current and created names.
                     let readRepository () =
                         if String.IsNullOrEmpty(parameters.RepositoryId) then
-                            actorProxy.GetIfCreatedAs parameters.RepositoryName correlationId
+                            actorProxy.GetIfNamed parameters.RepositoryName correlationId
                         else
                             actorProxy.Get correlationId
 

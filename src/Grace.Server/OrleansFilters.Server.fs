@@ -3,6 +3,8 @@ namespace Grace.Server
 #nowarn "44"
 
 open Grace.Actors.Constants
+open Grace.Actors.BranchRelationships
+open Grace.Types.Branch
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -29,15 +31,11 @@ module Orleans =
 
     /// Provides partition keys for grains based on their type and context when Orleans is used with Cosmos DB.
     type GracePartitionKeyProvider() =
-        let log = loggerFactory.CreateLogger("OrleansFilters.Server")
-
         interface Cosmos.IPartitionKeyProvider with
             /// Chooses the Orleans request-context partition key used by grain-call filters.
             member _.GetPartitionKey(grainType: string, grainId: GrainId) =
                 ValueTask<string>(
                     task {
-                        //logToConsole $"****GracePartitionKeyProvider: grainType: {grainType}; grainId: {grainId}."
-
                         /// Orleans carries the caller's RequestContext to the silo that activates the grain, so any silo can read this.
                         let repositoryId () = $"{getRepositoryId ()}"
                         /// Implements first grain key segment for the server request pipeline.
@@ -64,7 +62,6 @@ module Orleans =
                             | StateName.DedupeBlockWindows -> grainId.Key.ToString()
                             | StateName.DedupeTokenPosting -> grainId.Key.ToString()
                             | StateName.FileAppearance -> repositoryId ()
-                            | StateName.NamedSection -> repositoryId ()
                             | StateName.Organization -> StateName.Organization
                             | StateName.Owner -> StateName.Owner
                             | StateName.PersonalAccessToken -> grainId.Key.ToString()
@@ -99,13 +96,6 @@ module Orleans =
                                     )
                                 )
 
-                                String.Empty
-
-                        let correlationid = getCorrelationId ()
-
-                        //logToConsole
-                        //    $"****GracePartitionKeyProvider: correlationId: {correlationid}; grainType: {grainType}; grainId: {grainId}; partitionKey: {partitionKey}."
-
                         return partitionKey
                     }
                 )
@@ -128,16 +118,53 @@ module Orleans =
                     task {
                         let! scope = scopes.GetPartitionKey(grainType, grainId)
 
-                        let values =
-                            [|
-                                scope
-                                grainType
-                                grainId.Key.ToString()
-                            |]
+                        let values = [| scope; grainType; grainId.Key.ToString() |]
 
                         return Cosmos.CosmosDocumentKey(ids.GetId(grainType, grainId), values)
                     }
                 )
+
+    /// Resolve Branch ids using exactly the provider used for Orleans activation reads.
+    type private BranchDocumentIds(options: Microsoft.Extensions.Options.IOptions<Orleans.Configuration.ClusterOptions>) =
+        let ids = Cosmos.DefaultDocumentIdProvider(options)
+
+        interface IDocumentIds with
+            member _.Id grain = ids.GetId(StateName.Branch, grain)
+
+    /// Keep Orleans reads and other grain types unchanged. Write the index in the same item as the events.
+    type private BranchStorage(inner: Storage.IGrainStorage, ids: IDocumentIds) =
+        interface Storage.IGrainStorage with
+            member _.ReadStateAsync<'T>(name, grain, state: IGrainState<'T>) = inner.ReadStateAsync(name, grain, state)
+
+            member _.WriteStateAsync<'T>(name, grain, state: IGrainState<'T>) : Task =
+                if name <> StateName.Branch then
+                    inner.WriteStateAsync(name, grain, state)
+                else
+                    task {
+                        let repository = getRepositoryId ()
+                        let id = ids.Id grain
+                        let events = unbox<List<BranchEvent>>(box state.State)
+                        let document = envelope repository grain id events
+                        let! version = write repository grain id state.ETag document
+                        state.ETag <- version
+                        state.RecordExists <- true
+                    }
+                    :> Task
+
+            member _.ClearStateAsync<'T>(name, grain, state: IGrainState<'T>) : Task =
+                if name <> StateName.Branch then
+                    inner.ClearStateAsync(name, grain, state)
+                else
+                    task {
+                        let repository = getRepositoryId ()
+                        let id = ids.Id grain
+                        require (not (String.IsNullOrWhiteSpace state.ETag))
+                        let! version = write repository grain id state.ETag (envelope repository grain id null)
+                        state.ETag <- version
+                        state.State <- unbox<'T>(box (List<BranchEvent>()))
+                        state.RecordExists <- false
+                    }
+                    :> Task
 
     type ISiloBuilder with
 
@@ -150,8 +177,12 @@ module Orleans =
             silo.Services.AddKeyedSingleton<Cosmos.IDocumentIdProvider, GraceDocumentIdProvider>(cosmosStorage)
             |> ignore
 
+            silo.Services.AddSingleton<IDocumentIds, BranchDocumentIds>() |> ignore
+
+            silo.Services.AddSingleton<IStore, CosmosStore>() |> ignore
+
             Grace.Actors.RetireOnFailedSave.addStorage silo.Services Constants.GraceActorStorage Constants.backoffWithJitter (fun services ->
-                services.GetRequiredKeyedService<Storage.IGrainStorage> cosmosStorage)
+                BranchStorage(services.GetRequiredKeyedService<Storage.IGrainStorage> cosmosStorage, services.GetRequiredService<IDocumentIds>()))
 
             silo.AddCosmosGrainStorage(cosmosStorage, configure)
 
@@ -203,8 +234,7 @@ module Orleans =
                     try
                         // Invoke the grain method.
                         do! context.Invoke()
-                    with
-                    | ex ->
+                    with ex ->
                         // Log the exception if it occurs during the grain method invocation.
                         let duration_ms = getDurationRightAligned_ms actorStartTime
 
