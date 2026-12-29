@@ -735,8 +735,8 @@ type ReminderDeliveryTests() =
                 Assert.That(document.Document, Is.EqualTo(Some(box original)))
             })
 
-    /// An operator reschedules the Reminder while the session is still handling its delivery: the reschedule deletes it
-    /// and creates a replacement under the same id, due later, as `grace admin reminder reschedule` does. When the
+    /// An operator reschedules the Reminder while the session is still handling its delivery. The reschedule overwrites
+    /// the Reminder under the same id with a later time, as `grace admin reminder reschedule` does. When the
     /// session then answers Ok, the delivery deletes nothing it didn't deliver, so the replacement stays stored.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -755,7 +755,6 @@ type ReminderDeliveryTests() =
                         task {
                             match! Grace.Actors.Services.getReminderById reminderId "reschedule" with
                             | Some existing ->
-                                let! _ = Grace.Actors.Services.deleteReminder reminderId "reschedule"
                                 do! Grace.Actors.Services.createReminder { existing with ReminderTime = rescheduledTo; CorrelationId = "reschedule" }
                             | None -> failwith "The Reminder to reschedule was not found."
                         }
@@ -774,8 +773,8 @@ type ReminderDeliveryTests() =
 
                         Assert.That(
                             (reminderDocument.Writes - reminderWritesBefore, reminderDocument.ClearAttempts - reminderClearsBefore),
-                            Is.EqualTo((1, 1)),
-                            "Only the reschedule's own delete and write; the delivery clears nothing"
+                            Is.EqualTo((1, 0)),
+                            "The reschedule writes once and neither operation clears the Reminder"
                         )
 
                         Assert.That(reminderDocument.Document.IsSome, Is.True, "The rescheduled Reminder stays stored")

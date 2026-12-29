@@ -416,9 +416,6 @@ module Reminder =
 
                                 match reminderOption with
                                 | Some existingReminder ->
-                                    // Delete the old reminder and create a new one with updated time
-                                    let! _ = deleteReminder reminderId correlationId
-
                                     let newReminder = { existingReminder with ReminderTime = newFireTime; CorrelationId = correlationId }
 
                                     do! createReminder newReminder
@@ -518,9 +515,6 @@ module Reminder =
 
                                 match reminderOption with
                                 | Some existingReminder ->
-                                    // Delete the old reminder and create a new one with updated time
-                                    let! _ = deleteReminder reminderId correlationId
-
                                     let newReminder = { existingReminder with ReminderTime = newFireTime; CorrelationId = correlationId }
 
                                     do! createReminder newReminder
