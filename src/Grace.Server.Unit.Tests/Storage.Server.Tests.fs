@@ -907,3 +907,189 @@ type StorageContentBlockSdkContract() =
             Does.Not.Contain("StoragePoolRouting.resolveRepositoryRoute repositoryDto correlationId"),
             "Cleanup must not reload the repository and follow mutable route state after SAS issuance."
         )
+
+/// Exercises download lookup after Reference visibility has been checked, using synthetic actor replies.
+type DownloadListingTests() =
+    let repository = Guid.NewGuid()
+    let root = Guid.NewGuid()
+    let hash = String('a', 64)
+    let limit = 64L * 1024L * 1024L
+
+    /// Build a complete listing with distinct paths and two full hashes per file.
+    let listing repositoryId directoryId count =
+        let directory = DirectoryVersion(RepositoryId = repositoryId, DirectoryVersionId = directoryId)
+
+        for i in 1..count do
+            directory.Files.Add(FileVersion.CreateWithHashes $"src/file-{i}.txt" (String('b', 64)) (String('a', 64)) "" false (int64 i))
+
+        [|
+            { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directory }
+        |]
+
+    /// Request one exact path and BLAKE3 hash.
+    let request i = Parameters.Storage.GetDownloadUriParameters(RelativePath = $"src/file-{i}.txt", Blake3Hash = hash)
+
+    /// Concurrent misses share the read, and each caller still supplies its own path and hashes.
+    [<Test>]
+    member _.DifferentProofsShareOnlyTheListing() =
+        task {
+            use cache = new Storage.DownloadListings(limit, TimeSpan.FromSeconds 30.)
+            let pending = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable reads = 0
+
+            let read () =
+                Interlocked.Increment(&reads) |> ignore
+                pending.Task
+
+            let find proof = cache.Find(repository, root, proof, read)
+            let requests = Array.init 200 (fun i -> find (request (i + 1)))
+            pending.SetResult(listing repository root 1000)
+            let! results = Task.WhenAll requests
+
+            results
+            |> Array.iteri (fun i result -> Assert.That((Option.get result).Size, Is.EqualTo(int64 (i + 1))))
+
+            let wrong = request 1
+            wrong.Sha256Hash <- String('c', 64)
+            let! denied = find wrong
+            Assert.That(denied.IsNone, Is.True)
+            let! missing = find (request 1001)
+            Assert.That(missing.IsNone, Is.True)
+            Assert.That(reads, Is.EqualTo 1)
+        }
+
+    /// An exception or missing child must leave the next caller free to retry.
+    [<Test>]
+    member _.RetriesFailedAndIncompleteReads() =
+        task {
+            use cache = new Storage.DownloadListings(limit, TimeSpan.FromSeconds 30.)
+            let mutable reads = 0
+
+            let read () =
+                reads <- reads + 1
+
+                match reads with
+                | 1 -> Task.FromException<_>(IOException())
+                | 2 ->
+                    let partial = listing repository root 1
+                    partial[0].DirectoryVersion.Directories.Add(Guid.NewGuid())
+                    Task.FromResult partial
+                | _ -> Task.FromResult(listing repository root 2)
+
+            let find () = cache.Find(repository, root, request 2, read)
+
+            try
+                let! _ = find ()
+                Assert.Fail("Expected the actor failure.")
+            with :? IOException ->
+                ()
+
+            let! missing = find ()
+            Assert.That(missing.IsNone, Is.True)
+            let! found = find ()
+            Assert.That(found.IsSome, Is.True)
+            Assert.That(reads, Is.EqualTo 3)
+        }
+
+    /// Different Repositories and roots, expired entries and oversized listings all require a fresh read.
+    [<Test>]
+    member _.LimitsReuse() =
+        task {
+            use cache = new Storage.DownloadListings(limit, TimeSpan.FromMilliseconds 100.)
+            use tiny = new Storage.DownloadListings(1L, TimeSpan.FromSeconds 30.)
+            let mutable reads = 0
+
+            let check (store: Storage.DownloadListings) repo id =
+                task {
+                    let read () =
+                        reads <- reads + 1
+                        Task.FromResult(listing repo id 1)
+
+                    let! found = store.Find(repo, id, request 1, read)
+                    Assert.That(found.IsSome, Is.True)
+                }
+
+            do! check cache repository root
+            do! check cache (Guid.NewGuid()) root
+            do! check cache repository (Guid.NewGuid())
+            do! Task.Delay 150
+            do! check cache repository root
+            do! check tiny repository root
+            do! check tiny repository root
+            Assert.That(reads, Is.EqualTo 6)
+        }
+
+    /// Record the estimated retained size and verify the last file is available on a warm lookup.
+    [<Test>]
+    member _.EstimatesFiftyThousandFiles() =
+        task {
+            use cache = new Storage.DownloadListings(limit, TimeSpan.FromSeconds 30.)
+            let tree = listing repository root 50000
+            let size = Storage.downloadListingBytes tree[0].DirectoryVersion.Files
+            TestContext.Out.WriteLine($"Estimated bytes for 50000 files = {size}")
+            let! first = cache.Find(repository, root, request 1, fun () -> Task.FromResult tree)
+            let! last = cache.Find(repository, root, request 50000, fun () -> failwith "Repeated listing read")
+            Assert.That(first.IsSome && last.IsSome, Is.True)
+        }
+
+    /// All callers see one outstanding read, but the next request retries any result that could not be retained.
+    [<TestCase("failed"); TestCase("incomplete"); TestCase("oversized")>]
+    member _.ConcurrentUncacheableReads(outcome: string) =
+        task {
+            let budget = if outcome = "oversized" then 1L else limit
+            use cache = new Storage.DownloadListings(budget, TimeSpan.FromSeconds 30.)
+            let pending = TaskCompletionSource<Grace.Types.DirectoryVersion.DirectoryVersionDto array>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable reads = 0
+
+            let read () =
+                Interlocked.Increment(&reads) |> ignore
+                pending.Task
+
+            let lookup i =
+                task {
+                    try
+                        let! result = cache.Find(repository, root, request i, read)
+                        return result |> Option.map (fun file -> file.Size)
+                    with :? IOException ->
+                        return None
+                }
+
+            let callers = Array.init 200 (fun i -> lookup (i + 1))
+            let tree = listing repository root 1000
+            if outcome = "incomplete" then tree[0].DirectoryVersion.Directories.Add(Guid.NewGuid())
+            if outcome = "failed" then pending.SetException(IOException())
+            else pending.SetResult tree
+
+            let! results = Task.WhenAll callers
+            Assert.That(reads, Is.EqualTo 1)
+            results |> Array.iteri (fun i result ->
+                if outcome = "failed" then Assert.That(result.IsNone, Is.True)
+                else Assert.That(result, Is.EqualTo(Some(int64 (i + 1)))))
+
+            let retry () =
+                Interlocked.Increment(&reads) |> ignore
+                Task.FromResult(listing repository root 1001)
+
+            let! found = cache.Find(repository, root, request 1001, retry)
+            Assert.That(found.IsSome, Is.True)
+            Assert.That(reads, Is.EqualTo 2)
+        }
+
+    /// A stalled read must not block a different root, even when both keys hash to the same stripe.
+    [<Test>]
+    member _.UnrelatedRootsReadIndependently() =
+        task {
+            use cache = new Storage.DownloadListings(limit, TimeSpan.FromSeconds 30.)
+            let stripe id = Operators.hash (struct (repository, id)) &&& 255
+            let other = Seq.initInfinite (fun _ -> Guid.NewGuid()) |> Seq.find (fun id -> stripe id = stripe root)
+            let pending = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let slow = cache.Find(repository, root, request 1, fun () -> pending.Task)
+            let fast = cache.Find(repository, other, request 2, fun () -> Task.FromResult(listing repository other 2))
+            try
+                let! found = fast.WaitAsync(TimeSpan.FromSeconds 5.)
+                Assert.That(found.IsSome, Is.True)
+            finally
+                pending.SetResult(listing repository root 1)
+            let! found = slow
+            Assert.That(found.IsSome, Is.True)
+        }

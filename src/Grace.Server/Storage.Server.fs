@@ -27,6 +27,7 @@ open Grace.Types.Common
 open Grace.Types.Reference
 open Grace.Types.Library
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open System
@@ -1451,6 +1452,108 @@ module Storage =
         proof.CorrelationId <- parameters.CorrelationId
         proof
 
+    /// Estimate retained bytes on a 64-bit runtime. Allow for the entry, array slots, objects,
+    /// string headers and padding, then count UTF-16 text and manifest block capacity separately.
+    let internal downloadListingBytes (files: FileVersion seq) =
+        let chars (value: string) = if isNull value then 0L else 2L * int64 value.Length
+        let mutable bytes = 1024L
+
+        for file in files do
+            bytes <-
+                bytes
+                + 320L
+                + chars file.Class
+                + chars file.RelativePath
+                + chars file.Sha256Hash
+                + chars file.Blake3Hash
+                + chars file.BlobUri
+
+            let content = file.ContentReference
+
+            if not (isNull (box content)) then
+                bytes <- bytes + chars content.Class
+
+                match content.Manifest with
+                | None -> ()
+                | Some manifest ->
+                    bytes <-
+                        bytes
+                        + 320L
+                        + chars manifest.Class
+                        + chars manifest.ManifestAddress
+                        + chars manifest.ChunkingSuiteId
+                        + chars manifest.FileContentHash
+                        + chars manifest.StoragePoolId
+                        + 8L * int64 manifest.Blocks.Capacity
+
+                    for block in manifest.Blocks do
+                        bytes <- bytes + 128L + chars block.Class + chars block.Address
+
+        bytes
+
+    /// Retain immutable FileVersions in traversal order. Share an outstanding read only with
+    /// callers requesting the same Repository and root, including when the read cannot be cached.
+    type internal DownloadListings(limit: int64, lifetime: TimeSpan) =
+        let cache = new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable limit))
+        let pending = Dictionary<struct (RepositoryId * DirectoryVersionId), Lazy<Task<FileVersion array>>>()
+
+        /// Only complete, successful listings enter the cache. Always retire the operation before
+        /// handing its result or exception back to the callers already waiting for it.
+        let load (struct (repositoryId, root) as key) tracked correlationId (read: unit -> Task<Grace.Types.DirectoryVersion.DirectoryVersionDto array>) =
+            task {
+                try
+                    let! tree = read ()
+                    let files = tree |> Array.collect (fun dto -> dto.DirectoryVersion.Files.ToArray())
+
+                    match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete root tree correlationId with
+                    | Ok _ when
+                        tree
+                        |> Array.forall (fun dto -> dto.DirectoryVersion.RepositoryId = repositoryId && dto.DeletedAt.IsNone)
+                        ->
+                        let size = downloadListingBytes files
+
+                        if size <= limit then
+                            let options = MemoryCacheEntryOptions(Size = Nullable size, AbsoluteExpirationRelativeToNow = Nullable lifetime)
+                            cache.Set(key, files, options) |> ignore
+                    | _ -> ()
+
+                    return files
+                finally
+                    if tracked then
+                        lock pending (fun () -> pending.Remove key |> ignore)
+            }
+
+        /// Reserve a slot under the lock, then start the read outside it. At capacity a new
+        /// key reads independently instead of waiting for an unrelated operation to finish.
+        let getListing (key: struct (RepositoryId * DirectoryVersionId)) correlationId read =
+            let operation =
+                lock pending (fun () ->
+                    match cache.TryGetValue<FileVersion array> key with
+                    | true, files -> lazy (Task.FromResult files)
+                    | _ ->
+                        match pending.TryGetValue key with
+                        | true, existing -> existing
+                        | _ ->
+                            let tracked = pending.Count < 256
+                            let next = lazy (load key tracked correlationId read)
+                            if tracked then pending.Add(key, next)
+                            next)
+
+            operation.Value
+
+        /// Run the original proof check for each caller, including callers sharing an outstanding read.
+        member _.Find(repositoryId: RepositoryId, root: DirectoryVersionId, parameters: GetDownloadUriParameters, read) =
+            task {
+                let! files = getListing (struct (repositoryId, root)) parameters.CorrelationId read
+                return files |> Array.tryFind (fileVersionMatchesDownloadProof parameters)
+            }
+
+        interface IDisposable with
+            member _.Dispose() = cache.Dispose()
+
+    /// Bound retained download listings across all Repositories in this server process.
+    let private downloadListings = new DownloadListings(64L * 1024L * 1024L, TimeSpan.FromSeconds 30.)
+
     /// Resolves a FileVersion only when the requested reference is observable and its root tree reaches the file proof.
     let private tryResolveReachableFileVersionForDownload (context: HttpContext) repositoryId (parameters: GetDownloadUriParameters) correlationId =
         task {
@@ -1470,13 +1573,14 @@ module Storage =
                 if visibleReferences.Length = 0 then
                     return None
                 else
-                    let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-                    let! recursiveDirectoryVersions = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+                    let read () =
+                        task {
+                            let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
+                            let! recursiveDirectoryVersions = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+                            return recursiveDirectoryVersions.Value
+                        }
 
-                    return
-                        recursiveDirectoryVersions.Value
-                        |> Seq.collect (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.Files)
-                        |> Seq.tryFind (fileVersionMatchesDownloadProof parameters)
+                    return! downloadListings.Find(repositoryId, referenceDto.DirectoryId, parameters, read)
         }
 
     /// Revalidates the visible reference root before ContentBlock read-through can mint a SAS URI.
