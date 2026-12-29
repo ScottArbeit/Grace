@@ -9,43 +9,24 @@ open NUnit.Framework
 module CommandTokenParsingTests =
     let private mixedCaseOutputFormats =
         [
-            TestCaseData("nOrMaL", "Normal")
-                .SetName("mixed-case Normal")
-            TestCaseData("mInImAl", "Minimal")
-                .SetName("mixed-case Minimal")
-            TestCaseData("sIlEnT", "Silent")
-                .SetName("mixed-case Silent")
+            TestCaseData("nOrMaL", "Normal").SetName("mixed-case Normal")
+            TestCaseData("mInImAl", "Minimal").SetName("mixed-case Minimal")
+            TestCaseData("sIlEnT", "Silent").SetName("mixed-case Silent")
         ]
 
     /// Verifies that documented output values accept mixed casing under the case-insensitive platform policy. Json and
     /// Verbose are covered by the option-form and later-option tests below.
     [<TestCaseSource(nameof mixedCaseOutputFormats)>]
     let ``documented output values accept mixed casing`` suppliedValue canonicalValue =
-        GraceCommand.normalizeOutputArguments
-            [|
-                "status"
-                "--output"
-                suppliedValue
-            |]
-            true
-        |> should
-            equal
-            [|
-                "status"
-                "--output"
-                canonicalValue
-            |]
+        GraceCommand.normalizeOutputArguments [| "status"; "--output"; suppliedValue |] true
+        |> should equal [| "status"; "--output"; canonicalValue |]
 
     let private outputOptionForms =
         [
-            TestCaseData([| "--output"; "vErBoSe" |], [| "--output"; "Verbose" |])
-                .SetName("split long output")
-            TestCaseData([| "-o"; "vErBoSe" |], [| "-o"; "Verbose" |])
-                .SetName("split short output")
-            TestCaseData([| "--output=vErBoSe" |], [| "--output=Verbose" |])
-                .SetName("equals long output")
-            TestCaseData([| "-o=vErBoSe" |], [| "-o=Verbose" |])
-                .SetName("equals short output")
+            TestCaseData([| "--output"; "vErBoSe" |], [| "--output"; "Verbose" |]).SetName("split long output")
+            TestCaseData([| "-o"; "vErBoSe" |], [| "-o"; "Verbose" |]).SetName("split short output")
+            TestCaseData([| "--output=vErBoSe" |], [| "--output=Verbose" |]).SetName("equals long output")
+            TestCaseData([| "-o=vErBoSe" |], [| "-o=Verbose" |]).SetName("equals short output")
         ]
 
     /// Verifies that all supported output option syntaxes select the canonical mode.
@@ -73,47 +54,22 @@ module CommandTokenParsingTests =
     /// Verifies that output-looking tokens after the end-of-options marker are not rewritten.
     [<Test>]
     let ``output value after terminator is not rewritten`` () =
-        let args =
-            [|
-                "status"
-                "--output"
-                "--"
-                "--output=vErBoSe"
-            |]
+        let args = [| "status"; "--output"; "--"; "--output=vErBoSe" |]
 
-        GraceCommand.normalizeOutputArguments args true
-        |> should equal args
+        GraceCommand.normalizeOutputArguments args true |> should equal args
 
     /// Verifies that canonicalization preserves the parser's later-option-wins behavior.
     [<Test>]
     let ``later output option still wins`` () =
-        GraceCommand.normalizeOutputArguments
-            [|
-                "status"
-                "--output"
-                "jSoN"
-                "-o=vErBoSe"
-            |]
-            true
-        |> should
-            equal
-            [|
-                "status"
-                "--output"
-                "Json"
-                "-o=Verbose"
-            |]
+        GraceCommand.normalizeOutputArguments [| "status"; "--output"; "jSoN"; "-o=vErBoSe" |] true
+        |> should equal [| "status"; "--output"; "Json"; "-o=Verbose" |]
 
     let private malformedSplitOutputRecovery =
         [
-            TestCaseData([| "--output"; "--output=vErBoSe" |], [| "--output"; "--output=Verbose" |])
-                .SetName("malformed long output before long equals output")
-            TestCaseData([| "--output"; "-o"; "vErBoSe" |], [| "--output"; "-o"; "Verbose" |])
-                .SetName("malformed long output before short split output")
-            TestCaseData([| "-o"; "-o"; "vErBoSe" |], [| "-o"; "-o"; "Verbose" |])
-                .SetName("malformed short output before short split output")
-            TestCaseData([| "-o"; "--output=vErBoSe" |], [| "-o"; "--output=Verbose" |])
-                .SetName("malformed short output before long equals output")
+            TestCaseData([| "--output"; "--output=vErBoSe" |], [| "--output"; "--output=Verbose" |]).SetName("malformed long output before long equals output")
+            TestCaseData([| "--output"; "-o"; "vErBoSe" |], [| "--output"; "-o"; "Verbose" |]).SetName("malformed long output before short split output")
+            TestCaseData([| "-o"; "-o"; "vErBoSe" |], [| "-o"; "-o"; "Verbose" |]).SetName("malformed short output before short split output")
+            TestCaseData([| "-o"; "--output=vErBoSe" |], [| "-o"; "--output=Verbose" |]).SetName("malformed short output before long equals output")
         ]
 
     /// Verifies that a malformed split option does not hide a later recognized output option.
@@ -126,9 +82,7 @@ module CommandTokenParsingTests =
 
     /// Verifies that top level command returns none for empty args.
     [<Test>]
-    let ``top level command returns none for empty args`` () =
-        GraceCommand.tryGetTopLevelCommandFromArgs Array.empty true
-        |> should equal None
+    let ``top level command returns none for empty args`` () = GraceCommand.tryGetTopLevelCommandFromArgs Array.empty true |> should equal None
 
     /// Verifies that top level command detects command token.
     [<Test>]
@@ -163,14 +117,7 @@ module CommandTokenParsingTests =
     /// Verifies that top level command honors end of options marker.
     [<Test>]
     let ``top level command honors end of options marker`` () =
-        GraceCommand.tryGetTopLevelCommandFromArgs
-            [|
-                "--output"
-                "Verbose"
-                "--"
-                "connect"
-            |]
-            true
+        GraceCommand.tryGetTopLevelCommandFromArgs [| "--output"; "Verbose"; "--"; "connect" |] true
         |> should equal (Some "connect")
 
 /// Covers building only the requested top-level command tree at startup, so `grace <command>` skips other commands' setup.
@@ -205,10 +152,7 @@ module LazyCommandTreeTests =
             else
                 parseResult.Action.GetType().FullName
 
-        let errors =
-            parseResult.Errors
-            |> Seq.map (fun error -> error.Message)
-            |> Seq.toList
+        let errors = parseResult.Errors |> Seq.map (fun error -> error.Message) |> Seq.toList
 
         let unmatched = parseResult.UnmatchedTokens |> Seq.toList
         commandPath parseResult.CommandResult, actionName, errors, unmatched
@@ -222,9 +166,7 @@ module LazyCommandTreeTests =
             |> Seq.map (fun command -> Array.append [| command.Name |] (command.Aliases |> Seq.toArray))
             |> Seq.toArray
 
-        GraceCommand.topLevelCommands
-        |> Array.map fst
-        |> should equal fromTree
+        GraceCommand.topLevelCommands |> Array.map fst |> should equal fromTree
 
     /// Verifies a recognized command or alias builds a root containing only that command.
     [<TestCase("branch", "branch")>]
@@ -298,9 +240,7 @@ module LazyCommandTreeTests =
     let ``name lookups for options other commands declare report not supplied`` () =
         let args = [| "maintenance"; "update-index" |]
 
-        let parseResult =
-            (GraceCommand.buildRootCommand (Some "maintenance"))
-                .Parse(args)
+        let parseResult = (GraceCommand.buildRootCommand (Some "maintenance")).Parse(args)
 
         Services.getResultByName parseResult Grace.CLI.Text.OptionName.BranchId
         |> isNull
@@ -325,30 +265,22 @@ module LazyCommandTreeTests =
                     yield! optionNames subcommand
             }
 
-        let allNames =
-            optionNames GraceCommand.fullRootCommand.Value
-            |> Seq.distinct
-            |> Seq.toArray
+        let allNames = optionNames GraceCommand.fullRootCommand.Value |> Seq.distinct |> Seq.toArray
 
         let failures =
             [
                 for (names, _) in GraceCommand.topLevelCommands do
-                    let parseResult =
-                        (GraceCommand.buildRootCommand (Some names[0]))
-                            .Parse([| names[0] |])
+                    let parseResult = (GraceCommand.buildRootCommand (Some names[0])).Parse([| names[0] |])
 
                     for name in allNames do
                         try
-                            Services.isOptionPresent parseResult name
-                            |> ignore
+                            Services.isOptionPresent parseResult name |> ignore
 
-                            Services.isOptionResultImplicit parseResult name
-                            |> ignore
+                            Services.isOptionResultImplicit parseResult name |> ignore
 
-                            Services.getValueByName<obj> parseResult name
-                            |> ignore
-                        with
-                        | ex -> yield $"{names[0]} / {name}: {ex.Message}"
+                            Services.getValueByName<obj> parseResult name |> ignore
+                        with ex ->
+                            yield $"{names[0]} / {name}: {ex.Message}"
             ]
 
         failures |> should be Empty
@@ -441,153 +373,45 @@ module StartBannerTests =
 
     let private cases =
         [
-            TestCaseData([| "branch"; "status" |], PlainStartBanner)
-                .SetName("normal output draws the plain bar")
-            TestCaseData([| "br"; "status" |], PlainStartBanner)
-                .SetName("top-level alias draws the plain bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--output"
-                    "Normal"
-                |],
-                PlainStartBanner
-            )
-                .SetName("explicit Normal draws the plain bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--output"
-                    "Verbose"
-                |],
-                VerboseStartBanner
-            )
-                .SetName("Verbose draws the timed bar")
-            TestCaseData([| "-o=Verbose"; "branch"; "status" |], VerboseStartBanner)
-                .SetName("short equals Verbose draws the timed bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--output"
-                    "Json"
-                    "--output"
-                    "Normal"
-                |],
-                NoStartBanner
-            )
-                .SetName("repeated output draws no early bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--output"
-                    "Json"
-                |],
-                NoStartBanner
-            )
-                .SetName("Json draws no bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--output=Minimal"
-                |],
-                NoStartBanner
-            )
-                .SetName("Minimal draws no bar")
-            TestCaseData([| "branch"; "status"; "-o"; "Silent" |], NoStartBanner)
-                .SetName("Silent draws no bar")
-            TestCaseData([| "branch"; "status"; "--output" |], NoStartBanner)
-                .SetName("missing output value draws no bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--select"
-                    "Name"
-                |],
-                NoStartBanner
-            )
-                .SetName("select draws no bar")
-            TestCaseData([| "branch"; "status"; "--help" |], NoStartBanner)
-                .SetName("help draws no bar")
-            TestCaseData([| "branch"; "-h" |], NoStartBanner)
-                .SetName("short help draws no bar")
-            TestCaseData([| "branch"; "status"; "--schema" |], NoStartBanner)
-                .SetName("schema draws no bar")
-            TestCaseData([| "branch"; "status"; "--examples" |], NoStartBanner)
-                .SetName("examples draws no bar")
-            TestCaseData([| "doctor" |], NoStartBanner)
-                .SetName("doctor draws no bar")
-            TestCaseData([| "update" |], NoStartBanner)
-                .SetName("update draws no bar")
-            TestCaseData([| "update"; "--check" |], NoStartBanner)
-                .SetName("update --check draws no bar")
-            TestCaseData([| "brnch"; "status" |], NoStartBanner)
-                .SetName("unknown command draws no early bar")
-            TestCaseData(Array.empty<string>, NoStartBanner)
-                .SetName("no arguments draws no bar")
-            TestCaseData([| "branch"; "status"; "--"; "--help" |], PlainStartBanner)
-                .SetName("tokens after the separator are ignored")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--output:Json"
-                |],
-                NoStartBanner
-            )
-                .SetName("colon Json draws no bar")
-            TestCaseData([| "branch"; "status"; "-o:Json" |], NoStartBanner)
-                .SetName("short colon Json draws no bar")
-            TestCaseData([| "branch"; "status"; "-oJson" |], NoStartBanner)
-                .SetName("attached short Json draws no bar")
-            TestCaseData([| "branch"; "status"; "-oVerbose" |], VerboseStartBanner)
-                .SetName("attached short Verbose draws the timed bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "status"
-                    "--Output"
-                    "Json"
-                |],
-                NoStartBanner
-            )
-                .SetName("other-case output Json draws no bar")
-            TestCaseData([| "branch"; "status"; "-O"; "Json" |], NoStartBanner)
-                .SetName("other-case short output Json draws no bar")
-            TestCaseData([| "branch"; "status"; "--Schema" |], NoStartBanner)
-                .SetName("other-case schema draws no bar")
-            TestCaseData([| "branch"; "status"; "--HELP" |], NoStartBanner)
-                .SetName("other-case help draws no bar")
-            TestCaseData([| "branch"; "get"; "-do"; "Json" |], NoStartBanner)
-                .SetName("bundled short options with output draw no bar")
-            TestCaseData([| "branch"; "get"; "-doJson" |], NoStartBanner)
-                .SetName("bundled attached output draws no bar")
-            TestCaseData([| "branch"; "get"; "@args.rsp" |], NoStartBanner)
-                .SetName("response file draws no bar")
-            TestCaseData([| "branch"; "get"; "-d" |], PlainStartBanner)
-                .SetName("short flag without o draws the plain bar")
-            TestCaseData(
-                [|
-                    "branch"
-                    "create"
-                    "--branch-name"
-                    "FOO"
-                |],
-                PlainStartBanner
-            )
-                .SetName("option values containing o draw the plain bar")
+            TestCaseData([| "branch"; "status" |], PlainStartBanner).SetName("normal output draws the plain bar")
+            TestCaseData([| "br"; "status" |], PlainStartBanner).SetName("top-level alias draws the plain bar")
+            TestCaseData([| "branch"; "status"; "--output"; "Normal" |], PlainStartBanner).SetName("explicit Normal draws the plain bar")
+            TestCaseData([| "branch"; "status"; "--output"; "Verbose" |], VerboseStartBanner).SetName("Verbose draws the timed bar")
+            TestCaseData([| "-o=Verbose"; "branch"; "status" |], VerboseStartBanner).SetName("short equals Verbose draws the timed bar")
+            TestCaseData([| "branch"; "status"; "--output"; "Json"; "--output"; "Normal" |], NoStartBanner).SetName("repeated output draws no early bar")
+            TestCaseData([| "branch"; "status"; "--output"; "Json" |], NoStartBanner).SetName("Json draws no bar")
+            TestCaseData([| "branch"; "status"; "--output=Minimal" |], NoStartBanner).SetName("Minimal draws no bar")
+            TestCaseData([| "branch"; "status"; "-o"; "Silent" |], NoStartBanner).SetName("Silent draws no bar")
+            TestCaseData([| "branch"; "status"; "--output" |], NoStartBanner).SetName("missing output value draws no bar")
+            TestCaseData([| "branch"; "status"; "--select"; "Name" |], NoStartBanner).SetName("select draws no bar")
+            TestCaseData([| "branch"; "status"; "--help" |], NoStartBanner).SetName("help draws no bar")
+            TestCaseData([| "branch"; "-h" |], NoStartBanner).SetName("short help draws no bar")
+            TestCaseData([| "branch"; "status"; "--schema" |], NoStartBanner).SetName("schema draws no bar")
+            TestCaseData([| "branch"; "status"; "--examples" |], NoStartBanner).SetName("examples draws no bar")
+            TestCaseData([| "doctor" |], NoStartBanner).SetName("doctor draws no bar")
+            TestCaseData([| "update" |], NoStartBanner).SetName("update draws no bar")
+            TestCaseData([| "update"; "--check" |], NoStartBanner).SetName("update --check draws no bar")
+            TestCaseData([| "brnch"; "status" |], NoStartBanner).SetName("unknown command draws no early bar")
+            TestCaseData(Array.empty<string>, NoStartBanner).SetName("no arguments draws no bar")
+            TestCaseData([| "branch"; "status"; "--"; "--help" |], PlainStartBanner).SetName("tokens after the separator are ignored")
+            TestCaseData([| "branch"; "status"; "--output:Json" |], NoStartBanner).SetName("colon Json draws no bar")
+            TestCaseData([| "branch"; "status"; "-o:Json" |], NoStartBanner).SetName("short colon Json draws no bar")
+            TestCaseData([| "branch"; "status"; "-oJson" |], NoStartBanner).SetName("attached short Json draws no bar")
+            TestCaseData([| "branch"; "status"; "-oVerbose" |], VerboseStartBanner).SetName("attached short Verbose draws the timed bar")
+            TestCaseData([| "branch"; "status"; "--Output"; "Json" |], NoStartBanner).SetName("other-case output Json draws no bar")
+            TestCaseData([| "branch"; "status"; "-O"; "Json" |], NoStartBanner).SetName("other-case short output Json draws no bar")
+            TestCaseData([| "branch"; "status"; "--Schema" |], NoStartBanner).SetName("other-case schema draws no bar")
+            TestCaseData([| "branch"; "status"; "--HELP" |], NoStartBanner).SetName("other-case help draws no bar")
+            TestCaseData([| "branch"; "get"; "-do"; "Json" |], NoStartBanner).SetName("bundled short options with output draw no bar")
+            TestCaseData([| "branch"; "get"; "-doJson" |], NoStartBanner).SetName("bundled attached output draws no bar")
+            TestCaseData([| "branch"; "get"; "@args.rsp" |], NoStartBanner).SetName("response file draws no bar")
+            TestCaseData([| "branch"; "get"; "-d" |], PlainStartBanner).SetName("short flag without o draws the plain bar")
+            TestCaseData([| "branch"; "create"; "--branch-name"; "FOO" |], PlainStartBanner).SetName("option values containing o draw the plain bar")
         ]
 
     /// Verifies the start bar predicted for each argument shape when a graceconfig.json exists.
     [<TestCaseSource(nameof cases)>]
-    let ``start bar prediction`` (args: string array) (expected: StartBanner) =
-        startBannerFromArgs args configured
-        |> should equal expected
+    let ``start bar prediction`` (args: string array) (expected: StartBanner) = startBannerFromArgs args configured |> should equal expected
 
     /// Verifies no early bar is drawn outside a configured repository, where Grace reports the missing configuration instead.
     [<Test>]
@@ -604,63 +428,25 @@ module OptionNameCaseTests =
 
     /// Looks up the option names a small synthetic command declares, ignoring case.
     let private tryFindDeclaredName (name: string) =
-        [|
-            OptionName.Output
-            OptionName.Message
-            "--workItemId"
-        |]
+        [| OptionName.Output; OptionName.Message; "--workItemId" |]
         |> Array.tryFind (fun declared -> declared.Equals(name, StringComparison.OrdinalIgnoreCase))
 
     let private cases =
         [
-            TestCaseData(
-                [|
-                    "-m"
-                    "--Force now works on Windows"
-                |],
-                [|
-                    "-m"
-                    "--Force now works on Windows"
-                |]
-            )
+            TestCaseData([| "-m"; "--Force now works on Windows" |], [| "-m"; "--Force now works on Windows" |])
                 .SetName("a split value starting with dashes keeps its case")
-            TestCaseData([| "--Message:Fix Login" |], [| "--message:Fix Login" |])
-                .SetName("a colon value keeps its case")
-            TestCaseData([| "--Message:Fix=Login" |], [| "--message:Fix=Login" |])
-                .SetName("an equals sign inside a colon value keeps its case")
-            TestCaseData([| "--Message=Fix:Login" |], [| "--message=Fix:Login" |])
-                .SetName("a colon inside an equals value keeps its case")
-            TestCaseData([| "--Message=" |], [| "--message=" |])
-                .SetName("an empty attached value stays empty")
-            TestCaseData([| "--Output"; "Json" |], [| "--output"; "Json" |])
-                .SetName("a split option name uses its declared case")
-            TestCaseData([| "--WORKITEMID"; "Ab" |], [| "--workItemId"; "Ab" |])
-                .SetName("a declared mixed-case alias keeps its declared case")
-            TestCaseData([| "--Unknown=Value"; "--Other" |], [| "--Unknown=Value"; "--Other" |])
-                .SetName("undeclared names are unchanged")
-            TestCaseData(
-                [|
-                    "--Output"
-                    "Json"
-                    "--"
-                    "--Output"
-                    "--Message=Hi"
-                |],
-                [|
-                    "--output"
-                    "Json"
-                    "--"
-                    "--Output"
-                    "--Message=Hi"
-                |]
-            )
+            TestCaseData([| "--Message:Fix Login" |], [| "--message:Fix Login" |]).SetName("a colon value keeps its case")
+            TestCaseData([| "--Message:Fix=Login" |], [| "--message:Fix=Login" |]).SetName("an equals sign inside a colon value keeps its case")
+            TestCaseData([| "--Message=Fix:Login" |], [| "--message=Fix:Login" |]).SetName("a colon inside an equals value keeps its case")
+            TestCaseData([| "--Message=" |], [| "--message=" |]).SetName("an empty attached value stays empty")
+            TestCaseData([| "--Output"; "Json" |], [| "--output"; "Json" |]).SetName("a split option name uses its declared case")
+            TestCaseData([| "--WORKITEMID"; "Ab" |], [| "--workItemId"; "Ab" |]).SetName("a declared mixed-case alias keeps its declared case")
+            TestCaseData([| "--Unknown=Value"; "--Other" |], [| "--Unknown=Value"; "--Other" |]).SetName("undeclared names are unchanged")
+            TestCaseData([| "--Output"; "Json"; "--"; "--Output"; "--Message=Hi" |], [| "--output"; "Json"; "--"; "--Output"; "--Message=Hi" |])
                 .SetName("arguments after the separator are unchanged")
-            TestCaseData([| "--"; "--Output" |], [| "--"; "--Output" |])
-                .SetName("a leading separator protects every later argument")
-            TestCaseData([| "Branch"; ""; "-O"; "/Help" |], [| "Branch"; ""; "-O"; "/Help" |])
-                .SetName("arguments without two leading dashes are unchanged")
-            TestCaseData(Array.empty<string>, Array.empty<string>)
-                .SetName("no arguments stay empty")
+            TestCaseData([| "--"; "--Output" |], [| "--"; "--Output" |]).SetName("a leading separator protects every later argument")
+            TestCaseData([| "Branch"; ""; "-O"; "/Help" |], [| "Branch"; ""; "-O"; "/Help" |]).SetName("arguments without two leading dashes are unchanged")
+            TestCaseData(Array.empty<string>, Array.empty<string>).SetName("no arguments stay empty")
         ]
 
     /// Verifies the exact arguments produced for each way a value could be mistaken for an option name.
@@ -675,78 +461,17 @@ module OptionNameCaseTests =
 
     let private commitMessages =
         [
-            TestCaseData(
-                [|
-                    "commit"
-                    "-m"
-                    "--Force now works on Windows"
-                |],
-                "--Force now works on Windows"
-            )
+            TestCaseData([| "commit"; "-m"; "--Force now works on Windows" |], "--Force now works on Windows")
                 .SetName("commit alias with a split dashed message")
-            TestCaseData(
-                [|
-                    "branch"
-                    "commit"
-                    "--message:Fix Login"
-                |],
-                "Fix Login"
-            )
-                .SetName("commit with a colon message")
-            TestCaseData(
-                [|
-                    "branch"
-                    "commit"
-                    "--Message:Fix=Login"
-                |],
-                "Fix=Login"
-            )
-                .SetName("commit with an equals sign in a colon message")
-            TestCaseData(
-                [|
-                    "--Output"
-                    "Json"
-                    "branch"
-                    "commit"
-                    "--MESSAGE=Hello"
-                |],
-                "Hello"
-            )
-                .SetName("commit after a differently cased global option")
-            TestCaseData([| "commit"; "-m"; "--Force" |], "--Force")
-                .SetName("commit message that names another command's option")
-            TestCaseData(
-                [|
-                    "branch"
-                    "commit"
-                    "--Message"
-                    "--To-Branch-Name"
-                |],
-                "--To-Branch-Name"
-            )
+            TestCaseData([| "branch"; "commit"; "--message:Fix Login" |], "Fix Login").SetName("commit with a colon message")
+            TestCaseData([| "branch"; "commit"; "--Message:Fix=Login" |], "Fix=Login").SetName("commit with an equals sign in a colon message")
+            TestCaseData([| "--Output"; "Json"; "branch"; "commit"; "--MESSAGE=Hello" |], "Hello").SetName("commit after a differently cased global option")
+            TestCaseData([| "commit"; "-m"; "--Force" |], "--Force").SetName("commit message that names another command's option")
+            TestCaseData([| "branch"; "commit"; "--Message"; "--To-Branch-Name" |], "--To-Branch-Name")
                 .SetName("commit message after a differently cased option name")
-            TestCaseData(
-                [|
-                    "branch"
-                    "-c"
-                    "delete"
-                    "commit"
-                    "-m"
-                    "--Force"
-                |],
-                "--Force"
-            )
+            TestCaseData([| "branch"; "-c"; "delete"; "commit"; "-m"; "--Force" |], "--Force")
                 .SetName("commit after an option value that names another command")
-            TestCaseData(
-                [|
-                    "branch"
-                    "commit"
-                    "-m"
-                    "--Message=Hello"
-                |],
-                "Hello"
-            )
-                .SetName("the selected command's own option is still an option after -m")
+            TestCaseData([| "branch"; "commit"; "-m"; "--Message=Hello" |], "Hello").SetName("the selected command's own option is still an option after -m")
         ]
 
     /// Verifies the message Grace's own commit command parses, without running the command.
@@ -776,53 +501,23 @@ module OptionNameCaseTests =
                     yield! check (Array.append path [| subcommand.Name |]) subcommand
             ]
 
-        check Array.empty GraceCommand.fullRootCommand.Value
-        |> should be Empty
+        check Array.empty GraceCommand.fullRootCommand.Value |> should be Empty
 
     let private aliasCases =
         [
-            TestCaseData([| "Commit"; "-m"; "Hi" |], [| "branch"; "commit"; "-m"; "Hi" |])
-                .SetName("a leading alias expands")
-            TestCaseData(
-                [| "--Output"; "json"; "status" |],
-                [|
-                    "--output"
-                    "Json"
-                    "branch"
-                    "status"
-                |]
-            )
-                .SetName("an alias after a global option expands")
-            TestCaseData([| "status"; "--"; "Commit" |], [| "branch"; "status"; "--"; "Commit" |])
-                .SetName("only the alias before the separator expands")
-            TestCaseData([| "--"; "commit" |], [| "--"; "commit" |])
-                .SetName("an alias name after a leading separator is text")
-            TestCaseData(
-                [|
-                    "--output"
-                    "Json"
-                    "--"
-                    "Status"
-                    "--Force"
-                |],
-                [|
-                    "--output"
-                    "Json"
-                    "--"
-                    "Status"
-                    "--Force"
-                |]
-            )
+            TestCaseData([| "Commit"; "-m"; "Hi" |], [| "branch"; "commit"; "-m"; "Hi" |]).SetName("a leading alias expands")
+            TestCaseData([| "--Output"; "json"; "status" |], [| "--output"; "Json"; "branch"; "status" |]).SetName("an alias after a global option expands")
+            TestCaseData([| "status"; "--"; "Commit" |], [| "branch"; "status"; "--"; "Commit" |]).SetName("only the alias before the separator expands")
+            TestCaseData([| "--"; "commit" |], [| "--"; "commit" |]).SetName("an alias name after a leading separator is text")
+            TestCaseData([| "--output"; "Json"; "--"; "Status"; "--Force" |], [| "--output"; "Json"; "--"; "Status"; "--Force" |])
                 .SetName("an alias name after an option and a separator is text")
-            TestCaseData([| "branch"; "commit"; "-m"; "status" |], [| "branch"; "commit"; "-m"; "status" |])
-                .SetName("an alias name used as a message is text")
+            TestCaseData([| "branch"; "commit"; "-m"; "status" |], [| "branch"; "commit"; "-m"; "status" |]).SetName("an alias name used as a message is text")
         ]
 
     /// Verifies built-in aliases expand only where Grace reads a command, on both platform policies.
     [<TestCaseSource(nameof aliasCases)>]
     let ``aliases expand only before the separator`` (args: string array) (expected: string array) =
-        GraceCommand.normalizeArguments args true
-        |> should equal expected
+        GraceCommand.normalizeArguments args true |> should equal expected
 
     /// Verifies platforms with case-sensitive names also leave text after the separator alone.
     [<Test>]
@@ -841,24 +536,8 @@ module OptionNameCaseTests =
     /// Verifies platforms with case-sensitive names keep accepting only `--OUTPUT=value` in another case.
     [<Test>]
     let ``case-sensitive policy changes only the output equals form`` () =
-        GraceCommand.normalizeOptionNameCase
-            [|
-                "branch"
-                "--Message=Hi"
-                "--OUTPUT=Json"
-                "--"
-                "--OUTPUT=Json"
-            |]
-            false
-        |> should
-            equal
-            [|
-                "branch"
-                "--Message=Hi"
-                "--output=Json"
-                "--"
-                "--OUTPUT=Json"
-            |]
+        GraceCommand.normalizeOptionNameCase [| "branch"; "--Message=Hi"; "--OUTPUT=Json"; "--"; "--OUTPUT=Json" |] false
+        |> should equal [| "branch"; "--Message=Hi"; "--output=Json"; "--"; "--OUTPUT=Json" |]
 
 /// Covers recognizing a request for JSON from the arguments, which decides how Grace prints errors.
 [<Parallelizable(ParallelScope.All)>]
@@ -960,8 +639,7 @@ module JsonOutputRequestTests =
         |> List.map (fun form ->
             let name = System.String.Join(" ", form)
 
-            TestCaseData(box form)
-                .SetName($"Json requested with {name}"))
+            TestCaseData(box form).SetName($"Json requested with {name}"))
 
     /// Verifies every form System.CommandLine reads as Json is also recognized from the arguments, before and after an
     /// unknown option.
@@ -969,11 +647,9 @@ module JsonOutputRequestTests =
     let ``each accepted Json form is recognized`` (form: string array) =
         let root, output = syntheticRoot ()
 
-        root.Parse(form).GetValue(output)
-        |> should equal "Json"
+        root.Parse(form).GetValue(output) |> should equal "Json"
 
-        ArgumentText.requestsJson form
-        |> should equal true
+        ArgumentText.requestsJson form |> should equal true
 
         ArgumentText.requestsJson (Array.append [| "--bogus" |] form)
         |> should equal true
@@ -983,49 +659,29 @@ module JsonOutputRequestTests =
 
     let private otherRequests =
         [
-            TestCaseData([| "--output"; "-oJson" |], true)
-                .SetName("Json after an output option without a value")
-            TestCaseData([| "-OJSON" |], true)
-                .SetName("Json in another case")
-            TestCaseData([| "--select"; "Name" |], true)
-                .SetName("select asks for Json")
-            TestCaseData([| "--select=Name" |], true)
-                .SetName("select equals asks for Json")
-            TestCaseData([| "--select:Name" |], true)
-                .SetName("select colon asks for Json")
-            TestCaseData([| "branch"; "get" |], false)
-                .SetName("no output option")
-            TestCaseData([| "--output:Normal" |], false)
-                .SetName("colon Normal")
-            TestCaseData([| "-oNormal" |], false)
-                .SetName("attached Normal")
-            TestCaseData([| "-o:Jsonish" |], false)
-                .SetName("unknown value starting with Json")
-            TestCaseData([| "--outputJson" |], false)
-                .SetName("long names take no attached value")
-            TestCaseData([| "--output-file"; "Json" |], false)
-                .SetName("a longer option name")
-            TestCaseData([| "--output" |], false)
-                .SetName("missing output value")
-            TestCaseData([| "branch"; "Json" |], false)
-                .SetName("Json as an ordinary argument")
-            TestCaseData([| "--"; "--output"; "Json" |], false)
-                .SetName("split Json after the separator")
-            TestCaseData([| "--"; "-oJson" |], false)
-                .SetName("attached Json after the separator")
-            TestCaseData([| "--output"; "--"; "Json" |], false)
-                .SetName("separator before the value")
-            TestCaseData(Array.empty<string>, false)
-                .SetName("empty arguments")
-            TestCaseData(null, false)
-                .SetName("null arguments")
+            TestCaseData([| "--output"; "-oJson" |], true).SetName("Json after an output option without a value")
+            TestCaseData([| "-OJSON" |], true).SetName("Json in another case")
+            TestCaseData([| "--select"; "Name" |], true).SetName("select asks for Json")
+            TestCaseData([| "--select=Name" |], true).SetName("select equals asks for Json")
+            TestCaseData([| "--select:Name" |], true).SetName("select colon asks for Json")
+            TestCaseData([| "branch"; "get" |], false).SetName("no output option")
+            TestCaseData([| "--output:Normal" |], false).SetName("colon Normal")
+            TestCaseData([| "-oNormal" |], false).SetName("attached Normal")
+            TestCaseData([| "-o:Jsonish" |], false).SetName("unknown value starting with Json")
+            TestCaseData([| "--outputJson" |], false).SetName("long names take no attached value")
+            TestCaseData([| "--output-file"; "Json" |], false).SetName("a longer option name")
+            TestCaseData([| "--output" |], false).SetName("missing output value")
+            TestCaseData([| "branch"; "Json" |], false).SetName("Json as an ordinary argument")
+            TestCaseData([| "--"; "--output"; "Json" |], false).SetName("split Json after the separator")
+            TestCaseData([| "--"; "-oJson" |], false).SetName("attached Json after the separator")
+            TestCaseData([| "--output"; "--"; "Json" |], false).SetName("separator before the value")
+            TestCaseData(Array.empty<string>, false).SetName("empty arguments")
+            TestCaseData(null, false).SetName("null arguments")
         ]
 
     /// Verifies the remaining argument shapes, so Normal output and text after `--` never turn on JSON errors.
     [<TestCaseSource(nameof otherRequests)>]
-    let ``other argument shapes`` (args: string array) (expected: bool) =
-        ArgumentText.requestsJson args
-        |> should equal expected
+    let ``other argument shapes`` (args: string array) (expected: bool) = ArgumentText.requestsJson args |> should equal expected
 
 /// Covers the Branch and Repository commands that change one boolean setting. These tests only parse, so no handler runs.
 [<Parallelizable(ParallelScope.All)>]
@@ -1061,10 +717,7 @@ module BooleanSettingParsingTests =
     let private parse (group, command, _) optionTokens = GraceCommand.fullRootCommand.Value.Parse(Array.append [| group; command |] optionTokens)
 
     /// Reads the parse error messages, so a failed assertion names them.
-    let private errorMessages (parseResult: ParseResult) =
-        parseResult.Errors
-        |> Seq.map (fun error -> error.Message)
-        |> Seq.toList
+    let private errorMessages (parseResult: ParseResult) = parseResult.Errors |> Seq.map (fun error -> error.Message) |> Seq.toList
 
     /// Verifies that leaving out the value is a parse error that names the option. The parser then selects its own error
     /// action, so the command's handler never sends a request.
@@ -1082,11 +735,7 @@ module BooleanSettingParsingTests =
     [<TestCase("false", false)>]
     let ``setting commands keep an explicit value`` (value: string, expected: bool) =
         for (_, command, optionName) as setting in settings do
-            for tokens in
-                [
-                    [| optionName; value |]
-                    [| $"{optionName}={value}" |]
-                ] do
+            for tokens in [ [| optionName; value |]; [| $"{optionName}={value}" |] ] do
                 let parseResult = parse setting tokens
 
                 Assert.That(errorMessages parseResult, Is.Empty, command)
