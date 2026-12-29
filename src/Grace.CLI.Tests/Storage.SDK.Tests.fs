@@ -403,8 +403,8 @@ type BlobTransferTimeoutTests() =
                         }
                 }
 
-            use client = new HttpClient(handler, Timeout = ordinary.Timeout)
-            use transport = Storage.createBlobTransferTransport client
+            use client = BlobTransfer.createClient handler (TimeSpan.FromSeconds 60.) "slow"
+            use transport = new Azure.Core.Pipeline.HttpClientTransport(client)
             use caller = new CancellationTokenSource()
             let options = Azure.Storage.Blobs.BlobClientOptions(Transport = transport)
             options.Retry.MaxRetries <- 0
@@ -426,7 +426,7 @@ type BlobTransferTimeoutTests() =
 
     /// Azure should retry a stalled request and report failure when the retry budget runs out.
     [<Test>]
-    member _.NetworkTimeoutEndsStalledTransfers() =
+    member _.IdleDeadlineEndsStalledTransfers() =
         task {
             let mutable attempts = 0
 
@@ -441,10 +441,10 @@ type BlobTransferTimeoutTests() =
                         }
                 }
 
-            use client = new HttpClient(handler)
-            use transport = Storage.createBlobTransferTransport client
+            use client = BlobTransfer.createClient handler (TimeSpan.FromMilliseconds 200.) "retry"
+            use transport = new Azure.Core.Pipeline.HttpClientTransport(client)
             let options = Azure.Storage.Blobs.BlobClientOptions(Transport = transport)
-            options.Retry.NetworkTimeout <- TimeSpan.FromMilliseconds 200.0
+            options.Retry.NetworkTimeout <- Timeout.InfiniteTimeSpan
             options.Retry.Delay <- TimeSpan.Zero
             options.Retry.MaxRetries <- 1
             let blob = Azure.Storage.Blobs.BlobClient(Uri "https://example.invalid/container/blob", options)
@@ -456,4 +456,157 @@ type BlobTransferTimeoutTests() =
                 Assert.That(error.InnerExceptions.Count, Is.EqualTo 2)
 
             Assert.That(attempts, Is.EqualTo 2)
+        }
+
+/// Uses a real TCP connection without starting Grace or contacting object storage.
+[<NonParallelizable>]
+type BlobIdleTests() =
+    /// A peer that stops during TLS, upload, response headers or download must release the pending operation.
+    [<TestCase("tls")>]
+    [<TestCase("write")>]
+    [<TestCase("putHeaders")>]
+    [<TestCase("getHeaders")>]
+    [<TestCase("body")>]
+    [<TestCase("caller")>]
+    member _.StalledConnection(phase: string) =
+        task {
+            use listener = new TcpListener(IPAddress.Loopback, 0)
+            listener.Start()
+            use sockets = new SocketsHttpHandler(UseProxy = false)
+            use client = BlobTransfer.createClient sockets (TimeSpan.FromSeconds 2.) "stall"
+            use caller = new CancellationTokenSource()
+            let scheme = if phase = "tls" then "https" else "http"
+            let url = $"{scheme}://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}/blob"
+            let put = phase = "write" || phase = "putHeaders"
+            use request = new HttpRequestMessage((if put then HttpMethod.Put else HttpMethod.Get), url)
+
+            if put then
+                request.Content <- new ByteArrayContent(Array.zeroCreate (if phase = "write" then 32 * 1024 * 1024 else 3))
+
+            let pending =
+                task {
+                    use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, caller.Token)
+                    let! _ = response.Content.ReadAsByteArrayAsync(caller.Token)
+                    return ()
+                }
+
+            use guard = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+            use! peer = listener.AcceptTcpClientAsync(guard.Token)
+            use stream = peer.GetStream()
+
+            if phase <> "tls" then
+                let mutable tail = 0
+                let one = Array.zeroCreate<byte> 1
+
+                while tail <> 0x0d0a0d0a do
+                    do! stream.ReadExactlyAsync(one.AsMemory(), guard.Token)
+                    tail <- (tail <<< 8) ||| int one[0]
+
+                if phase = "putHeaders" then
+                    do! stream.ReadExactlyAsync(Memory<byte>(Array.zeroCreate 3), guard.Token)
+
+                if phase = "body" || phase = "caller" then
+                    do! stream.WriteAsync((Encoding.ASCII.GetBytes "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nx").AsMemory(), guard.Token)
+
+            if phase = "caller" then
+                caller.CancelAfter(100)
+
+            try
+                do! pending.WaitAsync(guard.Token)
+                Assert.Fail("The stalled transfer completed.")
+            with
+            | :? OperationCanceledException when caller.IsCancellationRequested && not guard.IsCancellationRequested -> ()
+            | ex when phase <> "caller" && (ex.GetBaseException() :? TimeoutException) -> ()
+        }
+
+    /// A buffered write must report partial progress even if the caller supplies the entire payload at once.
+    [<Test>]
+    member _.BufferedWriteAndReadOverloads() =
+        task {
+            use deadline = new BlobTransfer.Deadline(TimeSpan.FromSeconds 1., CancellationToken.None)
+            use buffer = new MemoryStream()
+
+            use sink =
+                { new MemoryStream() with
+                    override _.WriteAsync(bytes: ReadOnlyMemory<byte>, token) =
+                        ValueTask(
+                            task {
+                                do! Task.Delay(400, token)
+                                do! buffer.WriteAsync(bytes, token)
+                            }
+                            :> Task
+                        )
+                }
+
+            use output = new BlobTransfer.ProgressStream(sink, deadline, None)
+            let bytes = Array.create (4 * 65536) 42uy
+            do! output.WriteAsync(bytes, 0, bytes.Length, CancellationToken.None)
+            output.Write(bytes, 0, 1)
+            output.Write(bytes.AsSpan(0, 1))
+            output.WriteByte(42uy)
+            do! output.WriteAsync(bytes.AsMemory(0, 1))
+            Assert.That(buffer.Length, Is.EqualTo(int64 bytes.Length + 4L))
+            buffer.Position <- 0L
+            use input = new BlobTransfer.ProgressStream(buffer, deadline, Some(new ByteArrayContent(bytes)))
+            Assert.That(input.ReadByte(), Is.EqualTo 42)
+            Assert.That(input.Read(bytes, 0, 1), Is.EqualTo 1)
+            Assert.That(input.Read(bytes.AsSpan(0, 1)), Is.EqualTo 1)
+            let! n = input.ReadAsync(bytes, 0, 1, CancellationToken.None)
+            let! m = input.ReadAsync(bytes.AsMemory(0, 1))
+            Assert.That(n + m, Is.EqualTo 2)
+            Assert.That(deadline.Token.IsCancellationRequested, Is.False)
+        }
+
+
+    /// Let Azure resume an interrupted download. The second response takes longer than one interval in total.
+    [<Test>]
+    member _.ResumesAfterPartialBodyStalls() =
+        task {
+            use listener = new TcpListener(IPAddress.Loopback, 0)
+            listener.Start()
+            use sockets = new SocketsHttpHandler(UseProxy = false)
+            use client = BlobTransfer.createClient sockets (TimeSpan.FromSeconds 2.) "resume"
+            use transport = new Azure.Core.Pipeline.HttpClientTransport(client)
+            let options = Azure.Storage.Blobs.BlobClientOptions(Transport = transport)
+            options.Retry.NetworkTimeout <- Timeout.InfiniteTimeSpan
+            options.Retry.Delay <- TimeSpan.Zero
+            use guard = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
+            let uri = Uri $"http://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}/container/blob"
+            let pending = Azure.Storage.Blobs.BlobClient(uri, options).DownloadContentAsync(guard.Token)
+
+            /// Consume headers without buffering any subsequent response.
+            let readRequest (peer: TcpClient) =
+                task {
+                    use reader = new StreamReader(peer.GetStream(), Encoding.ASCII, false, 1024, true)
+                    let mutable line = "start"
+                    let mutable range = false
+
+                    while not (String.IsNullOrEmpty line) do
+                        let! next = reader.ReadLineAsync(guard.Token)
+                        line <- next
+
+                        if not (isNull line) && line.EndsWith("bytes=1-", StringComparison.Ordinal) then
+                            range <- true
+
+                    return range
+                }
+
+            use! first = listener.AcceptTcpClientAsync(guard.Token)
+            let! _ = readRequest first
+            let headers = "ETag: \"test\"\r\nLast-Modified: Tue, 01 Jan 2030 00:00:00 GMT\r\n"
+            let partial = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\n{headers}Content-Length: 4\r\n\r\na")
+            do! first.GetStream().WriteAsync(partial.AsMemory(), guard.Token)
+            use! second = listener.AcceptTcpClientAsync(guard.Token)
+            let! resumed = readRequest second
+            Assert.That(resumed, Is.True)
+            let rest = Encoding.ASCII.GetBytes($"HTTP/1.1 206 Partial Content\r\n{headers}Content-Range: bytes 1-3/4\r\nContent-Length: 3\r\n\r\n")
+            do! second.GetStream().WriteAsync(rest.AsMemory(), guard.Token)
+
+            for b in Encoding.ASCII.GetBytes "bcd" do
+                do! Task.Delay(800, guard.Token)
+                do! second.GetStream().WriteAsync((Memory<byte>([| b |])), guard.Token)
+
+            let! result = pending
+            Assert.That(result.Value.Content.ToString(), Is.EqualTo "abcd")
+            Assert.That(listener.Pending(), Is.False)
         }

@@ -19,6 +19,7 @@
         <Compile Include="Common.SDK.fs" />
         <Compile Include="PersonalAccessToken.SDK.fs" />
         <Compile Include="LocalPlanner.SDK.fs" />
+        <Compile Include="BlobTransfer.SDK.fs" />
         <Compile Include="Storage.SDK.fs" />
         <Compile Include="ManifestDownload.SDK.fs" />
         <Compile Include="ManifestUpload.SDK.fs" />
