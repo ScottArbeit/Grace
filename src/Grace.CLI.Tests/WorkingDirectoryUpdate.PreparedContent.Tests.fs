@@ -397,6 +397,32 @@ module WorkingDirectoryUpdatePreparedContentTests =
             |> should equal cancellation.Token
         | Choice1Of2 result -> Assert.Fail($"Expected the caller's cancellation, but preparation returned %A{result}.")
 
+    /// A stream can finish the last copy successfully even though the caller cancelled during the read.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``prepared content checks cancellation after the last copy without hiding corrupt bytes`` validBytes =
+        use cancellation = new CancellationTokenSource()
+        let bytes = Encoding.UTF8.GetBytes(if validBytes then "content" else "corrupt")
+
+        let openRead _ =
+            Task.FromResult<Stream>(
+                { new MemoryStream(bytes) with
+                    override this.CopyToAsync(destination, bufferSize, _) =
+                        cancellation.Cancel()
+                        this.CopyTo(destination, bufferSize)
+                        Task.CompletedTask
+                }
+            )
+
+        match validBytes, prepareScripted openRead cancellation.Token with
+        | true, Choice2Of2 ex ->
+            ex.CancellationToken
+            |> should equal cancellation.Token
+        | false, Choice1Of2 (Error error) ->
+            error
+            |> should equal "Prepared-content bytes do not match declared BLAKE3 for 'large.bin'."
+        | _, outcome -> Assert.Fail($"Unexpected result after cancellation during the final copy: %A{outcome}.")
+
     /// Verifies a download that times out by itself stays a read failure while the caller's token is not cancelled.
     [<TestCase(true)>]
     [<TestCase(false)>]

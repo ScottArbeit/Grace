@@ -22,7 +22,6 @@ open NodaTime
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server policy behavior and supporting helpers.
@@ -37,8 +36,6 @@ module Policy =
         member val public PolicySnapshotId = String.Empty with get, set
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Policy.Server")
-
-    let activitySource = new ActivitySource("Policy")
 
     let private seededSnapshots = ConcurrentDictionary<BranchId, PolicySnapshot>()
 
@@ -69,7 +66,6 @@ module Policy =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -159,7 +155,6 @@ module Policy =
         (query: QueryResult<IPolicyActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters

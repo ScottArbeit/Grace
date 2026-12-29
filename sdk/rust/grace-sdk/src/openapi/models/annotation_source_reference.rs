@@ -19,7 +19,7 @@ pub struct AnnotationSourceReference {
     #[serde(rename = "ReferenceId")]
     pub reference_id: uuid::Uuid,
     #[serde(rename = "ReferenceType")]
-    pub reference_type: models::ReferenceType,
+    pub reference_type: models::ReferenceTypeName,
     #[serde(rename = "ReferenceText")]
     pub reference_text: String,
     #[serde(rename = "DirectoryVersionId")]
@@ -32,7 +32,7 @@ pub struct AnnotationSourceReference {
 
 impl AnnotationSourceReference {
     /// Reference that contributed annotation source rows.
-    pub fn new(source_reference_id: String, reference_id: uuid::Uuid, reference_type: models::ReferenceType, reference_text: String, directory_version_id: uuid::Uuid) -> AnnotationSourceReference {
+    pub fn new(source_reference_id: String, reference_id: uuid::Uuid, reference_type: models::ReferenceTypeName, reference_text: String, directory_version_id: uuid::Uuid) -> AnnotationSourceReference {
         AnnotationSourceReference {
             source_reference_id,
             reference_id,

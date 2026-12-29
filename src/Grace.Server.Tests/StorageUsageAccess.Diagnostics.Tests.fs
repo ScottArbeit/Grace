@@ -181,6 +181,16 @@ type StorageUsageAccessTests() =
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, savedServer)
         }
 
+    /// On failure, show the exact snapshot NUnit compared and both callers' answers.
+    let statusFailure (statuses: int list) (sdk: GraceResult<RepositoryStorageUsage>) (output: string) =
+        Func<string> (fun () ->
+            let result =
+                match sdk with
+                | Ok returned -> sprintf "Ok %A" returned.ReturnValue
+                | Error error -> $"Error {error.Error}"
+
+            sprintf "HTTP statuses: %A\nSDK: %s\nCLI: %s" statuses result output)
+
     /// Reads a Repository the caller must not get, and returns the message after checking that the SDK and the CLI
     /// both failed with it, that the command printed no usage, and that no meter was read.
     let refusalFor role organization repository (expectedStatus: int) (expectedLookups: Guid list) =
@@ -190,7 +200,8 @@ type StorageUsageAccessTests() =
             Assert.That(
                 statuses,
                 Is.EqualTo [ expectedStatus
-                             expectedStatus ]
+                             expectedStatus ],
+                statusFailure statuses sdk output
             )
 
             Assert.That(lookups, Is.EqualTo expectedLookups)
@@ -233,7 +244,7 @@ type StorageUsageAccessTests() =
             let started = getCurrentInstant ()
             let! sdk, (exitCode, output), statuses, lookups, meters = readAs role organizationId repository
             let finished = getCurrentInstant ()
-            Assert.That(statuses, Is.EqualTo [ 200; 200 ], output)
+            Assert.That(statuses, Is.EqualTo [ 200; 200 ], statusFailure statuses sdk output)
             Assert.That(lookups, Is.EqualTo [ repository; repository ])
             Assert.That(meters, Is.EqualTo [ repository; repository ])
             Assert.That(exitCode, Is.Zero, output)

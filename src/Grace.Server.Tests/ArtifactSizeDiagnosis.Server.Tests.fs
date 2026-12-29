@@ -267,11 +267,6 @@ type ArtifactSizeDiagnosisHttpTests() =
             Assert.That(positiveBlobAfter.Value, Is.False)
             Assert.That(zeroBlobAfter.Value, Is.False)
 
-            TestContext.Error.WriteLine(
-                "ARTIFACT_SIZE_DIAGNOSTIC_HOSTED_JSON_BASE64:"
-                + Convert.ToBase64String(Encoding.UTF8.GetBytes wire)
-            )
-
             let output = IO.Path.Combine(TestContext.CurrentContext.WorkDirectory, "artifact-size-diagnostic-hosted-response.json")
             IO.File.WriteAllText(output, wire)
             TestContext.AddTestAttachment(output, "Exact hosted positive and zero Artifact declaration envelope for Windows operator replay.")

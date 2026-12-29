@@ -183,6 +183,14 @@ module AuthorizationMiddleware =
                 true
             | _ -> isOrWraps recorded handled.InnerException
 
+    /// Whether `handled` is the recorded visibility check that could not run. The record stays in place.
+    let isUnavailableVisibilityCheck (context: HttpContext) (handled: exn) =
+        match context.Items.TryGetValue unavailableVisibilityCheckItemKey with
+        | true, (:? (Operation * Resource * exn) as recorded) ->
+            let _, _, ex = recorded
+            isOrWraps ex handled
+        | _ -> false
+
     /// Takes the retryable 503 for the visibility check that could not run when it is what made the request fail with
     /// `handled`. The record is removed, so the failure is answered once; a different failure leaves it in place and
     /// gets no 503.

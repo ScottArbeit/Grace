@@ -3,7 +3,6 @@ extern alias Shared;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Azure;
-using Aspire.Hosting.Redis;
 using Grace.Shared;
 using static Grace.Shared.Utilities;
 using Microsoft.Extensions.Configuration;
@@ -40,6 +39,7 @@ public partial class Program
     private const string GraceEventTopicResourceName = "grace-event-topic";
     private const string GraceEventSubscriptionResourceName = "grace-event-subscription";
     private const string OperationsSqlConnectionStringSettingName = EnvironmentVariables.OperationsSqlConnectionString;
+    private const string OperationsSqlLocalOnlySettingName = EnvironmentVariables.OperationsSqlLocalOnly;
     internal const string DebugAzureBootstrapModeEnvironmentVariable = "GRACE_DEBUGAZURE_BOOTSTRAP_MODE";
     internal const string DebugAzureBootstrapUserIdEnvironmentVariable = "GRACE_DEBUGAZURE_BOOTSTRAP_USER_ID";
     internal const string DebugAzureBootstrapModeSuppress = "Suppress";
@@ -47,15 +47,22 @@ public partial class Program
 
     internal sealed record AuthorizationBootstrapSettings(string? Users, string? Groups);
 
-    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs.</summary>
+    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs, in the per-user .grace
+    /// directory. Hosted tests replace that directory with a temporary one.</summary>
     internal static string LocalStateRoot =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
+        Path.Combine(Shared::Grace.Shared.Client.UserConfiguration.getUserGraceDirectory(), "aspire");
 
     /// <summary>Holds a folder of disposable state for each test run.</summary>
     internal static string TestRunsRoot => Path.Combine(LocalStateRoot, "test-runs");
 
     /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
     internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
+
+    /// <summary>Returns the host directory mounted as Azurite data for one test run.</summary>
+    internal static string GetTestRunAzuriteDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "azurite");
+
+    /// <summary>Holds the Cosmos emulator certificates under the selected Aspire profile.</summary>
+    internal static string CosmosCertificateDirectory => Path.Combine(LocalStateRoot, "cosmos-cert");
 
     /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
     internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
@@ -295,6 +302,69 @@ public partial class Program
         }
     }
 
+    /// <summary>
+    /// Returns DebugLocal's Operations SQL connection string, or null when the developer asked to run without Operations SQL.
+    /// Setting neither or both is an error, so a missing connection string never turns storage history off by itself.
+    /// </summary>
+    internal static string? DebugLocalOperationsConnection(string? connection, bool localOnly)
+    {
+        var configured = !string.IsNullOrWhiteSpace(connection);
+        if (configured == localOnly)
+        {
+            throw new InvalidOperationException(
+                $"DebugLocal needs exactly one of these settings: {OperationsSqlConnectionStringSettingName}, or {OperationsSqlLocalOnlySettingName}=true to run without storage history.");
+        }
+
+        return configured ? connection : null;
+    }
+
+    /// <summary>
+    /// Gives a local Grace.Server its Operations SQL settings, and adds a SQL Server container only for a hosted run that asks for one.
+    /// `resolveSetting` looks up the developer's settings, and a hosted run never calls it.
+    /// </summary>
+    internal static void ConfigureLocalOperationsSql<T>(
+        IDistributedApplicationBuilder builder,
+        IResourceBuilder<T> graceServer,
+        bool hosted,
+        string? testRunId,
+        Func<string, string?> resolveSetting)
+        where T : IResourceWithEnvironment, IResourceWithWaitSupport
+    {
+        var localOnly = !hosted && IsTruthy(resolveSetting(OperationsSqlLocalOnlySettingName));
+        var connection = hosted
+            ? HostedOperationsConnection()
+            : DebugLocalOperationsConnection(resolveSetting(OperationsSqlConnectionStringSettingName), localOnly);
+        // Always set, so a hosted server can't inherit the developer's choice.
+        graceServer.WithEnvironment(OperationsSqlLocalOnlySettingName, localOnly ? "true" : "false");
+
+        if (localOnly)
+        {
+            Console.WriteLine("Grace.Server runs without Operations SQL and keeps no storage history.");
+        }
+        else if (connection is null)
+        {
+            var operations = builder.AddSqlServer("operations-sql")
+                .WithImageTag("2025-latest")
+                .WithContainerName($"operations-sql-{testRunId}")
+                .WithLifetime(ContainerLifetime.Session)
+                .AddDatabase("operations", "GraceOperations");
+            graceServer
+                .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
+                .WaitFor(operations);
+        }
+        else
+        {
+            graceServer.WithEnvironment(OperationsSqlConnectionStringSettingName, connection);
+        }
+    }
+
+    /// <summary>Returns whether a setting's text turns it on.</summary>
+    private static bool IsTruthy(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("true", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("yes", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>Hosted validation must choose its own SQL target before creating any external resources.</summary>
     internal static string? HostedOperationsConnection()
     {
@@ -349,16 +419,11 @@ public partial class Program
             var runSuffix = isTestRun
                 ? (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) ?? Guid.NewGuid().ToString("N"))
                 : null;
-            // Only the hosted test harness supplies GRACE_TEST_RUN_ID, and only its runs get disposable per-run folders.
-            // DebugLocal also sets GRACE_TESTING, and it must keep reusing the same Azurite data and log folder.
+            // Hosted tests and isolated DebugLocal stacks supply GRACE_TEST_RUN_ID for disposable per-run state.
+            // Default DebugLocal also sets GRACE_TESTING but reuses its Azurite data and logs.
             var testRunId = isTestRun && Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) is { Length: > 0 } suppliedRunId
                 ? suppliedRunId
                 : null;
-            static bool IsTruthy(string? value) =>
-                !string.IsNullOrWhiteSpace(value)
-                && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("true", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("yes", StringComparison.OrdinalIgnoreCase));
             var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestFixedPorts));
             if (isolatedRunId is not null && (isPublishMode || isAzureDebugRun || testRunId != isolatedRunId || useFixedTestPorts))
             {
@@ -377,7 +442,6 @@ public partial class Program
             var redis = builder.AddContainer("redis", "redis", "latest")
                 .WithContainerName(redisContainerName)
                 //.WithLifetime(ContainerLifetime.Session)
-                .WithEnvironment("ACCEPT_EULA", "Y")
                 .WithEndpoint(targetPort: 6379, port: HostPort(6379), name: "tcp", scheme: "tcp");
             var redisEndpoint = redis.GetEndpoint("tcp");
             if (isTestRun)
@@ -564,26 +628,7 @@ public partial class Program
                     Console.WriteLine("Configuring Grace.Server for DebugLocal with local emulators.");
                     // Both DebugLocal launchers set GRACE_TESTING. The isolated launcher also supplies a run id.
                     var hosted = testRunId is not null && isolatedRunId is null;
-                    var connection = hosted
-                        ? HostedOperationsConnection()
-                        : ResolveSetting(configuration, OperationsSqlConnectionStringSettingName)
-                            ?? throw new InvalidOperationException($"Set {OperationsSqlConnectionStringSettingName} for DebugLocal.");
-
-                    if (connection is null)
-                    {
-                        var operations = builder.AddSqlServer("operations-sql")
-                            .WithImageTag("2025-latest")
-                            .WithContainerName($"operations-sql-{testRunId}")
-                            .WithLifetime(ContainerLifetime.Session)
-                            .AddDatabase("operations", "GraceOperations");
-                        graceServer
-                            .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
-                            .WaitFor(operations);
-                    }
-                    else
-                    {
-                        graceServer.WithEnvironment(OperationsSqlConnectionStringSettingName, connection);
-                    }
+                    ConfigureLocalOperationsSql(builder, graceServer, hosted, testRunId, name => ResolveSetting(configuration, name));
 
                     graceServer.WithEnvironment(async context =>
                     {
@@ -598,8 +643,8 @@ public partial class Program
                         context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();
                     });
                     var azuriteDataPath =
-                        testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
-                    var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
+                        testRunId is null ? Path.Combine(stateRoot, "azurite") : GetTestRunAzuriteDirectory(testRunId);
+                    var cosmosCertPath = CosmosCertificateDirectory;
 
                 Directory.CreateDirectory(azuriteDataPath);
                 Directory.CreateDirectory(cosmosCertPath);
@@ -627,7 +672,7 @@ public partial class Program
                     var azuriteQueueEndpoint = azurite.GetEndpoint("queue");
                     var azuriteTableEndpoint = azurite.GetEndpoint("table");
                     // On dynamic ports the Blob SDK needs an IP address to keep the Azurite account and container in the path.
-                    var azuriteBlobHostAndPort = hosted && !useFixedTestPorts
+                    var azuriteBlobHostAndPort = testRunId is not null && !useFixedTestPorts
                         ? ReferenceExpression.Create($"127.0.0.1:{azuriteBlobEndpoint.Property(EndpointProperty.Port)}")
                         : ReferenceExpression.Create($"{azuriteBlobEndpoint.Property(EndpointProperty.HostAndPort)}");
                     var azuriteQueueHostAndPort = azuriteQueueEndpoint.Property(EndpointProperty.HostAndPort);
@@ -789,6 +834,7 @@ public partial class Program
 
                     graceServer
                         .WithEnvironment(OperationsSqlConnectionStringSettingName, operationsSqlConnectionString)
+                        .WithEnvironment(OperationsSqlLocalOnlySettingName, "false")
                         .WithEnvironment(EnvironmentVariables.AzureStorageAccountName, azureStorageAccountName)
                         .WithEnvironment(EnvironmentVariables.AzureStorageConnectionString, azureStorageConnectionString)
                         .WithEnvironment(EnvironmentVariables.AzureCosmosDBEndpoint, cosmosdbEndpoint)

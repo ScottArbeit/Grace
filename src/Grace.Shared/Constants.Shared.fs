@@ -135,14 +135,6 @@ module Constants =
     [<Literal>]
     let GraceDiffStorage = "gracediffstorage"
 
-    /// The name of the service for Grace event pub/sub.
-    [<Literal>]
-    let GracePubSubService = "graceevents"
-
-    /// The name of the Orleans stream provider to publish to.
-    [<Literal>]
-    let GraceEventStreamProvider = "graceeventstreamprovider"
-
     /// The name of the event topic to publish to.
     [<Literal>]
     let GraceEventStreamTopic = "graceeventstream"
@@ -174,10 +166,6 @@ module Constants =
     /// The name of the file that holds the current local index for Grace.
     [<Literal>]
     let GraceLocalStateDbFileName = "grace-local.db"
-
-    /// The name of the file that holds the current local index for Grace.
-    [<Literal>]
-    let GraceObjectCacheFile = GraceLocalStateDbFileName
 
     /// The default branch name for new repositories.
     [<Literal>]
@@ -523,6 +511,10 @@ module Constants =
         [<Literal>]
         let OperationsSqlConnectionString = "grace__operations__sql__connectionstring"
 
+        /// Set to "true" to run a local development server without Operations SQL. It then keeps no storage history.
+        [<Literal>]
+        let OperationsSqlLocalOnly = "grace__operations__sql__local_only"
+
     /// The default CacheControl header for object storage.
     [<Literal>]
     let BlobCacheControl = "public,max-age=86400,no-transform"
@@ -627,7 +619,7 @@ module Constants =
         )
 
     /// The backoff policy used by Grace for server requests.
-    let private backoffWithJitter = Backoff.DecorrelatedJitterBackoffV2(medianFirstRetryDelay = (TimeSpan.FromSeconds(0.25)), retryCount = 7, fastFirst = false)
+    let backoffWithJitter = Backoff.DecorrelatedJitterBackoffV2(medianFirstRetryDelay = (TimeSpan.FromSeconds(0.25)), retryCount = 7, fastFirst = false)
 
     /// An exponential retry policy, with backoffs starting at 0.25s, and retrying 8 times.
     let DefaultRetryPolicy =
@@ -656,14 +648,22 @@ module Constants =
     //   and disk traffic - and therefore Task<'T> - and we can run lots of them simultaneously.
     let ParallelOptions = ParallelOptions(MaxDegreeOfParallelism = Environment.ProcessorCount * 1)
 
+    /// Limits how many items a Grace Server loop processes at once when each item mostly waits on Azure Storage.
+    // The number is fixed because the server's container has less than one CPU, which .NET reports as one processor, and
+    //   ProcessorCount would then run these loops one item at a time. Loops that mostly use CPU, or hold a lot of memory for
+    //   each item, use ParallelOptions instead.
+    let ServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 16)
+
+    /// Limits how many child DirectoryVersions the recursive read processes at once. Each child runs the same loop on its own children.
+    // The limit multiplies at every level, so it stays small on every machine: four at a time in a tree five levels deep would
+    //   allow 1,024 DirectoryVersions at once, enough to use up a small Cosmos DB database's throughput and the SDK's retries.
+    let NestedServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 2)
+
     /// Default directory size magic value.
     let InitialDirectorySize = int64 -1
 
     /// The default root branch Id for a repository. Value: 38EC9A98-00B0-4FA3-8CC5-ACFB04E445A7.
     let DefaultParentBranchId = Guid("38EC9A98-00B0-4FA3-8CC5-ACFB04E445A7") // There's nothing special about this Guid. I just generated it one day.
-
-    /// A special Grace Event Actor Id used for publishing events in Grace.Server. Value: 63097EF4-9D67-4CFB-8010-938484668E4A.
-    let GraceEventActorId = Guid("63097EF4-9D67-4CFB-8010-938484668E4A") // There's nothing special about this Guid. I just generated it one day.
 
     /// The name of the inter-process communication file used by grace watch to share status with other invocations of Grace.
     [<Literal>]
@@ -728,14 +728,3 @@ module Constants =
 #endif
 
 //let DefaultMemoryCacheEntryOptions = MemoryCacheEntryOptions().SetAbsoluteExpiration(DefaultExpirationTime)
-
-/// Contains results helpers.
-module Results =
-    let Ok = 0
-    let Exception = -1
-    let FileNotFound = -2
-    let ConfigurationFileNotFound = -3
-    let InvalidConfigurationFile = -4
-    let NotParsed = -98
-    let CommandNotFound = -99
-    let ThisShouldNeverHappen = -999

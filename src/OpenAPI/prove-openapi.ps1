@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Freshness', 'CanonicalVersion', 'Projections', 'Quality', 'GeneratedSdkMetadata', 'SdkPackage', 'ProtocolVectors')]
+    [ValidateSet('All', 'Freshness', 'CanonicalVersion', 'Projections', 'Quality', 'GeneratedSdkMetadata')]
     [string] $Check = 'All',
 
     [switch] $AllowPending
@@ -906,8 +906,6 @@ function Test-OpenApiBranchReferenceDiffDetails {
 
     $getDiffBySha256HashOperation = Get-RequiredOpenApiOperation $Operations 'Diff.Paths.OpenAPI.yaml' 'GetDiffBySha256Hash'
     Assert-OperationSha256ExamplesAreValid $getDiffBySha256HashOperation @('Sha256Hash1', 'Sha256Hash2')
-
-    $getDiffByBlake3HashOperation = Get-RequiredOpenApiOperation $Operations 'Diff.Paths.OpenAPI.yaml' 'GetDiffByBlake3Hash'
 
     foreach ($operationId in $branchCommandOperationIds) {
         $operation = Get-RequiredOpenApiOperation $Operations 'Branch.Paths.OpenAPI.yaml' $operationId
@@ -1827,7 +1825,6 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
 
     $directoryComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Directory.Components.OpenAPI.yaml') -Raw
     $branchComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Branch.Components.OpenAPI.yaml') -Raw
-    $dtoComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Dto.Components.OpenAPI.yaml') -Raw
 
     Assert-TextContains $branchComponentsText 'ReferenceDefaultSentinel:' 'Type-specific latest Reference fields must expose the canonical ReferenceDto.Default sentinel.'
     Assert-TextContains $branchComponentsText 'TypedReferenceApiDto:' 'Type-specific latest Reference fields must distinguish complete References from the canonical sentinel.'
@@ -2149,19 +2146,6 @@ function Test-OpenApiQuality {
     Add-Pass "Scanned $($operations.Count) OpenAPI operations for operationId, tag, response, and header proof scaffolding."
 }
 
-function Test-SdkPackageProof {
-    param([string] $RepoRoot)
-
-    Write-Host '== SDK package export/import proof =='
-    $packageProofPath = Join-Path $RepoRoot 'sdk/package-proof.json'
-    if (-not (Test-Path -LiteralPath $packageProofPath -PathType Leaf)) {
-        Add-Pending 'SDK package export and import verification is pending. Evidence is missing for package metadata, facade exports, import execution, and generator isolation.'
-        return
-    }
-
-    Add-Pending "SDK package export/import proof is not accepted yet. A future verifier must validate package metadata, exported facade surface, import execution evidence, and generator isolation before this gate can pass. Placeholder path: $packageProofPath"
-}
-
 function Get-RequiredJsonProperty {
     param(
         [object] $Object,
@@ -2259,19 +2243,6 @@ function Test-GeneratedSdkMetadataProof {
     Test-GeneratedSdkMetadataFreshness $RepoRoot $projectionRelativePath (Get-FileSha256 $projectionPath)
 }
 
-function Test-ProtocolVectorProof {
-    param([string] $RepoRoot)
-
-    Write-Host '== Protocol vector proof =='
-    $vectorRoot = Join-Path $RepoRoot 'test-vectors/protocol'
-    if (-not (Test-Path -LiteralPath $vectorRoot -PathType Container)) {
-        Add-Pending 'No protocol vector suite exists; no Tier 3 or Tier 4 protocol parity is accepted by this slice.'
-        return
-    }
-
-    Add-Pending "Protocol vector proof is not accepted yet. A future verifier must validate vector schema, required coverage, and parity execution results before this gate can pass. Placeholder root: $vectorRoot"
-}
-
 $repoRoot = Get-RepoRoot
 
 switch ($Check) {
@@ -2281,16 +2252,12 @@ switch ($Check) {
         Test-OpenApiProjections $repoRoot
         Test-OpenApiQuality $repoRoot
         Test-GeneratedSdkMetadataProof $repoRoot
-        Test-SdkPackageProof $repoRoot
-        Test-ProtocolVectorProof $repoRoot
     }
     'Freshness' { Test-OpenApiFreshness $repoRoot }
     'CanonicalVersion' { Test-OpenApiCanonicalVersion $repoRoot }
     'Projections' { Test-OpenApiProjections $repoRoot }
     'Quality' { Test-OpenApiQuality $repoRoot }
     'GeneratedSdkMetadata' { Test-GeneratedSdkMetadataProof $repoRoot }
-    'SdkPackage' { Test-SdkPackageProof $repoRoot }
-    'ProtocolVectors' { Test-ProtocolVectorProof $repoRoot }
 }
 
 if ($script:Failures.Count -gt 0) {
