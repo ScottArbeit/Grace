@@ -45,13 +45,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
-            git diff --check "${GITHUB_BASE_SHA}" HEAD
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            bash scripts/select-pr-fsharp.sh > "$RUNNER_TEMP/fantomas-files"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             git diff --check HEAD~1 HEAD
           fi
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       - name: Markdown lint
         run: npx --yes markdownlint-cli2@0.24.2 '**/*.md' '!LICENSE.md' '!**/bin/**' '!**/obj/**' '!**/node_modules/**'
       - name: Setup .NET
@@ -71,10 +72,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             pushd src >/dev/null
-            git diff --relative --name-only -z --diff-filter=ACMR "${GITHUB_BASE_SHA}" HEAD -- '*.fs' '*.fsi' '*.fsx' > "$RUNNER_TEMP/fantomas-files"
             mapfile -d '' -t files < "$RUNNER_TEMP/fantomas-files"
+            for path in "${files[@]}"; do
+              [[ -f $path && ! -L $path ]] || { printf 'Missing or invalid source: %q\n' "$path" >&2; exit 1; }
+              expected=$(git rev-parse --verify "$GITHUB_SHA:src/$path")
+              actual=$(git hash-object --no-filters -- "$path")
+              [[ $actual == "$expected" ]] || { printf 'Source differs from merge: %q\n' "$path" >&2; exit 1; }
+            done
             if [ "${#files[@]}" -ne 0 ]; then
               check_status=0
               pwsh -NoProfile -File ../scripts/fantomas.ps1 Check "${files[@]/#/./}" || check_status=$?
@@ -82,7 +88,7 @@ jobs:
                 # Show the edits Fantomas wants in the checked files, then fail with the check's own exit code.
                 echo "Fantomas check failed. Formatting changes for the checked files:"
                 pwsh -NoProfile -File ../scripts/fantomas.ps1 Format "${files[@]/#/./}" || true
-                git --no-pager diff -- "${files[@]}" || true
+                git --no-pager --literal-pathspecs diff -- "${files[@]}" || true
                 exit "${check_status}"
               fi
             else
@@ -92,8 +98,6 @@ jobs:
           else
             echo "Skipping PR-scoped Fantomas check on non-PR trigger."
           fi
-        env:
-          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       # If this fails, run src/OpenAPI/generate-openapi-projections.ps1 and then
       # sdk/scripts/generate-sdk-clients.ps1 -Mode Generate, and commit what they change.
       - name: Check that the OpenAPI bundle and projection match their source files
