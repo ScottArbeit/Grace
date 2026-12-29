@@ -98,23 +98,20 @@ type AnnotationLineCoreTests() =
     /// Asserts the valid condition so failures identify the violated server unit annotation Line Core invariant.
     let assertValid (annotation: BranchAnnotationDto) =
         match Grace.Types.Annotation.validate annotation with
-        | Ok () -> ()
+        | Ok() -> ()
         | Error errors -> Assert.Fail(String.Join(Environment.NewLine, errors :> seq<string>))
 
     /// Builds covered Lines test data for the server unit annotation Line Core scenarios in this file.
     let coveredLines (annotation: BranchAnnotationDto) =
         annotation.Spans
-        |> Array.collect (fun span ->
-            [|
-                span.LineRange.StartLine .. span.LineRange.EndLine
-            |])
+        |> Array.collect (fun span -> [| span.LineRange.StartLine .. span.LineRange.EndLine |])
 
     /// Asserts the covered Exactly Once condition so failures identify the violated server unit annotation Line Core invariant.
     let assertCoveredExactlyOnce startLine endLine (annotation: BranchAnnotationDto) =
         let lines = coveredLines annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(lines, Is.EquivalentTo([| startLine..endLine |]))
 
                 lines
@@ -144,14 +141,10 @@ type AnnotationLineCoreTests() =
 
         let sourceReferenceIds = historySourceReferenceIds result
 
-        let sourceReferenceIdsMatch =
-            sourceReferenceIds = [|
-                "source-reference-old"
-                "source-reference-new"
-            |]
+        let sourceReferenceIdsMatch = sourceReferenceIds = [| "source-reference-old"; "source-reference-new" |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(result.BoundaryKind.IsNone, Is.True)
 
                 Assert.That(sourceReferenceIdsMatch, Is.True))
@@ -176,7 +169,7 @@ type AnnotationLineCoreTests() =
         let sourceReferenceIdsMatch = sourceReferenceIds = [| "source-reference-new" |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(result.BoundaryKind, Is.EqualTo(Some "UnauthorizedAncestor"))
 
                 Assert.That(sourceReferenceIdsMatch, Is.True))
@@ -187,19 +180,13 @@ type AnnotationLineCoreTests() =
     member _.TraverseEffectiveBranchHistoryStopsAtMissingParentReference() =
         let newDocument = historyDocument newReference "child"
 
-        let result =
-            traverseEffectiveBranchHistory
-                targetReferenceId
-                DefaultMaxReferences
-                [|
-                    effectiveHistoryDocument newDocument (Some oldReferenceId) true
-                |]
+        let result = traverseEffectiveBranchHistory targetReferenceId DefaultMaxReferences [| effectiveHistoryDocument newDocument (Some oldReferenceId) true |]
 
         let sourceReferenceIds = historySourceReferenceIds result
         let sourceReferenceIdsMatch = sourceReferenceIds = [| "source-reference-new" |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(result.BoundaryKind, Is.EqualTo(Some "MissingParentReference"))
 
                 Assert.That(sourceReferenceIdsMatch, Is.True))
@@ -222,14 +209,10 @@ type AnnotationLineCoreTests() =
 
         let sourceReferenceIds = historySourceReferenceIds result
 
-        let sourceReferenceIdsMatch =
-            sourceReferenceIds = [|
-                "source-reference-old"
-                "source-reference-new"
-            |]
+        let sourceReferenceIdsMatch = sourceReferenceIds = [| "source-reference-old"; "source-reference-new" |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(result.BoundaryKind, Is.EqualTo(Some "BasedOnLoopOrRepeatedLink"))
 
                 Assert.That(sourceReferenceIdsMatch, Is.True))
@@ -254,7 +237,7 @@ type AnnotationLineCoreTests() =
         let sourceReferenceIdsMatch = sourceReferenceIds = [| "source-reference-new" |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(result.BoundaryKind, Is.EqualTo(Some "TraversalBudgetReached"))
 
                 Assert.That(sourceReferenceIdsMatch, Is.True))
@@ -279,7 +262,7 @@ type AnnotationLineCoreTests() =
         let sourceReferenceIdsMatch = sourceReferenceIds = [| "source-reference-new" |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(result.BoundaryKind, Is.EqualTo(Some Grace.Server.Branch.unreadableAncestorBoundaryKind))
 
                 Assert.That(sourceReferenceIdsMatch, Is.True))
@@ -288,20 +271,14 @@ type AnnotationLineCoreTests() =
     /// Verifies that decode Visible Text Normalizes Line Endings.
     [<Test>]
     member _.DecodeVisibleTextNormalizesLineEndings() =
-        let lf =
-            decodeVisibleText (bytes "one\ntwo\nthree")
-            |> assertOk
+        let lf = decodeVisibleText (bytes "one\ntwo\nthree") |> assertOk
 
-        let crlf =
-            decodeVisibleText (bytes "one\r\ntwo\r\nthree")
-            |> assertOk
+        let crlf = decodeVisibleText (bytes "one\r\ntwo\r\nthree") |> assertOk
 
-        let cr =
-            decodeVisibleText (bytes "one\rtwo\rthree")
-            |> assertOk
+        let cr = decodeVisibleText (bytes "one\rtwo\rthree") |> assertOk
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(crlf.Lines = lf.Lines, Is.True)
                 Assert.That(cr.Lines = lf.Lines, Is.True))
         )
@@ -327,18 +304,12 @@ type AnnotationLineCoreTests() =
 
         match result with
         | Ok _ -> Assert.Fail("Invalid UTF-8 bytes should be rejected.")
-        | Error (InvalidUtf8 message) -> Assert.That(message, Is.Not.Empty)
+        | Error(InvalidUtf8 message) -> Assert.That(message, Is.Not.Empty)
 
     /// Verifies that decode Visible Text Strips Utf8 Bom.
     [<Test>]
     member _.DecodeVisibleTextStripsUtf8Bom() =
-        let document =
-            decodeVisibleText [| 0xEFuy
-                                 0xBBuy
-                                 0xBFuy
-                                 0x6Fuy
-                                 0x6Buy |]
-            |> assertOk
+        let document = decodeVisibleText [| 0xEFuy; 0xBBuy; 0xBFuy; 0x6Fuy; 0x6Buy |] |> assertOk
 
         Assert.That(document.Lines = [| "ok" |], Is.True)
 
@@ -358,7 +329,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 3 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(2))
                 Assert.That(annotation.Spans[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 2 }))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-old"))
@@ -382,7 +353,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 4 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(2))
                 Assert.That(annotation.Spans[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-new"))
@@ -408,7 +379,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 3 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(1))
                 Assert.That(annotation.Spans[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 3 }))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-old"))
@@ -431,7 +402,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 3 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(3))
                 Assert.That(annotation.Spans[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-new"))
@@ -460,7 +431,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 3 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(3))
                 Assert.That(annotation.Spans[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-new"))
@@ -489,7 +460,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 3 3 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(1))
                 Assert.That(annotation.SourceRows, Has.Length.EqualTo(1))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-old"))
@@ -515,13 +486,10 @@ type AnnotationLineCoreTests() =
             annotation.Spans
             |> Array.collect (fun span ->
                 span.SourceRowIds
-                |> Array.map (fun rowId ->
-                    span.LineRange,
-                    annotation.SourceRows
-                    |> Array.find (fun row -> row.SourceRowId = rowId)))
+                |> Array.map (fun rowId -> span.LineRange, annotation.SourceRows |> Array.find (fun row -> row.SourceRowId = rowId)))
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 let firstRow = sourceByLine[0] |> snd
                 let secondRow = sourceByLine[1] |> snd
 
@@ -539,19 +507,14 @@ type AnnotationLineCoreTests() =
         let newText = String.Join("\n", repeatedLines)
 
         let annotation =
-            build
-                { StartLine = 1; EndLine = repeatedLines.Length }
-                [|
-                    historyDocument oldReference oldText
-                    historyDocument newReference newText
-                |]
+            build { StartLine = 1; EndLine = repeatedLines.Length } [| historyDocument oldReference oldText; historyDocument newReference newText |]
             |> assertOk
 
         assertValid annotation
         assertCoveredExactlyOnce 1 repeatedLines.Length annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(1))
                 Assert.That(annotation.Spans[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = repeatedLines.Length }))
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
@@ -570,30 +533,19 @@ type AnnotationLineCoreTests() =
                     $"stable-{index}"
             |]
 
-        let oldText =
-            String.Join(
-                "\n",
-                Array.concat [| [| "deleted-header" |]
-                                stableLines
-                                [| "old-tail" |] |]
-            )
+        let oldText = String.Join("\n", Array.concat [| [| "deleted-header" |]; stableLines; [| "old-tail" |] |])
 
         let newText = String.Join("\n", Array.append stableLines [| "new-tail" |])
 
         let annotation =
-            build
-                { StartLine = 1; EndLine = stableLines.Length }
-                [|
-                    historyDocument oldReference oldText
-                    historyDocument newReference newText
-                |]
+            build { StartLine = 1; EndLine = stableLines.Length } [| historyDocument oldReference oldText; historyDocument newReference newText |]
             |> assertOk
 
         assertValid annotation
         assertCoveredExactlyOnce 1 stableLines.Length annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(1))
                 Assert.That(annotation.Spans[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = stableLines.Length }))
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
@@ -628,7 +580,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 10_001 10_001 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Lines, Is.Empty)
                 Assert.That(annotation.SourceRows, Is.Empty)
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
@@ -655,12 +607,36 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 1 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.SourceRows, Has.Length.EqualTo(1))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-new"))
                 Assert.That(annotation.SourceReferences, Has.Length.EqualTo(1))
                 Assert.That(annotation.SourceReferences[0].SourceReferenceId, Is.EqualTo("source-reference-new"))
                 Assert.That(annotation.SourceReferences[0].ReferenceType, Is.EqualTo("Commit")))
+        )
+
+    /// Both insertions shift the repeated lines. Attribution uses their coordinates in the first Commit after the Save.
+    [<Test>]
+    member _.BuildAnnotationProjectsShiftedLinesToTheirFirstMatchingCommit() =
+        let annotation =
+            build
+                { StartLine = 3; EndLine = 4 }
+                [|
+                    historyDocument saveReference "repeat\nrepeat"
+                    historyDocument oldReference "header\nrepeat\nrepeat"
+                    historyDocument newReference "title\nheader\nrepeat\nrepeat"
+                |]
+            |> assertOk
+
+        assertValid annotation
+        assertCoveredExactlyOnce 3 4 annotation
+
+        Assert.Multiple(
+            Action(fun () ->
+                Assert.That(annotation.Boundaries, Is.Empty)
+                Assert.That(annotation.SourceRows, Has.Length.EqualTo(1))
+                Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo(oldReference.SourceReferenceId))
+                Assert.That(annotation.SourceRows[0].LineRange, Is.EqualTo({ StartLine = 2; EndLine = 3 })))
         )
 
     /// Verifies that build Annotation Traverses Filtered Save Without Severing Continuity To Earlier Commit.
@@ -680,7 +656,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 1 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.SourceRows, Has.Length.EqualTo(1))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-new"))
                 Assert.That(annotation.SourceReferences, Has.Length.EqualTo(1))
@@ -729,7 +705,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 1 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.SourceRows, Has.Length.EqualTo(1))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-old"))
                 Assert.That(annotation.SourceReferences[0].ReferenceType, Is.EqualTo("Commit")))
@@ -748,10 +724,7 @@ type AnnotationLineCoreTests() =
                 [| ReferenceType.Commit |],
                 DefaultMaxReferences,
                 true,
-                [|
-                    historyDocument oldReference "old"
-                    historyDocument rebaseReference "new"
-                |]
+                [| historyDocument oldReference "old"; historyDocument rebaseReference "new" |]
             )
             |> assertOk
 
@@ -759,7 +732,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 1 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
                 Assert.That(annotation.Spans[0].BoundaryId, Is.EqualTo(annotation.Boundaries[0].BoundaryId))
                 Assert.That(annotation.SourceRows[0].SourceReferenceId, Is.EqualTo("source-reference-rebase"))
@@ -792,7 +765,7 @@ type AnnotationLineCoreTests() =
             |> assertOk
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 assertValid withoutFilter
                 assertValid tagOnly
                 Assert.That(withoutFilter.SourceReferences[0].ReferenceType, Is.EqualTo("Tag"))
@@ -803,20 +776,14 @@ type AnnotationLineCoreTests() =
     [<Test>]
     member _.BuildAnnotationBoundsUnauthorizedAncestorWhenHistoryStartsMidSpan() =
         let annotation =
-            buildWithMaxReferences
-                1
-                { StartLine = 1; EndLine = 1 }
-                [|
-                    historyDocument oldReference "same"
-                    historyDocument newReference "same"
-                |]
+            buildWithMaxReferences 1 { StartLine = 1; EndLine = 1 } [| historyDocument oldReference "same"; historyDocument newReference "same" |]
             |> assertOk
 
         assertValid annotation
         assertCoveredExactlyOnce 1 1 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
                 Assert.That(annotation.Boundaries[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
                 Assert.That(annotation.Spans[0].BoundaryId, Is.EqualTo(annotation.Boundaries[0].BoundaryId))
@@ -839,16 +806,13 @@ type AnnotationLineCoreTests() =
                     effectiveHistoryDocument oldDocument None false
                 |]
 
-        let annotation =
-            traversalResult
-            |> buildFromTraversal { StartLine = 1; EndLine = 1 }
-            |> assertOk
+        let annotation = traversalResult |> buildFromTraversal { StartLine = 1; EndLine = 1 } |> assertOk
 
         assertValid annotation
         assertCoveredExactlyOnce 1 1 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(traversalResult.BoundaryKind, Is.EqualTo(Some "UnauthorizedAncestor"))
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
                 Assert.That(annotation.Boundaries[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
@@ -863,23 +827,15 @@ type AnnotationLineCoreTests() =
         let newDocument = historyDocument newReference "same"
 
         let traversalResult =
-            traverseEffectiveBranchHistory
-                targetReferenceId
-                DefaultMaxReferences
-                [|
-                    effectiveHistoryDocument newDocument (Some oldReferenceId) true
-                |]
+            traverseEffectiveBranchHistory targetReferenceId DefaultMaxReferences [| effectiveHistoryDocument newDocument (Some oldReferenceId) true |]
 
-        let annotation =
-            traversalResult
-            |> buildFromTraversal { StartLine = 1; EndLine = 1 }
-            |> assertOk
+        let annotation = traversalResult |> buildFromTraversal { StartLine = 1; EndLine = 1 } |> assertOk
 
         assertValid annotation
         assertCoveredExactlyOnce 1 1 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(traversalResult.BoundaryKind, Is.EqualTo(Some "MissingParentReference"))
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
                 Assert.That(annotation.Boundaries[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
@@ -903,16 +859,13 @@ type AnnotationLineCoreTests() =
                     effectiveHistoryDocument oldDocument (Some targetReferenceId) true
                 |]
 
-        let annotation =
-            traversalResult
-            |> buildFromTraversal { StartLine = 1; EndLine = 2 }
-            |> assertOk
+        let annotation = traversalResult |> buildFromTraversal { StartLine = 1; EndLine = 2 } |> assertOk
 
         assertValid annotation
         assertCoveredExactlyOnce 1 2 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(traversalResult.BoundaryKind, Is.EqualTo(Some "BasedOnLoopOrRepeatedLink"))
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
                 Assert.That(annotation.Boundaries[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
@@ -944,7 +897,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 2 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
                 Assert.That(annotation.Boundaries[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
                 Assert.That(annotation.Spans[0].BoundaryId, Is.EqualTo(annotation.Boundaries[0].BoundaryId))
@@ -973,7 +926,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 2 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
                 Assert.That(annotation.Boundaries[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 1 }))
                 Assert.That(annotation.Spans[0].BoundaryId, Is.EqualTo(annotation.Boundaries[0].BoundaryId))
@@ -987,12 +940,7 @@ type AnnotationLineCoreTests() =
     member _.BuildAnnotationRejectsUnknownTargetReferenceTypeWithoutFilter() =
         let unknownReference = sourceReferenceWithType "source-reference-unknown" targetReferenceId "Unknown" "unknown" newDirectoryVersionId
 
-        let result =
-            buildWithoutReferenceTypeFilter
-                { StartLine = 1; EndLine = 1 }
-                [|
-                    historyDocument unknownReference "new"
-                |]
+        let result = buildWithoutReferenceTypeFilter { StartLine = 1; EndLine = 1 } [| historyDocument unknownReference "new" |]
 
         match result with
         | Ok annotation ->
@@ -1005,12 +953,7 @@ type AnnotationLineCoreTests() =
     member _.BuildAnnotationRejectsUnknownTargetReferenceTypePastEndOfFileWithoutFilter() =
         let unknownReference = sourceReferenceWithType "source-reference-unknown" targetReferenceId "Unknown" "unknown" newDirectoryVersionId
 
-        let result =
-            buildWithoutReferenceTypeFilter
-                { StartLine = 1; EndLine = 1 }
-                [|
-                    historyDocument unknownReference String.Empty
-                |]
+        let result = buildWithoutReferenceTypeFilter { StartLine = 1; EndLine = 1 } [| historyDocument unknownReference String.Empty |]
 
         match result with
         | Ok annotation ->
@@ -1043,12 +986,7 @@ type AnnotationLineCoreTests() =
         let blankReference = sourceReference String.Empty oldReferenceId "blank" oldDirectoryVersionId
 
         let result =
-            buildWithoutReferenceTypeFilter
-                { StartLine = 1; EndLine = 1 }
-                [|
-                    historyDocument blankReference "same"
-                    historyDocument newReference "same"
-                |]
+            buildWithoutReferenceTypeFilter { StartLine = 1; EndLine = 1 } [| historyDocument blankReference "same"; historyDocument newReference "same" |]
 
         match result with
         | Ok annotation ->
@@ -1087,10 +1025,7 @@ type AnnotationLineCoreTests() =
                 [| ReferenceType.Commit |],
                 DefaultMaxReferences,
                 true,
-                [|
-                    historyDocument oldReference "old"
-                    historyDocument newReference "new"
-                |]
+                [| historyDocument oldReference "old"; historyDocument newReference "new" |]
             )
 
         match result with
@@ -1131,7 +1066,7 @@ type AnnotationLineCoreTests() =
         assertCoveredExactlyOnce 1 4 annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Spans, Has.Length.EqualTo(3))
                 Assert.That(annotation.Spans[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 2 }))
                 Assert.That(annotation.SourceRows[0].LineRange, Is.EqualTo({ StartLine = 1; EndLine = 2 }))
@@ -1143,25 +1078,15 @@ type AnnotationLineCoreTests() =
     [<Test>]
     member _.BuildAnnotationAddsBoundarySpanForRequestedLinePastEndOfFile() =
         let annotation =
-            build
-                { StartLine = 1; EndLine = 2 }
-                [|
-                    historyDocument newReference "only line\n"
-                |]
+            build { StartLine = 1; EndLine = 2 } [| historyDocument newReference "only line\n" |]
             |> assertOk
 
         assertValid annotation
         assertCoveredExactlyOnce 1 2 annotation
 
         Assert.Multiple(
-            Action (fun () ->
-                Assert.That(
-                    annotation.Lines =
-                        [|
-                            { LineNumber = 1; Text = "only line" }
-                        |],
-                    Is.True
-                )
+            Action(fun () ->
+                Assert.That(annotation.Lines = [| { LineNumber = 1; Text = "only line" } |], Is.True)
 
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
                 Assert.That(annotation.Boundaries[0].LineRange, Is.EqualTo({ StartLine = 2; EndLine = 2 }))
@@ -1173,17 +1098,13 @@ type AnnotationLineCoreTests() =
     [<Test>]
     member _.BuildAnnotationCollapsesHugeMissingRangeWithoutPerLineState() =
         let annotation =
-            build
-                { StartLine = 1; EndLine = 2_000_000 }
-                [|
-                    historyDocument newReference String.Empty
-                |]
+            build { StartLine = 1; EndLine = 2_000_000 } [| historyDocument newReference String.Empty |]
             |> assertOk
 
         assertValid annotation
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(annotation.Lines, Is.Empty)
                 Assert.That(annotation.SourceRows, Is.Empty)
                 Assert.That(annotation.Boundaries, Has.Length.EqualTo(1))
@@ -1203,17 +1124,10 @@ type AnnotationLineCoreTests() =
 
         let secondBoundary = { BoundaryKind = "ReferenceFiltered"; SourceRows = Array.empty }
 
-        let components =
-            buildComponents
-                requestedRange
-                Array.empty
-                [|
-                    Boundary firstBoundary
-                    Boundary secondBoundary
-                |]
+        let components = buildComponents requestedRange Array.empty [| Boundary firstBoundary; Boundary secondBoundary |]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(components.Boundaries, Has.Length.EqualTo(2))
                 Assert.That(components.Boundaries[0].BoundaryKind, Is.EqualTo(firstBoundary.BoundaryKind))
                 Assert.That(components.Boundaries[1].BoundaryKind, Is.EqualTo(secondBoundary.BoundaryKind))
