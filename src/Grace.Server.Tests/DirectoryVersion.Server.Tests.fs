@@ -247,6 +247,37 @@ module DirectoryVersionServerTestHelpers =
             | Some pair -> pair
             | None -> failwith "Could not generate same-prefix SHA-256 directory versions for directory route tests."
 
+    /// Selects two children whose shared prefix matches no other DirectoryVersion saved by the visibility test.
+    let createVisibleAndHiddenSha256PrefixDirectories
+        repositoryId
+        pathPrefix
+        (hiddenBlakeChild: DirectoryVersionModel)
+        (hiddenBlakeRoot: DirectoryVersionModel)
+        =
+        // Exclude the initial Promotion's empty root and every other DirectoryVersion saved below.
+        let emptyRootHash = computeSha256ForDirectoryEntries Constants.RootDirectoryPath Seq.empty
+
+        sameSha256PrefixDirectoryPairs repositoryId pathPrefix
+        |> Array.tryPick (fun (visible, hidden, prefix) ->
+            let publicRoot = createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visible ]
+            let privateRoot = createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ hidden ]
+
+            let hasOtherMatch =
+                [
+                    emptyRootHash
+                    publicRoot.Sha256Hash
+                    privateRoot.Sha256Hash
+                    hiddenBlakeChild.Sha256Hash
+                    hiddenBlakeRoot.Sha256Hash
+                ]
+                |> List.exists (fun hash -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+
+            if visible.Sha256Hash = hidden.Sha256Hash || hasOtherMatch then
+                None
+            else
+                Some(visible, hidden, publicRoot, privateRoot, prefix))
+        |> Option.defaultWith (fun () -> failwith "Could not isolate a SHA-256 prefix shared only by the visible and hidden children.")
+
     /// Asserts ok for integration responses.
     let assertOk (response: HttpResponseMessage) =
         task {
@@ -1322,6 +1353,41 @@ type DirectoryVersionServer() =
                     deletedBlakeResponse
         }
 
+    /// Verifies the prefix a visible and a hidden DirectoryVersion share never also matches another DirectoryVersion the
+    /// observer can see. With each fixed path prefix, the first shared prefix is one the helper must skip: the empty root's
+    /// `69`, then the visible Reference root's.
+    [<TestCase("visible-prefix/271", true)>]
+    [<TestCase("visible-prefix/257", false)>]
+    member _.VisibleAndHiddenSha256PrefixSkipsOtherVisibleRoots(pathPrefix: string, collidesWithEmptyRoot: bool) =
+        let repositoryId = $"{Guid.NewGuid()}"
+
+        let emptyRootSha256Hash = computeSha256ForDirectoryEntries Constants.RootDirectoryPath Seq.empty
+
+        /// Builds the root that a visible Reference points to.
+        let referenceRootOver visible = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visible ]
+
+        let firstVisible, _, firstPrefix = DirectoryVersionServerTestHelpers.createSameSha256PrefixDirectoryPair repositoryId pathPrefix
+
+        let firstCollision =
+            if collidesWithEmptyRoot then
+                emptyRootSha256Hash
+            else
+                string (referenceRootOver firstVisible).Sha256Hash
+
+        Assert.That(firstCollision, Does.StartWith(firstPrefix), "The fixed path prefix still reaches a colliding prefix first.")
+
+        let _, _, hiddenBlakeChild, hiddenBlakeRoot, _ = BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId "hidden-blake-only"
+
+        let visible, hidden, referenceRoot, _, sharedPrefix =
+            DirectoryVersionServerTestHelpers.createVisibleAndHiddenSha256PrefixDirectories repositoryId pathPrefix hiddenBlakeChild hiddenBlakeRoot
+
+        Assert.That(sharedPrefix.Length, Is.EqualTo(2))
+        Assert.That(string visible.Sha256Hash, Does.StartWith(sharedPrefix))
+        Assert.That(string hidden.Sha256Hash, Does.StartWith(sharedPrefix))
+        Assert.That(referenceRoot.Sha256Hash, Is.EqualTo((referenceRootOver visible).Sha256Hash))
+        Assert.That(string referenceRoot.Sha256Hash, Does.Not.StartWith(sharedPrefix))
+        Assert.That(emptyRootSha256Hash, Does.Not.StartWith(sharedPrefix))
+
     /// Verifies hidden directory hashes are no-match-equivalent and hidden same-prefix roots do not create ambiguity.
     [<Test>]
     member _.DirectoryHashResolutionUsesVisibleCandidateSubsetOnly() =
@@ -1372,30 +1438,12 @@ type DirectoryVersionServer() =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId "hidden-blake-only"
 
             // Use fixed RelativePaths so the same children share a prefix on every run.
-            // Exclude the initial Promotion's empty root and every other DirectoryVersion saved below.
-            let emptyRootHash = computeSha256ForDirectoryEntries Constants.RootDirectoryPath Seq.empty
-
             let visibleRoot, hiddenRoot, visibleReferenceRoot, hiddenReferenceRoot, sharedShaPrefix =
-                DirectoryVersionServerTestHelpers.sameSha256PrefixDirectoryPairs repositoryId "visible-hidden-sha"
-                |> Array.tryPick (fun (visible, hidden, prefix) ->
-                    let publicRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visible ]
-                    let privateRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ hidden ]
-
-                    let hasOtherMatch =
-                        [
-                            emptyRootHash
-                            publicRoot.Sha256Hash
-                            privateRoot.Sha256Hash
-                            hiddenBlakeChild.Sha256Hash
-                            hiddenBlakeRoot.Sha256Hash
-                        ]
-                        |> List.exists (fun hash -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-
-                    if visible.Sha256Hash = hidden.Sha256Hash || hasOtherMatch then
-                        None
-                    else
-                        Some(visible, hidden, publicRoot, privateRoot, prefix))
-                |> Option.defaultWith (fun () -> failwith "Could not isolate a SHA-256 prefix shared only by the visible and hidden children.")
+                DirectoryVersionServerTestHelpers.createVisibleAndHiddenSha256PrefixDirectories
+                    repositoryId
+                    "visible-hidden-sha"
+                    hiddenBlakeChild
+                    hiddenBlakeRoot
 
             do!
                 BranchServerTestHelpers.saveDirectoryVersionsAsync
