@@ -112,9 +112,11 @@
                 summary: Set save retention
                 value:
                   CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  RepositoryName: sample-repository
                   SaveDays: 30
       responses:
         '200':
