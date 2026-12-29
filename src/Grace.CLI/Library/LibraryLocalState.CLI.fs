@@ -668,9 +668,15 @@ module internal LibraryLocalState =
 
     /// Owns one non-pooled connection for the sequential submissions under the root lease. Each write still commits
     /// separately. The validation transaction ends before any catalog check, upload or submission can suspend.
-    let withSubmissionOperations dbPath repositoryId submit =
+    let internal withSubmissionOperationsObserved observe dbPath repositoryId submit =
         task {
             use connection = openConnection dbPath
+
+            /// Report the rows actually decoded, including a single row checked before the next submission.
+            let read transaction key =
+                let rows = readMatching connection transaction repositoryId key
+                observe rows
+                rows
 
             /// An unsupported pragma returns no row. Only a known counter can justify a narrower read.
             let counter transaction sql =
@@ -685,7 +691,7 @@ module internal LibraryLocalState =
             // Sample before reading. A later commit on any other connection, including a replacement transaction,
             // invalidates the initial scan for the rest of this pass.
             let version = counter None "PRAGMA main.data_version;"
-            let pending = readOperationsWith connection None repositoryId
+            let pending = read None None
             let mutable writes = 0L
             let mutable previous = None
 
@@ -711,20 +717,23 @@ module internal LibraryLocalState =
                         match unchanged, previous with
                         | true, None -> Array.empty
                         | true, Some key ->
-                            let changed = readMatching connection (Some tx) repositoryId (Some key)
+                            let changed = read (Some tx) (Some key)
 
                             if changed.Length = 1 && changed[0].OperationId = key then
                                 Array.empty
                             else
-                                readOperationsWith connection (Some tx) repositoryId
-                        | _ -> readOperationsWith connection (Some tx) repositoryId
+                                read (Some tx) None
+                        | _ -> read (Some tx) None
 
                     tx.Commit()
                     rows
-                | _ -> readOperationsWith connection None repositoryId
+                | _ -> read None None
 
             return! submit pending validate update
         }
+
+    /// Submit without retaining any diagnostic information about the reads.
+    let withSubmissionOperations dbPath repositoryId submit = withSubmissionOperationsObserved ignore dbPath repositoryId submit
 
     /// Retires only an unprepared namespace intent with an exact definitive rejection, preserving its receipt and all materialized state.
     let retireRejectedRename dbPath (repositoryId: Guid) (operation: PendingOperation) =
