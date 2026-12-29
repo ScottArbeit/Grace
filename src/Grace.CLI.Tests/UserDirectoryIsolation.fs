@@ -570,6 +570,83 @@ module internal TestUserDirectory =
         startInfo.Environment[RealProfileVariableName] <- realProfile
         startInfo.Environment["DOTNET_STARTUP_HOOKS"] <- Assembly.GetExecutingAssembly().Location
 
+/// Counts requests from one CLI process without proxying the SignalR event stream or logging headers, URLs or file data.
+module internal CliRequestTrace =
+    open System.Collections.Generic
+    open System.Net.Http
+    open System.Net.Http.Json
+
+    [<Literal>]
+    let private variable = "GRACE_TEST_REQUEST_TRACE_ID"
+
+    [<Literal>]
+    let failureMarker = "GRACE_TEST_REQUEST_TRACE_FAILED"
+
+    /// Keeps each process's trace in the temporary directory verified by the test startup hook.
+    let private path (id: Guid) = Path.Combine(Path.GetTempPath(), $"grace-requests-{id:N}.txt")
+
+    /// Enables tracing only for the process the test starts.
+    let enable (info: ProcessStartInfo) =
+        let id = Guid.NewGuid()
+        info.Environment[variable] <- string id
+        path id
+
+    /// Reads only the root ID from the SDK's JSON parameters, leaving the outgoing request untouched.
+    let private record (write: string -> unit) (event: KeyValuePair<string, obj>) =
+        if event.Key = "System.Net.Http.HttpRequestOut.Start" then
+            let request = event.Value.GetType().GetProperty("Request").GetValue(event.Value) :?> HttpRequestMessage
+
+            match request.RequestUri.AbsolutePath.ToLowerInvariant() with
+            | "/notifications/negotiate" -> write "negotiate"
+            | "/notifications" when request.Method = HttpMethod.Get -> write "events"
+            | "/branch/listcontents" -> write "list"
+            | "/directory/savedirectoryversions" -> write "upload"
+            | ("/directory/getdirectoryversionsrecursive" | "/branch/save") as route ->
+                let parameters = (request.Content :?> JsonContent).Value
+                let root = parameters.GetType().GetProperty("DirectoryVersionId").GetValue(parameters)
+                let operation = if route = "/branch/save" then "save" else "read"
+                write $"{operation} {root}"
+            | _ -> ()
+
+    /// Subscribes for the lifetime of the child process. A missing or incompatible event must fail the measurement.
+    let start () =
+        match Environment.GetEnvironmentVariable variable with
+        | null -> ()
+        | value ->
+            let file = path (Guid.Parse value)
+            let gate = obj ()
+
+            /// Keep concurrent HTTP events on separate lines.
+            let write line = lock gate (fun () -> File.AppendAllText(file, line + Environment.NewLine))
+
+            /// The parent also drains stderr, even when the trace itself cannot be written.
+            let reportFailure () =
+                try
+                    write "error"
+                with _ ->
+                    Console.Error.WriteLine failureMarker
+
+            /// Preserve the callback exception even if the CLI handles the failed request.
+            let observer action =
+                { new IObserver<_> with
+                    member _.OnNext item =
+                        try
+                            action item
+                        with _ ->
+                            reportFailure ()
+                            reraise ()
+
+                    member _.OnCompleted() = ()
+                    member _.OnError _ = reportFailure ()
+                }
+
+            /// Observe outgoing HttpClient requests only.
+            let subscribe (listener: DiagnosticListener) =
+                if listener.Name = "HttpHandlerDiagnosticListener" then
+                    listener.Subscribe(observer (record write)) |> ignore
+
+            DiagnosticListener.AllListeners.Subscribe(observer subscribe) |> ignore
+
 namespace global
 
 open Grace.CLI.Tests
@@ -583,7 +660,9 @@ open System.IO
 /// requires this exact type name outside any namespace. See DOTNET_STARTUP_HOOKS.
 type internal StartupHook =
     /// Applies the user directory chosen by the test process. If that is refused it fails, so Main never runs.
-    static member Initialize() : unit = TestUserDirectory.redirectChild ()
+    static member Initialize() : unit =
+        TestUserDirectory.redirectChild ()
+        CliRequestTrace.start ()
 
 /// Gives the whole test run the throwaway user directory its launcher selected. NUnit applies a fixture outside any namespace
 /// to every test, and runs it before the fixtures inside a namespace, so the hosted tests' Aspire host starts after the
