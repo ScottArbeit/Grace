@@ -21,19 +21,19 @@ import json
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List
-from grace_sdk._generated.openapi.models.owner_dto import OwnerDto
+from grace_sdk._generated.openapi.models.directory_version_zip_fill_source import DirectoryVersionZipFillSource
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
 
-class OwnerReturnValue(BaseModel):
+class GraceReturnValueOfDirectoryVersionZipFillSource(BaseModel):
     """
-    Grace response envelope whose ReturnValue contains an owner DTO.
+    GraceReturnValueOfDirectoryVersionZipFillSource
     """ # noqa: E501
-    return_value: OwnerDto = Field(alias="ReturnValue")
+    return_value: DirectoryVersionZipFillSource = Field(alias="ReturnValue")
     event_time: datetime = Field(alias="EventTime")
-    correlation_id: StrictStr = Field(description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.", alias="CorrelationId")
-    properties: Dict[str, StrictStr] = Field(alias="Properties")
+    correlation_id: StrictStr = Field(alias="CorrelationId")
+    properties: Dict[str, Any] = Field(alias="Properties")
     __properties: ClassVar[List[str]] = ["ReturnValue", "EventTime", "CorrelationId", "Properties"]
 
     model_config = ConfigDict(
@@ -54,7 +54,7 @@ class OwnerReturnValue(BaseModel):
 
     @classmethod
     def from_json(cls, json_str: str) -> Optional[Self]:
-        """Create an instance of OwnerReturnValue from a JSON string"""
+        """Create an instance of GraceReturnValueOfDirectoryVersionZipFillSource from a JSON string"""
         return cls.from_dict(json.loads(json_str))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -82,7 +82,7 @@ class OwnerReturnValue(BaseModel):
 
     @classmethod
     def from_dict(cls, obj: Optional[Dict[str, Any]]) -> Optional[Self]:
-        """Create an instance of OwnerReturnValue from a dict"""
+        """Create an instance of GraceReturnValueOfDirectoryVersionZipFillSource from a dict"""
         if obj is None:
             return None
 
@@ -90,7 +90,7 @@ class OwnerReturnValue(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "ReturnValue": OwnerDto.from_dict(obj["ReturnValue"]) if obj.get("ReturnValue") is not None else None,
+            "ReturnValue": DirectoryVersionZipFillSource.from_dict(obj["ReturnValue"]) if obj.get("ReturnValue") is not None else None,
             "EventTime": obj.get("EventTime"),
             "CorrelationId": obj.get("CorrelationId"),
             "Properties": obj.get("Properties")

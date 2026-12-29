@@ -1502,14 +1502,17 @@ module Application =
                             [
                                 route "/artifact-grant-validation-key" Cache.GetArtifactGrantValidationKey
                                 |> addMetadata (AllowAnonymousAttribute())
+                                |> PublishedApi.returns<Grace.Types.ArtifactGrant.CacheArtifactGrantValidationKey>
                             ]
                         POST
                             [
                                 route "/prepareDirectoryVersionZip" Cache.PrepareDirectoryVersionZip
                                 |> addMetadata typeof<Grace.Shared.Parameters.Cache.PrepareDirectoryVersionZipParameters>
+                                |> PublishedApi.returns<Grace.Shared.Parameters.Cache.DirectoryVersionZipPreparation>
 
                                 route "/redeemDirectoryVersionZipFill" Cache.RedeemDirectoryVersionZipFill
                                 |> addMetadata typeof<Grace.Shared.Parameters.Cache.RedeemDirectoryVersionZipFillParameters>
+                                |> PublishedApi.returns<Grace.Shared.Parameters.Cache.DirectoryVersionZipFillSource>
                                 |> addMetadata (AllowAnonymousAttribute())
                             ]
                     ]
@@ -1583,30 +1586,39 @@ module Application =
                             [
                                 route "/create" (composeHandlers requireSystemOperateOrAdmin Owner.Create)
                                 |> addMetadata typeof<Owner.CreateOwnerParameters>
+                                |> PublishedApi.returns<string>
 
                                 route "/delete" (composeHandlers requireOwnerAdmin Owner.Delete)
                                 |> addMetadata typeof<Owner.DeleteOwnerParameters>
+                                |> PublishedApi.returns<string>
 
                                 route "/get" (composeHandlers requireOwnerRead Owner.Get)
                                 |> addMetadata typeof<Owner.GetOwnerParameters>
+                                |> PublishedApi.returns<Grace.Types.Owner.OwnerDto>
 
                                 route "/listOrganizations" (composeHandlers requireOwnerRead Owner.ListOrganizations)
-                                |> addMetadata typeof<Owner.GetOwnerParameters>
+                                |> addMetadata typeof<Owner.ListOrganizationsParameters>
+                                |> PublishedApi.returnsUnwrapped<IReadOnlyDictionary<OrganizationId, OrganizationName>>
 
                                 route "/setDescription" (composeHandlers requireOwnerAdmin Owner.SetDescription)
                                 |> addMetadata typeof<Owner.SetOwnerDescriptionParameters>
+                                |> PublishedApi.returns<string>
 
                                 route "/setName" (composeHandlers requireOwnerAdmin Owner.SetName)
                                 |> addMetadata typeof<Owner.SetOwnerNameParameters>
+                                |> PublishedApi.returns<string>
 
                                 route "/setSearchVisibility" (composeHandlers requireOwnerAdmin Owner.SetSearchVisibility)
                                 |> addMetadata typeof<Owner.SetOwnerSearchVisibilityParameters>
+                                |> PublishedApi.returns<string>
 
                                 route "/setType" (composeHandlers requireOwnerAdmin Owner.SetType)
                                 |> addMetadata typeof<Owner.SetOwnerTypeParameters>
+                                |> PublishedApi.returns<string>
 
                                 route "/undelete" (composeHandlers requireOwnerAdmin Owner.Undelete)
                                 |> addMetadata typeof<Owner.UndeleteOwnerParameters>
+                                |> PublishedApi.returns<string>
                             ]
                     ]
                 subRoute
@@ -2146,6 +2158,9 @@ module Application =
                 .AddTag("http.client_ip", context.Connection.RemoteIpAddress)
                 .AddTag("enduser.is_authenticated", user.Identity.IsAuthenticated)
             |> ignore
+
+        /// The routes this server registers, with the metadata PublishedApi reads.
+        member _.Endpoints = endpoints
 
         /// Registers Grace services, authentication, Orleans, storage, and hosted background workers.
         member _.ConfigureServices(services: IServiceCollection) =

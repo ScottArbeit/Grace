@@ -452,22 +452,6 @@ components:
     GetDiffByBlake3HashParameters:
       $ref: 'Diff.Components.OpenAPI.yaml#/GetDiffByBlake3HashParameters'
 
-    P256PublicJwk:
-      $ref: 'Cache.Components.OpenAPI.yaml#/P256PublicJwk'
-    DirectoryVersionZipCacheArtifact:
-      $ref: 'Cache.Components.OpenAPI.yaml#/DirectoryVersionZipCacheArtifact'
-    CacheArtifactGrantValidationKey:
-      $ref: 'Cache.Components.OpenAPI.yaml#/CacheArtifactGrantValidationKey'
-    CacheArtifactGrantValidationKeyReturnValue:
-      $ref: 'Cache.Components.OpenAPI.yaml#/CacheArtifactGrantValidationKeyReturnValue'
-    PrepareDirectoryVersionZipParameters:
-      $ref: 'Cache.Components.OpenAPI.yaml#/PrepareDirectoryVersionZipParameters'
-    RedeemDirectoryVersionZipFillParameters:
-      $ref: 'Cache.Components.OpenAPI.yaml#/RedeemDirectoryVersionZipFillParameters'
-    DirectoryVersionZipPreparation:
-      $ref: 'Cache.Components.OpenAPI.yaml#/DirectoryVersionZipPreparation'
-    DirectoryVersionZipFillSource:
-      $ref: 'Cache.Components.OpenAPI.yaml#/DirectoryVersionZipFillSource'
     
     DirectoryParameters:
       $ref: 'Directory.Components.OpenAPI.yaml#/DirectoryParameters'
@@ -490,8 +474,6 @@ components:
       $ref: 'Dto.Components.OpenAPI.yaml#/DiffDto'
     OrganizationDto:
       $ref: 'Dto.Components.OpenAPI.yaml#/OrganizationDto'
-    OwnerDto:
-      $ref: 'Dto.Components.OpenAPI.yaml#/OwnerDto'
     ReferenceDto:
       $ref: 'Dto.Components.OpenAPI.yaml#/ReferenceDto'
     RepositoryDto:
@@ -519,26 +501,6 @@ components:
       $ref: 'Organization.Components.OpenAPI.yaml#/ListRepositoriesParameters'
 
 
-    OwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/OwnerParameters'
-    CreateOwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/CreateOwnerParameters'
-    SetOwnerNameParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/SetOwnerNameParameters'
-    SetOwnerTypeParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/SetOwnerTypeParameters'
-    SetOwnerSearchVisibilityParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/SetOwnerSearchVisibilityParameters'
-    SetOwnerDescriptionParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/SetOwnerDescriptionParameters'
-    DeleteOwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/DeleteOwnerParameters'
-    UndeleteOwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/UndeleteOwnerParameters'
-    GetOwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/GetOwnerParameters'
-    ListOrganizationsParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/ListOrganizationsParameters'
 
     ReferenceParameters:
       $ref: 'Reference.Components.OpenAPI.yaml#/ReferenceParameters'
