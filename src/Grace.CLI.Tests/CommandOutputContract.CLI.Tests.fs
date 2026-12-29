@@ -255,13 +255,8 @@ module CommandOutputContractRegistryTests =
                 "branch.rebase"
                 "branch.status"
                 "branch.switch"
-                "diff.checkpoint"
-                "diff.commit"
                 "diff.directoryid"
-                "diff.promotion"
-                "diff.save"
                 "diff.sha"
-                "diff.tag"
                 "history.run"
                 "update"
             ]
@@ -472,6 +467,42 @@ module CommandOutputContractRegistryTests =
 
             errorRoot.GetProperty("CorrelationId").GetString()
             |> should equal $"corr-error-{entry.Identity.CommandId}"
+
+    /// Compare each Reference command's advertised schema with the JSON written for a comparison and a failed lookup.
+    [<TestCase("checkpoint")>]
+    [<TestCase("commit")>]
+    [<TestCase("promotion")>]
+    [<TestCase("save")>]
+    [<TestCase("tag")>]
+    let ``Reference comparisons describe and render DiffDto and GraceError`` (verb: string) =
+        let entry =
+            CommandOutputContract.commandIdentity [ "diff" ] verb
+            |> CommandOutputContract.tryFind
+            |> Option.get
+
+        let parsed = GraceCommand.fullRootCommand.Value.Parse(auditParseArgs entry)
+        Assert.That(parsed.Errors, Is.Empty)
+
+        let schema = (CommandOutputContract.introspectionDocument Schema entry).Schema.Value
+        use successSchema = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.SuccessSchema)
+        let result = successSchema.RootElement.GetProperty("properties").GetProperty("ReturnValue")
+        Assert.That(result.GetProperty("title").GetString(), Is.EqualTo("DiffDto"))
+        Assert.That(result.GetProperty("properties").GetProperty("HasDifferences").GetProperty("type").GetString(), Is.EqualTo("boolean"))
+
+        let diff = { Grace.Types.Diff.DiffDto.Default with HasDifferences = true }
+        let success = GraceReturnValue.Create diff "diff-success"
+        let successCode, output = captureStdout (fun () -> Common.renderOutput parsed (Ok success))
+        Assert.That(successCode, Is.Zero, output)
+        use document = parseJsonDocument output
+        Assert.That(document.RootElement.GetProperty("ReturnValue").GetProperty("HasDifferences").GetBoolean(), Is.True)
+
+        use errorSchema = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.ErrorSchema)
+        Assert.That(errorSchema.RootElement.GetProperty("properties").GetProperty("Error").GetProperty("type").GetString(), Is.EqualTo("string"))
+        let error = GraceError.Create "Reference lookup failed." "diff-failure"
+        let failureCode, failure = captureStdout (fun () -> Common.renderOutput parsed (Error error))
+        Assert.That(failureCode, Is.EqualTo(-1), failure)
+        use failureDocument = parseJsonDocument failure
+        Assert.That(failureDocument.RootElement.GetProperty("Error").GetString(), Is.EqualTo(error.Error))
 
     /// Verifies that representative local dto envelopes use shared serializer contract.
     [<Test>]

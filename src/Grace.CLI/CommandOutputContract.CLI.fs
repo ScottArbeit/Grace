@@ -583,6 +583,11 @@ module CommandOutputContract =
             "config.write", typeof<unit>
             "connect", typeof<Grace.CLI.Common.LocalOutputDto.ConnectDto>
             "diff.blake3", typeof<Grace.Types.Diff.DiffDto>
+            "diff.checkpoint", typeof<Grace.Types.Diff.DiffDto>
+            "diff.commit", typeof<Grace.Types.Diff.DiffDto>
+            "diff.promotion", typeof<Grace.Types.Diff.DiffDto>
+            "diff.save", typeof<Grace.Types.Diff.DiffDto>
+            "diff.tag", typeof<Grace.Types.Diff.DiffDto>
             "directory-version.get-zip-file", typeof<Uri>
             "history.delete", typeof<Grace.CLI.Common.LocalOutputDto.HistoryDeleteDto>
             "history.off", typeof<Grace.CLI.Common.LocalOutputDto.HistoryRecordingDto>
@@ -704,13 +709,8 @@ module CommandOutputContract =
             "branch.rebase"
             "branch.status"
             "branch.switch"
-            "diff.checkpoint"
-            "diff.commit"
             "diff.directoryid"
-            "diff.promotion"
-            "diff.save"
             "diff.sha"
-            "diff.tag"
             "history.run"
             "update"
         ]
