@@ -11,32 +11,28 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// SetOwnerDescriptionParameters : Parameters for the /owner/setDescription endpoint.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetOwnerDescriptionParameters {
-    /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
-    /// The entity on whose behalf the action is being performed.
-    #[serde(rename = "Principal", skip_serializing_if = "Option::is_none")]
-    pub principal: Option<String>,
+    #[serde(rename = "Description", skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(rename = "OwnerId", skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<uuid::Uuid>,
     #[serde(rename = "OwnerName", skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
-    #[serde(rename = "Description", skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(rename = "Principal", skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
 }
 
 impl SetOwnerDescriptionParameters {
-    /// Parameters for the /owner/setDescription endpoint.
     pub fn new() -> SetOwnerDescriptionParameters {
         SetOwnerDescriptionParameters {
-            correlation_id: None,
-            principal: None,
+            description: None,
             owner_id: None,
             owner_name: None,
-            description: None,
+            correlation_id: None,
+            principal: None,
         }
     }
 }

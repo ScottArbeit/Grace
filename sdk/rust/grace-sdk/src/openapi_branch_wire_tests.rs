@@ -1,4 +1,4 @@
-// Calls the generated GetBranch operation against an in-process HTTP endpoint. The response bodies below are
+// Calls generated operations against an in-process HTTP endpoint. The Branch response bodies below are
 // handwritten Grace envelopes with the camelCase enum values Grace Server sends, so the check does not depend on the generated serializer.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -138,6 +138,11 @@ struct RecordedRequest {
 
 /// Serves exactly one HTTP/1.1 request on a loopback port with the given JSON body and returns what was received.
 fn serve_once(response_body: Value) -> (String, thread::JoinHandle<RecordedRequest>) {
+    serve_response("application/json", response_body.to_string())
+}
+
+/// Returns the supplied media type and body unchanged for a single synthetic request.
+fn serve_response(media_type: &'static str, payload: String) -> (String, thread::JoinHandle<RecordedRequest>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let base_path = format!("http://{}", listener.local_addr().expect("listener address"));
     listener.set_nonblocking(true).expect("nonblocking listener");
@@ -185,11 +190,10 @@ fn serve_once(response_body: Value) -> (String, thread::JoinHandle<RecordedReque
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body).expect("request body");
 
-        let payload = response_body.to_string();
         let mut stream = stream;
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             payload.len(),
             payload
         )
@@ -205,6 +209,27 @@ fn serve_once(response_body: Value) -> (String, thread::JoinHandle<RecordedReque
     });
 
     (base_path, handle)
+}
+
+/// Exercises both decoding paths without following the returned URI.
+#[tokio::test(flavor = "current_thread")]
+async fn download_uri_preserves_case_across_supported_media_types() {
+    let uri = "https://storage.example.test/MiXeD?Key=AbC";
+    for (media_type, body) in [
+        ("application/vnd.grace+json", json!(uri).to_string()),
+        ("Application/JsOn; charset=UTF-8", json!(uri).to_string()),
+        ("APPLICATION/Vnd.Grace+JSON", json!(uri).to_string()),
+        ("TeXt/PlAiN; charset=UTF-8", uri.to_owned()),
+    ] {
+        let (base_path, server) = serve_response(media_type, body);
+        let parameters = crate::openapi::models::GetDownloadUriParameters::new(
+            PROMOTION_ID.parse().unwrap(),
+            "Docs/Example.txt".to_owned(),
+        );
+        let result = crate::openapi::apis::default_api::get_download_uri(&configuration(base_path), parameters).await;
+        server.join().expect("synthetic response");
+        assert_eq!(result.expect(media_type), uri);
+    }
 }
 
 fn configuration(base_path: String) -> Configuration {

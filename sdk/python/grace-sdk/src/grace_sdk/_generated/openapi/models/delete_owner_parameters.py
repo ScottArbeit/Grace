@@ -27,15 +27,15 @@ from pydantic_core import to_jsonable_python
 
 class DeleteOwnerParameters(BaseModel):
     """
-    Parameters for the /owner/delete endpoint.
+    DeleteOwnerParameters
     """ # noqa: E501
-    correlation_id: Optional[StrictStr] = Field(default=None, description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.", alias="CorrelationId")
-    principal: Optional[StrictStr] = Field(default=None, description="The entity on whose behalf the action is being performed.", alias="Principal")
-    owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
-    owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
     force: Optional[StrictBool] = Field(default=None, alias="Force")
     delete_reason: Optional[StrictStr] = Field(default=None, alias="DeleteReason")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "Force", "DeleteReason"]
+    owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
+    owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
+    correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
+    principal: Optional[StrictStr] = Field(default=None, alias="Principal")
+    __properties: ClassVar[List[str]] = ["Force", "DeleteReason", "OwnerId", "OwnerName", "CorrelationId", "Principal"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -88,11 +88,11 @@ class DeleteOwnerParameters(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "CorrelationId": obj.get("CorrelationId"),
-            "Principal": obj.get("Principal"),
+            "Force": obj.get("Force"),
+            "DeleteReason": obj.get("DeleteReason"),
             "OwnerId": obj.get("OwnerId"),
             "OwnerName": obj.get("OwnerName"),
-            "Force": obj.get("Force"),
-            "DeleteReason": obj.get("DeleteReason")
+            "CorrelationId": obj.get("CorrelationId"),
+            "Principal": obj.get("Principal")
         })
         return _obj

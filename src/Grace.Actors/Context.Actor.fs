@@ -77,10 +77,6 @@ module Context =
 
         reclaimBatchSize <- batchSize
 
-    let mutable internal timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
-    /// Replaces the process-wide timing dictionary used to aggregate actor timings.
-    let setTimings (timing: ConcurrentDictionary<CorrelationId, List<Timing>>) = timings <- timing
-
     let private defaultAzureCredential = lazy (DefaultAzureCredential())
 
     /// Azure Blob Storage client

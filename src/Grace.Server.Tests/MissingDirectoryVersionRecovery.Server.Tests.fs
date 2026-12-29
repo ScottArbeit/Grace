@@ -25,24 +25,11 @@ module MissingDirectoryVersionRecoveryHelpers =
 
     /// Every file the first save stores. `a/b` is the grandchild under the unchanged parent `a`; `c` is the sibling a later
     /// save edits; `d` is a sibling no save changes, so recovery must keep its id.
-    let savedFiles =
-        [
-            "root.txt"
-            "a/child.txt"
-            "a/b/grand.txt"
-            "c/sibling.txt"
-            "d/kept.txt"
-        ]
+    let savedFiles = [ "root.txt"; "a/child.txt"; "a/b/grand.txt"; "c/sibling.txt"; "d/kept.txt" ]
 
     /// Runs `grace branch save` in Normal output, the mode that records local status.
     let saveThroughCli message =
-        let exitCode, output =
-            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                         "save"
-                                                                         "--message"
-                                                                         message
-                                                                         "--output"
-                                                                         "Normal" |]
+        let exitCode, output = BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"; "save"; "--message"; message; "--output"; "Normal" |]
 
         Assert.That(exitCode, Is.EqualTo(0), output)
 
@@ -67,18 +54,21 @@ module MissingDirectoryVersionRecoveryHelpers =
                     let repositoryId = Guid.NewGuid()
 
                     let createExitCode =
-                        Grace.CLI.GraceCommand.main [| "repository"
-                                                       "create"
-                                                       "--repository-name"
-                                                       $"MissingDirectoryVersion{Guid.NewGuid():N}"
-                                                       "--repository-id"
-                                                       string repositoryId
-                                                       "--owner-id"
-                                                       ownerId
-                                                       "--organization-id"
-                                                       organizationId
-                                                       "--output"
-                                                       "Json" |]
+                        Grace.CLI.Tests.TestUserDirectory.runMain
+                            [|
+                                "repository"
+                                "create"
+                                "--repository-name"
+                                $"MissingDirectoryVersion{Guid.NewGuid():N}"
+                                "--repository-id"
+                                string repositoryId
+                                "--owner-id"
+                                ownerId
+                                "--organization-id"
+                                organizationId
+                                "--output"
+                                "Json"
+                            |]
 
                     Assert.That(createExitCode, Is.EqualTo(0))
                     resetConfiguration ()
@@ -86,20 +76,14 @@ module MissingDirectoryVersionRecoveryHelpers =
                     Assert.That(configuration.RepositoryId, Is.EqualTo(repositoryId))
 
                     let enableSaveExitCode, enableSaveOutput =
-                        BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                                     "enable-save"
-                                                                                     "--enabled"
-                                                                                     "true"
-                                                                                     "--output"
-                                                                                     "Json" |]
+                        BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"; "enable-save"; "--enabled"; "true"; "--output"; "Json" |]
 
                     Assert.That(enableSaveExitCode, Is.EqualTo(0), enableSaveOutput)
 
                     for relativePath in savedFiles do
                         let fullPath = Path.Combine(configuration.RootDirectory, relativePath)
 
-                        Directory.CreateDirectory(Path.GetDirectoryName(fullPath))
-                        |> ignore
+                        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)) |> ignore
 
                         File.WriteAllText(fullPath, $"first save of {relativePath}")
 
@@ -200,8 +184,7 @@ module MissingDirectoryVersionRecoveryHelpers =
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
             let tree =
-                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> body)
-                    .ReturnValue
+                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> body).ReturnValue
                 |> Array.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
 
             let treeIds =
@@ -247,7 +230,7 @@ module MissingDirectoryVersionRecoveryHelpers =
         (idPattern oldId)
             .Replace(
                 text,
-                MatchEvaluator (fun found ->
+                MatchEvaluator(fun found ->
                     let formatted = if found.Value.Length = 32 then newId.ToString("N") else newId.ToString("D")
 
                     if found.Value <> found.Value.ToLowerInvariant() then
@@ -271,9 +254,7 @@ module MissingDirectoryVersionRecoveryHelpers =
 
             // Restrict this lookup to the Repository and DirectoryVersion prefix.
             let query =
-                Microsoft
-                    .Azure
-                    .Cosmos
+                Microsoft.Azure.Cosmos
                     .QueryDefinition(
                         "SELECT * FROM c WHERE c.PartitionKey = @repositoryId AND c.PartitionKey2 = @grainType AND (ENDSWITH(c.id, @dashed, true) OR ENDSWITH(c.id, @compact, true))"
                     )
@@ -319,13 +300,11 @@ module MissingDirectoryVersionRecoveryHelpers =
             let fields = JsonNode.Parse(copied)
 
             let partitionKey =
-                Microsoft
-                    .Azure
-                    .Cosmos
+                Microsoft.Azure.Cosmos
                     .PartitionKeyBuilder()
                     .Add(string repositoryId)
-                    .Add(fields[ "PartitionKey2" ].GetValue<string>())
-                    .Add(fields[ "PartitionKey3" ].GetValue<string>())
+                    .Add(fields["PartitionKey2"].GetValue<string>())
+                    .Add(fields["PartitionKey3"].GetValue<string>())
                     .Build()
 
             use! response = container.CreateItemStreamAsync(stream, partitionKey)
@@ -340,18 +319,10 @@ module MissingDirectoryVersionRecoveryHelpers =
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
 
             let partitionKey =
-                Microsoft
-                    .Azure
-                    .Cosmos
-                    .PartitionKeyBuilder()
-                    .Add(string repositoryId)
-                    .Add(Grace.Actors.Constants.StateName.DirectoryVersion)
-                    .Build()
+                Microsoft.Azure.Cosmos.PartitionKeyBuilder().Add(string repositoryId).Add(Grace.Actors.Constants.StateName.DirectoryVersion).Build()
 
             let query =
-                Microsoft
-                    .Azure
-                    .Cosmos
+                Microsoft.Azure.Cosmos
                     .QueryDefinition(
                         "SELECT VALUE c.State[0].Event.created FROM c WHERE c.PartitionKey = @repositoryId AND c.PartitionKey2 = @grainType AND STRINGEQUALS(c.State[0].Event.created.DirectoryVersionId, @directoryVersionId, true)"
                     )
@@ -381,9 +352,7 @@ module MissingDirectoryVersionRecoveryHelpers =
 
 
             let query =
-                Microsoft
-                    .Azure
-                    .Cosmos
+                Microsoft.Azure.Cosmos
                     .QueryDefinition(
                         "SELECT VALUE c.State[0].Event.created.DirectoryVersionId FROM c WHERE c.PartitionKey = @repositoryId AND c.PartitionKey2 = @grainType AND STRINGEQUALS(c.State[0].Event.created.RelativePath, @root) AND STRINGEQUALS(c.State[0].Event.created.Sha256Hash, @sha256Hash, true) AND STRINGEQUALS(c.State[0].Event.created.Blake3Hash, @blake3Hash, true)"
                     )
@@ -506,9 +475,7 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 let! branchAfterProbe = BranchServerTestHelpers.getBranchAsync repositoryId (string saved.BranchId)
                 Assert.That(branchAfterProbe.LatestSave.DirectoryId, Is.EqualTo(firstStatus.RootDirectoryId), "The refused Save leaves the branch alone.")
 
-                do!
-                    MissingDirectoryVersionRecoveryHelpers.renameInLocalStatus [ a0, a1
-                                                                                 g0, g1 ]
+                do! MissingDirectoryVersionRecoveryHelpers.renameInLocalStatus [ a0, a1; g0, g1 ]
 
                 let! savesBefore = MissingDirectoryVersionRecoveryHelpers.saveCountAsync saved
 
@@ -539,20 +506,11 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 Assert.That(rootsWithSaveHashes.Count, Is.EqualTo(2), $"Roots with the saved hash pair: {rootsWithSaveHashes}.")
                 Assert.That(rootsWithSaveHashes, Does.Contain(status.RootDirectoryId))
 
-                let refusedRoot =
-                    rootsWithSaveHashes
-                    |> Set.remove status.RootDirectoryId
-                    |> Seq.exactlyOne
+                let refusedRoot = rootsWithSaveHashes |> Set.remove status.RootDirectoryId |> Seq.exactlyOne
 
                 Assert.That(refusedRoot, Is.Not.EqualTo(status.RootDirectoryId))
 
-                Assert.That(
-                    [
-                        firstStatus.RootDirectoryId
-                        probeRoot.DirectoryVersionId
-                    ],
-                    Does.Not.Contain(refusedRoot)
-                )
+                Assert.That([ firstStatus.RootDirectoryId; probeRoot.DirectoryVersionId ], Does.Not.Contain(refusedRoot))
 
                 Assert.That(treeIds, Does.Not.Contain(refusedRoot), "The refused attempt's root isn't part of the stored Save.")
 
