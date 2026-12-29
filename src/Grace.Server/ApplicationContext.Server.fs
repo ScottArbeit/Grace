@@ -45,9 +45,6 @@ module ApplicationContext =
     let mutable private configuration: IConfiguration = null
     let Configuration () : IConfiguration = configuration
 
-    /// Global dictionary of timing information for each request.
-    let timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
-
     /// Orleans client instance for the application.
     let mutable grainFactory: IGrainFactory = null
 
@@ -58,9 +55,6 @@ module ApplicationContext =
 
     /// Logger factory instance
     let mutable loggerFactory: ILoggerFactory = null
-
-    /// Grace Server's universal .NET memory cache
-    let mutable memoryCache: IMemoryCache = null
 
     /// CosmosDB container instance (set during startup).
     let mutable cosmosContainer: Container = null
@@ -183,9 +177,7 @@ module ApplicationContext =
     let private applyLocalEmulatorSettings (config: IConfiguration) =
         let useLocalEmulatorSettings =
             not useManagedIdentity
-            && (isGraceTesting
-                || isLocalDebugEnvironment
-                || isLocalEndpoint config)
+            && (isGraceTesting || isLocalDebugEnvironment || isLocalEndpoint config)
 
         if useLocalEmulatorSettings then
             // The CosmosDB emulator uses a self-signed certificate, and, by default, HttpClient will refuse
@@ -299,10 +291,7 @@ module ApplicationContext =
 
                 let useManagedIdentity = AzureEnvironment.useManagedIdentityForServiceBus
 
-                if
-                    not useManagedIdentity
-                    && String.IsNullOrWhiteSpace(serviceBusConnectionString)
-                then
+                if not useManagedIdentity && String.IsNullOrWhiteSpace(serviceBusConnectionString) then
                     invalidOp
                         $"Environment variable '{EnvironmentVariables.AzureServiceBusConnectionString}' must be set when {EnvironmentVariables.GracePubSubSystem} is {GracePubSubSystem.AzureServiceBus} and you're not using a managed identity."
 
@@ -339,8 +328,7 @@ module ApplicationContext =
 
         if
             String.IsNullOrEmpty(fullyQualifiedNamespace)
-            || fullyQualifiedNamespace
-               |> Seq.exists Char.IsControl
+            || fullyQualifiedNamespace |> Seq.exists Char.IsControl
         then
             placeholder
         else
@@ -361,9 +349,7 @@ module ApplicationContext =
                     let plainHost =
                         host.Length <= 253
                         && host
-                           |> Seq.forall (fun c ->
-                               Char.IsAsciiLetterOrDigit(c)
-                               || ".-:[]".Contains(c))
+                           |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit(c) || ".-:[]".Contains(c))
 
                     if not plainHost then placeholder
                     elif uri.Port > 0 then $"{host}:{uri.Port}"
@@ -464,12 +450,11 @@ module ApplicationContext =
                 setCosmosClient cosmosClient
                 Grace.Actors.Context.localEmulatorClient <- if emulatorConfigured then cosmosClient else null
                 setCosmosContainer cosmosContainer
-                setTimings timings
 
                 configurePubSubSettings () |> setPubSubSettings
 
                 logToConsole "Grace Server is ready."
-            with
-            | ex -> logToConsole ($"{ex.ToStringDemystified()}")
+            with ex ->
+                logToConsole ($"{ex.ToStringDemystified()}")
         }
         :> Task

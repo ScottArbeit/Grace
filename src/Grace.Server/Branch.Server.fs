@@ -42,6 +42,9 @@ open System.Threading.Tasks
 module Branch =
 
     let private branchHashLookupErrorItemKey = "BranchHashLookupError"
+
+    /// GetVersion records the selected Reference separately from the caller's parameter:ReferenceId.
+    let private versionReferenceIdItemKey = obj ()
     let private callerSuppliedBranchIdItemKey = "CallerSuppliedBranchId"
     let private visibleReferenceInitialScanLimit = 32
     let private visibleReferenceMaxScanLimit = 1024
@@ -129,28 +132,48 @@ module Branch =
     /// Removes a pending binding when the corresponding Reference change fails or is cancelled.
     let internal removeWatchPublicationSource publication = lock watchSourceSuppressionLock (fun () -> pendingWatchPublications.Remove publication |> ignore)
 
-    /// Consumes one live source binding only while its original connection and branch subscription remain exact.
-    let internal tryTakeWatchPublicationSourceConnectionAt now repositoryId branchId referenceId =
-        lock watchSourceSuppressionLock (fun () ->
-            pruneExpiredWatchPublicationsLocked now
-            let publication = { RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
+    /// One event delivery may exclude a publishing Watch. Keep its original binding available if the event must be retried.
+    type internal WatchPublicationAttempt() =
+        let mutable binding: (WatchPublicationKey * PendingWatchPublication) option = None
 
-            match pendingWatchPublications.TryGetValue publication with
-            | true, pending ->
-                pendingWatchPublications.Remove publication |> ignore
+        /// Recheck the original subscription on every attempt without extending the binding's lifetime.
+        member _.SourceConnectionAt now repositoryId branchId referenceId =
+            lock watchSourceSuppressionLock (fun () ->
+                pruneExpiredWatchPublicationsLocked now
+                let publication = { RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
 
-                match watchConnectionBySubscription.TryGetValue pending.Subscription, watchSubscriptionByConnection.TryGetValue pending.ConnectionId with
-                | (true, currentConnectionId), (true, currentSubscription) when
-                    String.Equals(currentConnectionId, pending.ConnectionId, StringComparison.Ordinal)
-                    && currentSubscription = pending.Subscription
-                    ->
-                    Some pending.ConnectionId
-                | _ -> None
-            | _ -> None)
+                match pendingWatchPublications.TryGetValue publication with
+                | true, pending ->
+                    match watchConnectionBySubscription.TryGetValue pending.Subscription, watchSubscriptionByConnection.TryGetValue pending.ConnectionId with
+                    | (true, currentConnectionId), (true, currentSubscription) when
+                        String.Equals(currentConnectionId, pending.ConnectionId, StringComparison.Ordinal)
+                        && currentSubscription = pending.Subscription
+                        ->
+                        binding <- Some(publication, pending)
+                        Some pending.ConnectionId
+                    | _ ->
+                        pendingWatchPublications.Remove publication |> ignore
 
-    /// Consumes one live source binding using the current server clock.
-    let internal tryTakeWatchPublicationSourceConnection repositoryId branchId referenceId =
-        tryTakeWatchPublicationSourceConnectionAt DateTimeOffset.UtcNow repositoryId branchId referenceId
+                        None
+                | _ -> None)
+
+        /// An older delivery must leave a replacement binding alone, even if all its fields match.
+        member _.Complete() =
+            match binding with
+            | Some(publication, pending) ->
+                lock watchSourceSuppressionLock (fun () ->
+                    match pendingWatchPublications.TryGetValue publication with
+                    | true, current when obj.ReferenceEquals(current, pending) -> pendingWatchPublications.Remove publication |> ignore
+                    | _ -> ())
+            | None -> ()
+
+        /// Consume the binding only after the broker confirms completion.
+        member this.CompleteAfter (complete: Threading.CancellationToken -> Task) cancellationToken =
+            task {
+                do! complete cancellationToken
+                this.Complete()
+            }
+            :> Task
 
     /// Reads one well-formed Watch process identity from delivery metadata without rejecting the HTTP request.
     let internal tryGetWatchProcessId (context: HttpContext) =
@@ -1854,6 +1877,10 @@ module Branch =
                                 .enhance(nameof BranchId, graceIds.BranchId)
                                 .enhance("Path", context.Request.Path.Value)
 
+                        match context.Items.TryGetValue versionReferenceIdItemKey with
+                        | true, referenceId -> graceReturnValue.enhance (nameof ReferenceId, referenceId) |> ignore
+                        | _ -> ()
+
                         return! context |> result200Ok graceReturnValue
                 else
                     let! error = validationResults |> getFirstError
@@ -2129,22 +2156,27 @@ module Branch =
             return resolution, owningRootIds
         }
 
-    /// Checks whether the caller can still observe a Reference on the Branch to any of these roots. References are deleted
-    /// when they expire, which can happen while a lookup runs. Stops at the first root that still has one.
-    let private anyRootStillObservable (context: HttpContext) (branchDto: BranchDto) (rootDirectoryVersionIds: List<DirectoryVersionId>) =
+    /// Recheck ownership after the tree read because References can expire. The one-row window selects the newest
+    /// visible Reference, breaking CreatedAt ties by higher ReferenceId. Nested matches stop at the first live root.
+    let private tryGetObservableOwner (context: HttpContext) (branchDto: BranchDto) (rootDirectoryVersionIds: List<DirectoryVersionId>) =
         task {
             let mutable index = 0
-            let mutable isObservable = false
+            let mutable owner = None
 
-            while not isObservable && index < rootDirectoryVersionIds.Count do
+            while owner.IsNone && index < rootDirectoryVersionIds.Count do
                 let! references =
                     getReferencesByDirectoryVersionId branchDto.RepositoryId branchDto.BranchId rootDirectoryVersionIds[index] (getCorrelationId context)
 
                 let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto 1 references
-                isObservable <- visibleReferences.Length > 0
+
+                owner <-
+                    visibleReferences
+                    |> Array.tryHead
+                    |> Option.map (fun reference -> reference.ReferenceId)
+
                 index <- index + 1
 
-            return isObservable
+            return owner
         }
 
     /// Resolves hash-addressed directory data only when the requested branch has an observable owning reference, and reads
@@ -2166,8 +2198,9 @@ module Branch =
 
             match! restrict resolution with
             | Services.UniqueMatch directoryVersion ->
-                let! isObservable = anyRootStillObservable context branchDto owningRootIds[directoryVersion.DirectoryVersionId]
-                return if isObservable then Some directoryVersion else None
+                let! owner = tryGetObservableOwner context branchDto owningRootIds[directoryVersion.DirectoryVersionId]
+
+                return owner |> Option.map (fun referenceId -> directoryVersion, referenceId)
             | Services.NoMatches -> return None
             | Services.AmbiguousMatches _ ->
                 setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId
@@ -4844,7 +4877,7 @@ module Branch =
                                         listContentsParameters.Blake3Hash
                                         false
                                 with
-                                | Some directoryVersion ->
+                                | Some(directoryVersion, _) ->
                                     let directoryActorProxy = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
 
                                     let! recursiveSize = directoryActorProxy.GetRecursiveSize correlationId
@@ -4960,7 +4993,7 @@ module Branch =
                                         listContentsParameters.Blake3Hash
                                         true
                                 with
-                                | Some directoryVersion ->
+                                | Some(directoryVersion, _) ->
                                     let directoryActorProxy = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
 
                                     let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
@@ -5013,7 +5046,7 @@ module Branch =
             Guid.isValidAndNotEmptyGuid parameters.ReferenceId BranchError.InvalidReferenceId
         |]
 
-    /// Resolves try resolve root directory version data from request or repository state.
+    /// Returns the selected root and the visible Reference that supplied it.
     let private tryResolveRootDirectoryVersion
         (context: HttpContext)
         (parameters: GetBranchVersionParameters)
@@ -5021,6 +5054,14 @@ module Branch =
         (repositoryId: Guid)
         (correlationId: CorrelationId)
         =
+        /// Keep the ReferenceId only when its root can be read.
+        let readRoot referenceId =
+            task {
+                let! root = getRootDirectoryVersionByReferenceId repositoryId referenceId correlationId
+
+                return root |> Option.map (fun directoryVersion -> directoryVersion, referenceId)
+            }
+
         task {
             if
                 not (String.IsNullOrEmpty(parameters.Sha256Hash))
@@ -5035,13 +5076,13 @@ module Branch =
                 if referenceDto.ReferenceId = ReferenceId.Empty then
                     return None
                 else
-                    return! getRootDirectoryVersionByReferenceId repositoryId referenceDto.ReferenceId correlationId
+                    return! readRoot referenceDto.ReferenceId
             else
                 let! branchDto = actorProxy.Get(getCorrelationId context)
                 let! latestReference = getLatestVisibleReference context branchDto
 
                 match latestReference with
-                | Some referenceDto -> return! getRootDirectoryVersionByReferenceId repositoryId referenceDto.ReferenceId correlationId
+                | Some referenceDto -> return! readRoot referenceDto.ReferenceId
                 | None -> return None
         }
 
@@ -5055,7 +5096,7 @@ module Branch =
             let! rootDirectoryVersion = tryResolveRootDirectoryVersion context parameters actorProxy repositoryId correlationId
 
             match rootDirectoryVersion with
-            | Some rootDirectoryVersion ->
+            | Some(rootDirectoryVersion, referenceId) ->
                 let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryVersion.DirectoryVersionId repositoryId correlationId
 
                 let! directoryVersionDtos = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
@@ -5070,6 +5111,7 @@ module Branch =
                         .Where(fun directoryVersionId -> directoryVersionId <> rootDirectoryId)
                 )
 
+                context.Items[versionReferenceIdItemKey] <- string referenceId
                 return directoryIds
             | None -> return List<DirectoryVersionId>()
         }
