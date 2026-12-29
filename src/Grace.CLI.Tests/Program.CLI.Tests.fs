@@ -3216,6 +3216,15 @@ open System.CommandLine
 open System.IO
 open System.Text.RegularExpressions
 
+/// Checks wording shared by generated help, schemas and examples.
+module internal GeneratedOutputAssertions =
+    /// Identifies the command and document that contain a forbidden substring.
+    let assertWording (source: string) (output: string) =
+        Assert.That(String.IsNullOrWhiteSpace(output), Is.False, $"{source} produced no output.")
+
+        for term in [ "inert"; "scaffold"; "stub" ] do
+            Assert.That(output.Contains(term, StringComparison.OrdinalIgnoreCase), Is.False, $"{source} contains '{term}'.")
+
 /// Groups root help grouping coverage for the CLI test project.
 [<NonParallelizable>]
 module RootHelpGroupingTests =
@@ -3394,17 +3403,16 @@ module RootHelpGroupingTests =
         input.exitCode |> should equal 0
         input.parseSucceeded |> should equal true
 
-    /// Verifies that every command group's help lists exactly that group's own subcommands.
+    /// Checks the wording of every help page and the subcommand list of each group.
     [<Test>]
     let ``every command group help lists its own subcommands`` () =
-        /// Finds the argument path and command for every command group in the CLI's command tree.
-        let rec commandGroups (path: string list) (command: Command) =
+        /// Includes the root, every intermediate group and every leaf.
+        let rec commands (path: string list) (command: Command) =
             [
-                if command.Subcommands.Count > 0 then
-                    yield path, command
+                yield path, command
 
                 for subcommand in command.Subcommands do
-                    yield! commandGroups (path @ [ subcommand.Name ]) subcommand
+                    yield! commands (path @ [ subcommand.Name ]) subcommand
             ]
 
         /// Reads the command names listed under a help page's Commands heading, whether or not they are in sections.
@@ -3420,23 +3428,25 @@ module RootHelpGroupingTests =
 
         let mismatches =
             [
-                for path, command in commandGroups [] GraceCommand.fullRootCommand.Value do
-                    /// Verifies that the CLI program scenario exits with the expected process status.
+                for path, command in commands [] GraceCommand.fullRootCommand.Value do
+                    let commandPath = String.Join(" ", "grace" :: path)
+
                     let exitCode, output = runWithCapturedOutput [| yield! path; "--help" |]
 
-                    exitCode |> should equal 0
+                    Assert.That(exitCode, Is.EqualTo(0), $"{commandPath} --help failed.")
+                    GeneratedOutputAssertions.assertWording $"{commandPath} --help" output
 
-                    let expected =
-                        command.Subcommands
-                        |> Seq.map (fun subcommand -> subcommand.Name)
-                        |> Seq.sort
-                        |> Seq.toList
+                    if command.Subcommands.Count > 0 then
+                        let expected =
+                            command.Subcommands
+                            |> Seq.map (fun subcommand -> subcommand.Name)
+                            |> Seq.sort
+                            |> Seq.toList
 
-                    let listed = listedCommandNames output
+                        let listed = listedCommandNames output
 
-                    if listed <> expected then
-                        let commandPath = String.Join(" ", "grace" :: path)
-                        yield $"""{commandPath} lists [{String.Join(", ", listed)}] instead of [{String.Join(", ", expected)}]"""
+                        if listed <> expected then
+                            yield $"""{commandPath} lists [{String.Join(", ", listed)}] instead of [{String.Join(", ", expected)}]"""
             ]
 
         Assert.That(mismatches, Is.Empty, String.Join(Environment.NewLine, mismatches))

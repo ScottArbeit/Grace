@@ -16,6 +16,7 @@ open Grace.Types.Reference
 open Microsoft.AspNetCore.SignalR
 open Microsoft.AspNetCore.SignalR.Client
 open Microsoft.Data.Sqlite
+open Microsoft.Extensions.DependencyInjection
 open NodaTime
 open NUnit.Framework
 open Spectre.Console
@@ -3775,6 +3776,45 @@ module WatchTests =
             finally
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
+    /// Resolve the policy Watch gives SignalR without building or starting a connection.
+    let private watchRetryPolicy cancellationToken =
+        let builder = Watch.signalRConnectionBuilder (Uri("https://watch.invalid/")) cancellationToken
+        use services = builder.Services.BuildServiceProvider()
+        services.GetRequiredService<IRetryPolicy>()
+
+    /// Advance through a two-minute outage without sleeping. SignalR's default policy stops at 42 seconds.
+    let private retryThroughWatchOutage (connection: FakeSignalRConnection) =
+        let policy = watchRetryPolicy CancellationToken.None
+        let mutable elapsed = TimeSpan.Zero
+        let mutable attempt = 0L
+
+        while elapsed < TimeSpan.FromMinutes(2.0) && attempt < 10L do
+            let delay = policy.NextRetryDelay(RetryContext(PreviousRetryCount = attempt, ElapsedTime = elapsed))
+            Assert.That(delay.HasValue, Is.True, $"Watch stopped retrying after {elapsed}.")
+            Assert.That(delay.Value, Is.InRange(TimeSpan.Zero, TimeSpan.FromMinutes(1.0)))
+            elapsed <- elapsed + delay.Value
+            attempt <- attempt + 1L
+
+        Assert.That(elapsed, Is.InRange(TimeSpan.FromMinutes(2.0), TimeSpan.FromMinutes(3.0)))
+        connection.Reconnect "connection-2"
+
+    /// Even a long outage permits another retry until Watch stops.
+    [<Test; Category("CurrentBranchReferenceReplay")>]
+    let ``signalr backs off and keeps retrying until Watch is cancelled`` () =
+        use stopping = new CancellationTokenSource()
+        let policy = watchRetryPolicy stopping.Token
+
+        /// Ask SignalR's configured policy for the next delay after this many failures.
+        let next attempt = policy.NextRetryDelay(RetryContext(PreviousRetryCount = attempt))
+
+        [ 0L; 1L; 2L; 3L; 4L; 1000000L ]
+        |> List.map (fun attempt -> (next attempt).Value.TotalSeconds)
+        |> should equal [ 0.0; 2.0; 10.0; 30.0; 60.0; 60.0 ]
+
+        stopping.Cancel()
+        (next 1000001L).HasValue |> should equal false
+        (next 0L).HasValue |> should equal false
+
     /// #1244: a reconnect whose registration is deferred, because the connection dropped again before it could register,
     /// starts no current-branch cursor replay; the next reconnect that registers does.
     [<Test; Category("CurrentBranchReferenceReplay")>]
@@ -4073,8 +4113,9 @@ module WatchTests =
                 Watch.invalidateSignalRRegistrationForConnectionLossForWatchTests ()
                 deliver parentAId "disconnected"
 
-                connection.Reconnect "connection-2"
+                retryThroughWatchOutage connection
                 let reconnected = recover ()
+                replays |> should equal 1
                 deliver parentAId "reconnected"
 
                 // The branch changes to B, whose parent is a different branch.
