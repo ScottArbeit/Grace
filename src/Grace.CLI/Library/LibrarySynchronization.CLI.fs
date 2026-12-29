@@ -488,7 +488,13 @@ module internal LibrarySynchronization =
 
     /// Requires every existing directory from the working root down to a Library folder to be an ordinary directory,
     /// so creating or using that folder can't follow a junction or land beside a file.
-    let private requireOrdinaryAncestry (configuration: GraceConfiguration) (library: string) =
+    let internal requireOrdinaryAncestryWith
+        fileExists
+        directoryExists
+        (getAttributes: string -> FileAttributes)
+        (configuration: GraceConfiguration)
+        (library: string)
+        =
         let workingRoot =
             Path
                 .GetFullPath(configuration.RootDirectory)
@@ -496,19 +502,22 @@ module internal LibrarySynchronization =
 
         let mutable current = Path.GetDirectoryName(fullPath configuration library)
 
-        while current.Length > workingRoot.Length do
-            if File.Exists(current) then
+        while not (isNull current)
+              && current.Length > workingRoot.Length do
+            if fileExists current then
                 invalidOp $"A file is in the way of the Library folder '{library}'."
 
             if
-                Directory.Exists(current)
-                && File
-                    .GetAttributes(current)
-                    .HasFlag(FileAttributes.ReparsePoint)
+                directoryExists current
+                && (getAttributes current).HasFlag(FileAttributes.ReparsePoint)
             then
                 invalidOp $"Library synchronization does not follow reparse points above '{library}'."
 
             current <- Path.GetDirectoryName(current)
+
+    /// Checks the current filesystem before adopting or using a Library.
+    let private requireOrdinaryAncestry configuration library =
+        requireOrdinaryAncestryWith File.Exists Directory.Exists File.GetAttributes configuration library
 
     /// Requires an added Library's folder to be absent or an empty ordinary directory. Anything else stops sync with a
     /// next step and leaves the folder alone, so files that were there before it became a Library never sync.
@@ -629,6 +638,26 @@ module internal LibrarySynchronization =
     /// Reports the selected rename using a typed internal outcome until the CLI output boundary.
     type RenameResult = { OperationId: Guid; SourcePath: string; TargetPath: string; Outcome: RenameOutcome }
 
+    /// Checks every materialized parent before reading the file selected for rename.
+    let internal requireRenameParentsWith directoryExists (getAttributes: string -> FileAttributes) (configuration: GraceConfiguration) (sourceFull: string) =
+        let mutable parent = Path.GetDirectoryName(sourceFull)
+
+        let root =
+            Path
+                .GetFullPath(configuration.RootDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar)
+
+        while not (isNull parent)
+              && parent.Length >= root.Length do
+            if
+                not (directoryExists parent)
+                || (getAttributes parent)
+                    .HasFlag(FileAttributes.ReparsePoint)
+            then
+                invalidOp "Library rename requires ordinary materialized directories."
+
+            parent <- Path.GetDirectoryName(parent)
+
     /// Selects one clean materialized file under root exclusion, or resumes its unchanged durable namespace intent. A
     /// retired rejection is a record, not an intent: rerunning the command selects again with the same checks as a first
     /// run, under a new operation.
@@ -689,23 +718,7 @@ module internal LibrarySynchronization =
             let target = parentPath items ns.Parent + "/" + name
             let sourceFull = fullPath configuration source
             let targetFull = fullPath configuration target
-            let mutable parent = Path.GetDirectoryName(sourceFull)
-
-            let root =
-                Path
-                    .GetFullPath(configuration.RootDirectory)
-                    .TrimEnd(Path.DirectorySeparatorChar)
-
-            while parent.Length >= root.Length do
-                if
-                    not (Directory.Exists(parent))
-                    || File
-                        .GetAttributes(parent)
-                        .HasFlag(FileAttributes.ReparsePoint)
-                then
-                    invalidOp "Library rename requires ordinary materialized directories."
-
-                parent <- Path.GetDirectoryName(parent)
+            requireRenameParentsWith Directory.Exists File.GetAttributes configuration sourceFull
 
             let actual = LibraryFilesystem.stableIdentity sourceFull
 
@@ -997,7 +1010,24 @@ module internal LibrarySynchronization =
         | :? DirectoryNotFoundException -> None
 
     /// A late decomposed name (#1133) or a locked file leaves work for the next scan, so this copy isn't current yet.
-    type internal CaptureOutcome = { Captured: bool; LeftForNextCapture: bool; LockedPaths: string list }
+    type internal CaptureOutcome =
+        {
+            Captured: bool
+            DeferredName: bool
+            LockedPaths: string list
+        }
+
+        /// Both reasons keep the copy catching up, but only a lock can wait for a later retry.
+        member this.LeftForNextCapture = this.DeferredName || not this.LockedPaths.IsEmpty
+
+    /// A pull can still have more pages even before it spends its budget, for example after an empty HasMore page.
+    let internal watchRetryPaths caughtUp pendingCount (capture: CaptureOutcome) =
+        if caughtUp
+           && pendingCount = 0
+           && not capture.DeferredName then
+            capture.LockedPaths
+        else
+            []
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
@@ -1011,7 +1041,7 @@ module internal LibrarySynchronization =
         let items = readItems configuration.GraceStatusFile configuration.RepositoryId
         let mutable operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
         let mutable captured = false
-        let mutable leftForNextCapture = false
+        let mutable deferredName = false
         let mutable lockedPaths = []
 
         // A directory move can reach the filesystem before its SQLite completion. Resolve observations
@@ -1193,7 +1223,7 @@ module internal LibrarySynchronization =
                             || (file.Exists
                                 && (file.Length > 0L || besideOtherSpelling ()))
                         then
-                            leftForNextCapture <- true
+                            deferredName <- true
 
                         None
                     elif pathsEqual parentRelative libraryRoot then
@@ -1367,7 +1397,7 @@ module internal LibrarySynchronization =
                     with
                     | LibraryFilesystem.CaptureSourceLocked -> lockedPaths <- relative :: lockedPaths
 
-        { Captured = captured; LeftForNextCapture = leftForNextCapture || not lockedPaths.IsEmpty; LockedPaths = List.rev lockedPaths }
+        { Captured = captured; DeferredName = deferredName; LockedPaths = List.rev lockedPaths }
 
     /// Captures saved changes after giving decomposed names their composed spelling (#1133), and says whether it left
     /// anything for the next capture.
@@ -1787,6 +1817,26 @@ module internal LibrarySynchronization =
                 && (accepted.Item.Content
                     |> Option.map contentFingerprint) = actual))
 
+    /// Rechecks the destination parents immediately before publication.
+    let internal requirePublicationParentsWith directoryExists (getAttributes: string -> FileAttributes) (configuration: GraceConfiguration) (target: string) =
+        let mutable parent = Path.GetDirectoryName(target)
+
+        let root =
+            Path
+                .GetFullPath(configuration.RootDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar)
+
+        while not (isNull parent)
+              && parent.Length >= root.Length do
+            if
+                not (directoryExists parent)
+                || (getAttributes parent)
+                    .HasFlag(FileAttributes.ReparsePoint)
+            then
+                invalidOp "Library filesystem ancestry changed before publication."
+
+            parent <- Path.GetDirectoryName(parent)
+
     /// Applies one ordered accepted result after saving any newer local bytes and rechecking exact local preconditions.
     let internal applyChangeWithCancellation
         afterPublication
@@ -2059,23 +2109,7 @@ module internal LibrarySynchronization =
 
                     requireTargetUnobstructed ()
 
-                    let mutable parent = Path.GetDirectoryName(target)
-
-                    let root =
-                        Path
-                            .GetFullPath(configuration.RootDirectory)
-                            .TrimEnd(Path.DirectorySeparatorChar)
-
-                    while parent.Length >= root.Length do
-                        if
-                            not (Directory.Exists(parent))
-                            || File
-                                .GetAttributes(parent)
-                                .HasFlag(FileAttributes.ReparsePoint)
-                        then
-                            invalidOp "Library filesystem ancestry changed before publication."
-
-                        parent <- Path.GetDirectoryName(parent)
+                    requirePublicationParentsWith Directory.Exists File.GetAttributes configuration target
 
                 revalidate ()
 
@@ -2386,8 +2420,8 @@ module internal LibrarySynchronization =
                 return None
         }
 
-    /// Runs finite pending submissions and ordered pulls while the caller holds the shared root lease. Returns the status
-    /// and whether the run stopped because it used up its page budget.
+    /// Runs submissions and pulls under the shared root lease. Rename needs the page budget result and Watch needs
+    /// the locked paths from the last scan when nothing else remains.
     let private runCountedHeld (configuration: GraceConfiguration) correlationId cancellationToken (original: RepositoryState) =
         task {
             if original.Baseline.IsNone then
@@ -2404,7 +2438,7 @@ module internal LibrarySynchronization =
 
                 let mutable again = true
                 let mutable caughtUp = false
-                let mutable lastCapture = { Captured = false; LeftForNextCapture = false; LockedPaths = [] }
+                let mutable lastCapture = { Captured = false; DeferredName = false; LockedPaths = [] }
                 let pagesLeft = ref MaximumPagesPerRun
                 let mutable catalogSwitches = 0
 
@@ -2506,7 +2540,7 @@ module internal LibrarySynchronization =
                         }
 
                 let! current = status configuration
-                return current, pagesLeft.Value = 0 && not caughtUp
+                return current, pagesLeft.Value = 0 && not caughtUp, watchRetryPaths caughtUp pendingCount lastCapture
             with
             | ex ->
                 finishFailedRun configuration submitting.Value cancellationToken ex
@@ -2517,8 +2551,7 @@ module internal LibrarySynchronization =
     let private runCountedWhen proceed (configuration: GraceConfiguration) correlationId cancellationToken =
         underLeaseWhen proceed (runCountedHeld configuration correlationId cancellationToken) configuration cancellationToken
 
-    /// Runs finite pending submissions and ordered pulls under the existing shared root lease. Returns the status and
-    /// whether the run stopped because it used up its page budget.
+    /// Runs an unconditional sync and retains the scheduling results for its caller.
     let private runCounted (configuration: GraceConfiguration) correlationId cancellationToken =
         task {
             let! result = runCountedWhen (fun _ -> true) configuration correlationId cancellationToken
@@ -2528,18 +2561,21 @@ module internal LibrarySynchronization =
     /// Runs finite pending submissions and ordered pulls under the existing shared root lease.
     let run configuration correlationId cancellationToken =
         task {
-            let! current, _ = runCounted configuration correlationId cancellationToken
+            let! current, _, _ = runCounted configuration correlationId cancellationToken
             return current
         }
 
-    /// Lets a racing pause skip a Watch tick without terminating Watch or hiding unrelated synchronization failures.
+    /// Match Watch's full observation paths. A racing pause skips the tick and leaves nothing to retry.
     let runFromWatch configuration correlationId cancellationToken =
         task {
             try
-                let! _ = run configuration correlationId cancellationToken
-                return ()
+                let! _, _, locked = runCounted configuration correlationId cancellationToken
+
+                return
+                    locked
+                    |> List.map (fun path -> Path.GetFullPath(path, configuration.RootDirectory))
             with
-            | :? LibraryPausedException -> return ()
+            | :? LibraryPausedException -> return []
         }
 
     /// Enables or resumes populated-Library onboarding, then catches up through genuine accepted changes.
@@ -2686,7 +2722,10 @@ module internal LibrarySynchronization =
             (fun proceed ->
                 task {
                     let! ran = runCountedWhen proceed configuration correlationId cancellationToken
-                    return ran |> Option.map snd
+
+                    return
+                        ran
+                        |> Option.map (fun (_, exhausted, _) -> exhausted)
                 })
             configuration
             sourcePath

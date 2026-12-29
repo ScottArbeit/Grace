@@ -5,17 +5,12 @@ open Grace.Shared
 open Grace.Types.Common
 open Grace.Shared.Utilities
 open System
-open System.Collections.Generic
-open System.Diagnostics
 open System.IO
 open System.Text.Json
 open System.Text.Json.Serialization
-open System.Runtime.InteropServices
 
 /// Contains configuration helpers.
 module Configuration =
-
-    let writeNewConfiguration = false
 
     // GraceConfiguration is implemented as a class, rather than a record, to allow for less brittle JSON serialization and deserialization of the configuration file.
     // Records don't handle missing values well during deserialization.
@@ -105,6 +100,24 @@ module Configuration =
         let json = serialize graceConfiguration
         File.WriteAllText(graceConfigurationFilePath, json)
 
+    /// Walks upward from a directory to locate the repository Grace configuration file.
+    let private findGraceConfigurationFileFrom (directory: DirectoryInfo) =
+        let mutable currentDirectory = directory
+        let mutable graceConfigPath = String.Empty
+
+        while String.IsNullOrEmpty(graceConfigPath) && not (isNull currentDirectory) do
+            let fullPath = Path.Combine(currentDirectory.FullName, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+
+            if RepositorySearch.mayLookFor fullPath && File.Exists(fullPath) then
+                graceConfigPath <- fullPath
+            else
+                currentDirectory <- currentDirectory.Parent
+
+        if not (String.IsNullOrEmpty(graceConfigPath)) then
+            Ok graceConfigPath
+        else
+            Error $"No {Constants.GraceConfigFileName} file found along current path. Please run `grace config write` to create one."
+
     /// Walks upward from the current directory to locate the repository Grace configuration file.
     let private findGraceConfigurationFile () =
         try
@@ -116,27 +129,7 @@ module Configuration =
             // Other ways I've tried to get the current directory:
             // let mutable currentDirectory = DirectoryInfo(Path.GetDirectoryName(Environment.ProcessPath))
             // let mutable currentDirectory = DirectoryInfo(Process.GetCurrentProcess().StartInfo.WorkingDirectory)
-            let mutable graceConfigPath = String.Empty
-
-            while String.IsNullOrEmpty(graceConfigPath)
-                  && not (isNull currentDirectory) do
-                let fullPath = Path.Combine(currentDirectory.FullName, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
-                //printfn $"Searching for configuration in {currentDirectory}..."
-                if File.Exists(fullPath) then
-                    graceConfigPath <- fullPath
-                //printfn $"Found Grace configuration file at {fullPath}.{Environment.NewLine}{Constants.OutputDelimiter}"
-                else
-                    currentDirectory <- currentDirectory.Parent
-
-            if not (String.IsNullOrEmpty(graceConfigPath)) then
-                Ok graceConfigPath
-            else
-                //let graceConfigPath = Path.Combine(Environment.CurrentDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
-                //Directory.CreateDirectory(FileInfo(graceConfigPath).DirectoryName) |> ignore
-                //saveDefaultConfig graceConfigPath
-                //Result.Ok graceConfigPath
-                Error $"No {Constants.GraceConfigFileName} file found along current path. Please run `grace config write` to create one."
-
+            findGraceConfigurationFileFrom currentDirectory
         with
         | :? System.IO.IOException as ex -> Error $"Exception while parsing directory paths: {ex.Message}"
         | ex -> Error $"Exception: {ex.Message}"
@@ -153,7 +146,7 @@ module Configuration =
             // Read configuration into a stream from file path specified by graceConfigurationFilePath
             use stream = new FileStream(graceConfigurationFilePath, FileMode.Open, FileAccess.Read, FileShare.Read)
             // Read the stream into a buffer
-            let buffer = Array.zeroCreate<byte> (int stream.Length)
+            let buffer = Array.zeroCreate<byte>(int stream.Length)
             stream.Read(buffer, 0, buffer.Length) |> ignore
             // Deserialize the JSON configuration file into a GraceConfiguration object
             let graceConfiguration = JsonSerializer.Deserialize<GraceConfiguration>(buffer, Constants.JsonSerializerOptions)
@@ -162,8 +155,8 @@ module Configuration =
                 Error "Configuration file is empty or invalid JSON."
             else
                 Ok graceConfiguration
-        with
-        | ex -> Error ex.Message
+        with ex ->
+            Error ex.Message
 
     /// Gets grace ignore entries.
     let private getGraceIgnoreEntries graceIgnorePath =
@@ -228,14 +221,7 @@ module Configuration =
 
     /// Represents grace ignore inspection.
     type GraceIgnoreInspection =
-        {
-            Path: string
-            Exists: bool
-            Entries: string array
-            FileEntries: string array
-            DirectoryEntries: string array
-            ErrorMessage: string option
-        }
+        { Path: string; Exists: bool; Entries: string array; FileEntries: string array; DirectoryEntries: string array; ErrorMessage: string option }
 
     /// Represents the grace configuration inspection contract.
     type GraceConfigurationInspection = { Path: string; RootDirectory: string; Configuration: GraceConfiguration; Ignore: GraceIgnoreInspection }
@@ -249,8 +235,8 @@ module Configuration =
     let private tryGetGraceIgnoreEntries graceIgnorePath =
         try
             Ok(getGraceIgnoreEntries graceIgnorePath)
-        with
-        | ex -> Error $"Exception: {ex.Message}{Environment.NewLine}Stack trace: {ex.StackTrace}"
+        with ex ->
+            Error $"Exception: {ex.Message}{Environment.NewLine}Stack trace: {ex.StackTrace}"
 
     /// Reads .graceignore from a repository root and returns parsed file, directory, and error details.
     let inspectGraceIgnore rootDirectory =
@@ -293,9 +279,9 @@ module Configuration =
             ErrorMessage = errorMessage
         }
 
-    /// Attempts to inspect current directory configuration.
-    let tryInspectCurrentDirectoryConfiguration () =
-        match findGraceConfigurationFile () with
+    /// Reads the configuration that a search for its file found, and sets its paths from where that file is.
+    let private inspectFoundConfiguration found =
+        match found with
         | Error errorMessage -> Error(ConfigurationFileNotFound errorMessage)
         | Ok graceConfigurationFilePath ->
             match parseConfigurationFile graceConfigurationFilePath with
@@ -308,6 +294,15 @@ module Configuration =
 
                 Ok { Path = graceConfigurationFilePath; RootDirectory = configuration.RootDirectory; Configuration = configuration; Ignore = ignore }
 
+    /// Attempts to inspect current directory configuration.
+    let tryInspectCurrentDirectoryConfiguration () = findGraceConfigurationFile () |> inspectFoundConfiguration
+
+    /// Attempts to inspect the configuration that applies to the given directory, whatever the current directory is.
+    /// Changes no files and no cached configuration.
+    let tryInspectDirectoryConfiguration (directory: string) =
+        findGraceConfigurationFileFrom (DirectoryInfo(directory))
+        |> inspectFoundConfiguration
+
     /// Checks whether cached configuration still belongs to the current working directory tree.
     let private isCurrentDirectoryWithinRoot (rootDirectory: string) =
         if String.IsNullOrWhiteSpace rootDirectory then
@@ -315,9 +310,7 @@ module Configuration =
         else
             /// Normalizes normalize.
             let normalize (path: string) =
-                Path
-                    .GetFullPath(path)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                 + string Path.DirectorySeparatorChar
 
             let normalizedRoot = normalize rootDirectory
@@ -327,8 +320,10 @@ module Configuration =
 
     /// Loads the repository configuration for the current directory without writing files or console output.
     let tryCurrent () =
-        if graceConfiguration.IsPopulated
-           && isCurrentDirectoryWithinRoot graceConfiguration.RootDirectory then
+        if
+            graceConfiguration.IsPopulated
+            && isCurrentDirectoryWithinRoot graceConfiguration.RootDirectory
+        then
             Ok graceConfiguration
         else
             match tryInspectCurrentDirectoryConfiguration () with
@@ -341,8 +336,8 @@ module Configuration =
     let private getGraceConfiguration () =
         match tryCurrent () with
         | Ok configuration -> configuration
-        | Error (ConfigurationFileNotFound errorMessage) -> invalidOp errorMessage
-        | Error (ConfigurationFileMalformed (path, errorMessage)) -> invalidOp $"Could not read the Grace configuration file '{path}'. {errorMessage}"
+        | Error(ConfigurationFileNotFound errorMessage) -> invalidOp errorMessage
+        | Error(ConfigurationFileMalformed(path, errorMessage)) -> invalidOp $"Could not read the Grace configuration file '{path}'. {errorMessage}"
 
     // graceConfiguration <- GraceConfiguration()
     // graceConfiguration.IsPopulated <- true
@@ -373,8 +368,7 @@ module Configuration =
 
             newConfiguration
             |> saveConfigFile (Path.Combine(currentConfiguration.ConfigurationDirectory, Constants.GraceConfigFileName))
-        with
-        | ex ->
+        with ex ->
             resetConfiguration ()
             reraise ()
 

@@ -12,7 +12,6 @@ open NodaTime
 open Polly
 open System
 open System.Diagnostics
-open System.IO
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json
@@ -29,13 +28,7 @@ open Microsoft.Extensions.Caching.Memory
 module Common =
 
     /// Resolves Grace Server from the process environment before falling back to repository configuration.
-    let internal resolveGraceServerUri () =
-        let environmentUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
-
-        if String.IsNullOrWhiteSpace(environmentUri) then
-            string (Current().ServerUri)
-        else
-            environmentUri.Trim()
+    let internal resolveGraceServerUri () = ServerAddress.resolveGraceServerUri ()
 
     /// <summary>
     /// Sends GET commands to Grace Server.
@@ -109,18 +102,20 @@ module Common =
         }
 
     /// <summary>
-    /// Sends POST commands to Grace Server.
+    /// Sends POST commands to Grace Server, waiting longer than usual for the response.
     /// </summary>
+    /// <param name="extraTime">Time to wait beyond the client's normal timeout, for a command whose work grows with its input.</param>
     /// <param name="parameters">Values to use when sending the POST command.</param>
     /// <param name="route">The route to use when sending the POST command.</param>
     /// <returns>A Task containing the result of the POST command.</returns>
     /// <typeparam name="'T">The type of the parameters to use when sending the POST command.</typeparam>
     /// <typeparam name="'U">The type of the result of the command.</typeparam>
-    let postServer<'T, 'U when 'T :> CommonParameters> (parameters: 'T, route: string) : (Task<GraceResult<'U>>) =
+    let internal postServerWithExtraTime<'T, 'U when 'T :> CommonParameters> (extraTime: TimeSpan) (parameters: 'T, route: string) : (Task<GraceResult<'U>>) =
         task {
             try
                 //checkMemoryCache ()
                 use httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
+                httpClient.Timeout <- httpClient.Timeout + extraTime
                 do! Auth.addAuthorizationHeader httpClient
                 let serverUriWithRoute = Uri($"{resolveGraceServerUri ()}/{route}")
                 let startTime = getCurrentInstant ()
@@ -135,18 +130,21 @@ module Common =
                 return Error(GraceError.Create ($"{exceptionResponse}") parameters.CorrelationId)
         }
 
+    /// <summary>
+    /// Sends POST commands to Grace Server.
+    /// </summary>
+    /// <param name="parameters">Values to use when sending the POST command.</param>
+    /// <param name="route">The route to use when sending the POST command.</param>
+    /// <returns>A Task containing the result of the POST command.</returns>
+    /// <typeparam name="'T">The type of the parameters to use when sending the POST command.</typeparam>
+    /// <typeparam name="'U">The type of the result of the command.</typeparam>
+    let postServer<'T, 'U when 'T :> CommonParameters> (parameters: 'T, route: string) : (Task<GraceResult<'U>>) =
+        postServerWithExtraTime<'T, 'U> TimeSpan.Zero (parameters, route)
+
     /// Ensures that the CorrelationId is set in the parameters for calling Grace Server. If it hasn't already been set, one will be created.
     let ensureCorrelationIdIsSet<'T when 'T :> CommonParameters> (parameters: 'T) =
         parameters.CorrelationId <- (Utilities.ensureNonEmptyCorrelationId parameters.CorrelationId)
         parameters
-
-    /// Returns the object file name for a given file version, including the SHA-256 hash.
-    ///
-    /// Example: foo.txt with a SHA-256 hash of "8e798...980c" -> "foo_8e798...980c.txt".
-    let getObjectFileName (fileVersion: FileVersion) =
-        let file = FileInfo(Path.Combine(Current().RootDirectory, $"{fileVersion.RelativePath}"))
-
-        $"{file.Name.Replace(file.Extension, String.Empty)}_{fileVersion.Sha256Hash}{file.Extension}"
 
 /// Agent session lifecycle API methods.
 type AgentSession() =

@@ -7,7 +7,6 @@ open Azure.Storage.Blobs.Specialized
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -26,13 +25,11 @@ open Grace.Types.DirectoryVersion
 open Grace.Types.Common
 open Grace.Types.ContentBlockMetadata
 open Microsoft.Extensions.Logging
-open Microsoft.Extensions.ObjectPool
 open NodaTime
 open Orleans
 open Orleans.Concurrency
 open Orleans.Runtime
 open System
-open System.Buffers
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
@@ -42,19 +39,187 @@ open System.Linq
 open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
-open System.Reflection.Metadata
 open MessagePack
 open System.Threading
-open Azure.Storage
+
+/// Handles state writes and the error returned by the DirectoryVersion actor.
+module internal DirectoryVersionWrite =
+    /// Provider fields safe to record in the actor log.
+    type Diagnostic = { Status: System.Net.HttpStatusCode; SubStatus: int; ActivityId: Guid option; RequestCharge: float }
+
+    // GraceActorStorage is shared. Only the async flow saving a Created event opts in.
+    let private currentReport = AsyncLocal<(Diagnostic -> unit) option>()
+
+    /// Restore the caller's scope before the actor updates its DTO or publishes the event.
+    let write event report (save: unit -> Task) =
+        match event with
+        | Created _ ->
+            task {
+                let previous = currentReport.Value
+                currentReport.Value <- Some report
+
+                try
+                    do! save ()
+                finally
+                    currentReport.Value <- previous
+            }
+            :> Task
+        | _ -> save ()
+
+    /// Orleans preserves an existing WrappedException. Carry the reason without SDK text or headers.
+    type private SizeRejection() =
+        inherit WrappedException("Cosmos DB rejected the request.")
+
+    /// Recognize only a direct SDK rejection after the provider executor has handled retries.
+    let execute (run: unit -> Task<'T>) =
+        match currentReport.Value with
+        | None -> run ()
+        | Some report ->
+            task {
+                try
+                    return! run ()
+                with
+                | :? Microsoft.Azure.Cosmos.CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.RequestEntityTooLarge ->
+                    try
+                        let activityId =
+                            match Guid.TryParseExact(ex.ActivityId, "D") with
+                            | true, id -> Some id
+                            | _ -> None
+
+                        report { Status = ex.StatusCode; SubStatus = ex.SubStatusCode; ActivityId = activityId; RequestCharge = ex.RequestCharge }
+                    with
+                    | _ -> () // A logging failure must not replace the write error.
+
+                    return raise (SizeRejection())
+            }
+
+    /// A mixed aggregate must retain every cause in the existing exception response.
+    let rec private isSizeRejection (ex: exn) =
+        match ex with
+        | :? SizeRejection -> true
+        | :? AggregateException as errors when errors.InnerExceptions.Count = 1 -> isSizeRejection errors.InnerException
+        | _ -> false
+
+    /// Check for an embedded manifest without walking its blocks or requiring a content reference.
+    let private hasManifest (file: FileVersion) =
+        not (isNull (box file))
+        && not (isNull (box file.ContentReference))
+        && file.ContentReference.Manifest.IsSome
+
+    /// A manifest's block list can exceed the item limit even when there are few files.
+    let private sizeMessage (version: DirectoryVersion) =
+        match version.Files.Count with
+        | 1 -> $"Directory '{version.RelativePath}' has 1 file and is too large to save"
+        | count ->
+            let formatted = count.ToString("N0", Globalization.CultureInfo.InvariantCulture)
+            let description = $"Directory '{version.RelativePath}' has {formatted} files"
+
+            if count = 0 || version.Files.Exists(hasManifest) then
+                $"{description} and is too large to save"
+            else
+                $"{description}. That's too many for one directory"
+
+    /// The error properties describe the previous state. Match the exact diagnostic for this attempted Create.
+    let isSizeError (attempted: DirectoryVersion) (error: GraceError) =
+        match error.Properties.TryGetValue(nameof DirectoryVersionEventType) with
+        | true, eventType when string eventType = getDiscriminatedUnionFullName (Created attempted) ->
+            error.Exception.IsDefault()
+            && error.Error = sizeMessage attempted
+        | _ -> false
+
+    /// Preserve the properties of the current DTO even when the attempted event failed.
+    let error (current: DirectoryVersion) (directoryVersionEvent: DirectoryVersionEvent) ex =
+        let graceError =
+            match directoryVersionEvent.Event with
+            | Created attempted when isSizeRejection ex -> GraceError.Create (sizeMessage attempted) directoryVersionEvent.Metadata.CorrelationId
+            | _ ->
+                GraceError.CreateWithException
+                    ex
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.FailedWhileApplyingEvent)
+                    directoryVersionEvent.Metadata.CorrelationId
+
+        graceError
+            .enhance(nameof RepositoryId, current.RepositoryId)
+            .enhance(nameof DirectoryVersionId, current.DirectoryVersionId)
+            .enhance(nameof Sha256Hash, current.Sha256Hash)
+            .enhance (nameof DirectoryVersionEventType, getDiscriminatedUnionFullName directoryVersionEvent.Event)
 
 /// Groups Orleans actor helpers for directory version keys, proxies, state, or workflow transitions.
 module DirectoryVersion =
 
-    /// Publishes a finished directory archive after copying child entries and stored file payloads.
+    /// How many ZIP sources one build reads at the same time.
+    [<Literal>]
+    let private zipReadAheadCount = 8
+
+    /// Bytes that all ZIP builds in this process may hold before their turn. Small files gain the most and need little room,
+    /// and production servers have 1 GiB of memory.
+    [<Literal>]
+    let private zipReadAheadBytes = 4194304L
+
+    /// Bytes currently promised to or held by read-ahead sources.
+    let mutable private zipReadAheadHeld = 0L
+
+    /// Takes room for read-ahead bytes without waiting. A negative count gives room back and always succeeds.
+    let private tryHoldZipBytes (count: int64) =
+        if Interlocked.Add(&zipReadAheadHeld, count) > zipReadAheadBytes
+           && count > 0L then
+            Interlocked.Add(&zipReadAheadHeld, -count)
+            |> ignore
+
+            false
+        else
+            true
+
+    /// Serves read-ahead bytes and gives their room back when disposed.
+    type private ReadAheadStream(bytes: byte array) =
+        inherit MemoryStream(bytes, false)
+
+        let mutable room = bytes.LongLength
+
+        /// ZipArchive and its caller both dispose a child stream, so give the room back once.
+        override _.Dispose(disposing) =
+            tryHoldZipBytes -(Interlocked.Exchange(&room, 0L))
+            |> ignore
+
+            base.Dispose disposing
+
+    /// Reads a whole Blob into memory before its turn in the ZIP. Returns None when it doesn't fit or doesn't exist, so the
+    /// caller opens it at its turn instead. Disposing the stream gives its room back.
+    let internal tryReadAhead (client: BlockBlobClient) (expectedBytes: int64) (cancellationToken: CancellationToken) =
+        task {
+            if not (tryHoldZipBytes expectedBytes) then
+                return None
+            else
+                let mutable held = expectedBytes
+                let mutable result = None
+
+                try
+                    try
+                        let! response = client.DownloadStreamingAsync(cancellationToken = cancellationToken)
+                        use download = response.Value
+                        let length = download.Details.ContentLength
+
+                        // Gzip can store a little more than the declared size, and a child ZIP's size is unknown until now.
+                        if tryHoldZipBytes (length - held) then
+                            held <- length
+                            let bytes = GC.AllocateUninitializedArray<byte>(int length)
+                            do! download.Content.ReadExactlyAsync(bytes.AsMemory(), cancellationToken)
+                            result <- Some(new ReadAheadStream(bytes) :> Stream)
+                    with
+                    | :? RequestFailedException as ex when ex.Status = 404 -> ()
+                finally
+                    if result.IsNone then tryHoldZipBytes -held |> ignore
+
+                return result
+        }
+
+    /// Publishes a finished directory archive after copying child entries and stored file payloads. Sources are read ahead
+    /// through readAhead; one that returns None is opened at its turn.
     let internal buildZip
         (directoryVersionId: DirectoryVersionId)
         (children: seq<DirectoryVersionId>)
         (files: seq<FileVersion>)
+        (readAhead: Choice<DirectoryVersionId, FileVersion> -> CancellationToken -> Task<Stream option>)
         (openChild: DirectoryVersionId -> Task<Stream>)
         (openFile: FileVersion -> Task<Stream option>)
         (publish: Stream -> BlobUploadOptions -> Task<unit>)
@@ -76,24 +241,73 @@ module DirectoryVersion =
                 }
 
             // Child production can finish in any order. Only the immutable IDs determine traversal.
-            for child in children |> Seq.sort do
-                use! childStream = openChild child
-                use childZip = new ZipArchive(childStream, ZipArchiveMode.Read)
+            let sources =
+                [|
+                    yield! children |> Seq.sort |> Seq.map Choice1Of2
+                    yield!
+                        files
+                        |> Seq.sortWith (fun a b -> String.CompareOrdinal(a.RelativePath, b.RelativePath))
+                        |> Seq.map Choice2Of2
+                |]
 
-                // The child already wrote a stable order. Reordering by path would seek back and forth through the Blob.
-                for entry in childZip.Entries do
-                    if not (String.IsNullOrEmpty(entry.Name)) then
-                        use input = entry.Open()
-                        do! copyEntry entry.FullName entry.Comment input
+            let reads = Queue<Task<Stream option>>()
+            use cancellation = new CancellationTokenSource()
 
-            for file in
-                files
-                |> Seq.sortWith (fun a b -> String.CompareOrdinal(a.RelativePath, b.RelativePath)) do
-                match! openFile file with
-                | None -> raise (NormalFileMaterialization.missingZipSource ())
-                | Some stream ->
-                    use input = stream
-                    do! copyEntry file.RelativePath file.GetObjectFileName input
+            // After a failure, stop the reads that were not used and give back what they hold.
+            use _ =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() =
+                        ValueTask(
+                            task {
+                                cancellation.Cancel()
+
+                                for read in reads do
+                                    try
+                                        let! unused = read
+
+                                        unused
+                                        |> Option.iter (fun stream -> stream.Dispose())
+                                    with
+                                    | _ -> ()
+                            }
+                        )
+                }
+
+            let mutable started = 0
+
+            for source in sources do
+                while started < sources.Length
+                      && reads.Count < zipReadAheadCount do
+                    reads.Enqueue(readAhead sources[started] cancellation.Token)
+                    started <- started + 1
+
+                let! early = reads.Dequeue()
+
+                match source with
+                | Choice1Of2 child ->
+                    use! childStream =
+                        match early with
+                        | Some stream -> Task.FromResult stream
+                        | None -> openChild child
+
+                    use childZip = new ZipArchive(childStream, ZipArchiveMode.Read)
+
+                    // The child already wrote a stable order. Reordering by path would seek back and forth through the Blob.
+                    for entry in childZip.Entries do
+                        if not (String.IsNullOrEmpty(entry.Name)) then
+                            use input = entry.Open()
+                            do! copyEntry entry.FullName entry.Comment input
+                | Choice2Of2 file ->
+                    let! opened =
+                        match early with
+                        | Some _ -> Task.FromResult early
+                        | None -> openFile file
+
+                    match opened with
+                    | None -> raise (NormalFileMaterialization.missingZipSource ())
+                    | Some stream ->
+                        use input = stream
+                        do! copyEntry file.RelativePath file.GetObjectFileName input
 
             // Flush the central directory before describing and publishing these exact bytes.
             archive.Dispose()
@@ -377,6 +591,20 @@ module DirectoryVersion =
 
                 fileIndex <- fileIndex + 1
 
+        if error.IsNone then
+            let paths =
+                seq {
+                    for child in childDirectoryVersions do
+                        yield child.RelativePath
+
+                    for file in directoryVersion.Files do
+                        yield file.RelativePath
+                }
+
+            error <-
+                tryFindRepositoryPathCollision paths
+                |> Option.map (directoryVersionHashError correlationId directoryVersion)
+
         match error with
         | Some error -> Error error
         | None ->
@@ -575,9 +803,6 @@ module DirectoryVersion =
         match error with
         | Some graceError -> Error graceError
         | None -> Ok(manifests.Values |> Seq.toList)
-
-    /// Coordinates content block metadata actor key for save boundary logic for the DirectoryVersion actor.
-    let contentBlockMetadataActorKeyForSaveBoundary storagePoolId contentBlockAddress = $"{storagePoolId}|{contentBlockAddress}"
 
     let validateManifestReferencesForSaveBoundaryWithResolver
         (getScopedRangePresence: StoragePoolId
@@ -1073,7 +1298,6 @@ module DirectoryVersion =
         let log = loggerFactory.CreateLogger("DirectoryVersion.Actor")
 
         let mutable directoryVersionDto = DirectoryVersionDto.Default
-        let mutable currentCommand = String.Empty
 
         /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
         /// until a later turn resolves it.
@@ -1084,9 +1308,6 @@ module DirectoryVersion =
 
         /// Gets the name of the blob file that holds the .zip file for the directory version.
         let getZipFileBlobName (directoryVersionId: DirectoryVersionId) = $"{GraceZipFilesFolderName}/{directoryVersionId}.zip"
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
@@ -1287,13 +1508,10 @@ module DirectoryVersion =
             /// Receives a Grace reminder.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
-                    this.correlationId <- reminder.CorrelationId
                     do! this.EnsureStateResolvedAsync()
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.DeleteCachedState, ReminderState.DirectoryVersionDeleteCachedState reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         // Reclaim can clear the DTO before delivery. Use the same identities that routed the reminder.
                         let repositoryId = reminder.RepositoryId
                         let directoryVersionId = this.GetPrimaryKey()
@@ -1336,8 +1554,6 @@ module DirectoryVersion =
 
                         return Ok()
                     | ReminderTypes.DeleteZipFile, ReminderState.DirectoryVersionDeleteZipFile reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         // Reclaim can clear the DTO before delivery. Use the same identities that routed the reminder.
                         let repositoryId = reminder.RepositoryId
                         let directoryVersionId = this.GetPrimaryKey()
@@ -1386,8 +1602,6 @@ module DirectoryVersion =
                                     .enhance ("IsRetryable", "true")
                             )
                     | ReminderTypes.PhysicalDeletion, ReminderState.DirectoryVersionPhysicalDeletion reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         let metadata = EventMetadata.New reminderState.CorrelationId "DirectoryVersionPhysicalDeletionReminder"
 
                         if directoryVersionDto.DirectoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt then
@@ -1449,7 +1663,7 @@ module DirectoryVersion =
                             Error(
                                 (GraceError.Create
                                     $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName state}."
-                                    this.correlationId)
+                                    reminder.CorrelationId)
                                     .enhance ("IsRetryable", "false")
                             )
                 }
@@ -1483,7 +1697,18 @@ module DirectoryVersion =
                     // Add the event to the list of events, and save it to actor state.
                     state.State.Add(directoryVersionEvent)
                     stateWrite <- StateWriteOutcome.Unknown
-                    do! state.WriteStateAsync()
+                    // Keep provider diagnostics in the actor log, separate from the public error.
+                    let report (diagnostic: DirectoryVersionWrite.Diagnostic) =
+                        log.LogWarning(
+                            "Cosmos DB rejected a DirectoryVersion write. CorrelationId {CorrelationId}, status {StatusCode}, substatus {SubStatusCode}, activity {ActivityId}, request charge {RequestCharge}.",
+                            directoryVersionEvent.Metadata.CorrelationId,
+                            int diagnostic.Status,
+                            diagnostic.SubStatus,
+                            Option.toNullable diagnostic.ActivityId,
+                            diagnostic.RequestCharge
+                        )
+
+                    do! DirectoryVersionWrite.write directoryVersionEvent.Event report (fun () -> state.WriteStateAsync())
                     stateWrite <- StateWriteOutcome.Known
 
                     // Update the Dto with the event.
@@ -1506,34 +1731,12 @@ module DirectoryVersion =
 
                     return Ok returnValue
                 with
-                | ex ->
-                    let graceError =
-                        GraceError.CreateWithException
-                            ex
-                            (getErrorMessage DirectoryVersionError.FailedWhileApplyingEvent)
-                            directoryVersionEvent.Metadata.CorrelationId
-
-                    graceError
-                        .enhance(nameof RepositoryId, directoryVersionDto.DirectoryVersion.RepositoryId)
-                        .enhance(nameof DirectoryVersionId, directoryVersionDto.DirectoryVersion.DirectoryVersionId)
-                        .enhance(nameof Sha256Hash, directoryVersionDto.DirectoryVersion.Sha256Hash)
-                        .enhance (nameof DirectoryVersionEventType, getDiscriminatedUnionFullName directoryVersionEvent.Event)
-                    |> ignore
-
-                    return Error graceError
+                | ex -> return Error(DirectoryVersionWrite.error directoryVersionDto.DirectoryVersion directoryVersionEvent ex)
             }
-
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this DirectoryVersion actor state.
-            member this.GetRepositoryId correlationId =
-                directoryVersionDto.DirectoryVersion.RepositoryId
-                |> returnTask
 
         interface IDirectoryVersionActor with
             /// Reports whether this DirectoryVersion actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     do! this.EnsureStateResolvedAsync()
 
@@ -1544,61 +1747,33 @@ module DirectoryVersion =
 
             /// Removes or invalidates delete data from the DirectoryVersion actor state.
             member this.Delete correlationId =
-                this.correlationId <- correlationId
-
                 GraceResult.Error(GraceError.Create "Not implemented" correlationId)
                 |> returnTask
 
             /// Returns the current DirectoryVersion actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     do! this.EnsureStateResolvedAsync()
                     return directoryVersionDto
                 }
 
-            /// Returns the creation timestamp recorded for this directory version.
-            member this.GetCreatedAt correlationId =
-                this.correlationId <- correlationId
+            /// Reports whether accounting may still write edges out of this DirectoryVersion. One grain turn answers for
+            /// existence, Repository and DeletedAt together, because a DirectoryVersion cleared by reclaim has no DeletedAt.
+            member this.AcceptsOutgoingEdges repositoryId correlationId =
+                task {
+                    do! this.EnsureStateResolvedAsync()
 
-                directoryVersionDto.DirectoryVersion.CreatedAt
-                |> returnTask
-
-            /// Returns child directory-version references recorded by this directory version.
-            member this.GetDirectories correlationId =
-                this.correlationId <- correlationId
-
-                directoryVersionDto.DirectoryVersion.Directories
-                |> returnTask
-
-            /// Returns file-version entries recorded by this directory version.
-            member this.GetFiles correlationId =
-                this.correlationId <- correlationId
-
-                directoryVersionDto.DirectoryVersion.Files
-                |> returnTask
-
-            /// Returns the SHA-256 directory hash recorded by this directory version.
-            member this.GetSha256Hash correlationId =
-                this.correlationId <- correlationId
-
-                directoryVersionDto.DirectoryVersion.Sha256Hash
-                |> returnTask
-
-            /// Returns the aggregate byte size recorded for this directory version.
-            member this.GetSize correlationId =
-                this.correlationId <- correlationId
-
-                directoryVersionDto.DirectoryVersion.Size
-                |> returnTask
+                    return
+                        directoryVersionDto.DirectoryVersion.DirectoryVersionId
+                        <> DirectoryVersion.Default.DirectoryVersionId
+                        && directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
+                        && directoryVersionDto.DeletedAt.IsNone
+                }
 
             /// Returns this DirectoryVersion and every one below it, and raises when any of them can't be read. A child that
             /// doesn't exist isn't a failed read: the list leaves it out, and its parent still names it. Callers that need
             /// the whole tree check that with `validateRecursiveDirectoryVersionsComplete`.
             member this.GetRecursiveDirectoryVersions (forceRegenerate: bool) correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     try
                         let directoryVersion = directoryVersionDto.DirectoryVersion
@@ -2194,8 +2369,6 @@ module DirectoryVersion =
 
                 task {
                     try
-                        this.correlationId <- metadata.CorrelationId
-                        currentCommand <- getDiscriminatedUnionCaseName command
                         do! this.EnsureStateResolvedAsync()
 
                         let normalizedCommand =
@@ -2216,8 +2389,6 @@ module DirectoryVersion =
             /// Calculates recursive byte size from this directory version and its children. It raises, and stores no size, unless
             /// it reads the whole tree.
             member this.GetRecursiveSize correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     if directoryVersionDto.RecursiveSize = Constants.InitialDirectorySize then
                         let! directoryVersions =
@@ -2243,11 +2414,49 @@ module DirectoryVersion =
 
             /// Creates a readable URI for the zip artifact associated with this directory version.
             member this.GetZipFileUri(correlationId: CorrelationId) : Task<UriWithSharedAccessSignature> =
-                this.correlationId <- correlationId
                 let directoryVersion = directoryVersionDto.DirectoryVersion
 
                 /// Ensure all child archives exist before composing the parent.
                 let createDirectoryVersionZipFile (repositoryDto: RepositoryDto) (target: BlockBlobClient) =
+                    let openChild child =
+                        task {
+                            let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
+                            return! client.OpenReadAsync()
+                        }
+
+                    let openWholeFile file =
+                        task {
+                            let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
+                            let! exists = client.ExistsAsync()
+
+                            if exists.Value then
+                                let! stream = client.OpenReadAsync()
+                                return Some stream
+                            else
+                                return None
+                        }
+
+                    // A manifest file needs several times its size in memory while it is rebuilt, so it waits for its turn.
+                    let readAhead source cancellationToken =
+                        task {
+                            match source with
+                            | Choice1Of2 child ->
+                                let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
+                                return! tryReadAhead client 0L cancellationToken
+                            | Choice2Of2 file when NormalFileMaterialization.isWholeFile file ->
+                                let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
+                                return! tryReadAhead client file.Size cancellationToken
+                            | Choice2Of2 _ -> return None
+                        }
+
+                    let publish (stream: Stream) (options: BlobUploadOptions) =
+                        task {
+                            let! _ = target.UploadAsync(stream, options)
+                            ()
+                        }
+
+                    let openFile = NormalFileMaterialization.openZipSource repositoryDto openWholeFile correlationId
+
                     task {
                         do!
                             Parallel.ForEachAsync(
@@ -2263,32 +2472,15 @@ module DirectoryVersion =
                                     )
                             )
 
-                        let openChild child =
-                            task {
-                                let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
-                                return! client.OpenReadAsync()
-                            }
-
-                        let openWholeFile file =
-                            task {
-                                let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
-                                let! exists = client.ExistsAsync()
-
-                                if exists.Value then
-                                    let! stream = client.OpenReadAsync()
-                                    return Some stream
-                                else
-                                    return None
-                            }
-
-                        let publish (stream: Stream) (options: BlobUploadOptions) =
-                            task {
-                                let! _ = target.UploadAsync(stream, options)
-                                ()
-                            }
-
-                        let openFile = NormalFileMaterialization.openZipSource repositoryDto openWholeFile correlationId
-                        do! buildZip directoryVersion.DirectoryVersionId directoryVersion.Directories directoryVersion.Files openChild openFile publish
+                        do!
+                            buildZip
+                                directoryVersion.DirectoryVersionId
+                                directoryVersion.Directories
+                                directoryVersion.Files
+                                readAhead
+                                openChild
+                                openFile
+                                publish
                     }
 
                 task {

@@ -712,10 +712,6 @@ module internal LibraryLocalState =
         transaction.Commit()
         retired
 
-    /// Replaces a save rejected as preparedContentExpired without injected interruption.
-    let replaceExpiredSave dbPath repositoryId operation replacementId =
-        replaceExpiredSaveWith (fun _ _ -> ()) (fun _ _ -> ()) dbPath repositoryId operation replacementId
-
     /// Sets a derived synchronization status without advancing applied progress.
     let setState dbPath (expected: RepositoryState) state =
         use connection = openConnection dbPath

@@ -19,12 +19,12 @@
 		<AssemblyName>grace</AssemblyName>
 	</PropertyGroup>
 	<ItemGroup>
+		<Compile Include="..\Grace.Shared\Client\RepositorySearch.Shared.fs" Link="RepositorySearch.Shared.fs" />
 		<Compile Include="Log.CLI.fs" />
 		<Compile Include="Text.CLI.fs" />
 		<Compile Include="ArgumentText.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdateContracts.CLI.fs" />
 		<Compile Include="Command\ConnectZipStaging.CLI.fs" />
-		<Compile Include="Command\WorkingDirectoryUpdate.Transition.CLI.fs" />
 		<Compile Include="LocalStateDb.CLI.fs" />
 		<Compile Include="Library\LibraryOperation.CLI.fs" />
 		<Compile Include="Library\LibraryConflictCopyMove.CLI.fs" />
@@ -35,6 +35,7 @@
 		<Compile Include="Command\Common.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdate.Coordination.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdate.CLI.fs" />
+		<Compile Include="..\Grace.Shared\ServerAddress.Shared.fs" Link="ServerAddress.Shared.fs" />
 		<Compile Include="Command\Auth.CLI.fs" />
 		<Compile Include="Command\Config.CLI.fs" />
 		<Compile Include="Command\Owner.CLI.fs" />
@@ -63,6 +64,8 @@
                 <Compile Include="Command\Webhook.CLI.fs" />
                 <Compile Include="Command\Approval.CLI.fs" />
                 <Compile Include="Command\PromotionSet.CLI.fs" />
+                <Compile Include="Command\Validation.CLI.fs" />
+                <Compile Include="Command\AgentGuide.CLI.fs" />
                 <Compile Include="Command\Agent.CLI.fs" />
                 <Compile Include="Command\Access.CLI.fs" />
 		<Compile Include="Command\Admin.CLI.fs" />

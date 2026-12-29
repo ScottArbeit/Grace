@@ -26,8 +26,8 @@ open System.Text
 /// block-window records they name, and drops a reference whose window the block-window record no longer has.
 module DedupeIndex =
 
-    /// The most chunk addresses one block-window record keeps. The SDK writes one chunk per block today; a larger block
-    /// is indexed for discovery over its first chunks only, so the record stays bounded.
+    /// The most chunk addresses one block-window record keeps, far more than the SDK puts in a block. A larger block is
+    /// indexed for discovery over its first chunks only, so the record stays bounded.
     [<Literal>]
     let MaxIndexedBlockChunks = 1024
 
@@ -128,9 +128,6 @@ module DedupeIndex =
             EmptyResponseMeansAbsent = false
             IsAuthoritative = false
         }
-
-    /// Derives the repository-scoped dedupe StoragePool identifier from the repository id.
-    let storagePoolIdForRepositoryId (repositoryId: RepositoryId) = StoragePoolRouting.repositoryDedupeStoragePoolId repositoryId
 
     /// Reads the configured repository StoragePool id and fails closed when routing is unsupported.
     let storagePoolIdForRepository (repositoryDto: RepositoryDto) =

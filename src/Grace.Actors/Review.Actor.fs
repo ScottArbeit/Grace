@@ -154,16 +154,6 @@ module Review =
                     return Error graceError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Review actor state.
-            member this.GetRepositoryId correlationId =
-                let repositoryId =
-                    reviewNotes
-                    |> Option.map (fun notes -> notes.RepositoryId)
-                    |> Option.defaultValue RepositoryId.Empty
-
-                repositoryId |> returnTask
-
         interface IReviewActor with
             /// Returns notes data from the Review actor state or related storage.
             member this.GetNotes correlationId = reviewNotes |> returnTask
