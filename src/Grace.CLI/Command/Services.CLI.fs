@@ -13,7 +13,6 @@ open Grace.Types.Common
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open NodaTime
-open NodaTime.Text
 open Spectre.Console
 open System
 open System.Collections.Concurrent
@@ -23,9 +22,7 @@ open System.CommandLine.Parsing
 open System.Diagnostics
 open System.Globalization
 open System.IO
-open System.IO.Compression
 open System.IO.Enumeration
-open System.IO.Pipelines
 open System.Linq
 open System.Reflection
 open System.Security.Cryptography
@@ -33,14 +30,12 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading.Tasks
-open System.Reactive.Linq
 open System.Threading
 open Grace.Shared.Parameters
 open Grace.Shared.Parameters.Branch
 open Grace.Shared.Parameters.Storage
 open Grace.Types.Branch
 open Grace.Types.Reference
-open System.Runtime.Intrinsics.Arm
 
 /// Groups the services command parser, handlers, and output helpers.
 module Services =
@@ -1041,8 +1036,6 @@ module Services =
     type LocalDirectoryVersion with
         /// Gets the full path for this file in the working directory.
         member this.FullName = Path.Combine(Current().RootDirectory, $"{this.RelativePath}")
-        /// Gets a DirectoryInfo instance for the parent directory of this local file.
-        member this.DirectoryInfo = DirectoryInfo(this.FullName)
 
     /// Gets the local object-cache file name. Rows without BLAKE3 keep the SHA-only name; dual-hash rows
     /// include BLAKE3 so same-path SHA-256 collisions do not overwrite or reuse the wrong local bytes.
@@ -1058,8 +1051,6 @@ module Services =
         /// Gets the full path for this file in the working directory.
         member this.FullName = getNativeFilePath (Path.Combine(Current().RootDirectory, $"{this.RelativePath}"))
 
-        /// Gets the full working directory path for this file.
-        member this.FullRelativePath = FileInfo(this.FullName).DirectoryName
         /// Gets a FileInfo instance for this local file.
         member this.FileInfo = FileInfo(this.FullName)
 
@@ -2021,29 +2012,6 @@ module Services =
     /// Scans a materialized working directory using the exact root identity selected by the server boundary.
     let createNewGraceStatusFileForRoot rootDirectoryId previousGraceStatus parseResult =
         createNewGraceStatusFileCore (Some rootDirectoryId) previousGraceStatus parseResult
-
-    /// Adds a LocalDirectoryVersion to the local object cache.
-    let addDirectoryToObjectCache (localDirectoryVersion: LocalDirectoryVersion) =
-        task {
-            let! exists = LocalStateDb.isDirectoryVersionInObjectCache (getLocalStateDbPath ()) localDirectoryVersion.DirectoryVersionId
-
-            if not exists then
-                let allFilesExist =
-                    localDirectoryVersion.Files
-                    |> Seq.forall (fun file -> File.Exists(file.FullObjectPath))
-
-                if allFilesExist then
-                    do! upsertObjectCache [ localDirectoryVersion ]
-                    return Ok()
-                else
-                    return Error "Directory could not be added to object cache. All files do not exist in /objects directory."
-            else
-                return Ok()
-        }
-
-    /// Removes a directory from the local object cache.
-    let removeDirectoryFromObjectCache (directoryId: DirectoryVersionId) =
-        task { do! LocalStateDb.removeObjectCacheDirectory (getLocalStateDbPath ()) directoryId }
 
     /// Defines structured data exchanged by CLI helpers.
     type internal ObjectStorageDownloadFile = { LocalFileVersion: LocalFileVersion; SourceFileVersion: FileVersion option }
@@ -3280,10 +3248,6 @@ module Services =
         saveParameters.DirectoryVersions <- directoryVersions.ToList()
 
         DirectoryVersion.SaveDirectoryVersions saveParameters
-
-    /// Reads upload directory versions data needed by the command workflow without changing remote state.
-    let uploadDirectoryVersions (localDirectoryVersions: List<LocalDirectoryVersion>) correlationId =
-        saveDirectoryVersions (localDirectoryVersions.Select(fun ldv -> ldv.ToDirectoryVersion)) correlationId
 
     /// Reads saved directory versions for root directory from ParseResult, local configuration, or Grace ids.
     let getSavedDirectoryVersionsForRootDirectory (rootDirectoryId: DirectoryVersionId) (correlationId: CorrelationId) =
@@ -5427,12 +5391,8 @@ module Services =
                         }
 
                     //logToConsole $"filePath: {filePath}; tempFilePath: {tempFilePath}"
-                    let mutable iteration = 0
 
-                    Constants.DefaultFileCopyRetryPolicy.Execute (fun () ->
-                        //iteration <- iteration + 1
-                        //logToAnsiConsole Colors.Deemphasized $"Attempt #{iteration} to copy file to object directory..."
-                        File.Copy(sourceFileName = filePath, destFileName = tempFilePath, overwrite = true))
+                    Constants.DefaultFileCopyRetryPolicy.Execute(fun () -> File.Copy(sourceFileName = filePath, destFileName = tempFilePath, overwrite = true))
 
                     // Now that we've copied it, compute the SHA-256 hash.
                     let relativeFilePath = Path.GetRelativePath(Current().RootDirectory, filePath)

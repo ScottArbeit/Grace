@@ -555,65 +555,6 @@ module LocalStateDb =
     /// Reports whether SQLite declared a column with TEXT affinity for trusted local metadata.
     let private isTextColumnType (typeName: string) = StringComparer.OrdinalIgnoreCase.Equals(typeName.Trim(), "TEXT")
 
-    /// Quotes SQLite identifiers used by schema PRAGMA calls against Grace-owned table and index names.
-    let private quoteSqlIdentifier (identifier: string) = "\"" + identifier.Replace("\"", "\"\"") + "\""
-
-    /// Reads the ordered table columns that make up an SQLite index, rejecting expression index entries.
-    let private readIndexColumnNames (connection: SqliteConnection) indexName =
-        use command = connection.CreateCommand()
-        command.CommandText <- $"PRAGMA index_info({quoteSqlIdentifier indexName});"
-        use reader = command.ExecuteReader()
-        let columns = ResizeArray<int * string>()
-        let mutable containsExpression = false
-
-        while reader.Read() do
-            if reader.IsDBNull(2) then
-                containsExpression <- true
-            else
-                columns.Add(reader.GetInt32(0), reader.GetString(2))
-
-        if containsExpression then
-            None
-        else
-            columns
-            |> Seq.sortBy fst
-            |> Seq.map snd
-            |> Seq.toArray
-            |> Some
-
-    /// Verifies that SQLite enforces one metadata row for each key before INSERT OR IGNORE can be trusted.
-    let private hasUniqueMetaKeyConstraint (connection: SqliteConnection) =
-        let columns = readTableColumnShapes connection "meta"
-
-        let keyIsPrimaryKey =
-            columns
-            |> Array.filter (fun column -> column.PrimaryKeyOrdinal > 0)
-            |> function
-                | [| column |] ->
-                    StringComparer.OrdinalIgnoreCase.Equals(column.Name, "key")
-                    && column.PrimaryKeyOrdinal = 1
-                | _ -> false
-
-        if keyIsPrimaryKey then
-            true
-        else
-            use command = connection.CreateCommand()
-            command.CommandText <- "PRAGMA index_list(meta);"
-            use reader = command.ExecuteReader()
-            let uniqueIndexNames = ResizeArray<string>()
-
-            while reader.Read() do
-                let isUnique = reader.GetInt32(2) <> 0
-                let isPartial = reader.FieldCount > 4 && reader.GetInt32(4) <> 0
-
-                if isUnique && not isPartial then uniqueIndexNames.Add(reader.GetString(1))
-
-            uniqueIndexNames
-            |> Seq.exists (fun indexName ->
-                match readIndexColumnNames connection indexName with
-                | Some [| columnName |] -> StringComparer.OrdinalIgnoreCase.Equals(columnName, "key")
-                | _ -> false)
-
     /// Verifies that Grace-owned metadata can accept key/value writes without hidden required columns.
     let private hasRequiredMetaKeyValueShape (connection: SqliteConnection) =
         let columns = readTableColumnShapes connection "meta"
@@ -633,7 +574,6 @@ module LocalStateDb =
                    && column.PrimaryKeyOrdinal = 0)
 
         hasOnlyKeyAndValueColumns
-        && hasUniqueMetaKeyConstraint connection
 
     /// Locates the top-level column list inside SQLite's stored CREATE TABLE statement.
     let private tryGetCreateTableColumnList (sql: string) =
@@ -4327,28 +4267,6 @@ module LocalStateDb =
                             rollbackAfterFailure connection
                             return raise ex
                     })
-        }
-
-    /// Evaluates is file version in object cache against parsed options and command state.
-    let isFileVersionInObjectCache (dbPath: string) (fileVersion: LocalFileVersion) =
-        task {
-            do! ensureDbInitialized dbPath
-            let connection = openConnection dbPath
-
-            try
-                use cmd = connection.CreateCommand()
-                cmd.CommandText <- "SELECT 1 FROM object_cache_directory_files WHERE relative_path = $relative_path AND sha256_hash = $sha256_hash LIMIT 1;"
-
-                cmd.Parameters.AddWithValue("$relative_path", fileVersion.RelativePath)
-                |> ignore
-
-                cmd.Parameters.AddWithValue("$sha256_hash", fileVersion.Sha256Hash)
-                |> ignore
-
-                use reader = cmd.ExecuteReader()
-                return reader.Read()
-            finally
-                connection.Dispose()
         }
 
     /// Evaluates is directory version in object cache against parsed options and command state.
