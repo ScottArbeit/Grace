@@ -20,18 +20,6 @@ import { mapValues } from '../runtime.js';
  */
 export interface RedeemDirectoryVersionZipFillParameters {
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
-     * @memberof RedeemDirectoryVersionZipFillParameters
-     */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof RedeemDirectoryVersionZipFillParameters
-     */
-    Principal?: string;
-    /**
      *
      * @type {string}
      * @memberof RedeemDirectoryVersionZipFillParameters
@@ -43,6 +31,18 @@ export interface RedeemDirectoryVersionZipFillParameters {
      * @memberof RedeemDirectoryVersionZipFillParameters
      */
     Signature: string;
+    /**
+     *
+     * @type {string}
+     * @memberof RedeemDirectoryVersionZipFillParameters
+     */
+    CorrelationId?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof RedeemDirectoryVersionZipFillParameters
+     */
+    Principal?: string;
 }
 
 /**
@@ -64,10 +64,10 @@ export function RedeemDirectoryVersionZipFillParametersFromJSONTyped(json: any, 
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
         'Permit': json['Permit'],
         'Signature': json['Signature'],
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -82,9 +82,9 @@ export function RedeemDirectoryVersionZipFillParametersToJSONTyped(value?: Redee
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
         'Permit': value['Permit'],
         'Signature': value['Signature'],
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }

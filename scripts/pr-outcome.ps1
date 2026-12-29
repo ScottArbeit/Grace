@@ -211,7 +211,18 @@ function Get-Question([object[]]$Files, [object[]]$Tests) {
 # attribute, and its class is the nearest type or module above it that is indented less. A test case with a TestName is
 # listed by that name, as CI does. Cases that a TestCaseSource names with SetName aren't found, so such a test can be
 # reported as having no result.
-function Get-TestName([string[]]$Source) {
+function Get-TestName([string[]]$Source, [string]$Path) {
+    # F# tests can embed C# source in a multiline string. Its classes must not replace the enclosing F# scope.
+    $isFSharp = [IO.Path]::GetExtension($Path) -eq '.fs'
+    if ($isFSharp) {
+        $attribute = '^\s*\[<.*?\b(?:Test|TestCase|TestCaseSource|Property|Theory)\b'
+        $declaration = '^\s*(?:type|module|and)\s+(?:(?:private|internal|public|rec)\s+)*(\w+)'
+        $method = '^\s*(?:static\s+)?(?:member|let|override)\s+(?:(?:private|internal|public|inline|rec)\s+)*(?:\w+\.)?(?:``(?<name>.+?)``|(?<name>\w+))'
+    } else {
+        $attribute = '^\s*\[(?:Test|TestCase|TestCaseSource|Property|Theory)\b'
+        $declaration = '^\s*(?:\w+\s+)*class\s+(\w+)'
+        $method = '^\s*(?:public|internal)\s+(?:[\w<>\[\],?.]+\s+)+(?<name>\w+)\s*\('
+    }
     $scopes = [System.Collections.Generic.Stack[object]]::new()
     $root = ""
     $isTest = $false
@@ -220,15 +231,15 @@ function Get-TestName([string[]]$Source) {
     foreach ($line in $Source) {
         if (-not $line.Trim()) { continue }
         $indent = $line.Length - $line.TrimStart().Length
-        if ($line -cmatch '^\s*(?:\[<.*?\b(?:Test|TestCase|TestCaseSource|Property|Theory)\b|\[(?:Test|TestCase|TestCaseSource|Property|Theory)\b)') { $isTest = $true }
+        if ($line -cmatch $attribute) { $isTest = $true }
         if ($isTest) {
             $cases += [regex]::Matches($line, '\bTestCase\(').Count
             $caseNames += @([regex]::Matches($line, '\bTestName\s*=\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
         }
 
         # A module that names its whole file has no "=", and its contents aren't indented.
-        if ($line -cmatch '^module\s+(?:\w+\s+)*?(?:[\w.]+\.)?(\w+)\s*$') { $root = $Matches[1]; continue }
-        if ($line -cmatch '^\s*(?:type|module|and|(?:\w+\s+)*class)\s+(?:(?:private|internal|public|rec)\s+)*(\w+)') {
+        if ($isFSharp -and $line -cmatch '^module\s+(?:\w+\s+)*?(?:[\w.]+\.)?(\w+)\s*$') { $root = $Matches[1]; continue }
+        if ($line -cmatch $declaration) {
             while ($scopes.Count -gt 0 -and $scopes.Peek().Indent -ge $indent) { $null = $scopes.Pop() }
             $scopes.Push([pscustomobject]@{ Indent = $indent; Name = $Matches[1] })
             $isTest = $false
@@ -238,9 +249,8 @@ function Get-TestName([string[]]$Source) {
         }
 
         if (-not $isTest) { continue }
-        $code = $line -replace '^\s*(?:\[<.*?>\]\s*)+', ''
-        $isFSharp = $code -cmatch '^\s*(?:static\s+)?(?:member|let|override)\s+(?:(?:private|internal|public|inline|rec)\s+)*(?:\w+\.)?(?:``(?<name>.+?)``|(?<name>\w+))'
-        if ($isFSharp -or $code -cmatch '^\s*(?:public|internal)\s+(?:[\w<>\[\],?.]+\s+)+(?<name>\w+)\s*\(') {
+        $code = $isFSharp ? ($line -replace '^\s*(?:\[<.*?>\]\s*)+', '') : $line
+        if ($code -cmatch $method) {
             $names = @($caseNames)
             if ($caseNames.Count -eq 0 -or $cases -gt $caseNames.Count) { $names += $Matches.name }
             $scope = $scopes | Where-Object Indent -LT $indent | Select-Object -First 1
@@ -261,7 +271,7 @@ function Get-NewTestResult([object[]]$Tests, [object[]]$Results) {
         foreach ($file in $Tests | Where-Object Path -match '\.(fs|cs)$') {
             # The file doesn't exist on one side when the PR adds or deletes it.
             $source = @(git show "${Commit}:$($file.Path)" 2>$null)
-            if ($LASTEXITCODE -eq 0) { Get-TestName $source }
+            if ($LASTEXITCODE -eq 0) { Get-TestName $source $file.Path }
         }
     }
     $old = @(& $getTests $mergeBase)

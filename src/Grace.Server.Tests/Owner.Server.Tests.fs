@@ -170,7 +170,14 @@ type Owner() =
                 |> Seq.map (fun organization -> organization.Name, organization.Value.GetString())
                 |> List.ofSeq
 
-            Assert.That(organizations, Is.EqualTo [ organizationParameters.OrganizationId, organizationParameters.OrganizationName ], listedText)
+            Assert.That(
+                organizations,
+                Is.EqualTo
+                    [
+                        organizationParameters.OrganizationId, organizationParameters.OrganizationName
+                    ],
+                listedText
+            )
 
             let getParameters = Parameters.Owner.GetOwnerParameters()
             getParameters.OwnerId <- createdOwnerId
@@ -201,6 +208,34 @@ type Owner() =
             let! stored = getOwnerAsync createdOwnerId
             Assert.That(stored.OwnerId, Is.EqualTo(Guid.Parse(createdOwnerId)))
             Assert.That(stored.Description, Is.EqualTo(expectedDescription))
+        }
+
+    /// An Owner can be read again after a delete and an undelete.
+    [<Test>]
+    member _.DeletedOwnerCanBeRestored() =
+        task {
+            let! createdOwnerId = createOwnerAsync ()
+
+            let deleteParameters =
+                Parameters.Owner.DeleteOwnerParameters(
+                    OwnerId = createdOwnerId,
+                    Force = true,
+                    DeleteReason = "retired",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! deleted = Client.PostAsync("/owner/delete", createJsonContent deleteParameters)
+            let! deletedBody = deleted.Content.ReadAsStringAsync()
+            Assert.That(deleted.StatusCode, Is.EqualTo(HttpStatusCode.OK), deletedBody)
+
+            let undeleteParameters = Parameters.Owner.UndeleteOwnerParameters(OwnerId = createdOwnerId, CorrelationId = generateCorrelationId ())
+            let! restored = Client.PostAsync("/owner/undelete", createJsonContent undeleteParameters)
+            let! restoredBody = restored.Content.ReadAsStringAsync()
+            Assert.That(restored.StatusCode, Is.EqualTo(HttpStatusCode.OK), restoredBody)
+
+            let! stored = getOwnerAsync createdOwnerId
+            Assert.That(stored.DeletedAt.IsNone, Is.True)
+            do! PublishedAnswerCheck.SaveForSdkDecoders("owner-delete.json", deleted)
         }
 
     /// Verifies the set type to public scenario.

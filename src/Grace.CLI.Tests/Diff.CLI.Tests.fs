@@ -44,15 +44,11 @@ type DiffCommandTests() =
 
                 // Read the whole request before answering. The body is JSON, so it ends with a closing brace.
                 while read > 0 do
-                    received.Append(Encoding.UTF8.GetString(buffer, 0, read))
-                    |> ignore
+                    received.Append(Encoding.UTF8.GetString(buffer, 0, read)) |> ignore
 
                     let request = received.ToString().TrimEnd('\r', '\n', '0')
 
-                    if
-                        request.Contains("\r\n\r\n")
-                        && request.EndsWith('}')
-                    then
+                    if request.Contains("\r\n\r\n") && request.EndsWith('}') then
                         read <- 0
                     else
                         let! nextRead = stream.ReadAsync buffer
@@ -88,9 +84,7 @@ type DiffCommandTests() =
             AnsiConsole.Console <- AnsiConsole.Create settings
 
             let exitCode =
-                GraceCommand
-                    .fullRootCommand
-                    .Value
+                GraceCommand.fullRootCommand.Value
                     .Parse(
                         [|
                             "diff"
@@ -118,14 +112,22 @@ type DiffCommandTests() =
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, savedToken)
 
     /// Builds a diff of one changed text file from its path and inline lines.
-    let oneFile (path: string) (lines: DiffPiece []) =
+    let oneFile (path: string) (lines: DiffPiece[]) =
         let now = getCurrentInstant ()
         let hash = Sha256Hash(String.replicate 64 "c")
 
         { DiffDto.Default with
             HasDifferences = true
-            Differences = List [ FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File path ]
-            FileDiffs = List [ FileDiff.Create path hash now hash now false (List [ lines ]) (List()) (List()) ]
+            Differences =
+                List
+                    [
+                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File path
+                    ]
+            FileDiffs =
+                List
+                    [
+                        FileDiff.Create path hash now hash now false (List [ lines ]) (List()) (List())
+                    ]
         }
 
     /// Compare fresh text through the shared diff builder and the registered command's loopback response.
@@ -136,22 +138,18 @@ type DiffCommandTests() =
             let lines =
                 [ 1..15 ]
                 |> List.map (fun n ->
-                    if edited
-                       && List.contains n [ firstEdit; 10; 12; 15 ] then
+                    if edited && List.contains n [ firstEdit; 10; 12; 15 ] then
                         $"edited {n}"
                     else
                         $"line {n}")
 
             new MemoryStream(Encoding.UTF8.GetBytes(String.concat "\n" lines))
 
-        let sections =
-            (Grace.Shared.Diff.diffTwoFiles (version false) (version true))
-                .GetAwaiter()
-                .GetResult()
+        let sections = (Grace.Shared.Diff.diffTwoFiles (version false) (version true)).GetAwaiter().GetResult()
 
         let diff = oneFile "context.txt" [||]
         let file = diff.FileDiffs[0]
-        diff.FileDiffs[ 0 ] <- { file with InlineDiff = sections.InlineDiff }
+        diff.FileDiffs[0] <- { file with InlineDiff = sections.InlineDiff }
         let exitCode, output = runDiff diff
         Assert.That(exitCode, Is.Zero, output)
 
@@ -161,9 +159,10 @@ type DiffCommandTests() =
             |> Array.choose (fun row ->
                 if row = "-------" then
                     Some row
-                elif row.Length >= 9
-                     && (row.Substring(9).StartsWith("line ")
-                         || row.Substring(9).StartsWith("edited ")) then
+                elif
+                    row.Length >= 9
+                    && (row.Substring(9).StartsWith("line ") || row.Substring(9).StartsWith("edited "))
+                then
                     Some(string row[0] + row.Substring(9))
                 else
                     None)
@@ -172,7 +171,8 @@ type DiffCommandTests() =
         let expected =
             [
                 " line 1"
-                if firstEdit = 3 then " line 2"
+                if firstEdit = 3 then
+                    " line 2"
                 $"-line {firstEdit}"
                 $"+edited {firstEdit}"
                 $" line {firstEdit + 1}"
@@ -213,9 +213,7 @@ type DiffCommandTests() =
 
         let controls =
             output
-            |> Seq.filter (fun character ->
-                Char.IsControl character
-                && not ("\r\n\t".Contains character))
+            |> Seq.filter (fun character -> Char.IsControl character && not ("\r\n\t".Contains character))
 
         Assert.That(controls, Is.Empty)
 
@@ -239,14 +237,7 @@ type DiffCommandTests() =
     member _.``a line wider than the console is printed whole``() =
         let text = String.replicate 60 "word   "
 
-        let exitCode, output =
-            runDiff (
-                oneFile
-                    "src/a.fs"
-                    [|
-                        DiffPiece(text, ChangeType.Unchanged, Nullable 123)
-                    |]
-            )
+        let exitCode, output = runDiff (oneFile "src/a.fs" [| DiffPiece(text, ChangeType.Unchanged, Nullable 123) |])
 
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Contain $"    123: {text}{Environment.NewLine}")
@@ -267,15 +258,12 @@ type DiffFileReadFailureTests() =
 
         let result =
             try
-                let built =
-                    (Grace.CLI.Command.Diff.buildDirectoryVersions fileErrors build)
-                        .GetAwaiter()
-                        .GetResult()
+                let built = (Grace.CLI.Command.Diff.buildDirectoryVersions fileErrors build).GetAwaiter().GetResult()
 
                 uploaded <- true
                 Ok built
-            with
-            | :? InvalidOperationException as ex -> Error ex.Message
+            with :? InvalidOperationException as ex ->
+                Error ex.Message
 
         result, uploaded
 
@@ -307,7 +295,11 @@ type DiffWithReferenceCommandTests() =
     let expectedDiff =
         { DiffDto.Default with
             HasDifferences = true
-            Differences = List [ FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-server.txt" ]
+            Differences =
+                List
+                    [
+                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-server.txt"
+                    ]
         }
 
     /// Runs a command in this process and returns its exit code, stdout, and stderr.
@@ -326,7 +318,7 @@ type DiffWithReferenceCommandTests() =
                 AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
 
             AnsiConsole.Console <- AnsiConsole.Create settings
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, output.ToString(), error.ToString()
         finally
             Console.SetOut savedOut
@@ -371,8 +363,7 @@ type DiffWithReferenceCommandTests() =
             | "/diff/getdiff" -> 200, serialize (GraceReturnValue.Create expectedDiff "server")
             | "/storage/getuploadmetadataforfiles" ->
                 let uploads =
-                    (deserialize<GetUploadMetadataForFilesParameters> body)
-                        .FileVersions
+                    (deserialize<GetUploadMetadataForFilesParameters> body).FileVersions
                     |> Seq.map (fun file ->
                         {
                             RelativePath = file.RelativePath
@@ -380,7 +371,8 @@ type DiffWithReferenceCommandTests() =
                             Sha256Hash = file.Sha256Hash
                             Blake3Hash = file.Blake3Hash
                             ContentReference = file.ContentReference
-                        }: UploadMetadata)
+                        }
+                        : UploadMetadata)
 
                 200, serialize (GraceReturnValue.Create (List<UploadMetadata> uploads) "server")
             | "/directory/getdirectoryversionsrecursive" ->
@@ -408,14 +400,14 @@ type DiffWithReferenceCommandTests() =
                         response.ContentType <- "application/json"
 
                         if status = 201 then
-                            response.Headers[ "ETag" ] <- "\"server\""
-                            response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
+                            response.Headers["ETag"] <- "\"server\""
+                            response.Headers["Last-Modified"] <- "Tue, 01 Jan 2030 00:00:00 GMT"
 
                         let bytes = Encoding.UTF8.GetBytes answer
                         response.ContentLength64 <- int64 bytes.Length
                         do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
-                with
-                | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                with :? OperationCanceledException when stop.IsCancellationRequested ->
+                    ()
             }
 
         try
@@ -437,11 +429,7 @@ type DiffWithReferenceCommandTests() =
                 Grace.Types.PersonalAccessToken.formatToken "diff" (Guid.NewGuid()) (Array.zeroCreate 32)
             )
 
-            let exitCode, output, _ =
-                run [| "maintenance"
-                       "update-index"
-                       "--output"
-                       "Json" |]
+            let exitCode, output, _ = run [| "maintenance"; "update-index"; "--output"; "Json" |]
 
             Assert.That(exitCode, Is.Zero, output)
             action root requests
@@ -456,11 +444,7 @@ type DiffWithReferenceCommandTests() =
             Directory.Delete(root, true)
 
     /// Runs one diff command with JSON output.
-    let runJson (verb: string) =
-        run [| "diff"
-               verb
-               "--output"
-               "Json" |]
+    let runJson (verb: string) = run [| "diff"; verb; "--output"; "Json" |]
 
     /// Checks that a command failed, and that stdout is one GraceError document whose text contains `expected`.
     let assertJsonError (expected: string) (exitCode: int, output: string, error: string) =
@@ -468,13 +452,7 @@ type DiffWithReferenceCommandTests() =
         // Parsing the whole of stdout fails if anything but one JSON document was printed.
         use document = JsonDocument.Parse output
 
-        Assert.That(
-            document
-                .RootElement
-                .GetProperty("Error")
-                .GetString(),
-            Does.Contain expected
-        )
+        Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain expected)
 
         Assert.That(error, Is.Empty)
 
@@ -488,43 +466,38 @@ type DiffWithReferenceCommandTests() =
     [<TestCase("tag")>]
     [<TestCase("promotion")>]
     member _.``JSON output is the diff from the server``(verb: string) =
-        withServer
-            (fun _ -> None)
-            (fun _ requests ->
-                let arguments =
-                    [|
-                        "diff"
-                        verb
-                        if verb = "tag" then
-                            "--tag"
-                            "v1"
-                        "--output"
-                        "Json"
-                    |]
+        withServer (fun _ -> None) (fun _ requests ->
+            let arguments =
+                [|
+                    "diff"
+                    verb
+                    if verb = "tag" then
+                        "--tag"
+                        "v1"
+                    "--output"
+                    "Json"
+                |]
 
-                let exitCode, output, error = run arguments
-                Assert.That(exitCode, Is.Zero, output + error)
-                use document = JsonDocument.Parse output
+            let exitCode, output, error = run arguments
+            Assert.That(exitCode, Is.Zero, output + error)
+            use document = JsonDocument.Parse output
 
-                let returned =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetRawText()
-                    |> deserialize<DiffDto>
+            let returned =
+                document.RootElement.GetProperty("ReturnValue").GetRawText()
+                |> deserialize<DiffDto>
 
-                Assert.That(returned.HasDifferences, Is.True)
-                Assert.That(string returned.Differences[0].RelativePath, Is.EqualTo "from-server.txt")
-                Assert.That(error, Is.Empty)
+            Assert.That(returned.HasDifferences, Is.True)
+            Assert.That(string returned.Differences[0].RelativePath, Is.EqualTo "from-server.txt")
+            Assert.That(error, Is.Empty)
 
-                let request =
-                    requests
-                    |> Seq.find (fun (route, _) -> route = "/diff/getdiff")
-                    |> snd
-                    |> deserialize<GetDiffParameters>
+            let request =
+                requests
+                |> Seq.find (fun (route, _) -> route = "/diff/getdiff")
+                |> snd
+                |> deserialize<GetDiffParameters>
 
-                Assert.That(request.DirectoryVersionId1, Is.EqualTo referenceDirectoryId)
-                Assert.That(request.DirectoryVersionId2, Is.Not.EqualTo Guid.Empty))
+            Assert.That(request.DirectoryVersionId1, Is.EqualTo referenceDirectoryId)
+            Assert.That(request.DirectoryVersionId2, Is.Not.EqualTo Guid.Empty))
 
     /// A rejected request is the command's JSON error.
     [<TestCase("save", "/branch/getsaves")>]
@@ -538,8 +511,7 @@ type DiffWithReferenceCommandTests() =
                 else
                     None)
             (fun _ requests ->
-                runJson verb
-                |> assertJsonError "Refused by the server."
+                runJson verb |> assertJsonError "Refused by the server."
 
                 if refusedRoute <> "/diff/getdiff" then
                     Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
@@ -554,8 +526,7 @@ type DiffWithReferenceCommandTests() =
                 else
                     None)
             (fun _ requests ->
-                runJson "commit"
-                |> assertJsonError "No matching references were found."
+                runJson "commit" |> assertJsonError "No matching references were found."
 
                 Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
 
@@ -578,14 +549,7 @@ type DiffWithReferenceCommandTests() =
                     Assert.That(exitCode, Is.Zero, output)
                     use document = JsonDocument.Parse output
 
-                    Assert.That(
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("HasDifferences")
-                            .GetBoolean(),
-                        Is.True
-                    )
+                    Assert.That(document.RootElement.GetProperty("ReturnValue").GetProperty("HasDifferences").GetBoolean(), Is.True)
                 else
                     assertJsonError "Save refused." (exitCode, output, error)
                     Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
@@ -608,10 +572,8 @@ type DiffWithReferenceCommandTests() =
     /// Normal output still prints the diff as text.
     [<Test>]
     member _.``Normal output prints the diff as text``() =
-        withServer
-            (fun _ -> None)
-            (fun _ _ ->
-                let exitCode, output, _ = run [| "diff"; "save" |]
-                Assert.That(exitCode, Is.Zero, output)
-                Assert.That(output, Does.Contain "Change from-server.txt")
-                Assert.That(output, Does.Not.Contain "ReturnValue"))
+        withServer (fun _ -> None) (fun _ _ ->
+            let exitCode, output, _ = run [| "diff"; "save" |]
+            Assert.That(exitCode, Is.Zero, output)
+            Assert.That(output, Does.Contain "Change from-server.txt")
+            Assert.That(output, Does.Not.Contain "ReturnValue"))
