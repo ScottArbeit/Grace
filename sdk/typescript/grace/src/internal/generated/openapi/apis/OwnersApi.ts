@@ -34,20 +34,20 @@ import {
     GraceErrorToJSON,
 } from '../models/GraceError.js';
 import {
+    type GraceReturnValueOfOwnerDto,
+    GraceReturnValueOfOwnerDtoFromJSON,
+    GraceReturnValueOfOwnerDtoToJSON,
+} from '../models/GraceReturnValueOfOwnerDto.js';
+import {
+    type GraceReturnValueOfString,
+    GraceReturnValueOfStringFromJSON,
+    GraceReturnValueOfStringToJSON,
+} from '../models/GraceReturnValueOfString.js';
+import {
     type ListOrganizationsParameters,
     ListOrganizationsParametersFromJSON,
     ListOrganizationsParametersToJSON,
 } from '../models/ListOrganizationsParameters.js';
-import {
-    type OwnerCommandReturnValue,
-    OwnerCommandReturnValueFromJSON,
-    OwnerCommandReturnValueToJSON,
-} from '../models/OwnerCommandReturnValue.js';
-import {
-    type OwnerReturnValue,
-    OwnerReturnValueFromJSON,
-    OwnerReturnValueToJSON,
-} from '../models/OwnerReturnValue.js';
 import {
     type SetOwnerDescriptionParameters,
     SetOwnerDescriptionParametersFromJSON,
@@ -156,18 +156,18 @@ export class OwnersApi extends runtime.BaseAPI {
      * Creates an owner with the specified id and name.
      * Create an owner.
      */
-    async createOwnerRaw(requestParameters: CreateOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<OwnerCommandReturnValue>> {
+    async createOwnerRaw(requestParameters: CreateOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfString>> {
         const requestOptions = await this.createOwnerRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => OwnerCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfStringFromJSON(jsonValue));
     }
 
     /**
      * Creates an owner with the specified id and name.
      * Create an owner.
      */
-    async createOwner(requestParameters: CreateOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<OwnerCommandReturnValue> {
+    async createOwner(requestParameters: CreateOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfString> {
         const response = await this.createOwnerRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -213,18 +213,18 @@ export class OwnersApi extends runtime.BaseAPI {
      * Logically deletes an owner that exists and has not already been deleted.
      * Delete an owner.
      */
-    async deleteOwnerRaw(requestParameters: DeleteOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<OwnerCommandReturnValue>> {
+    async deleteOwnerRaw(requestParameters: DeleteOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfString>> {
         const requestOptions = await this.deleteOwnerRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => OwnerCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfStringFromJSON(jsonValue));
     }
 
     /**
      * Logically deletes an owner that exists and has not already been deleted.
      * Delete an owner.
      */
-    async deleteOwner(requestParameters: DeleteOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<OwnerCommandReturnValue> {
+    async deleteOwner(requestParameters: DeleteOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfString> {
         const response = await this.deleteOwnerRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -270,18 +270,18 @@ export class OwnersApi extends runtime.BaseAPI {
      * Gets owner metadata.
      * Get an owner.
      */
-    async getOwnerRaw(requestParameters: GetOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<OwnerReturnValue>> {
+    async getOwnerRaw(requestParameters: GetOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfOwnerDto>> {
         const requestOptions = await this.getOwnerRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => OwnerReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfOwnerDtoFromJSON(jsonValue));
     }
 
     /**
      * Gets owner metadata.
      * Get an owner.
      */
-    async getOwner(requestParameters: GetOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<OwnerReturnValue> {
+    async getOwner(requestParameters: GetOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfOwnerDto> {
         const response = await this.getOwnerRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -384,18 +384,18 @@ export class OwnersApi extends runtime.BaseAPI {
      * Sets the owner description.
      * Set the owner\'s description.
      */
-    async setOwnerDescriptionRaw(requestParameters: SetOwnerDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<OwnerCommandReturnValue>> {
+    async setOwnerDescriptionRaw(requestParameters: SetOwnerDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfString>> {
         const requestOptions = await this.setOwnerDescriptionRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => OwnerCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfStringFromJSON(jsonValue));
     }
 
     /**
      * Sets the owner description.
      * Set the owner\'s description.
      */
-    async setOwnerDescription(requestParameters: SetOwnerDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<OwnerCommandReturnValue> {
+    async setOwnerDescription(requestParameters: SetOwnerDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfString> {
         const response = await this.setOwnerDescriptionRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -441,18 +441,18 @@ export class OwnersApi extends runtime.BaseAPI {
      * Renames an owner that exists and has not been deleted.
      * Set the name of an owner.
      */
-    async setOwnerNameRaw(requestParameters: SetOwnerNameRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<OwnerCommandReturnValue>> {
+    async setOwnerNameRaw(requestParameters: SetOwnerNameRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfString>> {
         const requestOptions = await this.setOwnerNameRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => OwnerCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfStringFromJSON(jsonValue));
     }
 
     /**
      * Renames an owner that exists and has not been deleted.
      * Set the name of an owner.
      */
-    async setOwnerName(requestParameters: SetOwnerNameRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<OwnerCommandReturnValue> {
+    async setOwnerName(requestParameters: SetOwnerNameRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfString> {
         const response = await this.setOwnerNameRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -498,18 +498,18 @@ export class OwnersApi extends runtime.BaseAPI {
      * Sets whether the owner appears in search results.
      * Set owner search visibility.
      */
-    async setOwnerSearchVisibilityRaw(requestParameters: SetOwnerSearchVisibilityRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<OwnerCommandReturnValue>> {
+    async setOwnerSearchVisibilityRaw(requestParameters: SetOwnerSearchVisibilityRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfString>> {
         const requestOptions = await this.setOwnerSearchVisibilityRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => OwnerCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfStringFromJSON(jsonValue));
     }
 
     /**
      * Sets whether the owner appears in search results.
      * Set owner search visibility.
      */
-    async setOwnerSearchVisibility(requestParameters: SetOwnerSearchVisibilityRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<OwnerCommandReturnValue> {
+    async setOwnerSearchVisibility(requestParameters: SetOwnerSearchVisibilityRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfString> {
         const response = await this.setOwnerSearchVisibilityRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -555,18 +555,18 @@ export class OwnersApi extends runtime.BaseAPI {
      * Sets the owner type to a public or private value accepted by the server.
      * Set the owner type.
      */
-    async setOwnerTypeRaw(requestParameters: SetOwnerTypeRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<OwnerCommandReturnValue>> {
+    async setOwnerTypeRaw(requestParameters: SetOwnerTypeRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfString>> {
         const requestOptions = await this.setOwnerTypeRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => OwnerCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfStringFromJSON(jsonValue));
     }
 
     /**
      * Sets the owner type to a public or private value accepted by the server.
      * Set the owner type.
      */
-    async setOwnerType(requestParameters: SetOwnerTypeRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<OwnerCommandReturnValue> {
+    async setOwnerType(requestParameters: SetOwnerTypeRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfString> {
         const response = await this.setOwnerTypeRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -612,18 +612,18 @@ export class OwnersApi extends runtime.BaseAPI {
      * Restores a logically deleted owner.
      * Undelete a previously deleted owner.
      */
-    async undeleteOwnerRaw(requestParameters: UndeleteOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<OwnerCommandReturnValue>> {
+    async undeleteOwnerRaw(requestParameters: UndeleteOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfString>> {
         const requestOptions = await this.undeleteOwnerRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => OwnerCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfStringFromJSON(jsonValue));
     }
 
     /**
      * Restores a logically deleted owner.
      * Undelete a previously deleted owner.
      */
-    async undeleteOwner(requestParameters: UndeleteOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<OwnerCommandReturnValue> {
+    async undeleteOwner(requestParameters: UndeleteOwnerRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfString> {
         const response = await this.undeleteOwnerRaw(requestParameters, initOverrides);
         return await response.value();
     }
