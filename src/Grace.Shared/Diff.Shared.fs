@@ -1,20 +1,9 @@
 namespace Grace.Shared
 
 open DiffPlex
-open DiffPlex.Chunkers
 open DiffPlex.DiffBuilder.Model
-open Grace.Shared
-open Grace.Types
-open Grace.Types.Common
-open Grace.Shared.Utilities
-open NodaTime
-open System
 open System.Collections.Generic
 open System.IO
-open System.Linq
-open System.Text
-open System.Threading.Tasks
-open System.IO.Compression
 
 /// Contains diff helpers.
 module Diff =

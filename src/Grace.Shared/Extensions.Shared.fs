@@ -1,8 +1,6 @@
 namespace Grace.Shared
 
-open System
 open System.Collections.Generic
-open System.Linq
 open System.Runtime.CompilerServices
 
 [<assembly: InternalsVisibleTo("Host")>]
