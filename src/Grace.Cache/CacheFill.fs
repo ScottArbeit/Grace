@@ -116,15 +116,20 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                 return None
         }
 
-    /// Recheck after joining so late redemptions reuse verified bytes. Only a new download takes one of the limited places, and
-    /// callers that join it share its result. Publication owns recovery decisions.
+    /// A fill after a failed GET checks the stored ZIP once. Reports that overlap share this check and any replacement.
     let retrieve (source: DirectoryVersionZipFillSource) tuple =
         task {
             let artifact = source.Artifact
 
-            match CacheArtifactStore.inspect store tuple with
+            let outcome, damaged = CacheArtifactStore.inspectForFill store tuple
+
+            match outcome with
             | Hit _ -> return Ok artifact
-            | _ ->
+            | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
+            | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
+            | Rejected _
+            | Filled -> return Error IntegrityFailed
+            | Absent ->
                 if not (capacity.Wait(0)) then
                     return Error CapacityExceeded
                 else
@@ -143,7 +148,7 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                                     match CacheArtifactStore.stage store tuple sourceStream with
                                     | Error _ -> return Error IntegrityFailed
                                     | Ok staged ->
-                                        match CacheArtifactStore.publishStaged store staged with
+                                        match CacheArtifactStore.publishAfterInspection store damaged staged with
                                         | Filled
                                         | Hit _ -> return Ok artifact
                                         | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict

@@ -563,6 +563,9 @@ module Repository =
 
                                                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
 
+                                                    tryFindSavePathCollision graceStatus (List<FileSystemDifference>())
+                                                    |> Option.iter invalidOp
+
                                                     t1.Value <- 100.0
 
                                                     // Local status is committed only after the complete tree and matching Reference succeed.
@@ -585,23 +588,8 @@ module Repository =
 
                                                     let incrementAmount = 100.0 / double fileVersions.Count
 
-                                                    // Loop through the files, and copy them to the object cache if they don't already exist.
-                                                    let plr =
-                                                        Parallel.ForEach(
-                                                            fileVersions,
-                                                            Constants.ParallelOptions,
-                                                            (fun kvp _ ->
-                                                                let fileVersion = kvp.Value
-                                                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                                                if not <| File.Exists(fullObjectPath) then
-                                                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                                                    |> ignore // If the directory already exists, this will do nothing.
-
-                                                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
-
-                                                                t3.Increment(incrementAmount))
-                                                        )
+                                                    // Check every file in the object cache, and copy in the ones that are missing or damaged.
+                                                    do! ensureScannedFilesInObjectCache (fun () -> t3.Increment(incrementAmount)) fileVersions.Values
 
                                                     t3.Value <- 100.0
 
@@ -772,7 +760,9 @@ module Repository =
                                                                             let! sdvResult = DirectoryVersion.SaveDirectoryVersions saveParameters
 
                                                                             match sdvResult with
-                                                                            | Ok result -> succeeded.Enqueue(result)
+                                                                            | Ok result ->
+                                                                                retainSavedReferences directoryVersionGroup saveParameters.DirectoryVersions
+                                                                                succeeded.Enqueue(result)
                                                                             | Error error -> errors.Enqueue(error)
 
                                                                             t6.Increment(
@@ -871,6 +861,7 @@ module Repository =
                                                                 invalidOp "Repository initialization received a mismatched event boundary."
 
                                                             t2.StartTask()
+                                                            do! upsertObjectCache graceStatus.Index.Values
                                                             do! writeGraceStatusFileWithRemoteReferenceBoundary graceStatus boundary CancellationToken.None
                                                             t2.Value <- 100.0
                                                             return graceStatus

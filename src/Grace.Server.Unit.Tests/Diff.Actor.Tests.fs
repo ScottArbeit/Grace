@@ -141,7 +141,15 @@ type DiffActorTests() =
     member _.FileDiffPairsEachHashWithItsOwnDateInEitherOrder(newerFirst: bool) =
         /// Creates one version of the same file with its own hash and date.
         let createFile (sha256Hash: string) createdAt =
-            let file = FileVersion.CreateWithHashes (RelativePath "readme.txt") (Sha256Hash sha256Hash) (Blake3Hash String.Empty) String.Empty false 12L
+            let file =
+                FileVersion.CreateWithHashes
+                    (RelativePath "readme.txt")
+                    (Sha256Hash sha256Hash)
+                    (Grace.Shared.ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes sha256Hash))
+                    String.Empty
+                    false
+                    12L
+
             file.CreatedAt <- createdAt
             file
 

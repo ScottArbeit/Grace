@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open Grace.Actors
 open Grace.Actors.Extensions.MemoryCache
+open Grace.Shared.Validation.Errors
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
@@ -143,6 +144,139 @@ type BranchStorageTests() =
     let preservesHistory (before: JsonElement array) (after: JsonElement array) =
         after.Length = before.Length + 1
         && Array.forall2 (fun old saved -> JsonElement.DeepEquals(old, saved)) before after[.. before.Length - 1]
+
+    /// Use the real Branch serializer and actor. The store and both message senders stay in memory.
+    let withSaveHistory settings (run: _ -> _ -> _ -> Task<unit>) =
+        let factory = ActorTestHarness.grainFactory (fun _ _ -> failwith "Unexpected grain.")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let stored =
+                    StoredGrainDocument<List<BranchEvent>>(
+                        (fun events -> box (JsonSerializer.Serialize(events, BranchStorage.options))),
+                        (fun value -> JsonSerializer.Deserialize<List<BranchEvent>>(unbox<string> value, BranchStorage.options)),
+                        (fun () -> List<BranchEvent>())
+                    )
+
+                stored.EnforceEtag <- true
+                stored.Document <- Some(box (JsonSerializer.Serialize(history settings)))
+
+                /// Load a separate copy and version on each activation.
+                let activate onDeactivate =
+                    task {
+                        let grain = Grace.Actors.Branch.BranchActor(stored.Activate())
+                        let id = GrainId.Create(GrainType.Create "branch", GrainIdKeyExtensions.CreateGuidKey branch)
+                        ActorTestHarness.attachGrain grain id factory onDeactivate
+                        do! grain.OnActivateAsync(CancellationToken.None)
+                        return grain :> Grace.Actors.Interfaces.IBranchActor
+                    }
+
+                let sender = RecordingServiceBusSender(0)
+                let restore = ServiceBusPublishers.redirect sender
+
+                try
+                    do! run stored activate sender
+                finally
+                    restore ()
+            })
+
+    /// Exercise the Branch command and publisher with two independent views of one in-memory v1 document.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveRejectsStaleReplacementAndReplaysWithoutPublishing() =
+        withSaveHistory [ saveV1 true ] (fun stored activate sender ->
+            task {
+                let! winner = activate ignore
+                let! stale = activate ignore
+                let! changed = winner.Handle (BranchCommand.EnableSave false) (EventMetadata.New "winner" "user:test")
+                Assert.That(Result.isOk changed, Is.True)
+                Assert.That(sender.Accepted, Has.Length.EqualTo 1)
+                let committed = stored.Document
+                let! rejected = stale.Handle (BranchCommand.EnableSave true) (EventMetadata.New "stale" "user:test")
+                Assert.That(Result.isError rejected, Is.True)
+                Assert.That(stored.RejectedWrites, Is.EqualTo 1)
+                Assert.That(stored.Document, Is.EqualTo committed)
+                let! reloaded = stale.GetEvents "reload"
+                Assert.That(reloaded[3].Metadata.CorrelationId, Is.EqualTo "winner")
+                let! replay = activate ignore
+                let! events = replay.GetEvents "replay"
+                Assert.That(events.Count, Is.EqualTo 4)
+
+                Assert.That(
+                    (Services.foldPersistedBranchEvents events)
+                        .SaveEnabled,
+                    Is.False
+                )
+
+                Assert.That(stored.Writes, Is.EqualTo 1)
+
+                match Seq.exactlyOne sender.Accepted with
+                | Grace.Types.Events.GraceEvent.BranchEvent saved ->
+                    Assert.That(saved.Event, Is.EqualTo(BranchEventType.EnabledSave false))
+                    Assert.That(saved.Metadata.CorrelationId, Is.EqualTo "winner")
+                | _ -> Assert.Fail("Expected the winning EnabledSave event.")
+            })
+
+    /// Records the current recovery gap. The retry sees the saved request but neither call publishes it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveLostReplyAfterEarlierSettingRejectsRetryAsDuplicateWithoutPublishing() =
+        withSaveHistory [ saveV1 true ] (fun stored activate sender ->
+            task {
+                let! first = activate ignore
+                let mutable reloads = 0
+                stored.BeforeRead <- fun () -> reloads <- reloads + 1
+                stored.AfterCommit <- fun _ -> raise (TimeoutException("Lost write reply."))
+
+                /// Repeat the same setting request with its original correlation ID.
+                let change actor =
+                    (actor: Grace.Actors.Interfaces.IBranchActor)
+                        .Handle
+                        (BranchCommand.EnableSave false)
+                        (EventMetadata.New "lost" "user:test")
+
+                let! result = change first
+                Assert.That(Result.isError result, Is.True)
+                Assert.That(reloads, Is.EqualTo 1)
+                Assert.That(stored.Writes, Is.EqualTo 1)
+                Assert.That(sender.Accepted, Is.Empty)
+                stored.AfterCommit <- ignore
+                let! replay = activate ignore
+                let! events = replay.GetEvents "verify"
+                Assert.That(events.Count, Is.EqualTo 4)
+                Assert.That(events[3].Metadata.CorrelationId, Is.EqualTo "lost")
+                Assert.That(events[3].Event, Is.EqualTo(BranchEventType.EnabledSave false))
+                let! retry = change replay
+
+                match retry with
+                | Error error -> Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+                | Ok _ -> Assert.Fail("The current actor rejects this retry as a duplicate.")
+
+                Assert.That(stored.Writes, Is.EqualTo 1, "A retry after a committed EnableSave must not append a second setting.")
+                Assert.That(sender.Accepted, Is.Empty, "The committed change remains unpublished after the rejected retry.")
+            })
+
+    /// A failed reload leaves the actor unable to tell whether its write committed. It must retire without resending.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveRetiresAfterLostReplyAndFailedReload() =
+        withSaveHistory [] (fun stored activate sender ->
+            task {
+                let mutable retired = false
+                let! actor = activate (fun () -> retired <- true)
+                let mutable reads = 0
+                stored.AfterCommit <- fun _ -> raise (TimeoutException("Lost write reply."))
+
+                stored.BeforeRead <-
+                    fun () ->
+                        reads <- reads + 1
+                        raise (TimeoutException("Reload unavailable."))
+
+                let! result = actor.Handle (BranchCommand.EnableSave false) (EventMetadata.New "unresolved" "user:test")
+                Assert.That(Result.isError result, Is.True)
+                Assert.That(reads, Is.EqualTo 1)
+                Assert.That(retired, Is.True)
+                Assert.That(stored.Writes, Is.EqualTo 1)
+                Assert.That(stored.RejectedWrites, Is.Zero)
+                Assert.That(sender.Accepted, Is.Empty)
+            })
 
     [<Test>]
     member _.BaselineReaderReplaysIndependentBooleanChanges() =
@@ -404,7 +538,7 @@ type BranchStorageTests() =
     [<TestCase(false, TestName = "ChildCreateRejectsNullParentReferenceFieldBeforeEffects")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.InvalidBranchCommandHasNoEffects(deleting: bool) =
-        let repository = Guid.NewGuid()
+        let repository = Guid.Parse "33333333-3333-4333-8333-333333333333"
         let parent = Guid.NewGuid()
         let referenceId = Guid.NewGuid()
 
@@ -488,6 +622,9 @@ type BranchStorageTests() =
                 let sender = RecordingServiceBusSender(0)
                 let mutable sends = 0
 
+                let previous = RequestContext.Get(nameof RepositoryId)
+                RequestContext.Set(nameof RepositoryId, repository)
+
                 sender.Refuse <-
                     fun _ ->
                         sends <- sends + 1
@@ -496,11 +633,11 @@ type BranchStorageTests() =
                 let restore = ServiceBusPublishers.redirect sender
 
                 try
-                    let! result =
-                        (grain :> Grace.Actors.Interfaces.IBranchActor)
-                            .Handle
-                            command
-                            (EventMetadata.New "invalid" "user:test")
+                    let! result, uncertain =
+                        (grain :> BranchRelationships.IStep)
+                            .Apply(repository, state.Etag, command, EventMetadata.New "invalid" "user:test", None)
+
+                    Assert.That(uncertain, Is.False)
 
                     match result with
                     | Ok _ -> Assert.Fail("Branch accepted an unreadable event.")
@@ -529,6 +666,13 @@ type BranchStorageTests() =
                     Assert.That(sender.Accepted, Is.Empty)
                 finally
                     restore ()
+
+                    if isNull previous then
+                        RequestContext.Remove(nameof RepositoryId)
+                        |> ignore
+                    else
+                        RequestContext.Set(nameof RepositoryId, previous)
+
                     Grace.Shared.Utilities.memoryCache.RemoveBranchNameEntry(repository, "child")
             })
 

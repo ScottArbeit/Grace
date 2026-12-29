@@ -36,14 +36,13 @@ module MemoryCache =
     [<Literal>]
     let branchNamePrefix = "BrN"
 
-    [<Literal>]
-    let correlationIdPrefix = "CoI"
-
-
-    /// Normalizes an organization, repository or branch name for use in a cache or name-actor key. Storage compares these names
+    /// Normalizes a name for use in a cache or name-actor key. Storage compares these names
     ///   ignoring case (STRINGEQUALS with ignoreCase), and Grace names are ASCII, so every spelling that storage treats as
     ///   the same name gets the same key.
     let normalizeNameForKey (name: string) = if isNull name then name else name.ToLowerInvariant()
+
+    /// Owner names share one scope.
+    let ownerNameKey (ownerName: string) = $"{ownerNamePrefix}:{normalizeNameForKey ownerName}"
 
     /// The cache key for an organization name within an owner.
     let organizationNameKey (ownerId: OwnerId) (organizationName: string) = $"{organizationNamePrefix}:{ownerId}:{normalizeNameForKey organizationName}"
@@ -68,16 +67,6 @@ module MemoryCache =
             use newCacheEntry = this.CreateEntry(key, Value = value, AbsoluteExpiration = DateTimeOffset.UtcNow.Add MemoryCache.DefaultExpirationTime)
             //Utilities.logToConsole $"In CreateWithDefaultExpirationTime: {key}: {value}"
             ()
-
-        /// Create a new entry in MemoryCache to link an ActorId with a CorrelationId.
-        member this.CreateCorrelationIdEntry (identityString: string) (correlationId: CorrelationId) =
-            use newCacheEntry =
-                this.CreateEntry($"{correlationIdPrefix}:{identityString}", Value = correlationId, AbsoluteExpiration = DateTimeOffset.UtcNow.AddSeconds 5)
-
-            ()
-
-        /// Check if we have an entry in MemoryCache for an ActorId, and return the CorrelationId if we have it.
-        member this.GetCorrelationIdEntry(identityString: string) = this.GetFromCache<string> $"{correlationIdPrefix}:{identityString}"
 
         /// Create a new entry in MemoryCache to confirm that an OwnerId exists.
         member this.CreateOwnerIdEntry (ownerId: OwnerId) (value: string) = this.CreateWithDefaultExpirationTime $"{ownerIdPrefix}:{ownerId}" value
@@ -165,14 +154,13 @@ module MemoryCache =
 
 
         /// Create a new entry in MemoryCache to link an OwnerName with an OwnerId.
-        member this.CreateOwnerNameEntry (ownerName: OwnerName) (ownerId: OwnerId) =
-            this.CreateWithDefaultExpirationTime $"{ownerNamePrefix}:{ownerName}" ownerId
+        member this.CreateOwnerNameEntry (ownerName: OwnerName) (ownerId: OwnerId) = this.CreateWithDefaultExpirationTime (ownerNameKey ownerName) ownerId
 
         /// Check if we have an entry in MemoryCache for an OwnerName, and return the OwnerId if we have it.
-        member this.GetOwnerNameEntry(ownerName: string) = this.GetFromCache<OwnerId> $"{ownerNamePrefix}:{ownerName}"
+        member this.GetOwnerNameEntry(ownerName: string) = this.GetFromCache<OwnerId>(ownerNameKey ownerName)
 
         /// Remove an entry in MemoryCache for an OwnerName.
-        member this.RemoveOwnerNameEntry(ownerName: string) = this.Remove($"{ownerNamePrefix}:{ownerName}")
+        member this.RemoveOwnerNameEntry(ownerName: string) = this.Remove(ownerNameKey ownerName)
 
 
         /// Create a new entry in MemoryCache to link an OrganizationName within an owner with an OrganizationId.
@@ -347,7 +335,7 @@ module MemoryCache =
         member val Users = 0 with get, set
 
     /// Serializes, within this process, a by-name lookup (from its storage read through publishing what it found) with
-    ///   a physical deletion's release of that name. Keys are normalized scoped name keys. An entry lives only while a
+    ///   a create, rename or physical deletion of that name. Keys are normalized scoped name keys. An entry lives only while a
     ///   caller holds or waits for it, so the gate holds no entry for an idle name.
     type NameGate() =
         let sync = obj ()
@@ -410,7 +398,7 @@ module MemoryCache =
                     }
             }
 
-    /// The process-wide gate for organization, repository and branch names.
+    /// The process-wide gate for owner, organization, repository and branch names.
     let nameLookupGate = NameGate()
 
     /// Runs a by-name lookup, from its storage read through publishing what it found, while holding the name's gate.
@@ -420,14 +408,16 @@ module MemoryCache =
             return! lookup ()
         }
 
-    /// Physically erases a named resource: while holding every name's gate, clears each name's mappings, then erases
-    ///   storage. If a clear fails, storage is left as it was, so a retry still finds the history it needs.
-    let releaseNamesThenErase (gate: NameGate) (names: 'Name list) (keyOf: 'Name -> string) (clear: 'Name -> Task) (erase: unit -> Task) =
+    /// Clear both caches under the name gates before writing. If the write fails, the next lookup reads saved state.
+    let internal clearNamesThenWrite (gate: NameGate) (names: 'Name list) (keyOf: 'Name -> string) (clear: 'Name -> Task) (write: unit -> Task) =
         task {
             use! _held = gate.AcquireAsync(names |> List.map keyOf)
 
-            for name in names do
+            for name in names |> List.distinctBy keyOf do
                 do! clear name
 
-            do! erase ()
+            do! write ()
         }
+
+    /// Keep the stored history available for retry if a name cannot be released before physical deletion.
+    let releaseNamesThenErase gate names keyOf clear erase = clearNamesThenWrite gate names keyOf clear erase

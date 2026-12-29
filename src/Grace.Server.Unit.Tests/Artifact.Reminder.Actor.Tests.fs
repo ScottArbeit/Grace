@@ -19,7 +19,8 @@ open System.Threading.Tasks
 
 /// Exercises Artifact cleanup across activations with only the stored events surviving a failed write.
 type ArtifactReminderActorTests() =
-    /// A missing Blob must allow the retry to finish without unlinking before deletion progress is saved.
+    /// A missing Blob must allow the retry to finish without unlinking before deletion progress is saved. The retry must report
+    /// that its own delete found no Blob, because the first delete's result was lost with the rejected save.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RedeliveryAfterBlobDeletedWriteFails() =
         let repository =
@@ -95,6 +96,7 @@ type ArtifactReminderActorTests() =
         let blobs = InMemoryStagingStore [ path ]
 
         let mutable clientRequests = 0
+        let mutable deleteRemoved: string option = None
 
         let container =
             { new BlobContainerClient() with
@@ -126,6 +128,8 @@ type ArtifactReminderActorTests() =
                                 | WorkItemCommand.UnlinkArtifact artifactId when workItem.ArtifactIds = [ artifactId ] ->
                                     let saved = stored.Activate().State
                                     Assert.That(saved[saved.Count - 1].ToMetadata().BlobDeleted, Is.True)
+                                    let metadata = unbox<EventMetadata> args[1]
+                                    deleteRemoved <- Some(metadata.Properties["ArtifactBlobDeleteRemoved"])
                                     workItem <- { workItem with ArtifactIds = [] }
                                     box (Task.FromResult<GraceResult<string>>(Ok(GraceReturnValue.Create "unlinked" deletion.CorrelationId)))
                                 | _ -> failwith "Unexpected WorkItem command"
@@ -179,6 +183,7 @@ type ArtifactReminderActorTests() =
 
                     let! retry = deliver ()
                     Assert.That(Result.isOk retry, Is.True)
+                    Assert.That(deleteRemoved, Is.EqualTo(Some "False"))
                     Assert.That(workItem.ArtifactIds, Is.Empty)
                     Assert.That(stored.Document.IsNone, Is.True)
                     Assert.That(blobs.Deletes, Is.EqualTo([ path; path ]))

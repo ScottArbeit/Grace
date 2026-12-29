@@ -290,8 +290,7 @@ module Organization =
                             parameters.CorrelationId
                             OrganizationIdAlreadyExists
                         Organization.organizationNameIsUniqueWithinOwner
-                            parameters.OwnerId
-                            parameters.OwnerName
+                            None
                             parameters.OrganizationName
                             context
                             parameters.CorrelationId
@@ -336,6 +335,12 @@ module Organization =
                         String.isNotEmpty parameters.NewName OrganizationError.OrganizationNameIsRequired
                         String.isValidGraceName parameters.NewName OrganizationError.InvalidOrganizationName
                         Organization.organizationIsNotDeleted context parameters.CorrelationId OrganizationError.OrganizationIsDeleted
+                        Organization.organizationNameIsUniqueWithinOwner
+                            (Some (getGraceIds context).OrganizationId)
+                            parameters.NewName
+                            context
+                            parameters.CorrelationId
+                            OrganizationError.OrganizationNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.
