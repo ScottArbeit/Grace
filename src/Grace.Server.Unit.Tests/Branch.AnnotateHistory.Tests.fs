@@ -1,0 +1,341 @@
+namespace Grace.Server.Tests
+
+open Azure.Core.Pipeline
+open Azure.Storage.Blobs
+open Giraffe
+open Grace.Actors.Interfaces
+open Grace.Server
+open Grace.Server.Security
+open Grace.Server.Unit.Tests
+open Grace.Shared
+open Grace.Types
+open Grace.Types.Common
+open Grace.Types.DirectoryVersion
+open Grace.Types.Repository
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging.Abstractions
+open NodaTime
+open NUnit.Framework
+open System
+open System.Collections.Generic
+open System.IO
+open System.Net
+open System.Net.Http
+open System.Security.Claims
+open System.Security.Cryptography
+open System.Text
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+
+/// Serves stored files to the Azure Blob SDK from memory and records every request for one.
+type StoredFileHandler() =
+    inherit HttpMessageHandler()
+
+    /// The stored bytes, by URL path.
+    member val Files = Dictionary<string, byte array>()
+
+    /// The path of every request, in order.
+    member val Requests = ResizeArray<string>()
+
+    override this.SendAsync(request, _) =
+        let path = Uri.UnescapeDataString request.RequestUri.AbsolutePath
+        this.Requests.Add path
+
+        let status, bytes =
+            match this.Files.TryGetValue path with
+            | true, bytes -> HttpStatusCode.OK, bytes
+            | false, _ -> HttpStatusCode.NotFound, Array.empty
+
+        let content = new ByteArrayContent(if request.Method = HttpMethod.Head then Array.empty else bytes)
+        content.Headers.ContentLength <- Nullable(int64 bytes.Length)
+        content.Headers.LastModified <- Nullable DateTimeOffset.UnixEpoch
+        let response = new HttpResponseMessage(status, RequestMessage = request, Content = content)
+        response.Headers.ETag <- Headers.EntityTagHeaderValue "\"1\""
+        Task.FromResult response
+
+/// Covers what one annotate request answers, and reads, over a long history in which the annotated file rarely changes.
+type BranchAnnotateHistoryTests() =
+
+    /// Forty References each have their own root, because another file changes in each one. The annotated file changes in
+    /// three of them: line 2 becomes "B" and then goes back to its first text, and line 3 is added.
+    ///
+    /// Every line is attributed to the Reference that last wrote it. Going back to earlier content counts as a new write,
+    /// so line 2 belongs to the Reference that restored it. The request reads storage for each distinct content, not for
+    /// each Reference. When a folder's state can't be read on its own, the answer is the same.
+    ///
+    /// Real: the annotate route's handler, its file reads and the Blob SDK. Simulated: grains, the Reference query, Blob
+    /// responses and permission decisions.
+    [<TestCase(true); TestCase(false)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ALongHistoryIsAttributedCorrectlyWithoutReadingStorageForEachReference(foldersAreReadable: bool) =
+        let ownerId, organizationId, repositoryId, branchId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let annotatedPath = "src/app/file.txt"
+
+        let repository =
+            { RepositoryDto.Default with
+                OwnerId = ownerId
+                OrganizationId = organizationId
+                RepositoryId = repositoryId
+                StorageAccountName = "annotate-history"
+                ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
+            }
+
+        let branch = { Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
+
+        use storage = new StoredFileHandler()
+        let folders = Dictionary<Guid, DirectoryVersion>()
+
+        /// Stores one file's bytes and returns its FileVersion.
+        let store path (text: string) =
+            let bytes = Encoding.UTF8.GetBytes text
+
+            let sha256 =
+                (SHA256.HashData bytes |> Convert.ToHexString)
+                    .ToLowerInvariant()
+
+            let file = FileVersion.CreateWithHashes path sha256 (ContentAddress.computeBlake3Hex bytes) String.Empty false (int64 bytes.Length)
+
+            storage.Files[
+                $"/{repositoryId}/{StorageKeys.wholeFileContentObjectKey file}"
+            ] <- bytes
+
+            file
+
+        /// Adds one folder and returns its DirectoryVersionId.
+        let folder (path: string) (children: Guid list) (files: FileVersion list) =
+            let id = Guid.NewGuid()
+
+            folders[id] <- DirectoryVersion.CreateWithHashes
+                               id
+                               ownerId
+                               organizationId
+                               repositoryId
+                               (RelativePath path)
+                               (Sha256Hash $"sha-{id}")
+                               (Blake3Hash $"b3-{id}")
+                               (List<DirectoryVersionId> children)
+                               (List<FileVersion> files)
+                               0L
+
+            id
+
+        /// A folder and everything below it, as the recursive listing returns them.
+        let rec listing id : DirectoryVersionDto list =
+            { DirectoryVersionDto.Default with DirectoryVersion = folders[id] }
+            :: (folders[id].Directories
+                |> Seq.toList
+                |> List.collect listing)
+
+        let first = "a\nb\n"
+
+        let mutable app = folder "src/app" [] [ store annotatedPath first ]
+
+        let references =
+            [|
+                for index in 0..39 do
+                    match index with
+                    | 10 -> app <- folder "src/app" [] [ store annotatedPath "a\nB\n" ]
+                    | 20 -> app <- folder "src/app" [] [ store annotatedPath first ]
+                    | 30 -> app <- folder "src/app" [] [ store annotatedPath "a\nb\nc\n" ]
+                    | _ -> ()
+
+                    // The changed neighbor's name starts with the annotated folder's name.
+                    let neighbor =
+                        folder
+                            "src/app2"
+                            []
+                            [
+                                store "src/app2/other.txt" $"{index}"
+                            ]
+
+                    let root = folder "." [ folder "src" [ neighbor; app ] [] ] []
+
+                    { Reference.ReferenceDto.Default with
+                        ReferenceId = Guid.NewGuid()
+                        OwnerId = ownerId
+                        OrganizationId = organizationId
+                        RepositoryId = repositoryId
+                        BranchId = branchId
+                        DirectoryId = root
+                        ReferenceType = ReferenceType.Save
+                        CreatedAt =
+                            Instant
+                                .FromUtc(2026, 1, 1, 0, 0)
+                                .Plus(Duration.FromMinutes(float index))
+                    }
+            |]
+
+        let referenceRows =
+            references
+            |> Array.rev
+            |> Array.map (fun reference ->
+                let created: Reference.ReferenceEvent =
+                    {
+                        Event =
+                            Reference.ReferenceEventType.Created(
+                                reference.ReferenceId,
+                                ownerId,
+                                organizationId,
+                                repositoryId,
+                                branchId,
+                                reference.DirectoryId,
+                                "sha",
+                                "b3",
+                                ReferenceType.Save,
+                                "save",
+                                Seq.empty,
+                                System.Text.Json.Serialization.Skippable.Skip
+                            )
+                        Metadata = { EventMetadata.New "create" "tester" with Timestamp = reference.CreatedAt }
+                    }
+
+                let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
+                box (JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, Constants.JsonSerializerOptions)))
+
+        let mutable listingsRead = 0
+
+        let directoryVersionActor id =
+            ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "Get" when foldersAreReadable -> box (Task.FromResult { DirectoryVersionDto.Default with DirectoryVersion = folders[id] })
+                | "Get" -> box (Task.FromException<DirectoryVersionDto>(TimeoutException "The folder's state could not be read."))
+                | "GetRecursiveDirectoryVersions" ->
+                    listingsRead <- listingsRead + 1
+                    box (Task.FromResult(Orleans.Concurrency.Immutable(listing id |> List.toArray)))
+                | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+        let factory =
+            ActorTestHarness.grainFactory (fun grainInterface key ->
+                let key = unbox<Guid> key
+
+                if grainInterface = typeof<IDirectoryVersionActor> then
+                    box (directoryVersionActor key)
+                elif grainInterface = typeof<IRepositoryActor> then
+                    box (ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ -> box (Task.FromResult repository)))
+                elif grainInterface = typeof<IBranchActor> then
+                    box (ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ -> box (Task.FromResult branch)))
+                elif grainInterface = typeof<IReferenceActor> then
+                    let reference =
+                        references
+                        |> Array.find (fun reference -> reference.ReferenceId = key)
+
+                    box (ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ -> box (Task.FromResult reference)))
+                else
+                    failwith $"Unexpected grain {grainInterface.Name} {key}.")
+
+        let permissions =
+            { new IGracePermissionEvaluator with
+                member _.CheckForRouteAsync(_, _, _, _) = failwith "The handler makes no route check."
+                member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "The handler makes no caller visibility check."
+                member _.ReadScopeAssignmentsAsync(_, _) = failwith "The handler reads no assignments."
+                member _.CheckAsync(_, _, _, _) = Task.FromResult(Decided(Authorization.Allowed "The caller can read the Branch."))
+            }
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                let previousContainer = Grace.Actors.Context.cosmosContainer
+                let previousLoggerFactory = ApplicationContext.loggerFactory
+                ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer (RecordingReferenceContainer(fun _ _ -> [ referenceRows ]))
+
+                let options = BlobClientOptions(Transport = new HttpClientTransport(storage))
+                options.Retry.MaxRetries <- 0
+                let containerKey = $"Con:{repository.StorageAccountName}-{repositoryId}"
+
+                Utilities.memoryCache.Set(containerKey, BlobContainerClient(Uri $"http://blobs.invalid/{repositoryId}", options))
+                |> ignore
+
+                try
+                    use activity = new Diagnostics.Activity("annotate-history")
+                    activity.Start() |> ignore
+
+                    use services =
+                        ServiceCollection()
+                            .AddGiraffe()
+                            .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                            .AddSingleton<IGracePermissionEvaluator>(permissions)
+                            .BuildServiceProvider()
+
+                    let parameters =
+                        Parameters.Branch.AnnotateParameters(
+                            BranchId = $"{branchId}",
+                            CorrelationId = "annotate-history",
+                            TargetReferenceId = references[39].ReferenceId,
+                            Path = annotatedPath,
+                            EndLine = 3
+                        )
+
+                    let context = DefaultHttpContext()
+                    context.RequestServices <- services
+                    context.Request.Method <- "POST"
+                    context.Request.Path <- PathString "/branch/annotate"
+                    context.Request.ContentType <- "application/json"
+                    context.Request.Body <- new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+                    context.Response.Body <- new MemoryStream()
+                    context.Items[ Constants.CorrelationId ] <- "annotate-history"
+
+                    context.Items[ nameof GraceIds ] <-
+                        { GraceIds.Default with
+                            OwnerId = ownerId
+                            OwnerIdString = $"{ownerId}"
+                            OrganizationId = organizationId
+                            OrganizationIdString = $"{organizationId}"
+                            RepositoryId = repositoryId
+                            RepositoryIdString = $"{repositoryId}"
+                            BranchId = branchId
+                            BranchIdString = $"{branchId}"
+                            CorrelationId = "annotate-history"
+                        }
+
+                    context.User <-
+                        ClaimsPrincipal(
+                            ClaimsIdentity(
+                                [
+                                    Claim(PrincipalMapper.GraceUserIdClaim, "reader")
+                                ],
+                                "test"
+                            )
+                        )
+
+                    let! _ = Branch.Annotate (fun context -> Task.FromResult(Some context)) context
+
+                    let body = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
+                    Assert.That(context.Response.StatusCode, Is.EqualTo 200, body)
+
+                    let annotation =
+                        JsonSerializer
+                            .Deserialize<GraceReturnValue<Annotation.BranchAnnotationDto>>(
+                                body,
+                                Constants.JsonSerializerOptions
+                            )
+                            .ReturnValue
+
+                    let writerOfEachLine =
+                        [
+                            for span in annotation.Spans do
+                                let row =
+                                    annotation.SourceRows
+                                    |> Array.find (fun row -> row.SourceRowId = span.SourceRowIds[0])
+
+                                for _ in span.LineRange.StartLine .. span.LineRange.EndLine do
+                                    references
+                                    |> Array.findIndex (fun reference -> $"{reference.ReferenceId}" = row.SourceReferenceId)
+                        ]
+
+                    Assert.That(writerOfEachLine, Is.EqualTo([ 0; 20; 30 ]))
+
+                    if foldersAreReadable then
+                        // Three distinct contents. Two requests for each leaves room for a size check before the read.
+                        Assert.That(storage.Requests.Count, Is.LessThanOrEqualTo 6, "File reads follow the distinct contents, not the References.")
+                        Assert.That(listingsRead, Is.LessThanOrEqualTo 2, "Whole-tree listings don't grow with the References.")
+                finally
+                    Utilities.memoryCache.Remove containerKey
+                    Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                    Grace.Actors.Context.setCosmosContainer previousContainer
+                    ApplicationContext.loggerFactory <- previousLoggerFactory
+            })
