@@ -58,16 +58,12 @@ module LibraryBaselineParentTests =
             let attributes path = if path = obstruction then kind else FileAttributes.Directory
 
             /// A regular file fails the directory check.
-            let exists path =
-                (attributes path)
-                    .HasFlag(FileAttributes.Directory)
+            let exists path = (attributes path).HasFlag(FileAttributes.Directory)
 
             Assert.Throws<InvalidOperationException>(Action(fun () -> LibraryBaseline.requireParentsWith exists attributes root library))
             |> ignore
 
-        let link =
-            FileAttributes.Directory
-            ||| FileAttributes.ReparsePoint
+        let link = FileAttributes.Directory ||| FileAttributes.ReparsePoint
 
         refuse parent FileAttributes.Normal
         refuse parent link
@@ -87,18 +83,19 @@ module LibrarySynchronizationParentTests =
         /// Only the synthetic working root, parent and Library exist.
         let run obstruction kind =
             let entries =
-                Map [ root, FileAttributes.Directory
-                      parent, FileAttributes.Directory
-                      library, FileAttributes.Directory ]
+                Map
+                    [
+                        root, FileAttributes.Directory
+                        parent, FileAttributes.Directory
+                        library, FileAttributes.Directory
+                    ]
                 |> Map.add obstruction kind
 
             /// Models a regular file blocking the Library path.
             let fileExists path = Map.tryFind path entries = Some FileAttributes.Normal
 
             /// A directory link exists but must fail the subsequent attribute check.
-            let directoryExists path =
-                Map.containsKey path entries
-                && not (fileExists path)
+            let directoryExists path = Map.containsKey path entries && not (fileExists path)
 
             check configuration library fileExists directoryExists (fun path -> entries[path])
 
@@ -107,16 +104,15 @@ module LibrarySynchronizationParentTests =
             Assert.Throws<InvalidOperationException>(Action(fun () -> run obstruction kind))
             |> ignore
 
-        let link =
-            FileAttributes.Directory
-            ||| FileAttributes.ReparsePoint
+        let link = FileAttributes.Directory ||| FileAttributes.ReparsePoint
 
         run parent FileAttributes.Directory
         refuse parent FileAttributes.Normal
         refuse parent link
 
         // The drive root itself must still be checked before the walk reaches its null parent.
-        if root = drive then refuse root link
+        if root = drive then
+            refuse root link
 
     /// Adoption checks the existing parents of a newly added Library.
     [<TestCase("")>]
@@ -246,9 +242,7 @@ module LibraryBaselineTests =
                                         Parent = { Kind = "item"; LibraryPath = None; ItemId = Some(Guid.NewGuid()) }
                                         Name = "gone.bin"
                                     }
-                                LastContentVersionId =
-                                    file.Content
-                                    |> Option.map (fun value -> value.ContentVersionId)
+                                LastContentVersionId = file.Content |> Option.map (fun value -> value.ContentVersionId)
                             }
                 }
 
@@ -330,8 +324,8 @@ module LibraryBaselineTests =
 
             try
                 do! operation
-            with
-            | :? InvalidOperationException -> failed <- true
+            with :? InvalidOperationException ->
+                failed <- true
 
             Assert.That(failed, Is.True, "The affected operation must stop.")
         }
@@ -365,13 +359,7 @@ module LibraryBaselineTests =
             )
 
             Assert.That(
-                Directory
-                    .GetFiles(
-                        Path.Combine(fixture.Configuration.RootDirectory, "Library"),
-                        "*",
-                        SearchOption.AllDirectories
-                    )
-                    .Length,
+                Directory.GetFiles(Path.Combine(fixture.Configuration.RootDirectory, "Library"), "*", SearchOption.AllDirectories).Length,
                 Is.EqualTo(1)
             )
 
@@ -409,11 +397,15 @@ module LibraryBaselineTests =
             let observe value =
                 if value = point then
                     seen <- seen + 1
-                    if seen = occurrence then invalidOp "Interrupted"
+
+                    if seen = occurrence then
+                        invalidOp "Interrupted"
 
             do! fails (resume observe fixture)
             Assert.That(seen, Is.EqualTo(occurrence))
-            if point <> "boundary" then Assert.That((state fixture).AppliedCursor, Is.Empty)
+
+            if point <> "boundary" then
+                Assert.That((state fixture).AppliedCursor, Is.Empty)
 
             let stamp =
                 if File.Exists(target fixture) then
@@ -432,11 +424,7 @@ module LibraryBaselineTests =
             Assert.That(File.GetLastWriteTimeUtc(target fixture), Is.EqualTo(stamp))
             Assert.That(fixture.Reads.Value, Is.EqualTo(1))
 
-            Assert.That(
-                operations fixture
-                |> Array.forall (fun op -> op.Terminal && op.Accepted.IsNone),
-                Is.True
-            )
+            Assert.That(operations fixture |> Array.forall (fun op -> op.Terminal && op.Accepted.IsNone), Is.True)
         }
 
     /// Distinguishes expiry while pages are incomplete from expiry after the exact selected metadata is durable.
@@ -456,7 +444,9 @@ module LibraryBaselineTests =
                             (fun point ->
                                 if point = "page" then
                                     pages <- pages + 1
-                                    if pages = 2 then invalidOp "Interrupted")
+
+                                    if pages = 2 then
+                                        invalidOp "Interrupted")
                             fixture
                     )
 
@@ -484,32 +474,31 @@ module LibraryBaselineTests =
             /// Interleaves a local or catalog change immediately before the affected production decision.
             let observe point =
                 if not changed then
-                    if point = "beforePublish"
-                       && Directory.Exists(Path.GetDirectoryName(target fixture))
-                       && not (File.Exists(target fixture))
-                       && (obstruction = "zero"
-                           || obstruction = "ordinary"
-                           || obstruction = "catalog") then
+                    if
+                        point = "beforePublish"
+                        && Directory.Exists(Path.GetDirectoryName(target fixture))
+                        && not (File.Exists(target fixture))
+                        && (obstruction = "zero" || obstruction = "ordinary" || obstruction = "catalog")
+                    then
                         changed <- true
 
                         match obstruction with
                         | "zero" -> File.WriteAllBytes(target fixture, [||])
                         | "ordinary" -> File.WriteAllBytes(target fixture, [| 99uy |])
                         | _ -> fixture.Catalog.Value <- { fixture.Catalog.Value with Version = Guid.NewGuid(); Libraries = [| "Moved" |] }
-                    elif point = "beforeBoundary"
-                         && obstruction = "completed" then
+                    elif point = "beforeBoundary" && obstruction = "completed" then
                         changed <- true
                         File.WriteAllBytes(target fixture, [| 98uy |])
                     elif
-                        point = "prepare" && obstruction = "parent"
+                        point = "prepare"
+                        && obstruction = "parent"
                         && Directory.Exists(Path.Combine(fixture.Configuration.RootDirectory, "Library", "one"))
                     then
                         changed <- true
                         let path = Path.Combine(fixture.Configuration.RootDirectory, "Library", "one")
                         Directory.Delete(path)
                         File.WriteAllBytes(path, [| 97uy |])
-                    elif point = "publish"
-                         && obstruction = "directoryChild" then
+                    elif point = "publish" && obstruction = "directoryChild" then
                         changed <- true
                         File.WriteAllBytes(Path.Combine(fixture.Configuration.RootDirectory, "Library", "one", "local.bin"), [| 96uy |])
                         invalidOp "Interrupted after directory publication"
@@ -521,11 +510,7 @@ module LibraryBaselineTests =
             do! fails (resume ignore fixture)
             Assert.That((state fixture).AppliedCursor, Is.Empty)
 
-            Assert.That(
-                operations fixture
-                |> Array.exists (fun op -> op.Direction = "local"),
-                Is.False
-            )
+            Assert.That(operations fixture |> Array.exists (fun op -> op.Direction = "local"), Is.False)
 
             if obstruction = "zero" then
                 Assert.That(FileInfo(target fixture).Length, Is.EqualTo(0L))
@@ -554,10 +539,12 @@ module LibraryBaselineTests =
 
             /// Changes the selected row once, at the point its case describes.
             let observe point =
-                if changed = 0
-                   && point = "beforePublish"
-                   && (change = "unpreparedDamagedOperation"
-                       || Directory.Exists(Path.GetDirectoryName(target fixture))) then
+                if
+                    changed = 0
+                    && point = "beforePublish"
+                    && (change = "unpreparedDamagedOperation"
+                        || Directory.Exists(Path.GetDirectoryName(target fixture)))
+                then
                     let named name =
                         operations fixture
                         |> Array.find (fun operation ->
@@ -577,8 +564,7 @@ module LibraryBaselineTests =
                     use command = connection.CreateCommand()
                     command.CommandText <- sql
 
-                    command.Parameters.AddWithValue("$id", id.ToString("D"))
-                    |> ignore
+                    command.Parameters.AddWithValue("$id", id.ToString("D")) |> ignore
 
                     changed <- command.ExecuteNonQuery()
 
@@ -586,14 +572,15 @@ module LibraryBaselineTests =
 
             try
                 do! resume observe fixture
-            with
-            | _ -> stopped <- true
+            with _ ->
+                stopped <- true
 
             Assert.That(changed, Is.EqualTo(1))
             Assert.That(stopped, Is.True, "The baseline must stop when its saved rows change.")
             Assert.That((state fixture).AppliedCursor, Is.Empty)
 
-            if beforePublication then Assert.That(File.Exists(target fixture), Is.False)
+            if beforePublication then
+                Assert.That(File.Exists(target fixture), Is.False)
         }
 
     /// Keeps coincidentally identical bytes and directories outside unprepared baseline work.
@@ -609,10 +596,7 @@ module LibraryBaselineTests =
                     fails (
                         resume
                             (fun point ->
-                                if
-                                    point = "item"
-                                    && Directory.Exists(Path.GetDirectoryName(target fixture))
-                                then
+                                if point = "item" && Directory.Exists(Path.GetDirectoryName(target fixture)) then
                                     invalidOp "Interrupted before file")
                             fixture
                     )
@@ -673,12 +657,7 @@ module LibraryBaselineTests =
             Assert.That(File.Exists(target fixture), Is.False)
             Assert.That((state fixture).AppliedCursor, Is.Empty)
 
-            Assert.That(
-                operations fixture
-                |> Array.filter (fun op -> not op.Terminal)
-                |> Array.length,
-                Is.EqualTo(1)
-            )
+            Assert.That(operations fixture |> Array.filter (fun op -> not op.Terminal) |> Array.length, Is.EqualTo(1))
 
             Assert.That(LibrarySynchronization.captureSaved fixture.Configuration, Is.False)
         }
@@ -721,11 +700,7 @@ module LibraryBaselineTests =
 
             do! LibrarySynchronization.classifyWatchObservations ignore fixture.Configuration paths CancellationToken.None
 
-            Assert.That(
-                operations fixture
-                |> Array.exists (fun op -> op.EchoPending),
-                Is.False
-            )
+            Assert.That(operations fixture |> Array.exists (fun op -> op.EchoPending), Is.False)
 
             pruneClassified fixture.Configuration.GraceStatusFile fixture.Configuration.RepositoryId 0
             Assert.That(operations fixture |> Array.length, Is.EqualTo(4))
@@ -781,9 +756,23 @@ module LibraryBaselineTests =
             do! LibraryBaseline.startWith ignore fixture.Remote fixture.Configuration
 
             if boundary = "item" then
-                do! fails (resume (fun point -> if point = "publish" then invalidOp "Interrupted") fixture)
+                do!
+                    fails (
+                        resume
+                            (fun point ->
+                                if point = "publish" then
+                                    invalidOp "Interrupted")
+                            fixture
+                    )
             elif boundary = "boundary" then
-                do! fails (resume (fun point -> if point = "beforeBoundary" then invalidOp "Interrupted") fixture)
+                do!
+                    fails (
+                        resume
+                            (fun point ->
+                                if point = "beforeBoundary" then
+                                    invalidOp "Interrupted")
+                            fixture
+                    )
 
             let before = state fixture
             let pending = operations fixture
@@ -791,17 +780,11 @@ module LibraryBaselineTests =
             let db = fixture.Configuration.GraceStatusFile
 
             Assert.Throws<SqliteException>(
-                Action (fun () ->
+                Action(fun () ->
                     match boundary with
                     | "page" -> saveBaselinePageWith sqliteFailure db (Some before) before fixture.Pages[1] false
                     | "reset" -> saveBaselinePageWith sqliteFailure db (Some before) { before with BaselinePageToken = None } fixture.Pages[0] true
-                    | "item" ->
-                        completeBaselineItemWith
-                            sqliteFailure
-                            db
-                            before
-                            (pending
-                             |> Array.find (fun op -> op.Prepared && not op.Terminal))
+                    | "item" -> completeBaselineItemWith sqliteFailure db before (pending |> Array.find (fun op -> op.Prepared && not op.Terminal))
                     | _ -> completeBaselineWith sqliteFailure db before pending)
             )
             |> ignore
@@ -828,7 +811,7 @@ module LibraryBaselineTests =
             do! LibraryBaseline.resumeWith ignore remote fixture.Configuration CancellationToken.None
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((state fixture).Catalog, Is.EqualTo(catalog))
                     Assert.That((state fixture).Baseline.Value.Applied, Is.True)
 
@@ -851,7 +834,7 @@ module LibraryBaselineTests =
             do! resume ignore fixture
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((state fixture).Baseline.Value.Applied, Is.True)
                     Assert.That((state fixture).Catalog, Is.EqualTo(selected))
                     Assert.That(File.ReadAllBytes(target fixture), Is.EqualTo(box fixture.Bytes)))
@@ -906,7 +889,7 @@ module LibraryBaselineTests =
                         match header "Transfer-Encoding", header "Content-Length" with
                         | Some encoding, _ when encoding.Contains("chunked", StringComparison.OrdinalIgnoreCase) -> (readUntil stream "0\r\n\r\n").IsSome
                         | _, Some length ->
-                            let body = Array.zeroCreate<byte> (int length)
+                            let body = Array.zeroCreate<byte>(int length)
                             let mutable read = 0
                             let mutable connected = true
 
@@ -925,7 +908,7 @@ module LibraryBaselineTests =
             let accepted: TcpClient option ref = ref None
 
             let serve =
-                Task.Run (fun () ->
+                Task.Run(fun () ->
                     try
                         while not cancellation.IsCancellationRequested do
                             use client = listener.AcceptTcpClient()
@@ -975,18 +958,16 @@ module LibraryBaselineTests =
                 cancellation.Cancel()
                 listener.Stop()
 
-                lock gate (fun () ->
-                    accepted.Value
-                    |> Option.iter (fun client -> client.Dispose()))
+                lock gate (fun () -> accepted.Value |> Option.iter (fun client -> client.Dispose()))
 
-                stopped.Value <-
-                    (serve :> IAsyncResult)
-                        .AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5.0))
+                stopped.Value <- (serve :> IAsyncResult).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5.0))
 
             // Reached only when the action succeeded, so a server that didn't stop can't hide the action's own failure.
-            if not stopped.Value then invalidOp "The loopback Library server didn't stop."
+            if not stopped.Value then
+                invalidOp "The loopback Library server didn't stop."
 
-            if serve.IsFaulted then raise serve.Exception
+            if serve.IsFaulted then
+                raise serve.Exception
         }
 
     /// Even an unchanged file can't be declared current until capture can read it again.
@@ -1001,10 +982,7 @@ module LibraryBaselineTests =
             let page: LibraryChangePageDto = { Changes = [||]; LastCursor = (state fixture).AppliedCursor; HasMore = false }
             let run () = LibrarySynchronization.run configuration "lock-test" CancellationToken.None
 
-            let relative =
-                Path
-                    .GetRelativePath(configuration.RootDirectory, target fixture)
-                    .Replace('\\', '/')
+            let relative = Path.GetRelativePath(configuration.RootDirectory, target fixture).Replace('\\', '/')
 
             do!
                 withLibraryServer
@@ -1083,9 +1061,7 @@ module LibraryBaselineTests =
                                         DeletedBy = "another copy"
                                         DeleteCursor = cursor
                                         LastNamespace = item.Namespace.Value
-                                        LastContentVersionId =
-                                            item.Content
-                                            |> Option.map (fun content -> content.ContentVersionId)
+                                        LastContentVersionId = item.Content |> Option.map (fun content -> content.ContentVersionId)
                                     }
                         }
                     Conflict = None
@@ -1094,13 +1070,11 @@ module LibraryBaselineTests =
             let folderDelete = deleted folder "folder-delete-cursor"
 
             do!
-                withCatalogServer
-                    (fun () -> fixture.Catalog.Value)
-                    (fun () ->
-                        task {
-                            do! LibrarySynchronization.applyChangeWith ignore configuration "file-delete" (state fixture) (deleted file "file-delete-cursor")
-                            do! LibrarySynchronization.applyChangeWith ignore configuration "folder-delete" (state fixture) folderDelete
-                        })
+                withCatalogServer (fun () -> fixture.Catalog.Value) (fun () ->
+                    task {
+                        do! LibrarySynchronization.applyChangeWith ignore configuration "file-delete" (state fixture) (deleted file "file-delete-cursor")
+                        do! LibrarySynchronization.applyChangeWith ignore configuration "folder-delete" (state fixture) folderDelete
+                    })
 
             let applied =
                 operations fixture
@@ -1111,7 +1085,7 @@ module LibraryBaselineTests =
                 |> Array.find (fun item -> item.ItemId = folder.ItemId)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(applied.Terminal, Is.True, "The folder delete completes.")
                     Assert.That(applied.EchoPending, Is.False, "A kept folder isn't a removal for Watch to echo.")
                     Assert.That(localFolder.Tombstone.IsSome, Is.True, "The folder is deleted on this copy.")
@@ -1120,9 +1094,7 @@ module LibraryBaselineTests =
 
                     Assert.That(
                         operations fixture
-                        |> Array.filter (fun operation ->
-                            operation.Direction = "local"
-                            && not operation.Terminal)
+                        |> Array.filter (fun operation -> operation.Direction = "local" && not operation.Terminal)
                         |> Array.length,
                         Is.EqualTo(1),
                         "The save is still pending, captured once."
@@ -1181,9 +1153,7 @@ module LibraryBaselineTests =
                                     DeletedBy = "another copy"
                                     DeleteCursor = cursor
                                     LastNamespace = item.Namespace.Value
-                                    LastContentVersionId =
-                                        item.Content
-                                        |> Option.map (fun content -> content.ContentVersionId)
+                                    LastContentVersionId = item.Content |> Option.map (fun content -> content.ContentVersionId)
                                 }
                     }
 
@@ -1199,21 +1169,19 @@ module LibraryBaselineTests =
                 ]
 
             do!
-                withCatalogServer
-                    (fun () -> fixture.Catalog.Value)
-                    (fun () ->
-                        task {
-                            do!
-                                LibrarySynchronization.applyChangeWith
-                                    ignore
-                                    configuration
-                                    "outer-rename"
-                                    (state fixture)
-                                    (change ChangeKind.Rename "outer-rename" renamed)
+                withCatalogServer (fun () -> fixture.Catalog.Value) (fun () ->
+                    task {
+                        do!
+                            LibrarySynchronization.applyChangeWith
+                                ignore
+                                configuration
+                                "outer-rename"
+                                (state fixture)
+                                (change ChangeKind.Rename "outer-rename" renamed)
 
-                            for delete in deletes do
-                                do! LibrarySynchronization.applyChangeWith ignore configuration "delete" (state fixture) delete
-                        })
+                        for delete in deletes do
+                            do! LibrarySynchronization.applyChangeWith ignore configuration "delete" (state fixture) delete
+                    })
 
             let applied =
                 deletes
@@ -1222,28 +1190,16 @@ module LibraryBaselineTests =
                     |> Array.find (fun operation -> operation.OperationId = delete.OperationId))
 
             Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(
-                        applied
-                        |> List.forall (fun operation -> operation.Terminal),
-                        Is.True,
-                        "Every delete completes."
-                    )
+                Action(fun () ->
+                    Assert.That(applied |> List.forall (fun operation -> operation.Terminal), Is.True, "Every delete completes.")
 
-                    Assert.That(
-                        applied
-                        |> List.exists (fun operation -> operation.EchoPending),
-                        Is.False,
-                        "No delete leaves an echo."
-                    )
+                    Assert.That(applied |> List.exists (fun operation -> operation.EchoPending), Is.False, "No delete leaves an echo.")
 
                     Assert.That(File.ReadAllText(movedFile), Is.EqualTo(text), "The save stays where the rename put it.")
 
                     Assert.That(
                         operations fixture
-                        |> Array.filter (fun operation ->
-                            operation.Direction = "local"
-                            && not operation.Terminal)
+                        |> Array.filter (fun operation -> operation.Direction = "local" && not operation.Terminal)
                         |> Array.length,
                         Is.EqualTo(1),
                         "The save is still pending, captured once."
@@ -1289,7 +1245,7 @@ module LibraryBaselineTests =
             do! LibraryBaseline.resumeWith ignore remote fixture.Configuration CancellationToken.None
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That((state fixture).Catalog, Is.EqualTo(added))
                     Assert.That((state fixture).Baseline.Value.Applied, Is.True)
                     Assert.That(Directory.Exists(Path.Combine(fixture.Configuration.RootDirectory, "Added")), Is.True)
