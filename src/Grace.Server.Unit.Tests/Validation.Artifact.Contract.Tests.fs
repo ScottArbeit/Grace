@@ -5,9 +5,11 @@ open Grace.Shared.Parameters.Validation
 open Grace.Shared.Validation
 open Grace.Shared.Validation.Errors
 open Grace.Types.Artifact
+open Grace.Types.Validation
 open NodaTime
 open NUnit.Framework
 open System
+open System.Threading.Tasks
 
 /// Covers validation Artifact Contract behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -83,11 +85,81 @@ type ValidationArtifactContractTests() =
 
         Assert.That(parsed, Is.EqualTo(ArtifactType.Other "CustomOutput"))
 
+    /// Listing keeps both required and optional definitions on the selected Branch across pages.
+    [<Test>]
+    member _.ListValidationSetsReturnsOnlyLiveSetsForTheSelectedBranch() =
+        task {
+            let repositoryId, branchId = Guid.NewGuid(), Guid.NewGuid()
+            let required = { Name = "build"; Version = "1"; ExecutionMode = ValidationExecutionMode.Synchronous; RequiredForApply = true }
+            let optional = { required with Name = "lint"; Version = "2"; RequiredForApply = false }
+
+            let first =
+                { ValidationSetDto.Default with
+                    RepositoryId = repositoryId
+                    TargetBranchId = branchId
+                    ValidationSetId = Guid.NewGuid()
+                    Validations = [ required; optional ]
+                }
+
+            let newer = { first with ValidationSetId = Guid.NewGuid(); CreatedAt = Instant.FromUtc(2026, 12, 26, 0, 0); Validations = [ optional ] }
+            let deleted = { first with ValidationSetId = Guid.NewGuid(); DeletedAt = Some newer.CreatedAt }
+            let other = { first with ValidationSetId = Guid.NewGuid(); TargetBranchId = Guid.NewGuid() }
+
+            /// Use the Repository reader's page fold and ordering with in-memory rows.
+            let read (repository: Guid) eligible (correlationId: string) =
+                Assert.That(repository, Is.EqualTo(repositoryId))
+                Assert.That(correlationId, Is.EqualTo("list"))
+
+                [ [ first; other ]; [ deleted; newer ] ]
+                |> List.fold (Grace.Actors.Services.collectValidationSets eligible) []
+                |> Grace.Actors.Services.orderValidationSets
+                |> Task.FromResult
+
+            let! result = ValidationSet.listForBranch read repositoryId (string branchId) "list"
+            Assert.That(result, Is.EqualTo(Ok [ newer; first ]: Result<ValidationSetDto list, ValidationSetError>))
+
+            let! empty = ValidationSet.listForBranch read repositoryId (string (Guid.NewGuid())) "list"
+            Assert.That(empty, Is.EqualTo(Ok []: Result<ValidationSetDto list, ValidationSetError>))
+        }
+
+    /// An omitted or invalid Branch must fail before the Repository scan starts.
+    [<Test>]
+    member _.ListValidationSetsRejectsInvalidBranchIdsBeforeReading() =
+        task {
+            /// A read would incorrectly accept a request without a usable Branch.
+            let unexpectedRead _ _ _ = failwith "Unexpected ValidationSet read."
+
+            for raw in
+                [
+                    null
+                    ""
+                    " "
+                    "invalid"
+                    string Guid.Empty
+                ] do
+                let! result = ValidationSet.listForBranch unexpectedRead (Guid.NewGuid()) raw "invalid"
+                Assert.That(result, Is.EqualTo(Error ValidationSetError.InvalidTargetBranchId: Result<ValidationSetDto list, ValidationSetError>))
+        }
+
+    /// A failed page must not look like a successful empty list.
+    [<Test>]
+    member _.ListValidationSetsPropagatesReadFailure() =
+        task {
+            /// Simulate a failed continuation in the Repository query.
+            let failedRead _ _ _ = Task.FromException<ValidationSetDto list>(TimeoutException())
+
+            try
+                let! _ = ValidationSet.listForBranch failedRead (Guid.NewGuid()) (string (Guid.NewGuid())) "timeout"
+                Assert.Fail("The failed read returned a list.")
+            with
+            | :? TimeoutException -> ()
+        }
+
     /// Verifies that validation Result Requires Steps Computation Attempt When Promotion Set Scope Is Provided.
     [<Test>]
     member _.ValidationResultRequiresStepsComputationAttemptWhenPromotionSetScopeIsProvided() =
         let parameters = RecordValidationResultParameters()
-        parameters.ValidationName <- "quick-scan"
+        parameters.ValidationName <- "unit-tests"
         parameters.ValidationVersion <- "1.0"
         parameters.Status <- "Pass"
         parameters.PromotionSetId <- Guid.NewGuid().ToString()
@@ -105,7 +177,7 @@ type ValidationArtifactContractTests() =
     [<Test>]
     member _.ValidationResultAcceptsValidPromotionSetScope() =
         let parameters = RecordValidationResultParameters()
-        parameters.ValidationName <- "quick-scan"
+        parameters.ValidationName <- "unit-tests"
         parameters.ValidationVersion <- "1.0"
         parameters.Status <- "Pass"
         parameters.PromotionSetId <- Guid.NewGuid().ToString()

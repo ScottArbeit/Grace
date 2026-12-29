@@ -14,13 +14,22 @@ open System.Threading.Tasks
 /// SDK entry point for repository lifecycle, settings, branches, and reference lookup endpoints.
 type Repository() =
 
+    /// Waits for the result before printing the diagnostic so a refusal can be rendered on its own.
+    static member internal CreateWith(parameters: CreateRepositoryParameters, post: CreateRepositoryParameters * string -> Task<GraceResult<string>>) =
+        task {
+            let! result = post (parameters |> ensureCorrelationIdIsSet, $"repository/{nameof (Repository.Create)}")
+
+            if Result.isOk result then
+                logToConsole $"Creating repository: RepositoryId: {parameters.RepositoryId}; RepositoryName: {parameters.RepositoryName}."
+
+            return result
+        }
+
     /// <summary>
     /// Registers repository metadata under the requested organization.
     /// </summary>
     /// <param name="parameters">Values to use when creating the new repository.</param>
-    static member public Create(parameters: CreateRepositoryParameters) =
-        logToConsole $"Creating repository: RepositoryId: {parameters.RepositoryId}; RepositoryName: {parameters.RepositoryName}."
-        postServer<CreateRepositoryParameters, String> (parameters |> ensureCorrelationIdIsSet, $"repository/{nameof (Repository.Create)}")
+    static member public Create(parameters: CreateRepositoryParameters) = Repository.CreateWith(parameters, postServer<CreateRepositoryParameters, String>)
 
     /// <summary>
     /// Initializes repository storage and default branch state after the repository record exists.

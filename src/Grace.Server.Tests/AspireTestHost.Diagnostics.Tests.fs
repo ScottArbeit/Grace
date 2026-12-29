@@ -723,6 +723,9 @@ type UnfinishedStartReportTests() =
 /// - a dependency that exited before the start is waited for;
 /// - the start goes on although a dependency exited;
 /// - the start doesn't go on once every dependency is healthy;
+/// - an unhealthy dependency stalls the start or the timeout names the wrong wait;
+/// - SQL Server exits after the wait expired and the test host retries the timeout;
+/// - a genuine SQL Server exit no longer gets its one retry;
 /// - a resource that doesn't wait for SQL Server fails because SQL Server exited.
 [<TestFixture>]
 type DependencyExitDuringStartTests() =
@@ -762,8 +765,15 @@ type DependencyExitDuringStartTests() =
     /// true, the resource calls WaitFor on the database only, as the AppHost does. Aspire then has to add the wait for SQL
     /// Server, the database's parent, or an exit of SQL Server alone goes unnoticed. `act` gets the start, a way to publish
     /// a new state by resource name, and whether the handler after the guard ran. That handler is the test's own and
-    /// stands in for Aspire's wait, which isn't registered here.
-    let duringStartAsync waits sqlState databaseState (act: Task -> (string -> CustomResourceSnapshot -> Task) -> (unit -> bool) -> Task<unit>) =
+    /// stands in for Aspire's wait, which isn't registered here. The last two arguments let the test check the failure
+    /// the host would see if Aspire marked the resource FailedToStart and returned from StartAsync.
+    let duringStartWithTimeoutAsync
+        timeout
+        waits
+        sqlState
+        databaseState
+        (act: Task -> (string -> CustomResourceSnapshot -> Task) -> (unit -> bool) -> (unit -> unit) -> ResourceNotificationService -> Task<unit>)
+        =
         task {
             let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
             let sql = builder.AddSqlServer("operations-sql")
@@ -775,7 +785,7 @@ type DependencyExitDuringStartTests() =
                 server.WaitFor(builder.CreateResourceBuilder<IResource>(operations.Resource))
                 |> ignore
 
-            AspireTestHost.failStartWhenDependencyExits builder
+            let checkTimeout = AspireTestHost.guardDependencyWaits timeout builder
 
             let later = Collections.Concurrent.ConcurrentQueue<string>()
 
@@ -797,8 +807,12 @@ type DependencyExitDuringStartTests() =
             do! publish "operations" databaseState
 
             let start = builder.Eventing.PublishAsync(BeforeResourceStartedEvent(server.Resource, app.Services))
-            do! act start publish (fun () -> not later.IsEmpty)
+            do! act start publish (fun () -> not later.IsEmpty) checkTimeout notifications
         }
+
+    /// Gives the exit and success cases more time than their own assertion deadline.
+    let duringStartAsync waits sqlState databaseState (act: Task -> (string -> CustomResourceSnapshot -> Task) -> (unit -> bool) -> Task<unit>) =
+        duringStartWithTimeoutAsync (TimeSpan.FromMinutes 1.0) waits sqlState databaseState (fun start publish wentOn _ _ -> act start publish wentOn)
 
     /// Checks that a start failed because the named dependency exited, and went no further. A start that still waits times out.
     let assertFailedAsync (exiting: string) (start: Task) (wentOn: unit -> bool) =
@@ -871,15 +885,19 @@ type DependencyExitDuringStartTests() =
     [<Test>]
     member _.AnEarlierExitFailsTheStart() = duringStartAsync true exited exited (fun start _ wentOn -> assertFailedAsync "operations-sql" start wentOn)
 
-    /// The start goes on once every dependency is healthy, and not before.
+    /// A slow start can still succeed after repeated unhealthy reports. It must wait for both dependencies.
     [<Test>]
     member _.TheStartGoesOnOnceEveryDependencyIsHealthy() =
-        duringStartAsync true unhealthy unhealthy (fun start publish wentOn ->
+        duringStartWithTimeoutAsync (TimeSpan.FromMinutes 1.0) true unhealthy unhealthy (fun start publish wentOn checkTimeout _ ->
             task {
+                do! publish "operations-sql" unhealthy
+                do! Task.Delay(TimeSpan.FromMilliseconds 50.0)
+                Assert.That(start.IsCompleted, Is.False)
                 do! publish "operations-sql" healthy
                 Assert.That(wentOn (), Is.False, "The database isn't healthy yet.")
                 do! publish "operations" healthy
                 do! start.WaitAsync(TimeSpan.FromSeconds 30.0)
+                checkTimeout ()
                 Assert.That(wentOn (), Is.True)
             })
 
@@ -891,6 +909,64 @@ type DependencyExitDuringStartTests() =
                 do! start.WaitAsync(TimeSpan.FromSeconds 30.0)
                 Assert.That(wentOn (), Is.True)
             })
+
+    /// The deadline must stop the actual wait, identify both resources and survive a later SQL exit.
+    [<TestCase("operations-sql", false)>]
+    [<TestCase("operations", true)>]
+    member _.AnExpiredWaitNeverRetries(dependency: string, lateExit: bool) =
+        let sql = if dependency = "operations" then healthy else unhealthy
+
+        duringStartWithTimeoutAsync (TimeSpan.FromSeconds 1.0) true sql unhealthy (fun start publish wentOn checkTimeout notifications ->
+            task {
+                let! error = Assert.ThrowsAsync<TimeoutException>(fun () -> start.WaitAsync(TimeSpan.FromSeconds 30.0))
+                Assert.That(error.Message, Does.Contain("'grace-server'"))
+                Assert.That(error.Message, Does.Contain($"'{dependency}'"))
+                Assert.That(error.Message, Does.Contain("healthy"))
+                Assert.That(wentOn (), Is.False)
+
+                // Aspire can return from StartAsync with just a failed resource, without throwing the handler's error.
+                let reported = Assert.Throws<TimeoutException>(fun () -> checkTimeout ())
+                Assert.That(reported, Is.SameAs error)
+
+                if lateExit then do! publish "operations-sql" exited
+
+                let mutable attempts = 0
+
+                let attempt () =
+                    task {
+                        attempts <- attempts + 1
+                        return AspireTestHost.raiseServerStartFailure checkTimeout notifications "server failed" (Exception())
+                    }
+
+                let! failure = Assert.ThrowsAsync<TimeoutException>(fun () -> AspireTestHost.retryOnceAfterSqlServerExitAsync attempt :> Task)
+                Assert.That(failure, Is.SameAs error)
+                Assert.That(attempts, Is.EqualTo 1)
+            })
+
+    /// An observed exit during the wait still reaches the existing retry. Each attempt gets a fresh guard.
+    [<Test>]
+    member _.AnExitBeforeTheDeadlineStillRetriesOnce() =
+        task {
+            let mutable attempts = 0
+
+            let attempt () =
+                task {
+                    attempts <- attempts + 1
+
+                    do!
+                        duringStartWithTimeoutAsync (TimeSpan.FromMinutes 1.0) true unhealthy unhealthy (fun start publish wentOn checkTimeout notifications ->
+                            task {
+                                do! publish "operations-sql" exited
+                                do! assertFailedAsync "operations-sql" start wentOn
+                                AspireTestHost.raiseServerStartFailure checkTimeout notifications "server failed" (Exception())
+                            })
+
+                    return failwith "The exit did not fail startup."
+                }
+
+            let! _ = Assert.ThrowsAsync<AspireTestHost.SqlServerExitedException>(fun () -> AspireTestHost.retryOnceAfterSqlServerExitAsync attempt :> Task)
+            Assert.That(attempts, Is.EqualTo 2)
+        }
 
 /// Covers the logs a failed hosted start puts in its report. Real processes that only print a file or wait stand in for the
 /// Docker CLI, and the server log is a file this test writes. Nothing calls Docker, Aspire or Grace.Server.

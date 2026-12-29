@@ -180,9 +180,7 @@ module ApplicationContext =
     let private applyLocalEmulatorSettings (config: IConfiguration) =
         let useLocalEmulatorSettings =
             not useManagedIdentity
-            && (isGraceTesting
-                || isLocalDebugEnvironment
-                || isLocalEndpoint config)
+            && (isGraceTesting || isLocalDebugEnvironment || isLocalEndpoint config)
 
         if useLocalEmulatorSettings then
             // The CosmosDB emulator uses a self-signed certificate, and, by default, HttpClient will refuse
@@ -202,6 +200,8 @@ module ApplicationContext =
             // When using the CosmosDB Emulator, these settings help with connectivity.
             cosmosClientOptions.LimitToEndpoint <- true
             cosmosClientOptions.ConnectionMode <- ConnectionMode.Gateway
+
+        useLocalEmulatorSettings
 
     /// Resolves resolve setting data from request or repository state.
     let private resolveSetting (config: IConfiguration) (name: string) =
@@ -294,10 +294,7 @@ module ApplicationContext =
 
                 let useManagedIdentity = AzureEnvironment.useManagedIdentityForServiceBus
 
-                if
-                    not useManagedIdentity
-                    && String.IsNullOrWhiteSpace(serviceBusConnectionString)
-                then
+                if not useManagedIdentity && String.IsNullOrWhiteSpace(serviceBusConnectionString) then
                     invalidOp
                         $"Environment variable '{EnvironmentVariables.AzureServiceBusConnectionString}' must be set when {EnvironmentVariables.GracePubSubSystem} is {GracePubSubSystem.AzureServiceBus} and you're not using a managed identity."
 
@@ -334,8 +331,7 @@ module ApplicationContext =
 
         if
             String.IsNullOrEmpty(fullyQualifiedNamespace)
-            || fullyQualifiedNamespace
-               |> Seq.exists Char.IsControl
+            || fullyQualifiedNamespace |> Seq.exists Char.IsControl
         then
             placeholder
         else
@@ -356,9 +352,7 @@ module ApplicationContext =
                     let plainHost =
                         host.Length <= 253
                         && host
-                           |> Seq.forall (fun c ->
-                               Char.IsAsciiLetterOrDigit(c)
-                               || ".-:[]".Contains(c))
+                           |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit(c) || ".-:[]".Contains(c))
 
                     if not plainHost then placeholder
                     elif uri.Port > 0 then $"{host}:{uri.Port}"
@@ -434,7 +428,7 @@ module ApplicationContext =
                 if isNull configuration then
                     invalidOp "Configuration must be set before initializing ApplicationContext."
 
-                applyLocalEmulatorSettings configuration
+                let emulatorConfigured = applyLocalEmulatorSettings configuration
 
                 let cosmosDatabaseName = resolveSetting configuration EnvironmentVariables.AzureCosmosDBDatabaseName
                 let cosmosContainerName = resolveSetting configuration EnvironmentVariables.AzureCosmosDBContainerName
@@ -457,13 +451,14 @@ module ApplicationContext =
 
                 // Inject things into Actor Services.
                 setCosmosClient cosmosClient
+                Grace.Actors.Context.localEmulatorClient <- if emulatorConfigured then cosmosClient else null
                 setCosmosContainer cosmosContainer
                 setTimings timings
 
                 configurePubSubSettings () |> setPubSubSettings
 
                 logToConsole "Grace Server is ready."
-            with
-            | ex -> logToConsole ($"{ex.ToStringDemystified()}")
+            with ex ->
+                logToConsole ($"{ex.ToStringDemystified()}")
         }
         :> Task

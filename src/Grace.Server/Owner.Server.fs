@@ -24,7 +24,6 @@ open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Linq
 open System.Threading.Tasks
 
@@ -35,8 +34,6 @@ module Owner =
     type Validations<'T when 'T :> OwnerParameters> = 'T -> ValueTask<Result<unit, OwnerError>> array
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Owner.Server")
-
-    let activitySource = new ActivitySource("Owner")
 
     /// Generic processor for all Owner commands.
     let processCommandWithPostSuccess<'T when 'T :> OwnerParameters>
@@ -52,7 +49,6 @@ module Owner =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -196,7 +192,6 @@ module Owner =
         (answer: 'U -> HttpContext -> Task<HttpContext option>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -273,7 +268,7 @@ module Owner =
                 let validations (parameters: CreateOwnerParameters) =
                     [|
                         Owner.ownerIdDoesNotExist parameters.OwnerId parameters.CorrelationId OwnerIdAlreadyExists
-                        Owner.ownerNameDoesNotExist parameters.OwnerName parameters.CorrelationId OwnerNameAlreadyExists
+                        Owner.ownerNameDoesNotExist None parameters.OwnerName parameters.CorrelationId OwnerNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.
@@ -303,11 +298,13 @@ module Owner =
             task {
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: SetOwnerNameParameters) =
+                    let ownerId = (getGraceIds context).OwnerId
+
                     [|
                         String.isNotEmpty parameters.NewName OwnerError.OwnerNameIsRequired
                         String.isValidGraceName parameters.NewName OwnerError.InvalidOwnerName
                         Owner.ownerIsNotDeleted context parameters.CorrelationId OwnerError.OwnerIsDeleted
-                        Owner.ownerNameDoesNotExist parameters.NewName parameters.CorrelationId OwnerError.OwnerNameAlreadyExists
+                        Owner.ownerNameDoesNotExist (Some ownerId) parameters.NewName parameters.CorrelationId OwnerError.OwnerNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.

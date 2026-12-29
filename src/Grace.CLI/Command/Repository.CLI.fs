@@ -370,8 +370,11 @@ module Repository =
 
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
-    type Create() =
+    type Create internal (create: CreateRepositoryParameters -> Task<GraceResult<string>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Uses the SDK for the registered command.
+        new() = Create(Grace.SDK.Repository.Create)
 
         /// Runs the asynchronous create action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -389,30 +392,25 @@ module Repository =
                     match validateIncomingParameters with
                     | Ok _ ->
                         let parameters = buildCreateParameters graceIds
-
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-
-                                            let! result = Repository.Create(parameters)
-                                            t0.Increment(100.0)
-                                            return result
-                                        })
-                            else
-                                Repository.Create(parameters)
+                        let! result = create parameters
 
                         match result with
                         | Ok returnValue ->
+                            // Only a successful create should leave the completed progress row on the console.
+                            if parseResult |> hasOutput then
+                                AnsiConsole
+                                    .Progress(AutoRefresh = true, AutoClear = false, HideCompleted = false)
+                                    .Columns(progressColumns)
+                                    .Start(fun progressContext ->
+                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
+                                        t0.Increment(100.0))
+
                             let doNotSwitch = parseResult.GetValue(Options.doNotSwitch)
 
                             match saveCreatedRepository doNotSwitch Current updateConfigurationForCommand parameters returnValue with
                             | Ok () -> ()
                             | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
-                        | Error error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                        | Error _ -> ()
 
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
@@ -565,6 +563,9 @@ module Repository =
 
                                                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
 
+                                                    tryFindSavePathCollision graceStatus (List<FileSystemDifference>())
+                                                    |> Option.iter invalidOp
+
                                                     t1.Value <- 100.0
 
                                                     // Local status is committed only after the complete tree and matching Reference succeed.
@@ -587,23 +588,8 @@ module Repository =
 
                                                     let incrementAmount = 100.0 / double fileVersions.Count
 
-                                                    // Loop through the files, and copy them to the object cache if they don't already exist.
-                                                    let plr =
-                                                        Parallel.ForEach(
-                                                            fileVersions,
-                                                            Constants.ParallelOptions,
-                                                            (fun kvp _ ->
-                                                                let fileVersion = kvp.Value
-                                                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                                                if not <| File.Exists(fullObjectPath) then
-                                                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                                                    |> ignore // If the directory already exists, this will do nothing.
-
-                                                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
-
-                                                                t3.Increment(incrementAmount))
-                                                        )
+                                                    // Check every file in the object cache, and copy in the ones that are missing or damaged.
+                                                    do! ensureScannedFilesInObjectCache (fun () -> t3.Increment(incrementAmount)) fileVersions.Values
 
                                                     t3.Value <- 100.0
 
@@ -774,7 +760,9 @@ module Repository =
                                                                             let! sdvResult = DirectoryVersion.SaveDirectoryVersions saveParameters
 
                                                                             match sdvResult with
-                                                                            | Ok result -> succeeded.Enqueue(result)
+                                                                            | Ok result ->
+                                                                                retainSavedReferences directoryVersionGroup saveParameters.DirectoryVersions
+                                                                                succeeded.Enqueue(result)
                                                                             | Error error -> errors.Enqueue(error)
 
                                                                             t6.Increment(
@@ -873,6 +861,7 @@ module Repository =
                                                                 invalidOp "Repository initialization received a mismatched event boundary."
 
                                                             t2.StartTask()
+                                                            do! upsertObjectCache graceStatus.Index.Values
                                                             do! writeGraceStatusFileWithRemoteReferenceBoundary graceStatus boundary CancellationToken.None
                                                             t2.Value <- 100.0
                                                             return graceStatus
