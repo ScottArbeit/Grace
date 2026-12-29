@@ -83,10 +83,7 @@ type ValidationResultRouteIntegrationTests() =
                     promotionSetId
                     promotionSetStepId
                     1
-                    [|
-                        firstArtifactId.ToString()
-                        secondArtifactId.ToString()
-                    |]
+                    [| firstArtifactId.ToString(); secondArtifactId.ToString() |]
 
             let! recorded = ValidationResultIntegrationHelpers.recordBodyAsync correlationId parameters
             let query = Grace.Actors.Services.validationResultQuery (Guid.Parse repositoryId) (Guid.Parse promotionSetId) 1
@@ -120,7 +117,7 @@ type ValidationResultRouteIntegrationTests() =
                 {
                     Name = parameters.ValidationName
                     Version = parameters.ValidationVersion
-                    ExecutionMode = ValidationExecutionMode.Synchronous
+                    ExecutionMode = ValidationExecutionMode.AsyncCallback
                     RequiredForApply = true
                 }
 
@@ -151,9 +148,7 @@ type ValidationResultRouteIntegrationTests() =
             second.Status <- "Skipped"
             let! body = ValidationResultIntegrationHelpers.recordBodyAsync (generateCorrelationId ()) second
 
-            let skipped =
-                (deserialize<GraceReturnValue<ValidationResultDto>> body)
-                    .ReturnValue
+            let skipped = (deserialize<GraceReturnValue<ValidationResultDto>> body).ReturnValue
 
             Assert.That(skipped.Output.Status, Is.EqualTo(ValidationStatus.Skipped))
             let! host = AspireTestHost.startAsync testUserId
