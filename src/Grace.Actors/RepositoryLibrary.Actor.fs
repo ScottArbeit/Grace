@@ -88,12 +88,7 @@ type RepositoryLibraryActor
             services
             LibraryRecords.ReceiptsStorageName
             receiptType
-            (key
-                repositoryId
-                [
-                    "operation"
-                    operationId.ToString("D")
-                ])
+            (key repositoryId [ "operation"; operationId.ToString("D") ])
 
     /// Writes one immutable operation receipt.
     let createReceipt repositoryId (receipt: LibraryReceiptDocument) =
@@ -101,12 +96,7 @@ type RepositoryLibraryActor
             services
             LibraryRecords.ReceiptsStorageName
             receiptType
-            (key
-                repositoryId
-                [
-                    "operation"
-                    receipt.OperationId.ToString("D")
-                ])
+            (key repositoryId [ "operation"; receipt.OperationId.ToString("D") ])
             receipt
 
     /// Returns the stable broker identity for one cursor's wake, so the broker can drop a duplicate sent by repair.
@@ -121,9 +111,10 @@ type RepositoryLibraryActor
         task {
             let slotKey = LibraryDecision.slotKey parent name
 
-            match! LibraryRecords.read<LibraryCurrentSlotDocument> services LibraryRecords.CurrentStorageName slotType (key repositoryId [ "slot"; slotKey ])
-                with
-            | Some (record, etag) when
+            match!
+                LibraryRecords.read<LibraryCurrentSlotDocument> services LibraryRecords.CurrentStorageName slotType (key repositoryId [ "slot"; slotKey ])
+            with
+            | Some(record, etag) when
                 LibraryDecision.parentsEqual record.Slot.Parent parent
                 && LibraryDecision.sameName record.Slot.Name (LibraryDecision.normalizeName name)
                 ->
@@ -138,12 +129,7 @@ type RepositoryLibraryActor
             services
             LibraryRecords.CurrentStorageName
             contentType
-            (key
-                repositoryId
-                [
-                    "content"
-                    contentVersionId.ToString("D")
-                ])
+            (key repositoryId [ "content"; contentVersionId.ToString("D") ])
 
     /// Writes an item projection idempotently at one accepted cursor.
     let writeItem repositoryId cursor (item: LibraryItemDto) =
@@ -156,9 +142,9 @@ type RepositoryLibraryActor
                     LibraryRecords.write services LibraryRecords.CurrentStorageName itemType (key repositoryId [ "item"; item.ItemId.ToString("D") ]) null value
 
                 return ()
-            | Some (current, _) when current.LastCursor = cursor -> return ()
-            | Some (current, _) when current.LastCursor > cursor -> return invalidOp "A newer Library item projection already exists."
-            | Some (_, etag) ->
+            | Some(current, _) when current.LastCursor = cursor -> return ()
+            | Some(current, _) when current.LastCursor > cursor -> return invalidOp "A newer Library item projection already exists."
+            | Some(_, etag) ->
                 let! _ =
                     LibraryRecords.write services LibraryRecords.CurrentStorageName itemType (key repositoryId [ "item"; item.ItemId.ToString("D") ]) etag value
 
@@ -176,9 +162,9 @@ type RepositoryLibraryActor
                 let! _ = LibraryRecords.write services LibraryRecords.CurrentStorageName slotType (key repositoryId [ "slot"; slotKey ]) null value
 
                 return ()
-            | Some (current, _) when current.LastCursor = cursor -> return ()
-            | Some (current, _) when current.LastCursor > cursor -> return invalidOp "A newer Library slot projection already exists."
-            | Some (_, etag) ->
+            | Some(current, _) when current.LastCursor = cursor -> return ()
+            | Some(current, _) when current.LastCursor > cursor -> return invalidOp "A newer Library slot projection already exists."
+            | Some(_, etag) ->
                 let! _ = LibraryRecords.write services LibraryRecords.CurrentStorageName slotType (key repositoryId [ "slot"; slotKey ]) etag value
 
                 return ()
@@ -190,7 +176,7 @@ type RepositoryLibraryActor
             match outcome with
             | LibraryOperationOutcome.AcceptedChange cursor ->
                 match! readChange repositoryId cursor with
-                | Some (record, _) ->
+                | Some(record, _) ->
                     return
                         {
                             OperationId = operationId
@@ -215,10 +201,7 @@ type RepositoryLibraryActor
     let canonicalParent (catalog: LibraryCatalogDto) (parent: LibraryParentDto) =
         match parent.Kind, parent.LibraryPath with
         | "root", Some path ->
-            match
-                catalog.Libraries
-                |> Array.tryFind (LibraryValidation.sameNameIdentity path)
-                with
+            match catalog.Libraries |> Array.tryFind (LibraryValidation.sameNameIdentity path) with
             | Some stored -> { parent with LibraryPath = Some stored }
             | None -> parent
         | _ -> parent
@@ -228,19 +211,14 @@ type RepositoryLibraryActor
         let rec loop visited current =
             task {
                 match current.Kind, current.LibraryPath, current.ItemId with
-                | "root", Some root, None when
-                    catalog.Libraries
-                    |> Array.exists (LibraryValidation.sameNameIdentity root)
-                    ->
+                | "root", Some root, None when catalog.Libraries |> Array.exists (LibraryValidation.sameNameIdentity root) ->
                     // Paths use the catalog's own spelling of the root, which can differ from the caller's in case and
                     // therefore in UTF-8 length. Roots match under the name identity rule, as in canonicalParent.
-                    return
-                        catalog.Libraries
-                        |> Array.find (LibraryValidation.sameNameIdentity root)
+                    return catalog.Libraries |> Array.find (LibraryValidation.sameNameIdentity root)
                 | "item", None, Some itemId when Set.contains itemId visited -> return invalidOp "The Library parent graph contains a cycle."
                 | "item", None, Some itemId ->
                     match! readItem repositoryId itemId with
-                    | Some (record, _) when
+                    | Some(record, _) when
                         record.Item.ItemKind = ItemKind.Directory
                         && record.Item.Tombstone.IsNone
                         && record.Item.Namespace.IsSome
@@ -259,7 +237,7 @@ type RepositoryLibraryActor
     let readOccupant repositoryId parent name =
         task {
             match! readSlot repositoryId parent name with
-            | Some (record, _) -> return true, record.Slot.OccupantItemId
+            | Some(record, _) -> return true, record.Slot.OccupantItemId
             | None -> return false, None
         }
 
@@ -269,8 +247,10 @@ type RepositoryLibraryActor
         task {
             let! upload = actor.Get correlationId
 
-            if upload.LifecycleState = UploadSessionLifecycleState.RetentionPending
-               && upload.FinalizedManifest.IsNone then
+            if
+                upload.LifecycleState = UploadSessionLifecycleState.RetentionPending
+                && upload.FinalizedManifest.IsNone
+            then
                 let! events = actor.GetEvents correlationId
 
                 let expired =
@@ -303,7 +283,7 @@ type RepositoryLibraryActor
 
             match validation with
             | Error reason -> return Error reason
-            | Ok (binding, manifest) ->
+            | Ok(binding, manifest) ->
                 let proposedContent =
                     {
                         ContentVersionId = LibraryDecision.contentVersionId upload.FileContentHash
@@ -324,12 +304,7 @@ type RepositoryLibraryActor
                             services
                             LibraryRecords.CurrentStorageName
                             contentType
-                            (key
-                                repositoryId
-                                [
-                                    "content"
-                                    proposedContent.ContentVersionId.ToString("D")
-                                ])
+                            (key repositoryId [ "content"; proposedContent.ContentVersionId.ToString("D") ])
                             location
 
                     return Ok created
@@ -367,7 +342,7 @@ type RepositoryLibraryActor
                     let transition =
                         result.ReturnValue.Intents
                         |> List.tryPick (function
-                            | IncrementManifestReferenceCount (_, pool, address, revision) -> Some(pool, address, revision)
+                            | IncrementManifestReferenceCount(_, pool, address, revision) -> Some(pool, address, revision)
                             | _ -> None)
 
                     let! counterState = counter.Get correlationId
@@ -380,22 +355,20 @@ type RepositoryLibraryActor
 
                     match!
                         workflow.Start $"{counterOperationId}:fanout" repositoryId pool address ManifestContributionDirection.Increment ranges revision metadata
-                        with
+                    with
                     | Error error -> return invalidOp $"Library manifest workflow failed: {error.Error}"
                     | Ok _ ->
                         let! persisted = workflow.Get correlationId
 
                         if
-                            persisted.LifecycleState
-                            <> ManifestContributionWorkflowLifecycleState.Completed
+                            persisted.LifecycleState <> ManifestContributionWorkflowLifecycleState.Completed
                             || persisted.CompletedRanges.Length <> ranges.Length
-                            || not
-                                (
-                                    ranges
-                                    |> Array.forall (fun expected ->
-                                        persisted.CompletedRanges
-                                        |> Array.exists (fun actual -> actual.Range = expected))
-                                )
+                            || not (
+                                ranges
+                                |> Array.forall (fun expected ->
+                                    persisted.CompletedRanges
+                                    |> Array.exists (fun actual -> actual.Range = expected))
+                            )
                         then
                             return invalidOp "The Library manifest contribution workflow did not complete every retained range."
         }
@@ -414,7 +387,7 @@ type RepositoryLibraryActor
                 counter.CompleteTrackedReference
                     (LibraryTransfer.counterOperationId operationId location.Content.ContentVersionId)
                     (EventMetadata.New correlationId "RepositoryLibraryActor")
-                with
+            with
             | Error error -> return invalidOp $"Library manifest acknowledgement failed: {error.Error}"
             | Ok _ -> return ()
         }
@@ -492,12 +465,9 @@ type RepositoryLibraryActor
             let! location =
                 task {
                     match record.Change.ChangeKind, record.Change.Item.Content with
-                    | changeKind, Some content when
-                        changeKind = ChangeKind.CreateFile
-                        || changeKind = ChangeKind.UpdateContent
-                        ->
+                    | changeKind, Some content when changeKind = ChangeKind.CreateFile || changeKind = ChangeKind.UpdateContent ->
                         match! readContent repositoryId content.ContentVersionId with
-                        | Some (value, _) -> return Some value
+                        | Some(value, _) -> return Some value
                         | None -> return invalidOp "Accepted Library content has no retained manifest."
                     | _ -> return None
                 }
@@ -513,7 +483,7 @@ type RepositoryLibraryActor
             let! completedBeforeAcknowledgement =
                 task {
                     match! readReceipt repositoryId receipt.OperationId with
-                    | Some (existing, _) when existing = receipt -> return true
+                    | Some(existing, _) when existing = receipt -> return true
                     | Some _ -> return invalidOp "The pending Library decision conflicts with its permanent receipt."
                     | None -> return false
                 }
@@ -535,12 +505,8 @@ type RepositoryLibraryActor
                 { control with
                     Pending = None
                     CommittedCursor = record.Cursor
-                    ItemRecordCount =
-                        control.ItemRecordCount
-                        + if record.AddedItemRecord then 1 else 0
-                    SlotRecordCount =
-                        control.SlotRecordCount
-                        + if record.AddedSlotRecord then 1 else 0
+                    ItemRecordCount = control.ItemRecordCount + if record.AddedItemRecord then 1 else 0
+                    SlotRecordCount = control.SlotRecordCount + if record.AddedSlotRecord then 1 else 0
                 }
 
             let! _ = writeControl repositoryId etag committed
@@ -597,10 +563,10 @@ type RepositoryLibraryActor
         task {
             match control.Pending with
             | None -> return ()
-            | Some (LibraryPendingDecision.ItemChange record) ->
+            | Some(LibraryPendingDecision.ItemChange record) ->
                 let! _ = completeItemPending repositoryId etag control record
                 return ()
-            | Some (LibraryPendingDecision.CatalogChange (operationId, requestHash, expectedVersion, chosenVersion, add, path, at, principal)) ->
+            | Some(LibraryPendingDecision.CatalogChange(operationId, requestHash, expectedVersion, chosenVersion, add, path, at, principal)) ->
                 let! _ = completeCatalogPending repositoryId etag control operationId requestHash expectedVersion chosenVersion add path at principal
 
                 return ()
@@ -611,7 +577,7 @@ type RepositoryLibraryActor
         task {
             match! readControl repositoryId with
             | None -> return ()
-            | Some (control, etag) -> do! repairLoaded repositoryId control etag
+            | Some(control, etag) -> do! repairLoaded repositoryId control etag
         }
 
     /// Persists one deterministic rejection as the permanent operation result.
@@ -641,7 +607,7 @@ type RepositoryLibraryActor
         task {
             if control.CommittedCursor > 0L then
                 match! readChange repositoryId control.CommittedCursor with
-                | Some (record, _) ->
+                | Some(record, _) ->
                     do! LibraryQueries.waitForItemCursor services repositoryId record.Change.Item.ItemId control.CommittedCursor CancellationToken.None
                 | None -> invalidOp "The committed Library boundary has no journal record."
         }
@@ -651,8 +617,8 @@ type RepositoryLibraryActor
     let currentControl repositoryId : Task<LibraryControlDocument * string> =
         task {
             match! readControl repositoryId with
-            | Some (control, etag) when control.Pending.IsNone -> return control, etag
-            | Some (control, etag) ->
+            | Some(control, etag) when control.Pending.IsNone -> return control, etag
+            | Some(control, etag) ->
                 do! repairLoaded repositoryId control etag
 
                 match! readControl repositoryId with
@@ -714,15 +680,12 @@ type RepositoryLibraryActor
                 | "root", Some root, None ->
                     // #1134: a root is found under the name identity rule, the way create finds it, and folders and the
                     // file come back under the catalog's spelling of it, which is also its path.
-                    match
-                        catalog.Libraries
-                        |> Array.tryFind (LibraryValidation.sameNameIdentity root)
-                        with
+                    match catalog.Libraries |> Array.tryFind (LibraryValidation.sameNameIdentity root) with
                     | Some configured -> return Some({ current with LibraryPath = Some configured }, configured, [])
                     | None -> return None
                 | "item", None, Some folderId ->
                     match! readItem repositoryId folderId with
-                    | Some (record, _) when
+                    | Some(record, _) when
                         record.Item.ItemKind = ItemKind.Directory
                         && record.Item.Tombstone.IsNone
                         && record.Item.Namespace.IsSome
@@ -730,15 +693,12 @@ type RepositoryLibraryActor
                         let live = record.Item.Namespace.Value
                         let! parentPath = resolveParentPath repositoryId catalog live.Parent
                         return Some(current, parentPath + "/" + live.Name, [])
-                    | Some (record, _) when
-                        record.Item.ItemKind = ItemKind.Directory
-                        && record.Item.Tombstone.IsSome
-                        ->
+                    | Some(record, _) when record.Item.ItemKind = ItemKind.Directory && record.Item.Tombstone.IsSome ->
                         let last = record.Item.Tombstone.Value.LastNamespace
 
                         match! loop last.Parent with
                         | None -> return None
-                        | Some (above, abovePath, steps) ->
+                        | Some(above, abovePath, steps) ->
                             // A folder still to come back is empty: deleting it needed every child deleted first.
                             let! recorded, occupantId = readOccupant repositoryId above last.Name
 
@@ -762,7 +722,7 @@ type RepositoryLibraryActor
 
                             match occupant with
                             | None -> return restored last.Name recorded None
-                            | Some (occupant, _) when occupant.Item.ItemKind = ItemKind.Directory ->
+                            | Some(occupant, _) when occupant.Item.ItemKind = ItemKind.Directory ->
                                 // #1134: the file goes into that live folder, so its path uses the folder's own name, as
                                 // copies will write it. The name identity rule can call a spelling of another length the
                                 // same name.
@@ -770,7 +730,7 @@ type RepositoryLibraryActor
                                 | Some live ->
                                     return Some({ Kind = "item"; LibraryPath = None; ItemId = Some occupant.Item.ItemId }, abovePath + "/" + live.Name, steps)
                                 | None -> return invalidOp "The Library parent does not identify a live directory."
-                            | Some (occupant, _) ->
+                            | Some(occupant, _) ->
                                 let! conflictName, conflictRecorded = chooseConflictSlot repositoryId above abovePath last.Name operationId
 
                                 return
@@ -791,10 +751,7 @@ type RepositoryLibraryActor
             match parent.Kind, parent.LibraryPath, parent.ItemId with
             | "item", None, Some folderId ->
                 match! readItem repositoryId folderId with
-                | Some (record, _) ->
-                    return
-                        record.Item.ItemKind = ItemKind.Directory
-                        && record.Item.Tombstone.IsSome
+                | Some(record, _) -> return record.Item.ItemKind = ItemKind.Directory && record.Item.Tombstone.IsSome
                 | None -> return false
             | _ -> return false
         }
@@ -823,7 +780,7 @@ type RepositoryLibraryActor
                 | "item", Some currentId when Set.contains currentId visited -> return true
                 | "item", Some currentId ->
                     match! readItem repositoryId currentId with
-                    | Some (record, _) when record.Item.Namespace.IsSome -> return! loop (Set.add currentId visited) record.Item.Namespace.Value.Parent
+                    | Some(record, _) when record.Item.Namespace.IsSome -> return! loop (Set.add currentId visited) record.Item.Namespace.Value.Parent
                     | _ -> return false
                 | _ -> return false
             }
@@ -869,12 +826,7 @@ type RepositoryLibraryActor
             services
             LibraryRecords.BaselinesStorageName
             baselineManifestType
-            (key
-                repositoryId
-                [
-                    bootstrapId.ToString("D")
-                    "manifest"
-                ])
+            (key repositoryId [ bootstrapId.ToString("D"); "manifest" ])
 
     /// Reads one immutable baseline shard.
     let readBaselineShard repositoryId (bootstrapId: LibraryBootstrapId) (ordinal: int) =
@@ -882,12 +834,7 @@ type RepositoryLibraryActor
             services
             LibraryRecords.BaselinesStorageName
             baselineShardType
-            (key
-                repositoryId
-                [
-                    bootstrapId.ToString("D")
-                    ordinal.ToString("D8")
-                ])
+            (key repositoryId [ bootstrapId.ToString("D"); ordinal.ToString("D8") ])
 
     /// Loads only the immutable baseline shards intersecting one requested item range.
     let readBaselinePage repositoryId bootstrapId (manifest: LibraryBaselineManifestDocument) offset count =
@@ -901,7 +848,7 @@ type RepositoryLibraryActor
                 if finish > offset && start < offset + count then
                     match! readBaselineShard repositoryId bootstrapId reference.Ordinal with
                     | None -> invalidOp "A published Library baseline references a missing shard."
-                    | Some (shard, _) ->
+                    | Some(shard, _) ->
                         let bytes = LibraryQueries.serializeBaselineShard shard
                         let hash = ContentAddress.computeBlake3Hex bytes
 
@@ -925,7 +872,7 @@ type RepositoryLibraryActor
             let bootstrapId = baselineId repositoryId control.CommittedCursor control.Catalog.Version
 
             match! readBaselineManifest repositoryId bootstrapId with
-            | Some (manifest, _) -> return bootstrapId, manifest
+            | Some(manifest, _) -> return bootstrapId, manifest
             | None ->
                 let references = ResizeArray<LibraryBaselineShardReference>()
                 let mutable current = ResizeArray<LibraryItemDto>()
@@ -949,12 +896,7 @@ type RepositoryLibraryActor
                                 services
                                 LibraryRecords.BaselinesStorageName
                                 baselineShardType
-                                (key
-                                    repositoryId
-                                    [
-                                        bootstrapId.ToString("D")
-                                        ordinal.ToString("D8")
-                                    ])
+                                (key repositoryId [ bootstrapId.ToString("D"); ordinal.ToString("D8") ])
                                 shard
 
                         references.Add { Ordinal = ordinal; Blake3Hash = hash; ItemCount = shard.Items.Length }
@@ -999,12 +941,7 @@ type RepositoryLibraryActor
                         services
                         LibraryRecords.BaselinesStorageName
                         baselineManifestType
-                        (key
-                            repositoryId
-                            [
-                                bootstrapId.ToString("D")
-                                "manifest"
-                            ])
+                        (key repositoryId [ bootstrapId.ToString("D"); "manifest" ])
                         manifest
 
                 return bootstrapId, durable
@@ -1045,19 +982,23 @@ type RepositoryLibraryActor
                         start.LibraryPreparation
                         |> Option.defaultWith (fun () -> invalidArg (nameof start) "A Library upload requires a binding.")
 
-                    if existing.RepositoryId <> start.RepositoryId
-                       || existing.FileContentHash <> start.FileContentHash
-                       || existing.ExpectedSize <> start.ExpectedSize
-                       || actual.OperationId <> expected.OperationId
-                       || actual.PrincipalId <> expected.PrincipalId
-                       || actual.ExpectedSha256 <> expected.ExpectedSha256 then
+                    if
+                        existing.RepositoryId <> start.RepositoryId
+                        || existing.FileContentHash <> start.FileContentHash
+                        || existing.ExpectedSize <> start.ExpectedSize
+                        || actual.OperationId <> expected.OperationId
+                        || actual.PrincipalId <> expected.PrincipalId
+                        || actual.ExpectedSha256 <> expected.ExpectedSha256
+                    then
                         invalidOp "The Library operation is already bound to another upload descriptor."
 
                     // Inactivity expiry starts no new submission window. Only finished uploads get that window.
                     match existing.LifecycleState with
                     | UploadSessionLifecycleState.Expired ->
-                        if existing.UploadSessionId
-                           <> LibraryTransfer.preparedUploadSessionId start.RepositoryId expected.OperationId then
+                        if
+                            existing.UploadSessionId
+                            <> LibraryTransfer.preparedUploadSessionId start.RepositoryId expected.OperationId
+                        then
                             invalidOp "The Library operation is already bound to another upload descriptor."
 
                         return Error RejectionReason.PreparedContentExpired
@@ -1110,15 +1051,15 @@ type RepositoryLibraryActor
                     do! repairPending repositoryId
 
                     match! readReceipt repositoryId operationId with
-                    | Some (existing, _) when existing.RequestHash <> requestHash -> return Error RejectionReason.OperationIdentityMismatch
-                    | Some (existing, _) ->
+                    | Some(existing, _) when existing.RequestHash <> requestHash -> return Error RejectionReason.OperationIdentityMismatch
+                    | Some(existing, _) ->
                         match existing.Outcome with
                         | LibraryOperationOutcome.CatalogResult result -> return Ok result
                         | _ -> return Error RejectionReason.OperationIdentityMismatch
                     | None ->
                         match! readControl repositoryId with
                         | None -> return Error "Library catalog is not initialized."
-                        | Some (control, etag) ->
+                        | Some(control, etag) ->
                             let normalizedResult = LibraryValidation.normalizeRepositoryRelativePath path
 
                             match normalizedResult with
@@ -1236,8 +1177,8 @@ type RepositoryLibraryActor
                     do! repairPending repositoryId
 
                     match! readReceipt repositoryId operationId with
-                    | Some (existing, _) when existing.RequestHash <> requestHash -> return Error RejectionReason.OperationIdentityMismatch
-                    | Some (existing, _) ->
+                    | Some(existing, _) when existing.RequestHash <> requestHash -> return Error RejectionReason.OperationIdentityMismatch
+                    | Some(existing, _) ->
                         match existing.Outcome with
                         | LibraryOperationOutcome.CatalogResult _ -> return Error RejectionReason.OperationIdentityMismatch
                         | outcome ->
@@ -1246,7 +1187,7 @@ type RepositoryLibraryActor
                     | None ->
                         match! readControl repositoryId with
                         | None -> return Error "Library catalog is not initialized."
-                        | Some (control, etag) ->
+                        | Some(control, etag) ->
                             if LibraryDecision.namesRootOutside control.Catalog command then
                                 let! receipt = reject repositoryId operationId requestHash OutcomeKind.StalePolicy control.Catalog
                                 return Ok receipt
@@ -1271,7 +1212,7 @@ type RepositoryLibraryActor
                                 // keeps the bytes readable, and upload cleanup never removes accepted manifests or blocks.
                                 let admitUpload uploadSessionId =
                                     match admittedUpload with
-                                    | Some (admittedOperationId, location) when admittedOperationId = operationId -> Task.FromResult(Ok location)
+                                    | Some(admittedOperationId, location) when admittedOperationId = operationId -> Task.FromResult(Ok location)
                                     | _ -> resolveUpload repositoryId operationId principalId uploadSessionId correlationId
 
                                 // #1144, #1687: commits one deleted folder's return as its own change under
@@ -1299,9 +1240,7 @@ type RepositoryLibraryActor
                                             acceptedRecord cursor requestHash correlationId change None false (not recorded)
                                             |> reserveItem repositoryId etag control
 
-                                        admittedUpload <-
-                                            upload
-                                            |> Option.map (fun location -> operationId, location)
+                                        admittedUpload <- upload |> Option.map (fun location -> operationId, location)
 
                                         try
                                             return! (this :> IRepositoryLibraryActor).Submit command principalId authorization correlationId
@@ -1335,17 +1274,13 @@ type RepositoryLibraryActor
 
                                             let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                             return Ok receipt
-                                        | Some (parent, parentPath, folders) ->
-                                            let restoreOperationIds =
-                                                folders
-                                                |> List.map (fun folder -> folder.Folder)
-                                                |> restoreOperationIdsOf
+                                        | Some(parent, parentPath, folders) ->
+                                            let restoreOperationIds = folders |> List.map (fun folder -> folder.Folder) |> restoreOperationIdsOf
 
                                             let! restoreTaken = anyReceipt repositoryId restoreOperationIds
 
                                             let placement =
-                                                (folders |> List.map (fun folder -> folder.Path))
-                                                @ [ parentPath + "/" + name ]
+                                                (folders |> List.map (fun folder -> folder.Path)) @ [ parentPath + "/" + name ]
                                                 |> List.tryPick (LibraryDecision.placementRejection control.Catalog)
 
                                             match placement with
@@ -1362,10 +1297,7 @@ type RepositoryLibraryActor
                                                     | Some occupantId ->
                                                         task {
                                                             match! readItem repositoryId occupantId with
-                                                            | Some (record, _) when
-                                                                record.Item.Tombstone.IsNone
-                                                                && record.Item.Namespace.IsSome
-                                                                ->
+                                                            | Some(record, _) when record.Item.Tombstone.IsNone && record.Item.Namespace.IsSome ->
                                                                 return Some record.Item
                                                             | _ -> return invalidOp "A Library slot names an item that isn't live."
                                                         }
@@ -1378,9 +1310,7 @@ type RepositoryLibraryActor
                                                 // The slots the folders add are counted with it, so the restore can't stop part way
                                                 // for capacity. Only a free name needs them: a folder still to come back is empty.
                                                 let addedSlots =
-                                                    (folders
-                                                     |> List.filter (fun folder -> not folder.Recorded)
-                                                     |> List.length)
+                                                    (folders |> List.filter (fun folder -> not folder.Recorded) |> List.length)
                                                     + (if recorded then 0 else 1)
 
                                                 let freeNameAtCapacity =
@@ -1407,9 +1337,7 @@ type RepositoryLibraryActor
                                                     let! receipt = reject repositoryId operationId requestHash reason control.Catalog
                                                     return Ok receipt
                                                 | false, Ok upload ->
-                                                    let content =
-                                                        upload
-                                                        |> Option.map (fun location -> location.Content)
+                                                    let content = upload |> Option.map (fun location -> location.Content)
 
                                                     let newItem itemName =
                                                         {
@@ -1430,8 +1358,7 @@ type RepositoryLibraryActor
                                                         }
 
                                                     let contentVersion (value: LibraryContentVersionDto option) =
-                                                        value
-                                                        |> Option.map (fun content -> content.ContentVersionId)
+                                                        value |> Option.map (fun content -> content.ContentVersionId)
 
                                                     match occupant with
                                                     | None when not folders.IsEmpty ->
@@ -1520,7 +1447,7 @@ type RepositoryLibraryActor
                                             | None ->
                                                 let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                                 return Ok receipt
-                                            | Some (parent, parentPath, folders) ->
+                                            | Some(parent, parentPath, folders) ->
                                                 let! recorded, occupant = readOccupant repositoryId parent last.Name
 
                                                 let! name, nameRecorded, conflict =
@@ -1538,25 +1465,19 @@ type RepositoryLibraryActor
                                                     }
 
                                                 let placement =
-                                                    (folders |> List.map (fun folder -> folder.Path))
-                                                    @ [ parentPath + "/" + name ]
+                                                    (folders |> List.map (fun folder -> folder.Path)) @ [ parentPath + "/" + name ]
                                                     |> List.tryPick (LibraryDecision.placementRejection control.Catalog)
 
                                                 // The slots the whole restore adds, counted together so it can't stop part way
                                                 // for capacity.
                                                 let addedSlots =
-                                                    (folders
-                                                     |> List.filter (fun folder -> not folder.Recorded)
-                                                     |> List.length)
+                                                    (folders |> List.filter (fun folder -> not folder.Recorded) |> List.length)
                                                     + (if nameRecorded then 0 else 1)
 
                                                 // Every folder's restore operation is checked, not only the next one's, and
                                                 // before any other refusal, so a taken one refuses the edit before anything
                                                 // is written, a rejection receipt included.
-                                                let restoreOperationIds =
-                                                    folders
-                                                    |> List.map (fun folder -> folder.Folder)
-                                                    |> restoreOperationIdsOf
+                                                let restoreOperationIds = folders |> List.map (fun folder -> folder.Folder) |> restoreOperationIdsOf
 
                                                 let! restoreTaken = anyReceipt repositoryId restoreOperationIds
 
@@ -1625,35 +1546,32 @@ type RepositoryLibraryActor
                                     }
 
                                 match command with
-                                | LibraryChangeCommand.CreateFile (_, _, parent, name, uploadSessionId) ->
+                                | LibraryChangeCommand.CreateFile(_, _, parent, name, uploadSessionId) ->
                                     return! create ItemKind.File ChangeKind.CreateFile parent name (Some uploadSessionId)
 
-                                | LibraryChangeCommand.CreateDirectory (_, _, parent, name) ->
+                                | LibraryChangeCommand.CreateDirectory(_, _, parent, name) ->
                                     return! create ItemKind.Directory ChangeKind.CreateDirectory parent name None
 
-                                | LibraryChangeCommand.UpdateContent (_, _, itemId, namespacePrecondition, contentPrecondition, uploadSessionId) ->
+                                | LibraryChangeCommand.UpdateContent(_, _, itemId, namespacePrecondition, contentPrecondition, uploadSessionId) ->
                                     match! readItem repositoryId itemId with
                                     | None ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemMissing control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when
-                                        current.Item.Tombstone.IsSome
-                                        && current.Item.ItemKind = ItemKind.File
-                                        ->
+                                    | Some(current, _) when current.Item.Tombstone.IsSome && current.Item.ItemKind = ItemKind.File ->
                                         return! restore current.Item namespacePrecondition uploadSessionId
-                                    | Some (current, _) when current.Item.Tombstone.IsSome ->
+                                    | Some(current, _) when current.Item.Tombstone.IsSome ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when current.Item.ItemKind <> ItemKind.File ->
+                                    | Some(current, _) when current.Item.ItemKind <> ItemKind.File ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.KindMismatch control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when
+                                    | Some(current, _) when
                                         namespacePrecondition
                                         |> Option.exists (fun expected -> not (namespaceMatches current.Item expected))
                                         ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.NamespaceChanged control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) ->
+                                    | Some(current, _) ->
                                         match! resolveUpload repositoryId operationId principalId uploadSessionId correlationId with
                                         | Error reason ->
                                             let! receipt = reject repositoryId operationId requestHash reason control.Catalog
@@ -1711,7 +1629,8 @@ type RepositoryLibraryActor
                                                     control.ItemRecordCount
                                                     control.SlotRecordCount
                                                     true
-                                                    (not conflictRecorded) then
+                                                    (not conflictRecorded)
+                                            then
                                                 return Error "The Library current-record capacity has been reached."
                                             else
                                                 let change =
@@ -1728,18 +1647,18 @@ type RepositoryLibraryActor
                                                     acceptedRecord cursor requestHash correlationId change None true (not conflictRecorded)
                                                     |> submit
 
-                                | LibraryChangeCommand.Rename (_, _, itemId, namespacePrecondition, newName) ->
+                                | LibraryChangeCommand.Rename(_, _, itemId, namespacePrecondition, newName) ->
                                     match! readItem repositoryId itemId with
                                     | None ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemMissing control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when current.Item.Tombstone.IsSome ->
+                                    | Some(current, _) when current.Item.Tombstone.IsSome ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when not (namespaceMatches current.Item namespacePrecondition) ->
+                                    | Some(current, _) when not (namespaceMatches current.Item namespacePrecondition) ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.NamespaceChanged control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) ->
+                                    | Some(current, _) ->
                                         let prior = current.Item.Namespace.Value
                                         let normalizedName = LibraryDecision.normalizeName newName
                                         let! destinationRecorded, destinationOccupant = readOccupant repositoryId prior.Parent normalizedName
@@ -1768,7 +1687,8 @@ type RepositoryLibraryActor
                                                 control.ItemRecordCount
                                                 control.SlotRecordCount
                                                 false
-                                                (not destinationRecorded) then
+                                                (not destinationRecorded)
+                                        then
                                             return Error "The Library current-slot capacity has been reached."
                                         else
                                             let ns =
@@ -1785,7 +1705,7 @@ type RepositoryLibraryActor
                                                 acceptedRecord cursor requestHash correlationId change (Some prior) false (not destinationRecorded)
                                                 |> submit
 
-                                | LibraryChangeCommand.Move (_, _, itemId, namespacePrecondition, submittedParent) ->
+                                | LibraryChangeCommand.Move(_, _, itemId, namespacePrecondition, submittedParent) ->
                                     let destinationParent = canonicalParent control.Catalog submittedParent
 
                                     // #1687: a move doesn't bring a deleted destination back.
@@ -1795,16 +1715,16 @@ type RepositoryLibraryActor
                                     | None ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemMissing control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when current.Item.Tombstone.IsSome ->
+                                    | Some(current, _) when current.Item.Tombstone.IsSome ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when not (namespaceMatches current.Item namespacePrecondition) ->
+                                    | Some(current, _) when not (namespaceMatches current.Item namespacePrecondition) ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.NamespaceChanged control.Catalog
                                         return Ok receipt
                                     | Some _ when destinationWasDeleted ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) ->
+                                    | Some(current, _) ->
                                         let prior = current.Item.Namespace.Value
 
                                         let! cycle =
@@ -1841,7 +1761,8 @@ type RepositoryLibraryActor
                                                 control.ItemRecordCount
                                                 control.SlotRecordCount
                                                 false
-                                                (not destinationRecorded) then
+                                                (not destinationRecorded)
+                                        then
                                             return Error "The Library current-slot capacity has been reached."
                                         else
                                             let ns =
@@ -1858,25 +1779,25 @@ type RepositoryLibraryActor
                                                 acceptedRecord cursor requestHash correlationId change (Some prior) false (not destinationRecorded)
                                                 |> submit
 
-                                | LibraryChangeCommand.Delete (_, _, itemId, namespacePrecondition, contentPrecondition) ->
+                                | LibraryChangeCommand.Delete(_, _, itemId, namespacePrecondition, contentPrecondition) ->
                                     match! readItem repositoryId itemId with
                                     | None ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemMissing control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when current.Item.Tombstone.IsSome ->
+                                    | Some(current, _) when current.Item.Tombstone.IsSome ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when not (namespaceMatches current.Item namespacePrecondition) ->
+                                    | Some(current, _) when not (namespaceMatches current.Item namespacePrecondition) ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.NamespaceChanged control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when
+                                    | Some(current, _) when
                                         current.Item.ItemKind = ItemKind.File
                                         && (contentPrecondition.IsNone
                                             || not (contentMatches current.Item contentPrecondition.Value))
                                         ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ContentChanged control.Catalog
                                         return Ok receipt
-                                    | Some (current, _) when current.Item.ItemKind = ItemKind.Directory ->
+                                    | Some(current, _) when current.Item.ItemKind = ItemKind.Directory ->
                                         let parent = { Kind = "item"; LibraryPath = None; ItemId = Some itemId }
                                         do! ensureCommittedVisible repositoryId control
                                         let! hasChildren = LibraryQueries.hasLiveChildren services repositoryId parent CancellationToken.None
@@ -1910,12 +1831,10 @@ type RepositoryLibraryActor
                                             return!
                                                 acceptedRecord cursor requestHash correlationId change (Some prior) false false
                                                 |> submit
-                                    | Some (current, _) ->
+                                    | Some(current, _) ->
                                         let prior = current.Item.Namespace.Value
 
-                                        let priorContent =
-                                            current.Item.Content
-                                            |> Option.map (fun content -> content.ContentVersionId)
+                                        let priorContent = current.Item.Content |> Option.map (fun content -> content.ContentVersionId)
 
                                         let tombstone =
                                             {
@@ -1950,7 +1869,7 @@ type RepositoryLibraryActor
                 match LibraryTokens.tryCursor libraryTokenKey repositoryId contentRevision with
                 | Some cursor when cursor <= control.CommittedCursor ->
                     match! readChange repositoryId cursor with
-                    | Some (record, _) -> return Some record.Change
+                    | Some(record, _) -> return Some record.Change
                     | None -> return None
                 | _ -> return None
             }
@@ -1965,19 +1884,12 @@ type RepositoryLibraryActor
                 let! bootstrapId, manifest = buildBaseline repositoryId control
                 let size = boundedPageSize pageSize
 
-                let total =
-                    manifest.Shards
-                    |> Array.sumBy (fun shard -> shard.ItemCount)
+                let total = manifest.Shards |> Array.sumBy (fun shard -> shard.ItemCount)
 
                 let! items = readBaselinePage repositoryId bootstrapId manifest 0 size
                 let nextOffset = items.Length
 
-                let expires =
-                    SystemClock
-                        .Instance
-                        .GetCurrentInstant()
-                        .Plus(Duration.FromMinutes 15L)
-                        .ToUnixTimeSeconds()
+                let expires = SystemClock.Instance.GetCurrentInstant().Plus(Duration.FromMinutes 15L).ToUnixTimeSeconds()
 
                 return
                     {
@@ -1997,32 +1909,21 @@ type RepositoryLibraryActor
             task {
                 let repositoryId = this.GetPrimaryKey()
 
-                let now =
-                    SystemClock
-                        .Instance
-                        .GetCurrentInstant()
-                        .ToUnixTimeSeconds()
+                let now = SystemClock.Instance.GetCurrentInstant().ToUnixTimeSeconds()
 
                 match LibraryTokens.tryPage libraryTokenKey "baseline" repositoryId now pageToken with
-                | Some (tokenBaseline, offset) when tokenBaseline = bootstrapId.ToString("D") ->
+                | Some(tokenBaseline, offset) when tokenBaseline = bootstrapId.ToString("D") ->
                     match! readBaselineManifest repositoryId bootstrapId with
                     | None -> return None
-                    | Some (manifest, _) ->
+                    | Some(manifest, _) ->
                         let size = boundedPageSize pageSize
 
-                        let total =
-                            manifest.Shards
-                            |> Array.sumBy (fun shard -> shard.ItemCount)
+                        let total = manifest.Shards |> Array.sumBy (fun shard -> shard.ItemCount)
 
                         let! items = readBaselinePage repositoryId bootstrapId manifest offset size
                         let nextOffset = offset + items.Length
 
-                        let expires =
-                            SystemClock
-                                .Instance
-                                .GetCurrentInstant()
-                                .Plus(Duration.FromMinutes 15L)
-                                .ToUnixTimeSeconds()
+                        let expires = SystemClock.Instance.GetCurrentInstant().Plus(Duration.FromMinutes 15L).ToUnixTimeSeconds()
 
                         return
                             Some
@@ -2059,9 +1960,7 @@ type RepositoryLibraryActor
                     return
                         Ok
                             {
-                                Changes =
-                                    selected
-                                    |> Array.map (fun record -> record.Change)
+                                Changes = selected |> Array.map (fun record -> record.Change)
                                 LastCursor = LibraryTokens.cursor libraryTokenKey repositoryId lastPosition
                                 HasMore = hasMore
                             }
@@ -2070,7 +1969,7 @@ type RepositoryLibraryActor
         member this.GetContentLocation contentVersionId _ =
             task {
                 match! readContent (this.GetPrimaryKey()) contentVersionId with
-                | Some (value, _) -> return Some value
+                | Some(value, _) -> return Some value
                 | None -> return None
             }
 

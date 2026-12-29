@@ -25,22 +25,22 @@ module LibraryDecision =
     /// Returns the operation identity embedded in a validated command.
     let operationId =
         function
-        | LibraryChangeCommand.CreateFile (value, _, _, _, _)
-        | LibraryChangeCommand.CreateDirectory (value, _, _, _)
-        | LibraryChangeCommand.UpdateContent (value, _, _, _, _, _)
-        | LibraryChangeCommand.Rename (value, _, _, _, _)
-        | LibraryChangeCommand.Move (value, _, _, _, _)
-        | LibraryChangeCommand.Delete (value, _, _, _, _) -> value
+        | LibraryChangeCommand.CreateFile(value, _, _, _, _)
+        | LibraryChangeCommand.CreateDirectory(value, _, _, _)
+        | LibraryChangeCommand.UpdateContent(value, _, _, _, _, _)
+        | LibraryChangeCommand.Rename(value, _, _, _, _)
+        | LibraryChangeCommand.Move(value, _, _, _, _)
+        | LibraryChangeCommand.Delete(value, _, _, _, _) -> value
 
     /// Returns the normalized request hash embedded in a validated command.
     let requestHash =
         function
-        | LibraryChangeCommand.CreateFile (_, value, _, _, _)
-        | LibraryChangeCommand.CreateDirectory (_, value, _, _)
-        | LibraryChangeCommand.UpdateContent (_, value, _, _, _, _)
-        | LibraryChangeCommand.Rename (_, value, _, _, _)
-        | LibraryChangeCommand.Move (_, value, _, _, _)
-        | LibraryChangeCommand.Delete (_, value, _, _, _) -> value
+        | LibraryChangeCommand.CreateFile(_, value, _, _, _)
+        | LibraryChangeCommand.CreateDirectory(_, value, _, _)
+        | LibraryChangeCommand.UpdateContent(_, value, _, _, _, _)
+        | LibraryChangeCommand.Rename(_, value, _, _, _)
+        | LibraryChangeCommand.Move(_, value, _, _, _)
+        | LibraryChangeCommand.Delete(_, value, _, _, _) -> value
 
     /// Reports whether a change names a Library root, as its parent or destination, that the current catalog no longer
     /// has. #1111 decision 1: that is the only way a catalog change makes a change stale. A change under a live
@@ -48,19 +48,15 @@ module LibraryDecision =
     let namesRootOutside (catalog: LibraryCatalogDto) command =
         let parent =
             match command with
-            | LibraryChangeCommand.CreateFile (_, _, parent, _, _) -> Some parent
-            | LibraryChangeCommand.CreateDirectory (_, _, parent, _) -> Some parent
-            | LibraryChangeCommand.Move (_, _, _, _, destination) -> Some destination
+            | LibraryChangeCommand.CreateFile(_, _, parent, _, _) -> Some parent
+            | LibraryChangeCommand.CreateDirectory(_, _, parent, _) -> Some parent
+            | LibraryChangeCommand.Move(_, _, _, _, destination) -> Some destination
             | LibraryChangeCommand.UpdateContent _
             | LibraryChangeCommand.Rename _
             | LibraryChangeCommand.Delete _ -> None
 
         match parent with
-        | Some { Kind = "root"; LibraryPath = Some root } ->
-            not (
-                catalog.Libraries
-                |> Array.exists (Library.sameNameIdentity root)
-            )
+        | Some { Kind = "root"; LibraryPath = Some root } -> not (catalog.Libraries |> Array.exists (Library.sameNameIdentity root))
         | _ -> false
 
     /// Returns the public change kind represented by a validated command case.
@@ -101,9 +97,7 @@ module LibraryDecision =
 
         let parentIdentity =
             match parent.Kind, parent.LibraryPath, parent.ItemId with
-            | "root", Some root, None ->
-                "root:"
-                + Library.nameIdentity (root.Normalize(NormalizationForm.FormC))
+            | "root", Some root, None -> "root:" + Library.nameIdentity (root.Normalize(NormalizationForm.FormC))
             | "item", None, Some itemId -> "item:" + itemId.ToString("D")
             | _ -> invalidArg (nameof parent) "A Library parent must identify one configured root or directory item."
 
@@ -132,10 +126,8 @@ module LibraryDecision =
     /// The one capacity rule for every change: refuse it when it would add an item record, or a slot record, past the
     /// limit. Creates, conflict copies, renames and moves all use it.
     let exceedsRecordCapacity itemRecordCount slotRecordCount addsItemRecord addsSlotRecord =
-        (addsItemRecord
-         && itemRecordCount >= MaximumRecordCount)
-        || (addsSlotRecord
-            && slotRecordCount >= MaximumRecordCount)
+        (addsItemRecord && itemRecordCount >= MaximumRecordCount)
+        || (addsSlotRecord && slotRecordCount >= MaximumRecordCount)
 
     /// Reports whether a complete repository-relative path is over the Product V1 limit of 1,024 UTF-8 bytes.
     let pathTooLong (path: string) = Encoding.UTF8.GetByteCount path > Library.MaximumPathBytes
@@ -154,8 +146,7 @@ module LibraryDecision =
         documents
         |> Array.choose (fun document ->
             if document.Item.Tombstone.IsNone then
-                document.Item.Namespace
-                |> Option.map (fun ns -> ns, document.Item)
+                document.Item.Namespace |> Option.map (fun ns -> ns, document.Item)
             else
                 None)
         |> Array.iter (fun (ns, item) ->
