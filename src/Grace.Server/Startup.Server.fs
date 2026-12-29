@@ -1247,7 +1247,6 @@ module Application =
                                 htmlString $"<h1>Grace server seems healthy!</h1><br/><p>The current server time is: {getCurrentInstantExtended ()}.</p>"))
                         |> addMetadata (AllowAnonymousAttribute())
                     ]
-                PUT []
                 subRoute
                     "/approval/policy"
                     [
@@ -1539,7 +1538,6 @@ module Application =
                                 |> addMetadata typeof<DirectoryVersion.SaveDirectoryVersionsParameters>
                             ]
                     ]
-                subRoute "/notifications" [ GET [] ]
                 subRoute
                     "/organization"
                     [
@@ -2266,8 +2264,6 @@ module Application =
             if isTesting then
                 schemeBuilder.AddScheme<AuthenticationSchemeOptions, GraceTestAuthHandler>(TestAuth.SchemeName, (fun _ -> ()))
                 |> ignore
-            else
-                schemeBuilder |> ignore
 
             match oidcConfig with
             | Some config ->
