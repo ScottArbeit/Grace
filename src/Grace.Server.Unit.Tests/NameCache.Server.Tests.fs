@@ -29,11 +29,10 @@ type OwnerNameLookupTests() =
 
         let factory =
             ActorTestHarness.grainFactory (fun kind key ->
-                if kind
-                   <> typeof<Grace.Actors.Interfaces.IOwnerNameActor> then
+                if kind <> typeof<Grace.Actors.Interfaces.IOwnerNameActor> then
                     failwith $"Unexpected grain {kind.Name}."
 
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IOwnerNameActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IOwnerNameActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "GetOwnerId" ->
                         reads.Add(unbox<string> key)
@@ -70,11 +69,13 @@ type OwnerNameLookupTests() =
 
         let factory =
             ActorTestHarness.grainFactory (fun kind key ->
-                if kind <> typeof<IOwnerNameActor>
-                   || unbox<string> key <> original.ToLowerInvariant() then
+                if
+                    kind <> typeof<IOwnerNameActor>
+                    || unbox<string> key <> original.ToLowerInvariant()
+                then
                     failwith $"Unexpected name lookup {kind.Name} {key}."
 
-                ActorTestHarness.dispatchProxy<IOwnerNameActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IOwnerNameActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "GetOwnerId" -> box (Task.FromResult(Some ownerId))
                     | "ClearOwnerId" ->
@@ -134,15 +135,11 @@ type NameCacheScopeTests() =
 
     /// Resolves an organization name under an owner through the server's resolver.
     let resolveOrganization (ownerId: OwnerId) organizationName =
-        (Services.resolveOrganizationId ownerId String.Empty organizationName correlationId)
-            .GetAwaiter()
-            .GetResult()
+        (Services.resolveOrganizationId ownerId String.Empty organizationName correlationId).GetAwaiter().GetResult()
 
     /// Resolves a repository name under an owner and organization through the server's resolver.
     let resolveRepository (ownerId: OwnerId) (organizationId: OrganizationId) repositoryName =
-        (Services.resolveRepositoryId ownerId organizationId String.Empty repositoryName correlationId)
-            .GetAwaiter()
-            .GetResult()
+        (Services.resolveRepositoryId ownerId organizationId String.Empty repositoryName correlationId).GetAwaiter().GetResult()
 
     let noOrganization: OrganizationId option = None
     let noRepository: RepositoryId option = None
@@ -436,23 +433,29 @@ type StoredNameTests() =
             /// Models two records in one scope that were renamed in succession.
             let candidate id created current =
                 if kind = "Organization" then
-                    Services.organizationNames [| { Event = Grace.Types.Organization.OrganizationEventType.Created(id, created, ownerId); Metadata = metadata }
-                                                  { Event = Grace.Types.Organization.OrganizationEventType.NameSet "Middle"; Metadata = metadata }
-                                                  { Event = Grace.Types.Organization.OrganizationEventType.NameSet current; Metadata = metadata } |]
+                    Services.organizationNames
+                        [|
+                            { Event = Grace.Types.Organization.OrganizationEventType.Created(id, created, ownerId); Metadata = metadata }
+                            { Event = Grace.Types.Organization.OrganizationEventType.NameSet "Middle"; Metadata = metadata }
+                            { Event = Grace.Types.Organization.OrganizationEventType.NameSet current; Metadata = metadata }
+                        |]
                 else
-                    Services.repositoryNames [| {
-                                                    Event =
-                                                        Grace.Types.Repository.RepositoryEventType.Created(
-                                                            created,
-                                                            id,
-                                                            ownerId,
-                                                            organizationId,
-                                                            ObjectStorageProvider.AzureBlobStorage
-                                                        )
-                                                    Metadata = metadata
-                                                }
-                                                { Event = Grace.Types.Repository.RepositoryEventType.NameSet "Middle"; Metadata = metadata }
-                                                { Event = Grace.Types.Repository.RepositoryEventType.NameSet current; Metadata = metadata } |]
+                    Services.repositoryNames
+                        [|
+                            {
+                                Event =
+                                    Grace.Types.Repository.RepositoryEventType.Created(
+                                        created,
+                                        id,
+                                        ownerId,
+                                        organizationId,
+                                        ObjectStorageProvider.AzureBlobStorage
+                                    )
+                                Metadata = metadata
+                            }
+                            { Event = Grace.Types.Repository.RepositoryEventType.NameSet "Middle"; Metadata = metadata }
+                            { Event = Grace.Types.Repository.RepositoryEventType.NameSet current; Metadata = metadata }
+                        |]
 
             let first = Seq.singleton (candidate firstId "Alpha" "Beta")
             let second = Seq.singleton (candidate secondId "Gamma" "ALPHA")
@@ -497,8 +500,8 @@ type StoredNameTests() =
             try
                 do! Grace.Actors.Owner.saveOwnerEvent oldName (Grace.Types.Owner.OwnerEventType.NameSet newName) clear failWrite
                 Assert.Fail("The failed save must reach the caller.")
-            with
-            | :? InvalidOperationException as ex -> Assert.That(ex.Message, Is.EqualTo "Save failed")
+            with :? InvalidOperationException as ex ->
+                Assert.That(ex.Message, Is.EqualTo "Save failed")
 
             let page = Seq.singleton (Services.ownerNames history)
             let! oldId = resolve oldName [ page ]
@@ -515,7 +518,7 @@ type FailedRenameTests() =
     /// Route the in-memory write through the same storage wrapper that retires failed activations in Grace.
     let wrapWrite (stateName: string) grainId (onRetire: unit -> unit) (state: IPersistentState<'T>) =
         let context =
-            ActorTestHarness.dispatchProxy<IGrainContext> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<IGrainContext>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "Deactivate" ->
                     onRetire ()
@@ -523,20 +526,20 @@ type FailedRenameTests() =
                 | name -> failwith $"Unexpected context call {name}.")
 
         let accessor =
-            ActorTestHarness.dispatchProxy<IGrainContextAccessor> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<IGrainContextAccessor>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "get_GrainContext" -> box context
                 | name -> failwith $"Unexpected accessor call {name}.")
 
         let inner =
-            ActorTestHarness.dispatchProxy<IGrainStorage> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<IGrainStorage>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "WriteStateAsync" -> box (state.WriteStateAsync())
                 | name -> failwith $"Unexpected storage call {name}.")
 
         let storage = RetireOnFailedSave.RetireOnFailedSaveStorage(inner, accessor, Seq.empty) :> IGrainStorage
 
-        ActorTestHarness.dispatchProxy<IPersistentState<'T>> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IPersistentState<'T>>(fun methodInfo arguments ->
             match methodInfo.Name with
             | "WriteStateAsync" -> box (storage.WriteStateAsync(stateName, grainId, GrainState<'T>(state.State)))
             | _ -> methodInfo.Invoke(state, arguments))
@@ -597,11 +600,7 @@ type FailedRenameTests() =
                 Assert.That(retired, Is.True, "The failed activation must not serve its uncommitted event.")
                 Assert.That(store.Writes, Is.EqualTo 0)
 
-                Assert.That(
-                    clearedBeforeWrite,
-                    Is.EquivalentTo [ $"{keyPrefix}current"
-                                      $"{keyPrefix}proposed" ]
-                )
+                Assert.That(clearedBeforeWrite, Is.EquivalentTo [ $"{keyPrefix}current"; $"{keyPrefix}proposed" ])
 
                 let saved = store.Activate().State.ToArray()
 
@@ -609,12 +608,9 @@ type FailedRenameTests() =
                 let lookup name =
                     let mutable pending = true
 
-                    Services.findNameHolder
-                        name
-                        (fun () -> pending)
-                        (fun () ->
-                            pending <- false
-                            Task.FromResult(Seq.singleton (names saved)))
+                    Services.findNameHolder name (fun () -> pending) (fun () ->
+                        pending <- false
+                        Task.FromResult(Seq.singleton (names saved)))
 
                 let! current = lookup "CURRENT"
                 let! proposed = lookup "Proposed"
@@ -722,9 +718,7 @@ type NameLifecycleTests() =
             let! holdsSecond = gate.AcquireAsync [ secondKey ]
 
             // Named second-then-first, this caller still takes the first key, then waits for the second.
-            let wantsBoth =
-                gate.AcquireAsync [ secondKey
-                                    firstKey ]
+            let wantsBoth = gate.AcquireAsync [ secondKey; firstKey ]
 
             let wantsFirst = gate.AcquireAsync [ firstKey ]
 
@@ -775,8 +769,8 @@ type NameLifecycleTests() =
                     try
                         do! deletion ()
                         return false
-                    with
-                    | :? InvalidOperationException -> return true
+                    with :? InvalidOperationException ->
+                        return true
                 }
 
             Assert.That(failed, Is.True)
@@ -810,8 +804,7 @@ type NameLifecycleTests() =
                     lookupHasRead.SetResult()
                     do! allowPublish.Task
 
-                    found
-                    |> Option.iter (publish ownerId organizationName)
+                    found |> Option.iter (publish ownerId organizationName)
 
                     return found
                 }
@@ -847,8 +840,7 @@ type NameLifecycleTests() =
                     task {
                         let found = if recordStored.Value then Some organizationId else None
 
-                        found
-                        |> Option.iter (publish ownerId organizationName)
+                        found |> Option.iter (publish ownerId organizationName)
 
                         return found
                     })
@@ -892,10 +884,7 @@ type NameLifecycleTests() =
                             Task.CompletedTask)
                         erase
 
-                let! first =
-                    Task
-                        .WhenAny(eraseStarted.Task, (deletionTask :> Task))
-                        .WaitAsync(timeout)
+                let! first = Task.WhenAny(eraseStarted.Task, (deletionTask :> Task)).WaitAsync(timeout)
 
                 if not (Object.ReferenceEquals(first, eraseStarted.Task)) then
                     // Surfaces the deletion's fault, if it has one.
@@ -907,8 +896,7 @@ type NameLifecycleTests() =
                         task {
                             let found = if recordStored.Value then Some organizationId else None
 
-                            found
-                            |> Option.iter (publish ownerId organizationName)
+                            found |> Option.iter (publish ownerId organizationName)
 
                             return found
                         })
@@ -944,20 +932,15 @@ module NameLifecycleWiring =
             if current = '/' && charAt (index + 1) = '/' then
                 while index < length && source[index] <> '\n' do
                     index <- index + 1
-            elif current = '('
-                 && charAt (index + 1) = '*'
-                 && charAt (index + 2) <> ')' then
+            elif current = '(' && charAt (index + 1) = '*' && charAt (index + 2) <> ')' then
                 let close = source.IndexOf("*)", index + 2, StringComparison.Ordinal)
                 index <- if close < 0 then length else close + 2
                 output.Append(' ') |> ignore
-            elif current = '"'
-                 && charAt (index + 1) = '"'
-                 && charAt (index + 2) = '"' then
+            elif current = '"' && charAt (index + 1) = '"' && charAt (index + 2) = '"' then
                 let close = source.IndexOf("\"\"\"", index + 3, StringComparison.Ordinal)
                 let finish = if close < 0 then length else close + 3
 
-                output.Append(source, index, finish - index)
-                |> ignore
+                output.Append(source, index, finish - index) |> ignore
 
                 index <- finish
             elif current = '"' then
@@ -983,9 +966,7 @@ module NameLifecycleWiring =
             elif current = '\'' && charAt (index + 2) = '\'' then
                 output.Append(source, index, 3) |> ignore
                 index <- index + 3
-            elif current = '\''
-                 && charAt (index + 1) = '\\'
-                 && charAt (index + 3) = '\'' then
+            elif current = '\'' && charAt (index + 1) = '\\' && charAt (index + 3) = '\'' then
                 output.Append(source, index, 4) |> ignore
                 index <- index + 4
             else
@@ -1009,7 +990,8 @@ module NameLifecycleWiring =
 
         let pattern = StringBuilder()
 
-        if isIdentifier tokens.Head then pattern.Append(@"(?<![\w'])") |> ignore
+        if isIdentifier tokens.Head then
+            pattern.Append(@"(?<![\w'])") |> ignore
 
         tokens
         |> List.iteri (fun position token ->
@@ -1021,7 +1003,9 @@ module NameLifecycleWiring =
 
             pattern.Append(Regex.Escape token) |> ignore)
 
-        if isIdentifier (List.last tokens) then pattern.Append(@"(?![\w'])") |> ignore
+        if isIdentifier (List.last tokens) then
+            pattern.Append(@"(?![\w'])") |> ignore
+
         Regex(pattern.ToString())
 
     /// Counts the places `snippet` occurs in `code` as code.
@@ -1055,7 +1039,8 @@ module NameLifecycleWiring =
             | ')' when not inString ->
                 depth <- depth - 1
 
-                if depth = 0 then close <- index
+                if depth = 0 then
+                    close <- index
             | _ -> ()
 
             index <- index + 1
@@ -1089,21 +1074,22 @@ module NameLifecycleWiring =
         [
             match section code wiring.ReminderArm "| reminderType, state ->" with
             | Error problem -> problem
-            | Ok (_, reminder) ->
-                if countCode reminder "do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId"
-                   <> 1 then
+            | Ok(_, reminder) ->
+                if
+                    countCode reminder "do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId"
+                    <> 1
+                then
                     "The physical-deletion reminder must release names before erasing."
 
             match section code wiring.CommandArm wiring.NextCommandArm with
             | Error problem -> problem
-            | Ok (_, command) ->
-                if countCode command "do! this.ReleaseNamesThenErase metadata.CorrelationId"
-                   <> 1 then
+            | Ok(_, command) ->
+                if countCode command "do! this.ReleaseNamesThenErase metadata.CorrelationId" <> 1 then
                     "The DeletePhysical command must release names before erasing."
 
             match section code "member private this.ReleaseNamesThenErase correlationId =" "override this.OnActivateAsync" with
             | Error problem -> problem
-            | Ok (memberStart, releaseMember) ->
+            | Ok(memberStart, releaseMember) ->
                 for expected in wiring.ReleaseMember do
                     if countCode releaseMember expected <> 1 then
                         $"ReleaseNamesThenErase must contain, once: {expected}"
@@ -1113,19 +1099,12 @@ module NameLifecycleWiring =
                         $"ReleaseNamesThenErase must bind {binding} once."
 
                 let erases =
-                    [
-                        wiring.Erase
-                        "state.ClearStateAsync()"
-                    ]
+                    [ wiring.Erase; "state.ClearStateAsync()" ]
                     |> List.distinct
                     |> List.collect (fun erase -> (codePattern erase).Matches(code) |> Seq.toList)
 
                 match erases with
-                | [ erase ] when
-                    erase.Index >= memberStart
-                    && erase.Index < memberStart + releaseMember.Length
-                    ->
-                    ()
+                | [ erase ] when erase.Index >= memberStart && erase.Index < memberStart + releaseMember.Length -> ()
                 | _ -> "Only ReleaseNamesThenErase may erase the record, after its names are released."
         ]
 
@@ -1157,13 +1136,11 @@ module NameLifecycleWiring =
         [
             match section code wiring.ResolverStart wiring.ResolverEnd with
             | Error problem -> problem
-            | Ok (_, resolver) ->
+            | Ok(_, resolver) ->
                 match findCode resolver wiring.GatedCall 0 with
                 | None -> $"A miss must be looked up under: {wiring.GatedCall}"
                 | Some gated ->
-                    let openIndex =
-                        gated.Index
-                        + Regex.Match(gated.Value, @"\(\s*fun\b").Index
+                    let openIndex = gated.Index + Regex.Match(gated.Value, @"\(\s*fun\b").Index
 
                     let callback = parenthesized resolver openIndex
 
@@ -1178,14 +1155,13 @@ module NameLifecycleWiring =
 
             match section code wiring.LookupStart wiring.ResolverStart with
             | Error problem -> problem
-            | Ok (_, lookup) ->
+            | Ok(_, lookup) ->
                 for expected, times in wiring.LookupCode do
                     if countCode lookup expected <> times then
                         $"{wiring.LookupName} must contain {times} time(s): {expected}"
 
                 for publisher, times in wiring.Publishers do
-                    if countCode lookup publisher <> times
-                       || countCode code publisher <> times then
+                    if countCode lookup publisher <> times || countCode code publisher <> times then
                         $"Only {wiring.LookupName} may publish through {publisher}, {times} time(s)."
         ]
 
@@ -1197,16 +1173,11 @@ type NameLifecycleWiringTests() =
     let actorsDirectory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors"))
 
     /// Reads one Grace.Actors source file, with line endings normalized.
-    let readActorSource (fileName: string) =
-        File
-            .ReadAllText(Path.Combine(actorsDirectory, fileName))
-            .Replace("\r\n", "\n")
+    let readActorSource (fileName: string) = File.ReadAllText(Path.Combine(actorsDirectory, fileName)).Replace("\r\n", "\n")
 
     /// Replaces the only occurrence of `oldText`; fails if the source no longer has exactly one.
     let replaceOnce (oldText: string) (newText: string) (source: string) =
-        let occurrences =
-            (source.Length - source.Replace(oldText, "").Length)
-            / oldText.Length
+        let occurrences = (source.Length - source.Replace(oldText, "").Length) / oldText.Length
 
         Assert.That(occurrences, Is.EqualTo 1, $"The altered copy expects one occurrence of: {oldText}")
         source.Replace(oldText, newText)
@@ -1216,9 +1187,7 @@ type NameLifecycleWiringTests() =
         let index = source.IndexOf(oldText, StringComparison.Ordinal)
         Assert.That(index, Is.GreaterThanOrEqualTo 0, $"The altered copy expects: {oldText}")
 
-        source.Substring(0, index)
-        + newText
-        + source.Substring(index + oldText.Length)
+        source.Substring(0, index) + newText + source.Substring(index + oldText.Length)
 
     /// Checks that the production source passes, every altered copy fails with the problem named, and every copy that
     /// changes layout alone passes.
@@ -1234,8 +1203,7 @@ type NameLifecycleWiringTests() =
             let found = problems (alter source)
 
             Assert.That(
-                found
-                |> List.exists (fun problem -> problem.Contains(expectedProblem)),
+                found |> List.exists (fun problem -> problem.Contains(expectedProblem)),
                 Is.True,
                 $"{name}: expected '{expectedProblem}', found {found}"
             )
@@ -1259,12 +1227,7 @@ type NameLifecycleWiringTests() =
                     "(fun () -> state.ClearStateAsync())"
                 ]
             Erase = "state.ClearStateAsync()"
-            Bindings =
-                [
-                    "ownerId"
-                    "names"
-                    "organizationNameActor"
-                ]
+            Bindings = [ "ownerId"; "names"; "organizationNameActor" ]
         }
 
     let repositoryDeletion: NameLifecycleWiring.PhysicalDeletionWiring =
@@ -1284,13 +1247,7 @@ type NameLifecycleWiringTests() =
                     "(fun () -> this.KeepPermanentlyDeletedRecord(getCurrentInstant ()))"
                 ]
             Erase = "this.KeepPermanentlyDeletedRecord(getCurrentInstant ())"
-            Bindings =
-                [
-                    "ownerId"
-                    "organizationId"
-                    "names"
-                    "repositoryNameActor"
-                ]
+            Bindings = [ "ownerId"; "organizationId"; "names"; "repositoryNameActor" ]
         }
 
     let organizationResolver: NameLifecycleWiring.ResolverWiring =
@@ -1308,11 +1265,7 @@ type NameLifecycleWiringTests() =
                     "memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid", 1
                     "do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId", 1
                 ]
-            Publishers =
-                [
-                    "memoryCache.CreateOrganizationNameEntry", 2
-                    ".SetOrganizationId", 1
-                ]
+            Publishers = [ "memoryCache.CreateOrganizationNameEntry", 2; ".SetOrganizationId", 1 ]
         }
 
     let repositoryResolver: NameLifecycleWiring.ResolverWiring =
@@ -1329,11 +1282,7 @@ type NameLifecycleWiringTests() =
                     "memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId", 2
                     "do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId", 1
                 ]
-            Publishers =
-                [
-                    "memoryCache.CreateRepositoryNameEntry", 2
-                    ".SetRepositoryId", 1
-                ]
+            Publishers = [ "memoryCache.CreateRepositoryNameEntry", 2; ".SetRepositoryId", 1 ]
         }
 
     [<Test>]
@@ -1479,12 +1428,17 @@ type NameLifecycleWiringTests() =
     member _.``the repository resolver publishes a name only from a lookup under its scoped name gate``() =
         let write = "memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId\n"
 
+        let source = readActorSource "Services.Actor.fs"
+        let key = "repositoryNameKey ownerId organizationId repositoryName"
+        let keyList = Regex.Match(source, @"\[\s*" + Regex.Escape(key) + @"\s*\]")
+        Assert.That(keyList.Success, Is.True, "Expected the repository name gate's key list.")
+
         assertCatches
             (NameLifecycleWiring.resolverProblems repositoryResolver)
-            (readActorSource "Services.Actor.fs")
+            source
             [
                 "the gate is keyed without the organization",
-                replaceOnce "repositoryNameKey ownerId organizationId repositoryName\n" "repositoryNameKey ownerId OrganizationId.Empty repositoryName\n",
+                replaceOnce key "repositoryNameKey ownerId OrganizationId.Empty repositoryName",
                 "A miss must be looked up under"
 
                 "the name-actor path stops publishing to the MemoryCache",
@@ -1502,8 +1456,11 @@ type NameLifecycleWiringTests() =
                 "Only lookupRepositoryIdByName may publish through memoryCache.CreateRepositoryNameEntry"
             ]
             [
-                "the gate's key list on one line",
+                "the gate's key list with different line breaks",
                 replaceOnce
-                    "[\n                                repositoryNameKey ownerId organizationId repositoryName\n                            ]"
-                    "[ repositoryNameKey ownerId organizationId repositoryName ]"
+                    keyList.Value
+                    (if keyList.Value.Contains('\n') then
+                         $"[ {key} ]"
+                     else
+                         $"[\n                                {key}\n                            ]")
             ]
