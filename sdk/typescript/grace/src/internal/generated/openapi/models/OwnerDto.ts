@@ -20,13 +20,6 @@ import {
     OwnerTypeToJSON,
     OwnerTypeToJSONTyped,
 } from './OwnerType.js';
-import type { BranchDtoUpdatedAt } from './BranchDtoUpdatedAt.js';
-import {
-    BranchDtoUpdatedAtFromJSON,
-    BranchDtoUpdatedAtFromJSONTyped,
-    BranchDtoUpdatedAtToJSON,
-    BranchDtoUpdatedAtToJSONTyped,
-} from './BranchDtoUpdatedAt.js';
 import type { SearchVisibility } from './SearchVisibility.js';
 import {
     SearchVisibilityFromJSON,
@@ -36,7 +29,7 @@ import {
 } from './SearchVisibility.js';
 
 /**
- * (automatically generated)
+ *
  * @export
  * @interface OwnerDto
  */
@@ -46,61 +39,61 @@ export interface OwnerDto {
      * @type {string}
      * @memberof OwnerDto
      */
-    Class?: string;
+    Class: string;
     /**
      *
      * @type {string}
      * @memberof OwnerDto
      */
-    OwnerId?: string;
+    OwnerId: string;
     /**
      *
      * @type {string}
      * @memberof OwnerDto
      */
-    OwnerName?: string;
+    OwnerName: string;
     /**
      *
      * @type {OwnerType}
      * @memberof OwnerDto
      */
-    OwnerType?: OwnerType;
+    OwnerType: OwnerType;
     /**
      *
      * @type {string}
      * @memberof OwnerDto
      */
-    Description?: string;
+    Description: string;
     /**
      *
      * @type {SearchVisibility}
      * @memberof OwnerDto
      */
-    SearchVisibility?: SearchVisibility;
+    SearchVisibility: SearchVisibility;
     /**
      *
      * @type {Date}
      * @memberof OwnerDto
      */
-    CreatedAt?: Date;
+    CreatedAt: Date;
     /**
      *
-     * @type {BranchDtoUpdatedAt}
+     * @type {Date}
      * @memberof OwnerDto
      */
-    UpdatedAt?: BranchDtoUpdatedAt;
+    UpdatedAt: Date | null;
     /**
      *
-     * @type {BranchDtoUpdatedAt}
+     * @type {Date}
      * @memberof OwnerDto
      */
-    DeletedAt?: BranchDtoUpdatedAt;
+    DeletedAt: Date | null;
     /**
      *
      * @type {string}
      * @memberof OwnerDto
      */
-    DeleteReason?: string;
+    DeleteReason: string;
 }
 
 
@@ -109,6 +102,16 @@ export interface OwnerDto {
  * Check if a given object implements the OwnerDto interface.
  */
 export function instanceOfOwnerDto(value: object): value is OwnerDto {
+    if (!('Class' in value) || value['Class'] === undefined) return false;
+    if (!('OwnerId' in value) || value['OwnerId'] === undefined) return false;
+    if (!('OwnerName' in value) || value['OwnerName'] === undefined) return false;
+    if (!('OwnerType' in value) || value['OwnerType'] === undefined) return false;
+    if (!('Description' in value) || value['Description'] === undefined) return false;
+    if (!('SearchVisibility' in value) || value['SearchVisibility'] === undefined) return false;
+    if (!('CreatedAt' in value) || value['CreatedAt'] === undefined) return false;
+    if (!('UpdatedAt' in value) || value['UpdatedAt'] === undefined) return false;
+    if (!('DeletedAt' in value) || value['DeletedAt'] === undefined) return false;
+    if (!('DeleteReason' in value) || value['DeleteReason'] === undefined) return false;
     return true;
 }
 
@@ -122,16 +125,16 @@ export function OwnerDtoFromJSONTyped(json: any, ignoreDiscriminator: boolean): 
     }
     return {
 
-        'Class': json['Class'] == null ? undefined : json['Class'],
-        'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
-        'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
-        'OwnerType': json['OwnerType'] == null ? undefined : OwnerTypeFromJSON(json['OwnerType']),
-        'Description': json['Description'] == null ? undefined : json['Description'],
-        'SearchVisibility': json['SearchVisibility'] == null ? undefined : SearchVisibilityFromJSON(json['SearchVisibility']),
-        'CreatedAt': json['CreatedAt'] == null ? undefined : (new Date(json['CreatedAt'])),
-        'UpdatedAt': json['UpdatedAt'] == null ? undefined : BranchDtoUpdatedAtFromJSON(json['UpdatedAt']),
-        'DeletedAt': json['DeletedAt'] == null ? undefined : BranchDtoUpdatedAtFromJSON(json['DeletedAt']),
-        'DeleteReason': json['DeleteReason'] == null ? undefined : json['DeleteReason'],
+        'Class': json['Class'],
+        'OwnerId': json['OwnerId'],
+        'OwnerName': json['OwnerName'],
+        'OwnerType': OwnerTypeFromJSON(json['OwnerType']),
+        'Description': json['Description'],
+        'SearchVisibility': SearchVisibilityFromJSON(json['SearchVisibility']),
+        'CreatedAt': (new Date(json['CreatedAt'])),
+        'UpdatedAt': (json['UpdatedAt'] == null ? null : new Date(json['UpdatedAt'])),
+        'DeletedAt': (json['DeletedAt'] == null ? null : new Date(json['DeletedAt'])),
+        'DeleteReason': json['DeleteReason'],
     };
 }
 
@@ -152,9 +155,9 @@ export function OwnerDtoToJSONTyped(value?: OwnerDto | null, ignoreDiscriminator
         'OwnerType': OwnerTypeToJSON(value['OwnerType']),
         'Description': value['Description'],
         'SearchVisibility': SearchVisibilityToJSON(value['SearchVisibility']),
-        'CreatedAt': value['CreatedAt'] == null ? value['CreatedAt'] : value['CreatedAt'].toISOString(),
-        'UpdatedAt': BranchDtoUpdatedAtToJSON(value['UpdatedAt']),
-        'DeletedAt': BranchDtoUpdatedAtToJSON(value['DeletedAt']),
+        'CreatedAt': value['CreatedAt'].toISOString(),
+        'UpdatedAt': value['UpdatedAt'] == null ? value['UpdatedAt'] : value['UpdatedAt'].toISOString(),
+        'DeletedAt': value['DeletedAt'] == null ? value['DeletedAt'] : value['DeletedAt'].toISOString(),
         'DeleteReason': value['DeleteReason'],
     };
 }

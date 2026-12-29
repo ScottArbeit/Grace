@@ -34,6 +34,14 @@ from the repo root. The script uses the restored local tool and `src/.editorconf
 to `src`. Check exits 99 for formatting differences and 1 for errors. Run `pwsh -NoProfile -File scripts/test-fantomas.ps1`
 from the repo root to test the formatter on a temporary file.
 
+Run tests with `scripts/dotnet-test.ps1`, which takes the same arguments as `dotnet test`. It chooses a temporary directory
+before `dotnet` starts, so a test run can't use your own `.grace` directory. Grace's CLI and server tests refuse to start from a
+plain `dotnet test`:
+
+```powershell
+pwsh ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj -c Release --no-build --filter "Name~Watch"
+```
+
 Build in Release before running `--no-build` tests; coding, CLI, server, and project-boundary rules are enforced by the
 executable contract tests in `Grace.Types.Tests`, `Grace.CLI.Tests`, `Grace.Server.Unit.Tests`, and
 `Grace.Authorization.Tests`.

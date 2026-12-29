@@ -20,29 +20,13 @@ module UserConfiguration =
     let private DefaultRetentionDays = 90
 
     /// Lists option names whose values should be redacted in command history and diagnostics.
-    let defaultRedactOptionNames () =
-        [|
-            "token"
-            "sas"
-            "sig"
-            "password"
-            "connection-string"
-            "connectionstring"
-        |]
+    let defaultRedactOptionNames () = [| "token"; "sas"; "sig"; "password"; "connection-string"; "connectionstring" |]
 
     /// Lists regexes used to redact common secret values from persisted user data.
-    let defaultRedactRegexes () =
-        [|
-            "(?i)(sig=)[^&]+"
-            "(?i)(token=)[^&]+"
-            "(?i)(password=)[^&]+"
-        |]
+    let defaultRedactRegexes () = [| "(?i)(sig=)[^&]+"; "(?i)(token=)[^&]+"; "(?i)(password=)[^&]+" |]
 
     /// Lists regexes used to flag destructive command tokens for safer history handling.
-    let defaultDestructiveTokenRegexes () =
-        [|
-            "(?i)\\b(delete|remove|purge|destroy|reset|drop)\\b"
-        |]
+    let defaultDestructiveTokenRegexes () = [| "(?i)\\b(delete|remove|purge|destroy|reset|drop)\\b" |]
 
     /// Represents history configuration.
     type HistoryConfiguration() =
@@ -122,13 +106,14 @@ module UserConfiguration =
             else
                 Environment.CurrentDirectory
 
-    /// Replaces the per-user .grace directory while tests run. Nothing outside Grace.CLI.Tests sets it.
+    /// Replaces the per-user .grace directory while tests run. Only Grace.CLI.Tests and Grace.Server.Tests set it.
     let mutable internal userGraceDirectoryOverride: string option = None
 
     /// Gets user grace directory.
     let getUserGraceDirectory () =
         match userGraceDirectoryOverride with
         | Some directory -> directory
+        | None when RepositorySearch.isLimited () -> invalidOp "Refusing to use the real user directory: these tests haven't chosen a throwaway one yet."
         | None ->
             let userProfile = getUserProfileDirectory ()
             Path.Combine(userProfile, ".grace")
@@ -166,8 +151,8 @@ module UserConfiguration =
             ensureUserGraceDirectory () |> ignore
             writeUserConfigurationFile path configuration
             Ok()
-        with
-        | ex -> Error $"Failed to write user configuration: {ex.Message}"
+        with ex ->
+            Error $"Failed to write user configuration: {ex.Message}"
 
     /// Loads per-user Grace configuration, creating the default file when none exists.
     let loadUserConfiguration () =
@@ -196,8 +181,7 @@ module UserConfiguration =
                     }
                 else
                     { Configuration = normalizeConfiguration configuration; WasCorrupt = false; ErrorMessage = None; CreatedNew = false }
-        with
-        | ex ->
+        with ex ->
             {
                 Configuration = defaultConfiguration
                 WasCorrupt = true
@@ -220,5 +204,5 @@ module UserConfiguration =
                     { Path = path; Exists = true; Configuration = None; ErrorMessage = Some "User configuration file is empty or invalid JSON." }
                 else
                     { Path = path; Exists = true; Configuration = Some(normalizeConfiguration configuration); ErrorMessage = None }
-            with
-            | ex -> { Path = path; Exists = true; Configuration = None; ErrorMessage = Some $"Failed to read user configuration: {ex.Message}" }
+            with ex ->
+                { Path = path; Exists = true; Configuration = None; ErrorMessage = Some $"Failed to read user configuration: {ex.Message}" }

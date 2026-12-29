@@ -14,23 +14,17 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Parameters for the /owner/setDescription endpoint.
+ *
  * @export
  * @interface SetOwnerDescriptionParameters
  */
 export interface SetOwnerDescriptionParameters {
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
+     *
      * @type {string}
      * @memberof SetOwnerDescriptionParameters
      */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof SetOwnerDescriptionParameters
-     */
-    Principal?: string;
+    Description?: string;
     /**
      *
      * @type {string}
@@ -48,7 +42,13 @@ export interface SetOwnerDescriptionParameters {
      * @type {string}
      * @memberof SetOwnerDescriptionParameters
      */
-    Description?: string;
+    CorrelationId?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof SetOwnerDescriptionParameters
+     */
+    Principal?: string;
 }
 
 /**
@@ -68,11 +68,11 @@ export function SetOwnerDescriptionParametersFromJSONTyped(json: any, ignoreDisc
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
+        'Description': json['Description'] == null ? undefined : json['Description'],
         'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
-        'Description': json['Description'] == null ? undefined : json['Description'],
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -87,10 +87,10 @@ export function SetOwnerDescriptionParametersToJSONTyped(value?: SetOwnerDescrip
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
+        'Description': value['Description'],
         'OwnerId': value['OwnerId'],
         'OwnerName': value['OwnerName'],
-        'Description': value['Description'],
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }
