@@ -1800,7 +1800,8 @@ module LibraryBaselineTests =
                     Assert.That(Directory.Exists(provisional), Is.EqualTo(scenario <> "missing"))
                     interrupt ()
                     LibrarySynchronization.finishConflictCopyMoves configuration
-                    Assert.That((pending ()).[0].SourcePath, Is.EqualTo("Library/restored/selected.bin"))
+                    let restoredPending = pending ()
+                    Assert.That(restoredPending[0].SourcePath, Is.EqualTo("Library/restored/selected.bin"))
                     Assert.That(Directory.Exists(provisional), Is.EqualTo((scenario = "residual")))
 
                     if scenario = "residual" then
