@@ -1935,7 +1935,7 @@ module BranchCommandTests =
                     | "--reference-id" -> $"{reference.ReferenceId}"
                     | _ -> $"{branch.BranchName}"
 
-                withSwitchLoopback branchAtRead reference tree Array.empty Array.empty<byte> Array.empty<byte> (fun () -> ()) (fun serverUri requests _ _ ->
+                withSwitchLoopback branchAtRead reference tree Array.empty Array.empty Array.empty (fun () -> ()) (fun serverUri requests _ bodies ->
                     Current().ServerUri <- serverUri
                     Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
                     Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
@@ -1952,6 +1952,30 @@ module BranchCommandTests =
                         output |> should contain "a/b/c/file.bin"
                     elif exitCode <> 0 then
                         Assert.Fail($"{output}{Environment.NewLine}{String.Join(Environment.NewLine, requests)}")
+
+                    /// Read the selector before later lookups use the resolved Branch or Reference.
+                    let firstBody (route: string) =
+                        let index = requests |> Seq.findIndex (fun line -> line.Contains(route))
+                        Encoding.UTF8.GetString(bodies[index])
+
+                    match selector with
+                    | "--to-branch-name" ->
+                        let request = firstBody "/branch/Get " |> deserialize<GetBranchParameters>
+                        request.BranchName |> should equal destinationName
+                        request.BranchId |> should equal String.Empty
+                    | "--reference-id" ->
+                        let request = firstBody "/branch/GetReference " |> deserialize<GetReferenceParameters>
+                        request.ReferenceId |> should equal (string reference.ReferenceId)
+                    | _ ->
+                        let request = firstBody "/branch/GetVersion " |> deserialize<GetBranchVersionParameters>
+
+                        request.Sha256Hash
+                        |> should equal (if selector = "--sha256-hash" then tree[0].Sha256Hash else String.Empty)
+
+                        request.Blake3Hash
+                        |> should equal (if selector = "--blake3-hash" then tree[0].Blake3Hash else String.Empty)
+
+                        request.ReferenceId |> should equal String.Empty
 
                     if disableSave then
                         requests
@@ -1985,7 +2009,7 @@ module BranchCommandTests =
                      |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
                      |> Set.ofSeq)
 
-                for path in [ "kept/file.bin"; "kept/shared/file.bin" ] do
+                for path in [ "file.bin"; "kept/file.bin"; "kept/shared/file.bin" ] do
                     File.ReadAllBytes(onDisk path) |> should equal (bytesFor path)
 
                 savedStatus
