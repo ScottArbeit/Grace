@@ -22,10 +22,7 @@ module OrleansPortExpectations =
     /// sets, or Orleans' default ports when neither is set.
     let expectedOrleansPorts (launchSettings: (string * string) seq) =
         let configuration =
-            Microsoft
-                .Extensions
-                .Configuration
-                .MemoryConfigurationBuilderExtensions
+            Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions
                 .AddInMemoryCollection(
                     Microsoft.Extensions.Configuration.ConfigurationBuilder(),
                     launchSettings
@@ -42,15 +39,10 @@ module OrleansPortExpectations =
         task {
             let model = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<DistributedApplicationModel>(app.Services)
 
-            let resource =
-                model.Resources
-                |> Seq.find (fun resource -> resource.Name = "grace-server")
+            let resource = model.Resources |> Seq.find (fun resource -> resource.Name = "grace-server")
 
             let logger =
-                Microsoft
-                    .Extensions
-                    .DependencyInjection
-                    .ServiceProviderServiceExtensions
+                Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions
                     .GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>(app.Services)
                     .CreateLogger("OrleansPortExpectations")
 
@@ -64,7 +56,8 @@ module OrleansPortExpectations =
                         Threading.CancellationToken.None
                     )
 
-            if not (isNull configuration.Exception) then raise configuration.Exception
+            if not (isNull configuration.Exception) then
+                raise configuration.Exception
 
             return
                 configuration.EnvironmentVariables
@@ -107,8 +100,7 @@ type AspireTestHostDiagnosticsTests() =
                     override _.CreateSubscriptionAsync(options: CreateSubscriptionOptions, _: Threading.CancellationToken) =
                         calls.Add(options.SubscriptionName)
 
-                        if scenario = "subscription"
-                           && options.SubscriptionName = "grace-server-tests" then
+                        if scenario = "subscription" && options.SubscriptionName = "grace-server-tests" then
                             Task.FromException<Azure.Response<SubscriptionProperties>>(failure)
                         else
                             Task.FromResult<Azure.Response<SubscriptionProperties>>(null)
@@ -125,14 +117,21 @@ type AspireTestHostDiagnosticsTests() =
 
             try
                 do! AspireTestHost.createTestServiceBusTopicAsync admin "offline" "grace-server" acquired
-            with
-            | ex -> error <- Some ex
+            with ex ->
+                error <- Some ex
 
             /// Only a completed startup has a running host to dispose.
-            let dispose () = task { if error.IsNone then calls.Add("dispose") }
+            let dispose () =
+                task {
+                    if error.IsNone then
+                        calls.Add("dispose")
+                }
+
             do! AspireTestHost.FixtureLifecycle.cleanupAsync dispose cleanup
             Assert.That(String.Join("|", calls), Is.EqualTo(expected))
-            if scenario <> "success" then Assert.That(error.Value, Is.SameAs(failure))
+
+            if scenario <> "success" then
+                Assert.That(error.Value, Is.SameAs(failure))
         }
 
     /// Recovers the server after offline preparation fails and retains the preparation error for reporting after readiness.
@@ -166,14 +165,7 @@ type AspireTestHostDiagnosticsTests() =
         task {
             let! error = Assert.ThrowsAsync<AggregateException>(Func<Task>(fun () -> AspireTestHost.prepareStoppedServerAndRecoverAsync prepare start :> Task))
 
-            Assert.That(
-                error.InnerExceptions
-                |> Seq.map (fun failure -> failure.Message),
-                Is.EqualTo(
-                    box [| "offline failed"
-                           "start failed" |]
-                )
-            )
+            Assert.That(error.InnerExceptions |> Seq.map (fun failure -> failure.Message), Is.EqualTo(box [| "offline failed"; "start failed" |]))
         }
 
     /// A restart that fails before HTTP readiness rethrows its original failure unchanged and records one cause for later
@@ -191,7 +183,7 @@ type AspireTestHostDiagnosticsTests() =
                 }
 
             let! thrown =
-                Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                Assert.ThrowsAsync<InvalidOperationException>(fun () ->
                     AspireTestHost.failClosedUnlessReadyAsync recorded.Add (fun () -> "state=Running") restart :> Task)
 
             Assert.That(thrown, Is.SameAs(original))
@@ -214,13 +206,16 @@ type AspireTestHostDiagnosticsTests() =
             let restart (progress: AspireTestHost.RestartProgress) =
                 task {
                     progress.Ready <- true
-                    if failsAfterReadiness then raise original
+
+                    if failsAfterReadiness then
+                        raise original
+
                     return 42
                 }
 
             if failsAfterReadiness then
                 let! thrown =
-                    Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                    Assert.ThrowsAsync<InvalidOperationException>(fun () ->
                         AspireTestHost.failClosedUnlessReadyAsync recorded.Add (fun () -> "unused") restart :> Task)
 
                 Assert.That(thrown, Is.SameAs(original))
@@ -284,7 +279,8 @@ type AspireTestHostDiagnosticsTests() =
         let refusal = AspireTestHost.hostedTestRefusal fullName reason
         Assert.That(refusal.IsSome, Is.EqualTo(refused))
 
-        if refused then Assert.That(refusal.Value, Does.Contain("phase=stop command"))
+        if refused then
+            Assert.That(refusal.Value, Does.Contain("phase=stop command"))
 
     /// Resource state facts name only known Aspire states; any other state text is reported as "other".
     [<TestCase("Running", "state=Running")>]
@@ -321,7 +317,7 @@ type AspireTestHostDiagnosticsTests() =
             let! error = Assert.ThrowsAsync<AggregateException>(operation)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(String.Join("|", calls), Is.EqualTo("dispose|docker"))
                     Assert.That(error.InnerExceptions, Has.Count.EqualTo(2))
                     Assert.That(error.InnerExceptions[0].Message, Is.EqualTo("dispose failed"))
@@ -340,7 +336,7 @@ type AspireTestHostDiagnosticsTests() =
             )
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(error.Message, Does.Contain("docker rm -f test-container exited with 17"))
                 Assert.That(error.Message, Does.Contain("daemon rejected cleanup")))
         )
@@ -360,7 +356,7 @@ type AspireTestHostDiagnosticsTests() =
                 "Endpoint=sb://grace-validation.servicebus.windows.net/; SharedAccessKeyName=validation; SharedAccessKey=service-bus-secret;"
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(cosmos, Does.Contain("AccountEndpoint=https://localhost:8081/"))
                 Assert.That(cosmos, Does.Contain("AccountKey=***"))
                 Assert.That(cosmos, Does.Not.Contain("cosmos-secret"))
@@ -388,7 +384,7 @@ type AspireTestHostDiagnosticsTests() =
         let diagnostics = AspireTestHost.FixtureDiagnostics.formatEnvDiagnostics env
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(diagnostics, Does.Contain($"{Constants.EnvironmentVariables.GraceLogDirectory}=C:\\Temp\\GraceLogs"))
 
                 Assert.That(
@@ -434,26 +430,18 @@ type UnfinishedStartReportTests() =
                 let snapshot =
                     CustomResourceSnapshot(
                         ResourceType = "Container",
-                        Properties =
-                            Collections.Immutable.ImmutableArray<ResourcePropertySnapshot>
-                                .Empty,
+                        Properties = Collections.Immutable.ImmutableArray<ResourcePropertySnapshot>.Empty,
                         State = ResourceStateSnapshot(state, null)
                     )
 
                 // Only Aspire can set health reports through its API.
-                typeof<CustomResourceSnapshot>
-                    .GetProperty("HealthReports")
-                    .SetValue(snapshot, Collections.Immutable.ImmutableArray.Create health)
+                typeof<CustomResourceSnapshot>.GetProperty("HealthReports").SetValue(snapshot, Collections.Immutable.ImmutableArray.Create health)
 
                 resource.WithInitialState(snapshot).Resource
 
-            let sql =
-                builder.AddContainer("operations-sql", "synthetic")
-                |> withState "Running"
+            let sql = builder.AddContainer("operations-sql", "synthetic") |> withState "Running"
 
-            let server =
-                builder.AddContainer("grace-server", "synthetic")
-                |> withState "Waiting"
+            let server = builder.AddContainer("grace-server", "synthetic") |> withState "Waiting"
 
             builder.AddParameter("operations-sql-password", sqlPassword, secret = true)
             |> ignore
@@ -565,7 +553,7 @@ type UnfinishedStartReportTests() =
             do! started
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(report, Does.Contain("[grace-server] State=ResourceStateSnapshot { Text = Waiting"))
                     Assert.That(report, Does.Contain("[operations-sql] State=ResourceStateSnapshot { Text = Running"))
                     Assert.That(report, Does.Contain("operations-sql-synthetic-run Up 3 minutes"))
@@ -612,7 +600,7 @@ type UnfinishedStartReportTests() =
             let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> started)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(error.Message, Is.EqualTo("start failed"))
                     Assert.That(report, Does.Contain("[grace-server] State=ResourceStateSnapshot { Text = Waiting"))
                     Assert.That(report, Does.Contain("InvalidOperationException")))
@@ -635,7 +623,7 @@ type UnfinishedStartReportTests() =
             let! report = reportAsync health "log line" answer
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(report, Does.Contain("sql=Unhealthy"))
                     Assert.That(report, Does.Contain("log line"))
                     Assert.That(report, Does.Not.Contain("description-canary"))
@@ -663,7 +651,7 @@ type UnfinishedStartReportTests() =
                     }
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(report, Does.Contain(expected))
                     Assert.That(report, Does.Contain("log line"))
                     Assert.That(report, Does.Not.Contain("another-run"))
@@ -686,10 +674,7 @@ type UnfinishedStartReportTests() =
 
             let controls =
                 report
-                |> Seq.filter (fun character ->
-                    Char.IsControl character
-                    && character <> '\n'
-                    && character <> '\t')
+                |> Seq.filter (fun character -> Char.IsControl character && character <> '\n' && character <> '\t')
                 |> Seq.map (fun character -> int character)
                 |> Seq.toList
 
@@ -701,7 +686,7 @@ type UnfinishedStartReportTests() =
                     controls |> List.filter ((<>) 13)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(controls, Is.Empty)
                     Assert.That(report, Does.Contain("sql-check=Unknown"))
                     Assert.That(report, Does.Contain("operations-sql-synthetic-run Up 3 minutes"))
@@ -735,9 +720,7 @@ type DependencyExitDuringStartTests() =
         let snapshot =
             CustomResourceSnapshot(
                 ResourceType = "Container",
-                Properties =
-                    Collections.Immutable.ImmutableArray<ResourcePropertySnapshot>
-                        .Empty,
+                Properties = Collections.Immutable.ImmutableArray<ResourcePropertySnapshot>.Empty,
                 State = ResourceStateSnapshot(state, null)
             )
 
@@ -746,7 +729,7 @@ type DependencyExitDuringStartTests() =
             ||| Reflection.BindingFlags.Public
             ||| Reflection.BindingFlags.NonPublic
 
-        let property (name: string) = typeof<CustomResourceSnapshot>.GetProperty (name, flags)
+        let property (name: string) = typeof<CustomResourceSnapshot>.GetProperty(name, flags)
         let report = HealthReportSnapshot("check", Nullable health, null, null)
         let reports = property "HealthReports"
         reports.SetValue(snapshot, Collections.Immutable.ImmutableArray.Create report)
@@ -789,7 +772,7 @@ type DependencyExitDuringStartTests() =
 
             let later = Collections.Concurrent.ConcurrentQueue<string>()
 
-            builder.Eventing.Subscribe<BeforeResourceStartedEvent> (fun (event: BeforeResourceStartedEvent) (_: Threading.CancellationToken) ->
+            builder.Eventing.Subscribe<BeforeResourceStartedEvent>(fun (event: BeforeResourceStartedEvent) (_: Threading.CancellationToken) ->
                 later.Enqueue event.Resource.Name
                 Task.CompletedTask)
             |> ignore
@@ -833,10 +816,7 @@ type DependencyExitDuringStartTests() =
 
         let starting = snapshot state Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
 
-        let states =
-            Map.ofList [ server.Name, starting
-                         sql.Name, unhealthy
-                         "unrelated", unhealthy ]
+        let states = Map.ofList [ server.Name, starting; sql.Name, unhealthy; "unrelated", unhealthy ]
 
         let report = AspireTestHost.describeStartingResource states server
 
@@ -853,18 +833,14 @@ type DependencyExitDuringStartTests() =
 
         let starting = snapshot KnownResourceStates.Starting Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
 
-        let states =
-            Map.ofList [ server.Name, starting
-                         "redis", unhealthy ]
+        let states = Map.ofList [ server.Name, starting; "redis", unhealthy ]
 
         for current in
             [
                 states
                 states.Add(sql.Name, healthy)
                 states.Add(sql.Name, exited)
-                states
-                    .Add(sql.Name, unhealthy)
-                    .Add(server.Name, healthy)
+                states.Add(sql.Name, unhealthy).Add(server.Name, healthy)
             ] do
             Assert.That(AspireTestHost.describeStartingResource current server, Does.Not.Contain("Health dependency"))
 
@@ -928,7 +904,8 @@ type DependencyExitDuringStartTests() =
                 let reported = Assert.Throws<TimeoutException>(fun () -> checkTimeout ())
                 Assert.That(reported, Is.SameAs error)
 
-                if lateExit then do! publish "operations-sql" exited
+                if lateExit then
+                    do! publish "operations-sql" exited
 
                 let mutable attempts = 0
 
@@ -1041,24 +1018,18 @@ type StartupFailureLogTests() =
             try
                 use _ = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None)
                 true
-            with
-            | :? IOException -> false
+            with :? IOException ->
+                false
         else
             try
                 use child = Diagnostics.Process.GetProcessById(int (File.ReadAllText held))
                 child.HasExited
-            with
-            | :? ArgumentException -> true
+            with :? ArgumentException ->
+                true
 
     /// Creates this test's folder.
     [<SetUp>]
-    member _.CreateRoot() =
-        root <-
-            Directory
-                .CreateTempSubdirectory(
-                    "grace-startup-logs-"
-                )
-                .FullName
+    member _.CreateRoot() = root <- Directory.CreateTempSubdirectory("grace-startup-logs-").FullName
 
     /// Deletes this test's folder. This fails on Windows if a process the test started still has a file open there.
     [<TearDown>]
@@ -1070,9 +1041,7 @@ type StartupFailureLogTests() =
     [<TestCase(100, 100)>]
     member _.ContainerOutputLargerThanThePipeIsReported(stdOutLines: int, stdErrLines: int) =
         task {
-            let expected =
-                longLines "stdout" stdOutLines
-                @ longLines "stderr" stdErrLines
+            let expected = longLines "stdout" stdOutLines @ longLines "stderr" stdErrLines
 
             let stdOut = write "stdout.txt" (List.take stdOutLines expected)
             let stdErr = write "stderr.txt" (List.skip stdOutLines expected)
@@ -1151,10 +1120,7 @@ type StartupFailureLogTests() =
             AspireTestHost.FixtureDiagnostics.tryGetLatestLogTail root
             |> Option.defaultValue String.Empty
 
-        let lines =
-            tail.Split(Environment.NewLine)
-            |> Array.skip 1
-            |> Array.toList
+        let lines = tail.Split(Environment.NewLine) |> Array.skip 1 |> Array.toList
 
         Assert.That(tail, Does.StartWith("Latest Grace.Server log: "))
         Assert.That(lines, Is.EqualTo(List.init 50 (fun index -> $"server line {index + 11}.")))
@@ -1178,8 +1144,11 @@ type StartupFailureLogTests() =
             log.Flush()
 
             let env =
-                Map.ofList [ Constants.EnvironmentVariables.GraceLogDirectory, root
-                             Constants.EnvironmentVariables.AzureStorageConnectionString, $"AccountName=grace;AccountKey={accountKey}" ]
+                Map.ofList
+                    [
+                        Constants.EnvironmentVariables.GraceLogDirectory, root
+                        Constants.EnvironmentVariables.AzureStorageConnectionString, $"AccountName=grace;AccountKey={accountKey}"
+                    ]
 
             let stdErr =
                 write
@@ -1203,8 +1172,7 @@ type StartupFailureLogTests() =
                 { new Net.Http.HttpMessageHandler() with
                     override _.SendAsync(_, cancellationToken) =
                         task {
-                            if lastRequestHangs
-                               && Threading.Interlocked.Increment &requests > 1 then
+                            if lastRequestHangs && Threading.Interlocked.Increment &requests > 1 then
                                 do! Task.Delay(Threading.Timeout.Infinite, cancellationToken)
 
                             return new Net.Http.HttpResponseMessage(Net.HttpStatusCode.ServiceUnavailable)
@@ -1224,7 +1192,7 @@ type StartupFailureLogTests() =
             let timeout = "Timed out waiting for Grace.Server HTTP readiness. Last error: Status 503 ServiceUnavailable"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(failure.InnerException, Is.InstanceOf<TimeoutException>())
                     Assert.That(failure.InnerException.Message, Is.EqualTo timeout)
                     Assert.That(failure.Message, Does.Contain($"Error: {timeout}{Environment.NewLine}Env: "))
@@ -1277,9 +1245,7 @@ type DockerCleanupOptOutTests() =
     /// Runs `act`, then restores the named variables and no others.
     let restoringAsync (names: string list) (act: unit -> Task<unit>) =
         task {
-            let original =
-                names
-                |> List.map (fun name -> name, Environment.GetEnvironmentVariable name)
+            let original = names |> List.map (fun name -> name, Environment.GetEnvironmentVariable name)
 
             try
                 do! act ()
@@ -1304,10 +1270,7 @@ type DockerCleanupOptOutTests() =
             let mutable failure: exn option = None
 
             // An application with no resources, built only for the services Aspire's constructor reads and never started.
-            use empty =
-                DistributedApplication
-                    .CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
-                    .Build()
+            use empty = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true)).Build()
 
             use client = new Net.Http.HttpClient()
             let mutable run: TestRun = { Id = ""; RemoveContainersByName = false }
@@ -1388,8 +1351,7 @@ type DockerCleanupOptOutTests() =
             try
                 let azuriteData = IO.Path.Combine(runFolder, "azurite", "blob")
 
-                IO.Directory.CreateDirectory(IO.Path.GetDirectoryName azuriteData)
-                |> ignore
+                IO.Directory.CreateDirectory(IO.Path.GetDirectoryName azuriteData) |> ignore
 
                 IO.File.WriteAllText(azuriteData, "run data")
 
@@ -1411,20 +1373,18 @@ type DockerCleanupOptOutTests() =
                                     ()
                                 else
                                     do! AspireTestHost.stopWithOperationsAsync operations state
-                            with
-                            | ex -> failure <- Some ex
+                            with ex ->
+                                failure <- Some ex
                         })
 
-                if
-                    scenario.AtStart = "0"
-                    && not (isNull scenario.DisposeFailure)
-                then
+                if scenario.AtStart = "0" && not (isNull scenario.DisposeFailure) then
                     Assert.That(IO.File.Exists azuriteData, Is.True, "Azurite data must stay after an unconfirmed disposal.")
                     Assert.That(IO.File.ReadAllText azuriteData, Is.EqualTo("run data"))
                 else
                     Assert.That(IO.Directory.Exists runFolder, Is.False, "The run folder must be deleted.")
             finally
-                if IO.Directory.Exists runFolder then IO.Directory.Delete(runFolder, true)
+                if IO.Directory.Exists runFolder then
+                    IO.Directory.Delete(runFolder, true)
 
             return String.Join("|", calls), failure
         }
@@ -1434,26 +1394,22 @@ type DockerCleanupOptOutTests() =
         /// Lists the innermost failures in the order they were reported.
         let rec leaves (error: exn) =
             match error with
-            | :? AggregateException as aggregate ->
-                aggregate.InnerExceptions
-                |> Seq.collect leaves
-                |> Seq.toList
+            | :? AggregateException as aggregate -> aggregate.InnerExceptions |> Seq.collect leaves |> Seq.toList
             | error -> [ error.Message ]
 
         let expected =
             [
-                if scenario.FailedStartup then "startup failed"
-                if not (isNull scenario.DisposeFailure) then "dispose failed"
+                if scenario.FailedStartup then
+                    "startup failed"
+                if not (isNull scenario.DisposeFailure) then
+                    "dispose failed"
                 match scenario.FailingDockerCommand with
                 | "ps" -> "Docker cleanup list exited with 17"
                 | "rm" -> "Docker cleanup (redis-"
                 | _ -> ()
             ]
 
-        let actual =
-            failure
-            |> Option.map leaves
-            |> Option.defaultValue []
+        let actual = failure |> Option.map leaves |> Option.defaultValue []
 
         Assert.That(actual.Length, Is.EqualTo(expected.Length), String.Join("; ", actual))
 
@@ -1467,7 +1423,9 @@ type DockerCleanupOptOutTests() =
 
         /// Registers an attempt's run, creates its folder with some Azurite data, and returns the attempt's number.
         let start (runId: string) =
-            if not (runs.Contains runId) then runs.Add runId
+            if not (runs.Contains runId) then
+                runs.Add runId
+
             let azurite = IO.Path.Combine(Program.GetTestRunStateRoot runId, "azurite")
             IO.Directory.CreateDirectory azurite |> ignore
             IO.File.WriteAllText(IO.Path.Combine(azurite, "blob"), "run data")
@@ -1489,7 +1447,9 @@ type DockerCleanupOptOutTests() =
     let deleteRunFolders (runs: string seq) =
         for runId in runs do
             let folder = Program.GetTestRunStateRoot runId
-            if IO.Directory.Exists folder then IO.Directory.Delete(folder, true)
+
+            if IO.Directory.Exists folder then
+                IO.Directory.Delete(folder, true)
 
     /// Runs the real startup code with synthetic topic calls. `createTopic` gets the attempt number and always fails, so no
     /// attempt builds the AppHost. Returns the calls and the failure.
@@ -1521,7 +1481,7 @@ type DockerCleanupOptOutTests() =
                     restoringAsync
                         ("GRACE_TEST_OPERATIONS_SQL_CONTAINER"
                          :: "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
-                            :: startupVariables)
+                         :: startupVariables)
                         (fun () ->
                             task {
                                 Environment.SetEnvironmentVariable(setting, atStart)
@@ -1535,8 +1495,8 @@ type DockerCleanupOptOutTests() =
                                 try
                                     let! _ = AspireTestHost.startNewHostWithOperationsAsync operations false ""
                                     ()
-                                with
-                                | ex -> failure <- Some ex
+                                with ex ->
+                                    failure <- Some ex
                             })
             finally
                 deleteRunFolders runs
@@ -1556,10 +1516,7 @@ type DockerCleanupOptOutTests() =
             let mutable returned = 0
             let mutable remaining: int list = []
 
-            use empty =
-                DistributedApplication
-                    .CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
-                    .Build()
+            use empty = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true)).Build()
 
             use client = new Net.Http.HttpClient()
 
@@ -1582,7 +1539,10 @@ type DockerCleanupOptOutTests() =
                           interface IAsyncDisposable with
                               member _.DisposeAsync() =
                                   record attempt "dispose"
-                                  if fails "dispose" then invalidOp "dispose failed"
+
+                                  if fails "dispose" then
+                                      invalidOp "dispose failed"
+
                                   ValueTask.CompletedTask
                         }
 
@@ -1616,7 +1576,9 @@ type DockerCleanupOptOutTests() =
                                 fun _ topic ->
                                     task {
                                         record attempt $"delete {topic}"
-                                        if fails "topic" then invalidOp "topic failed"
+
+                                        if fails "topic" then
+                                            invalidOp "topic failed"
                                     }
                         }
 
@@ -1652,8 +1614,8 @@ type DockerCleanupOptOutTests() =
                             try
                                 let! state = AspireTestHost.retryOnceAfterSqlServerExitAsync attemptAsync
                                 returned <- apps.IndexOf state.App + 1
-                            with
-                            | ex -> failure <- Some ex
+                            with ex ->
+                                failure <- Some ex
                         })
 
                 remaining <-
@@ -1694,24 +1656,15 @@ type DockerCleanupOptOutTests() =
             task {
                 Environment.SetEnvironmentVariable(setting, value)
 
-                Assert.That(
-                    AspireTestHost
-                        .TestRunResources
-                        .startRun()
-                        .RemoveContainersByName,
-                    Is.EqualTo(removes)
-                )
+                Assert.That(AspireTestHost.TestRunResources.startRun().RemoveContainersByName, Is.EqualTo(removes))
             })
 
     /// A run that opted out never calls Docker, even when the setting changes or is cleared before cleanup. It disposes
     /// Aspire, then deletes the run folder only if disposal succeeded, then deletes the topic either way.
     [<Test>]
     member _.OptOutHoldsForTheWholeRun
-        (
-            [<Values(true, false)>] failedStartup: bool,
-            [<Values("0", "1", null)>] atCleanup: string,
-            [<Values(null, "throws", "faults")>] disposeFailure: string
-        ) =
+        ([<Values(true, false)>] failedStartup: bool, [<Values("0", "1", null)>] atCleanup: string, [<Values(null, "throws", "faults")>] disposeFailure: string)
+        =
         task {
             let scenario = { FailedStartup = failedStartup; AtStart = "0"; AtCleanup = atCleanup; DisposeFailure = disposeFailure; FailingDockerCommand = null }
 
@@ -1760,7 +1713,7 @@ type DockerCleanupOptOutTests() =
         restoringAsync
             ("GRACE_TEST_OPERATIONS_SQL_CONTAINER"
              :: "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
-                :: startupVariables)
+             :: startupVariables)
             (fun () ->
                 task {
                     let original = InvalidOperationException "setup failed"
@@ -1773,10 +1726,11 @@ type DockerCleanupOptOutTests() =
                                 fun _ _ _ acquired ->
                                     runFolder <- Program.GetTestRunStateRoot(Environment.GetEnvironmentVariable "GRACE_TEST_RUN_ID")
 
-                                    IO.Directory.CreateDirectory(IO.Path.Combine(runFolder, "azurite"))
-                                    |> ignore
+                                    IO.Directory.CreateDirectory(IO.Path.Combine(runFolder, "azurite")) |> ignore
 
-                                    if topicAcquired then acquired ()
+                                    if topicAcquired then
+                                        acquired ()
+
                                     Task.FromException<unit> original
                             RunDockerAsync =
                                 fun arguments ->
@@ -1801,7 +1755,8 @@ type DockerCleanupOptOutTests() =
                         Assert.That(IO.Directory.Exists runFolder, Is.False, "The run folder must be deleted.")
                         Assert.That(String.Join("|", calls), Is.EqualTo(if topicAcquired then "topic [folder gone]" else ""))
                     finally
-                        if IO.Directory.Exists runFolder then IO.Directory.Delete(runFolder, true)
+                        if IO.Directory.Exists runFolder then
+                            IO.Directory.Delete(runFolder, true)
                 })
 
     /// When SQL Server exits, startup runs exactly once more with a new run and topic, after the first attempt's folder and
@@ -1818,19 +1773,15 @@ type DockerCleanupOptOutTests() =
                 runStartupAsync
                     atStart
                     (fun attempt acquired ->
-                        if attempt = 1 || secondAcquires then acquired ()
+                        if attempt = 1 || secondAcquires then
+                            acquired ()
+
                         exits[attempt - 1])
                     ignore
 
             let second = if secondAcquires then "|delete topic 2 [folder gone]" else ""
 
-            Assert.That(
-                calls,
-                Is.EqualTo(
-                    "create topic 1|delete topic 1 [folder gone]|create topic 2"
-                    + second
-                )
-            )
+            Assert.That(calls, Is.EqualTo("create topic 1|delete topic 1 [folder gone]|create topic 2" + second))
 
             Assert.That(failure.Value, Is.SameAs exits[1])
         }
@@ -1852,7 +1803,9 @@ type DockerCleanupOptOutTests() =
                     (fun _ acquired ->
                         acquired ()
                         original)
-                    (fun _ -> if sqlServerExited then invalidOp "topic failed")
+                    (fun _ ->
+                        if sqlServerExited then
+                            invalidOp "topic failed")
 
             Assert.That(calls, Is.EqualTo("create topic 1|delete topic 1 [folder gone]"))
 
@@ -1868,17 +1821,12 @@ type DockerCleanupOptOutTests() =
     /// returned, and nothing of it is cleaned up.
     [<Test>]
     member _.EachAttemptIsCleanedUpWithItsOwnChoice
-        (
-            [<Values("0", null)>] first: string,
-            [<Values("0", null)>] second: string,
-            [<Values(true, false)>] secondStarts: bool
-        ) =
+        ([<Values("0", null)>] first: string, [<Values("0", null)>] second: string, [<Values(true, false)>] secondStarts: bool)
+        =
         task {
             let! calls, failure, remaining, returned = runAttemptsAsync [ first; second ] null secondStarts
 
-            let expected =
-                cleanAttempt 1 first
-                @ (if secondStarts then [] else cleanAttempt 2 second)
+            let expected = cleanAttempt 1 first @ (if secondStarts then [] else cleanAttempt 2 second)
 
             Assert.That(calls, Is.EqualTo(String.Join("|", expected)))
             Assert.That(returned, Is.EqualTo(if secondStarts then 2 else 0))
@@ -1904,13 +1852,7 @@ type DockerCleanupOptOutTests() =
             let! calls, failure, remaining, _ = runAttemptsAsync [ choice; choice ] failingStep false
             Assert.That(calls, Does.Not.Contain("dispose 2"))
 
-            Assert.That(
-                calls,
-                Does.EndWith(
-                    "delete topic-1 1"
-                    + (if keepsData then "" else " [folder gone]")
-                )
-            )
+            Assert.That(calls, Does.EndWith("delete topic-1 1" + (if keepsData then "" else " [folder gone]")))
 
             Assert.That(remaining, Is.EqualTo(if keepsData then [ 1 ] else []))
             let reported = failure.Value :?> AggregateException
@@ -1931,16 +1873,8 @@ type DebugLocalOperationsSqlTests() =
         Assert.That(Program.DebugLocalOperationsConnection(connection, false), Is.EqualTo connection)
         Assert.That(Program.DebugLocalOperationsConnection(null, true), Is.Null)
 
-        for connection, localOnly in
-            [
-                null, false
-                " ", false
-                connection, true
-            ] do
-            let error =
-                Assert.Throws<InvalidOperationException> (fun () ->
-                    Program.DebugLocalOperationsConnection(connection, localOnly)
-                    |> ignore)
+        for connection, localOnly in [ null, false; " ", false; connection, true ] do
+            let error = Assert.Throws<InvalidOperationException>(fun () -> Program.DebugLocalOperationsConnection(connection, localOnly) |> ignore)
 
             Assert.That(error.Message, Does.Contain localOnlySetting)
             Assert.That(error.Message, Does.Contain Constants.EnvironmentVariables.OperationsSqlConnectionString)
@@ -1956,9 +1890,7 @@ type DebugLocalOperationsSqlTests() =
             let localOnlySetting = Constants.EnvironmentVariables.OperationsSqlLocalOnly
             let connectionSetting = Constants.EnvironmentVariables.OperationsSqlConnectionString
 
-            let settings =
-                dict [ localOnlySetting, localOnly
-                       connectionSetting, connection ]
+            let settings = dict [ localOnlySetting, localOnly; connectionSetting, connection ]
 
             let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
             let server = builder.AddContainer("grace-server", "synthetic")
@@ -1976,11 +1908,7 @@ type DebugLocalOperationsSqlTests() =
             if not (isNull connection) then
                 Assert.That(string variables[connectionSetting], Is.EqualTo connection)
 
-            Assert.That(
-                builder.Resources
-                |> Seq.map (fun resource -> resource.Name),
-                Is.EqualTo [ "grace-server" ]
-            )
+            Assert.That(builder.Resources |> Seq.map (fun resource -> resource.Name), Is.EqualTo [ "grace-server" ])
         }
 
 /// What `start-debuglocal.ps1 -Isolated` would launch from one worktree, as its launcher reports it.
@@ -2045,28 +1973,15 @@ type TestRunIsolationTests() =
     let dockerContainers =
         containersFor liveRunId
         @ containersFor exitedRunId
-          @ containersFor olderFormatRunId
-            @ containersFor otherSpaceRunId
-              @ containersFor staleOtherSpaceRunId
-                @ containersFor staleReusedProcessIdRunId
-                  @ containersFor dayOldOtherSpaceRunId
-                    @ [
-                        "redis"
-                        "azurite"
-                        "redis-cache"
-                        "tunnel-proxy-b36a24e1"
-                    ]
+        @ containersFor olderFormatRunId
+        @ containersFor otherSpaceRunId
+        @ containersFor staleOtherSpaceRunId
+        @ containersFor staleReusedProcessIdRunId
+        @ containersFor dayOldOtherSpaceRunId
+        @ [ "redis"; "azurite"; "redis-cache"; "tunnel-proxy-b36a24e1" ]
 
     /// The container ports of the emulators that DebugLocal publishes on fixed host ports.
-    let emulatorTargetPorts =
-        set [ 6379
-              10000
-              10001
-              10002
-              8081
-              1234
-              5672
-              5300 ]
+    let emulatorTargetPorts = set [ 6379; 10000; 10001; 10002; 8081; 1234; 5672; 5300 ]
 
     /// Builds the AppHost model, without starting it, from the given arguments under the given environment, and reads it
     /// with `read`.
@@ -2117,9 +2032,7 @@ type TestRunIsolationTests() =
                     endpoint.TargetPort.HasValue
                     && emulatorTargetPorts.Contains endpoint.TargetPort.Value)
                 |> Seq.map (fun endpoint ->
-                    resource.Name.Replace("-" + liveRunId, String.Empty)
-                    + "/"
-                    + endpoint.Name,
+                    resource.Name.Replace("-" + liveRunId, String.Empty) + "/" + endpoint.Name,
                     (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
             |> Map.ofSeq)
 
@@ -2127,9 +2040,7 @@ type TestRunIsolationTests() =
     let serverAndCacheEndpointsAsync (environment: (string * string) list) =
         readAppHostModelAsync environment (fun builder ->
             builder.Resources
-            |> Seq.filter (fun resource ->
-                resource.Name = "grace-server"
-                || resource.Name = "grace-cache")
+            |> Seq.filter (fun resource -> resource.Name = "grace-server" || resource.Name = "grace-cache")
             |> Seq.map (fun resource ->
                 resource.Name,
                 resource.Annotations.OfType<EndpointAnnotation>()
@@ -2149,10 +2060,8 @@ type TestRunIsolationTests() =
                     builder.Resources
                     |> Seq.map (fun resource ->
                         resource,
-                        resource.Annotations.OfType<EnvironmentCallbackAnnotation>()
-                        |> Seq.toList,
-                        resource.Annotations.OfType<CommandLineArgsCallbackAnnotation>()
-                        |> Seq.toList)
+                        resource.Annotations.OfType<EnvironmentCallbackAnnotation>() |> Seq.toList,
+                        resource.Annotations.OfType<CommandLineArgsCallbackAnnotation>() |> Seq.toList)
                     |> Seq.toList)
 
             let executionContext, resources = model
@@ -2171,18 +2080,17 @@ type TestRunIsolationTests() =
                     for annotation in environmentCallbacks do
                         try
                             annotation.Callback.Invoke(context) |> ignore
-                        with
-                        | error -> failures.Add(error.GetType().Name)
+                        with error ->
+                            failures.Add(error.GetType().Name)
 
                     let arguments = List<obj>()
                     let argumentContext = CommandLineArgsCallbackContext(arguments, resource, cancellation.Token)
 
                     for annotation in argumentCallbacks do
                         try
-                            annotation.Callback.Invoke(argumentContext)
-                            |> ignore
-                        with
-                        | error -> failures.Add(error.GetType().Name)
+                            annotation.Callback.Invoke(argumentContext) |> ignore
+                        with error ->
+                            failures.Add(error.GetType().Name)
 
                     resource,
                     (variables
@@ -2202,14 +2110,9 @@ type TestRunIsolationTests() =
         task {
             let! callbacks =
                 readAppHostModelWithArgsAsync args environment (fun builder ->
-                    let resource =
-                        builder.Resources
-                        |> Seq.find (fun resource -> resource.Name = resourceName)
+                    let resource = builder.Resources |> Seq.find (fun resource -> resource.Name = resourceName)
 
-                    builder.ExecutionContext,
-                    resource,
-                    resource.Annotations.OfType<EnvironmentCallbackAnnotation>()
-                    |> Seq.toList)
+                    builder.ExecutionContext, resource, resource.Annotations.OfType<EnvironmentCallbackAnnotation>() |> Seq.toList)
 
             let executionContext, resource, annotations = callbacks
             use cancellation = new System.Threading.CancellationTokenSource()
@@ -2245,11 +2148,7 @@ type TestRunIsolationTests() =
         graceServerLaunchEnvironmentWithArgsAsync [||] environment names
 
     /// The endpoints DebugLocal gives Grace.Server: http on 5000 and https on 5001.
-    let graceServerDebugLocalEndpoints =
-        [
-            "http", Some 5000
-            "https", Some 5001
-        ]
+    let graceServerDebugLocalEndpoints = [ "http", Some 5000; "https", Some 5001 ]
 
     /// Returns the host folder bound to Azurite's /data.
     let azuriteDataFolderAsync (environment: (string * string) list) =
@@ -2273,12 +2172,15 @@ type TestRunIsolationTests() =
 
     /// The host port DebugLocal gives each emulator endpoint, which the AppHost wires into Grace.Server by name.
     let debugLocalHostPorts =
-        Map.ofList [ "redis/tcp", Some 6379
-                     "azurite/blob", Some 10000
-                     "azurite/queue", Some 10001
-                     "azurite/table", Some 10002
-                     "cosmos/emulator", Some 8081
-                     "cosmos/data-explorer", Some 1234 ]
+        Map.ofList
+            [
+                "redis/tcp", Some 6379
+                "azurite/blob", Some 10000
+                "azurite/queue", Some 10001
+                "azurite/table", Some 10002
+                "cosmos/emulator", Some 8081
+                "cosmos/data-explorer", Some 1234
+            ]
 
     /// The Orleans port settings Grace.Server reads.
     let orleansPortSettings =
@@ -2289,10 +2191,7 @@ type TestRunIsolationTests() =
 
     /// Reads a launch's Orleans ports as (silo, gateway).
     let orleansPortsOf (launch: Map<string, string option>) =
-        launch[Constants.EnvironmentVariables.OrleansSiloPort]
-        |> Option.map int,
-        launch[Constants.EnvironmentVariables.OrleansGatewayPort]
-        |> Option.map int
+        launch[Constants.EnvironmentVariables.OrleansSiloPort] |> Option.map int, launch[Constants.EnvironmentVariables.OrleansGatewayPort] |> Option.map int
 
     /// Finds a small pool of port pairs below the dynamic port range and outside the hosted-run pool, whose ports no
     /// listener uses and no other process has claimed, so a test can lease from it without meeting a real run's lease.
@@ -2317,10 +2216,10 @@ type TestRunIsolationTests() =
             | guard ->
                 let pool = Program.OrleansPortPool(siloPortBase, siloPortBase + 50, pairCount)
 
-                if [ 0 .. pairCount - 1 ]
-                   |> List.forall (fun pair ->
-                       isUnused (pool.SiloPortBase + pair)
-                       && isUnused (pool.GatewayPortBase + pair)) then
+                if
+                    [ 0 .. pairCount - 1 ]
+                    |> List.forall (fun pair -> isUnused (pool.SiloPortBase + pair) && isUnused (pool.GatewayPortBase + pair))
+                then
                     TestContext.Out.WriteLine(
                         $"Scratch pool: silo ports from {pool.SiloPortBase}, gateway ports from {pool.GatewayPortBase}, guard port {siloPortBase + 99}."
                     )
@@ -2360,11 +2259,10 @@ type TestRunIsolationTests() =
         let holder = System.Diagnostics.Process.Start startInfo
         let readiness = holder.StandardOutput.ReadLineAsync()
 
-        if
-            not (readiness.Wait(TimeSpan.FromSeconds 30.0))
-            || readiness.Result <> "held"
-        then
-            if not holder.HasExited then holder.Kill()
+        if not (readiness.Wait(TimeSpan.FromSeconds 30.0)) || readiness.Result <> "held" then
+            if not holder.HasExited then
+                holder.Kill()
+
             holder.WaitForExit(5000) |> ignore
             let exitCode = if holder.HasExited then string holder.ExitCode else "none, still running"
             holder.Dispose()
@@ -2401,9 +2299,7 @@ type TestRunIsolationTests() =
         socket
 
     /// Returns the port of a socket bound to port 0.
-    let boundPort (socket: System.Net.Sockets.Socket) =
-        (socket.LocalEndPoint :?> System.Net.IPEndPoint)
-            .Port
+    let boundPort (socket: System.Net.Sockets.Socket) = (socket.LocalEndPoint :?> System.Net.IPEndPoint).Port
 
     /// Reads a launch's set values as (name, value) launch settings.
     let launchSettingsOf (launch: Map<string, string option>) =
@@ -2425,11 +2321,7 @@ type TestRunIsolationTests() =
 
     /// Removes the state and log folders that building a run's AppHost model creates.
     let removeRunFolders (runId: string) =
-        for folder in
-            [
-                Program.GetTestRunStateRoot runId
-                Program.GetTestRunLogDirectory runId
-            ] do
+        for folder in [ Program.GetTestRunStateRoot runId; Program.GetTestRunLogDirectory runId ] do
             if System.IO.Directory.Exists folder then
                 System.IO.Directory.Delete(folder, true)
 
@@ -2462,13 +2354,7 @@ type TestRunIsolationTests() =
 
             let startInfo = System.Diagnostics.ProcessStartInfo("pwsh")
 
-            for argument in
-                [
-                    "-NoProfile"
-                    "-NonInteractive"
-                    "-Command"
-                    command
-                ] do
+            for argument in [ "-NoProfile"; "-NonInteractive"; "-Command"; command ] do
                 startInfo.ArgumentList.Add argument
 
             startInfo.RedirectStandardOutput <- true
@@ -2491,9 +2377,7 @@ type TestRunIsolationTests() =
                 {
                     RunId = element.GetProperty("RunId").GetString()
                     ContainerNames =
-                        element
-                            .GetProperty("ContainerNames")
-                            .EnumerateArray()
+                        element.GetProperty("ContainerNames").EnumerateArray()
                         |> Seq.map (fun name -> name.GetString())
                         |> Seq.toList
                     AddressFile = paths.GetProperty("AddressFile").GetString()
@@ -2501,15 +2385,11 @@ type TestRunIsolationTests() =
                     LogDirectory = paths.GetProperty("LogDirectory").GetString()
                     ServiceBusTopic = element.GetProperty("ServiceBusTopic").GetString()
                     Marker =
-                        element
-                            .GetProperty("AppHostArgs")
-                            .EnumerateArray()
+                        element.GetProperty("AppHostArgs").EnumerateArray()
                         |> Seq.last
                         |> fun argument -> argument.GetString()
                     Environment =
-                        element
-                            .GetProperty("Environment")
-                            .EnumerateObject()
+                        element.GetProperty("Environment").EnumerateObject()
                         |> Seq.map (fun setting ->
                             setting.Name,
                             (if setting.Value.ValueKind = System.Text.Json.JsonValueKind.Null then
@@ -2552,14 +2432,9 @@ type TestRunIsolationTests() =
             try
                 parameter.ValueExpression
                 + " "
-                + parameter
-                    .GetValueAsync(
-                        System.Threading.CancellationToken.None
-                    )
-                    .AsTask()
-                    .Result
-            with
-            | _ -> parameter.ValueExpression
+                + parameter.GetValueAsync(System.Threading.CancellationToken.None).AsTask().Result
+            with _ ->
+                parameter.ValueExpression
         | :? ReferenceExpression as expression ->
             expression.ValueExpression
             + " "
@@ -2590,7 +2465,7 @@ type TestRunIsolationTests() =
         let withoutStartTime = $"{liveProcessId}-{localScope}-1111111111111111"
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(AspireTestHost.TestRunResources.tryIdentity liveRunId, Is.EqualTo(Some(identity (owner localScope liveProcessId) recently)))
 
                 Assert.That(
@@ -2627,7 +2502,7 @@ type TestRunIsolationTests() =
             |> AspireTestHost.TestRunResources.tryIdentity
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(current.ProcessScope, Does.Match("^[0-9a-f]{8}$"))
                 Assert.That(parsed, Is.EqualTo(Some(identity current startedAt)))
 
@@ -2661,11 +2536,7 @@ type TestRunIsolationTests() =
             Assert.That((settings[key] = Some expected), Is.True, "Wrong Operations SQL target")
             let! names, _ = containerNamesAndHostPortsAsync [||] environment
 
-            Assert.That(
-                names
-                |> List.exists (fun name -> name.StartsWith("operations-sql")),
-                Is.False
-            )
+            Assert.That(names |> List.exists (fun name -> name.StartsWith("operations-sql")), Is.False)
         }
 
     /// A developer's own local-only setting must not turn off storage history in a hosted run.
@@ -2705,8 +2576,8 @@ type TestRunIsolationTests() =
                     try
                         do! readAppHostModelAsync environment (fun _ -> ())
                         return None
-                    with
-                    | ex -> return Some ex
+                    with ex ->
+                        return Some ex
                 }
 
             Assert.That(failure.IsSome, Is.True, "Hosted startup accepted a missing test SQL setting")
@@ -2730,18 +2601,15 @@ type TestRunIsolationTests() =
     member _.TestRunEmulatorsUseAspireAssignedHostPorts() =
         task {
             let! hostPorts =
-                emulatorHostPortsAsync [ "GRACE_TESTING", "1"
-                                         "GRACE_TEST_RUN_ID", liveRunId
-                                         "GRACE_TEST_FIXED_PORTS", null
-                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+                emulatorHostPortsAsync
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", null
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                    ]
 
-            Assert.That(
-                hostPorts,
-                Is.EqualTo(
-                    debugLocalHostPorts
-                    |> Map.map (fun _ _ -> (None: int option))
-                )
-            )
+            Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts |> Map.map (fun _ _ -> (None: int option))))
         }
 
     /// GRACE_TEST_FIXED_PORTS keeps DebugLocal's fixed host ports for a test run started by hand.
@@ -2749,10 +2617,13 @@ type TestRunIsolationTests() =
     member _.FixedTestPortsKeepTheDebugLocalHostPorts() =
         task {
             let! hostPorts =
-                emulatorHostPortsAsync [ "GRACE_TESTING", "1"
-                                         "GRACE_TEST_RUN_ID", liveRunId
-                                         "GRACE_TEST_FIXED_PORTS", "1"
-                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+                emulatorHostPortsAsync
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", "1"
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                    ]
 
             Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
         }
@@ -2762,10 +2633,13 @@ type TestRunIsolationTests() =
     member _.DebugLocalKeepsItsFixedHostPorts() =
         task {
             let! hostPorts =
-                emulatorHostPortsAsync [ "GRACE_TESTING", null
-                                         "GRACE_TEST_RUN_ID", null
-                                         "GRACE_TEST_FIXED_PORTS", null
-                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+                emulatorHostPortsAsync
+                    [
+                        "GRACE_TESTING", null
+                        "GRACE_TEST_RUN_ID", null
+                        "GRACE_TEST_FIXED_PORTS", null
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                    ]
 
             Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
         }
@@ -2786,29 +2660,27 @@ type TestRunIsolationTests() =
 
             let addressFile = Program.GetGraceServerListenAddressFile liveRunId
 
-            if System.IO.File.Exists addressFile then System.IO.File.Delete addressFile
+            if System.IO.File.Exists addressFile then
+                System.IO.File.Delete addressFile
 
             let! model = serverAndCacheEndpointsAsync hostedRun
 
-            let! launch =
-                graceServerLaunchEnvironmentAsync
-                    hostedRun
-                    [
-                        "ASPNETCORE_URLS"
-                        Constants.EnvironmentVariables.GraceListenAddressFile
-                    ]
+            let! launch = graceServerLaunchEnvironmentAsync hostedRun [ "ASPNETCORE_URLS"; Constants.EnvironmentVariables.GraceListenAddressFile ]
 
             let noEndpoints: (string * int option) list = []
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(model, Is.EqualTo(Map.ofList [ "grace-server", noEndpoints ]))
 
                     Assert.That(
                         launch,
                         Is.EqualTo(
-                            Map.ofList [ "ASPNETCORE_URLS", Some "http://127.0.0.1:0"
-                                         Constants.EnvironmentVariables.GraceListenAddressFile, Some addressFile ]
+                            Map.ofList
+                                [
+                                    "ASPNETCORE_URLS", Some "http://127.0.0.1:0"
+                                    Constants.EnvironmentVariables.GraceListenAddressFile, Some addressFile
+                                ]
                         )
                     ))
             )
@@ -2820,13 +2692,16 @@ type TestRunIsolationTests() =
     member _.FixedTestPortsKeepGraceServerOnTheDebugLocalPorts() =
         task {
             let! model =
-                serverAndCacheEndpointsAsync [ "GRACE_TESTING", "1"
-                                               "GRACE_TEST_RUN_ID", liveRunId
-                                               "GRACE_TEST_FIXED_PORTS", "1"
-                                               "ASPIRE_RESOURCE_MODE", "Local" ]
+                serverAndCacheEndpointsAsync
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", "1"
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                    ]
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(model["grace-server"], Is.EqualTo(graceServerDebugLocalEndpoints))
 
                     Assert.That(
@@ -2844,7 +2719,7 @@ type TestRunIsolationTests() =
             let! model = serverAndCacheEndpointsAsync debugLocalProfile
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(model["grace-server"], Is.EqualTo(graceServerDebugLocalEndpoints))
 
                     Assert.That(
@@ -2860,16 +2735,14 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.DebugLocalGivesGraceCacheItsRequiredPaths() =
         task {
-            let names =
-                [
-                    "Cache__DatabasePath"
-                    "Cache__ManagedRoot"
-                ]
+            let names = [ "Cache__DatabasePath"; "Cache__ManagedRoot" ]
 
-            if names
-               |> List.exists (fun name ->
-                   not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User)))
-                   || not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine)))) then
+            if
+                names
+                |> List.exists (fun name ->
+                    not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User)))
+                    || not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine))))
+            then
                 Assert.Ignore("This machine sets a Cache path outside the process, so the default can't be observed.")
 
             let localCacheRoot =
@@ -2884,8 +2757,7 @@ type TestRunIsolationTests() =
             // APPDATA hides them from this model read on Windows, so the default is what's observed.
             let emptyAppData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-appdata-{Guid.NewGuid():N}")
 
-            System.IO.Directory.CreateDirectory(emptyAppData)
-            |> ignore
+            System.IO.Directory.CreateDirectory(emptyAppData) |> ignore
 
             try
                 let! defaults =
@@ -2915,12 +2787,15 @@ type TestRunIsolationTests() =
                         names
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(
                             defaults,
                             Is.EqualTo(
-                                Map.ofList [ "Cache__DatabasePath", Some(System.IO.Path.Combine(localCacheRoot, "cache.db"))
-                                             "Cache__ManagedRoot", Some(System.IO.Path.Combine(localCacheRoot, "managed")) ]
+                                Map.ofList
+                                    [
+                                        "Cache__DatabasePath", Some(System.IO.Path.Combine(localCacheRoot, "cache.db"))
+                                        "Cache__ManagedRoot", Some(System.IO.Path.Combine(localCacheRoot, "managed"))
+                                    ]
                             ),
                             "With no Cache settings, DebugLocal gives grace-cache both paths under local application data."
                         )
@@ -2928,8 +2803,11 @@ type TestRunIsolationTests() =
                         Assert.That(
                             configured,
                             Is.EqualTo(
-                                Map.ofList [ "Cache__DatabasePath", Some configuredDatabase
-                                             "Cache__ManagedRoot", Some configuredManagedRoot ]
+                                Map.ofList
+                                    [
+                                        "Cache__DatabasePath", Some configuredDatabase
+                                        "Cache__ManagedRoot", Some configuredManagedRoot
+                                    ]
                             ),
                             "Both configured Cache paths are used as given."
                         ))
@@ -2943,11 +2821,7 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.FixedTestPortsKeepGraceCacheStorageInTheRunFolder() =
         task {
-            let names =
-                [
-                    "Cache__DatabasePath"
-                    "Cache__ManagedRoot"
-                ]
+            let names = [ "Cache__DatabasePath"; "Cache__ManagedRoot" ]
 
             let configuredDatabase = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "grace-cache-configured", "cache.db")
 
@@ -2969,8 +2843,11 @@ type TestRunIsolationTests() =
             Assert.That(
                 launch,
                 Is.EqualTo(
-                    Map.ofList [ "Cache__DatabasePath", Some(System.IO.Path.Combine(runCacheRoot, "cache.db"))
-                                 "Cache__ManagedRoot", Some(System.IO.Path.Combine(runCacheRoot, "managed")) ]
+                    Map.ofList
+                        [
+                            "Cache__DatabasePath", Some(System.IO.Path.Combine(runCacheRoot, "cache.db"))
+                            "Cache__ManagedRoot", Some(System.IO.Path.Combine(runCacheRoot, "managed"))
+                        ]
                 ),
                 "A fixed-port test run keeps grace-cache's storage in its own run folder."
             )
@@ -2982,7 +2859,7 @@ type TestRunIsolationTests() =
     [<TestCase("relative-folder")>]
     member _.DebugLocalCacheDefaultNeedsAnAbsoluteLocalApplicationDataFolder(localApplicationData: string) =
         let failure =
-            Assert.Throws<InvalidOperationException> (fun () ->
+            Assert.Throws<InvalidOperationException>(fun () ->
                 Program.GetGraceCacheStoragePaths(null, null, null, localApplicationData)
                 |> ignore)
 
@@ -2997,11 +2874,11 @@ type TestRunIsolationTests() =
         let debugLocalDatabase, debugLocalManagedRoot = debugLocal.ToTuple()
 
         match Grace.Cache.Host.resolveStoragePaths (fun _ -> null) Grace.Cache.Host.LocalLaunchProfile localApplicationData with
-        | Ok (standaloneDatabase, standaloneManagedRoot) ->
+        | Ok(standaloneDatabase, standaloneManagedRoot) ->
             let debugLocalRoot = System.IO.Path.Combine(localApplicationData, "Grace", "Cache", "DebugLocal")
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(
                         debugLocal.ToTuple(),
                         Is.EqualTo((System.IO.Path.Combine(debugLocalRoot, "cache.db"), System.IO.Path.Combine(debugLocalRoot, "managed")))
@@ -3021,7 +2898,7 @@ type TestRunIsolationTests() =
         let localApplicationData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-lad-{Guid.NewGuid():N}")
 
         let failure =
-            Assert.Throws<InvalidOperationException> (fun () ->
+            Assert.Throws<InvalidOperationException>(fun () ->
                 (if databasePathOnly then
                      Program.GetGraceCacheStoragePaths(null, "db-path", null, localApplicationData)
                  else
@@ -3046,17 +2923,12 @@ type TestRunIsolationTests() =
         try
             let firstLaunch = Program.GetGraceServerTestListenUrl addressFile
 
-            Utilities.writeListenAddressFile
-                addressFile
-                [
-                    "https://127.0.0.1:44321"
-                    "http://127.0.0.1:54321"
-                ]
+            Utilities.writeListenAddressFile addressFile [ "https://127.0.0.1:44321"; "http://127.0.0.1:54321" ]
 
             let restart = Program.GetGraceServerTestListenUrl addressFile
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(firstLaunch, Is.EqualTo("http://127.0.0.1:0"))
                     Assert.That(restart, Is.EqualTo("http://127.0.0.1:54321"))
                     Assert.That(Utilities.tryReadListenAddress addressFile, Is.EqualTo(Some(Uri("http://127.0.0.1:54321"))))
@@ -3110,7 +2982,8 @@ type TestRunIsolationTests() =
                             .GetAwaiter()
                             .GetResult()
 
-                    if not (isNull result.Exception) then raise result.Exception
+                    if not (isNull result.Exception) then
+                        raise result.Exception
 
                     result.EnvironmentVariables
                     |> Seq.map (fun pair -> pair.Key, string pair.Value)
@@ -3125,12 +2998,7 @@ type TestRunIsolationTests() =
                         Constants.EnvironmentVariables.AzureStorageConnectionString
                         Constants.EnvironmentVariables.AzureCosmosDBConnectionString
                     ] do
-                    Assert.That(
-                        forwarded.ContainsKey key
-                        && forwarded[key] = original[key],
-                        Is.True,
-                        key
-                    ))
+                    Assert.That(forwarded.ContainsKey key && forwarded[key] = original[key], Is.True, key))
 
     /// Exercises the actual AppHost callbacks without starting either server or allocating emulator endpoints.
     [<Test>]
@@ -3146,9 +3014,7 @@ type TestRunIsolationTests() =
 
             let! primary, peer =
                 readAppHostModelAsync environment (fun builder ->
-                    let primary =
-                        builder.Resources
-                        |> Seq.find (fun resource -> resource.Name = "grace-server")
+                    let primary = builder.Resources |> Seq.find (fun resource -> resource.Name = "grace-server")
 
                     let configure enabled = AspireTestHost.configurePeer builder (primary :?> IResourceWithEnvironment) liveRunId enabled
                     configure false
@@ -3175,21 +3041,13 @@ type TestRunIsolationTests() =
 
                         cancellation.Cancel()
 
-                        variables
-                        |> Seq.map (fun pair -> pair.Key, string pair.Value)
-                        |> Map.ofSeq
+                        variables |> Seq.map (fun pair -> pair.Key, string pair.Value) |> Map.ofSeq
 
                     let first = launch peer
                     let file = first[Constants.EnvironmentVariables.GraceListenAddressFile]
                     let endpoint = "http://127.0.0.1:54322"
 
-                    Assert.That(
-                        file,
-                        Is.EqualTo(
-                            Program.GetGraceServerListenAddressFile(liveRunId)
-                            + ".peer"
-                        )
-                    )
+                    Assert.That(file, Is.EqualTo(Program.GetGraceServerListenAddressFile(liveRunId) + ".peer"))
 
                     Assert.That(System.IO.File.Exists file, Is.False)
 
@@ -3215,12 +3073,7 @@ type TestRunIsolationTests() =
                     Constants.EnvironmentVariables.AzureCosmosDBDatabaseName
                     Constants.EnvironmentVariables.LibrariesTokenSecret
                 ] do
-                Assert.That(
-                    not (String.IsNullOrWhiteSpace primary[key])
-                    && primary[key] = peer[key],
-                    Is.True,
-                    key
-                )
+                Assert.That(not (String.IsNullOrWhiteSpace primary[key]) && primary[key] = peer[key], Is.True, key)
 
             for key in
                 orleansPortSettings
@@ -3270,7 +3123,7 @@ type TestRunIsolationTests() =
                 |> Option.exists (fun port -> port >= first && port < first + pool.PairCount)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(inPool pool.SiloPortBase siloPort, Is.True, $"silo port {siloPort}")
                     Assert.That(inPool pool.GatewayPortBase gatewayPort, Is.True, $"gateway port {gatewayPort}")
                     Assert.That(restart, Is.EqualTo firstLaunch, "A second launch of the run keeps its ports.")
@@ -3307,7 +3160,7 @@ type TestRunIsolationTests() =
             let noPorts: int option * int option = None, None
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(orleansPortsOf debugLocal, Is.EqualTo noPorts)
                     Assert.That(orleansPortsOf fixedPortRun, Is.EqualTo noPorts)
 
@@ -3327,9 +3180,7 @@ type TestRunIsolationTests() =
         let pool, poolGuard = freeTestPool ()
         use _poolGuard = poolGuard
 
-        let holder =
-            claimPortsInAnotherProcess [ pool.SiloPortBase
-                                         pool.GatewayPortBase + 1 ]
+        let holder = claimPortsInAnotherProcess [ pool.SiloPortBase; pool.GatewayPortBase + 1 ]
 
         try
             let whileHeld = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
@@ -3344,13 +3195,15 @@ type TestRunIsolationTests() =
             use afterExit = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(heldPorts, Is.EqualTo(pairOf pool 2), "Pairs with a silo or gateway port another process holds are skipped.")
                     Assert.That(besidePorts, Is.EqualTo(pairOf pool 3), "A pair this process holds is skipped too.")
                     Assert.That(portsOf afterExit, Is.EqualTo(pairOf pool 0), "The pair is free once the process holding it exits."))
             )
         finally
-            if not holder.HasExited then holder.Kill()
+            if not holder.HasExited then
+                holder.Kill()
+
             holder.Dispose()
 
     /// A port with a listener on any address isn't free, which is the rule Grace.Server checks at startup: an IPv4
@@ -3379,7 +3232,7 @@ type TestRunIsolationTests() =
             let none = Program.TryLeaseOrleansPorts(pool, (fun _ -> false))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(reuseBusy, Is.False, "A port an SO_REUSEADDR listener holds isn't free.")
                     Assert.That(ipv6Busy, Is.False, "A port an IPv6-only listener holds isn't free.")
                     Assert.That(skippingPorts, Is.EqualTo(pairOf pool 2), "Pairs with a port another listener uses are skipped.")
@@ -3387,12 +3240,7 @@ type TestRunIsolationTests() =
                     Assert.That(portsOf none, Is.EqualTo(None: (int * int) option)))
             )
         finally
-            [
-                siloSharer
-                gatewaySharer
-                reuseOnly
-                ipv6Only
-            ]
+            [ siloSharer; gatewaySharer; reuseOnly; ipv6Only ]
             |> List.iter (fun socket -> socket.Dispose())
 
     /// A scratch pool's guard keeps every other test process off the pool, so two test processes running these
@@ -3416,10 +3264,7 @@ type TestRunIsolationTests() =
         use taken = Program.TryClaimPortToken pool.SiloPortBase
         Assert.That(taken, Is.Not.Null, "This test must hold the port first.")
 
-        Assert.Throws<InvalidOperationException> (fun () ->
-            claimPortsInAnotherProcess [ pool.GatewayPortBase
-                                         pool.SiloPortBase ]
-            |> ignore)
+        Assert.Throws<InvalidOperationException>(fun () -> claimPortsInAnotherProcess [ pool.GatewayPortBase; pool.SiloPortBase ] |> ignore)
         |> ignore
 
     /// Grace.Server uses the Orleans ports a hosted test run sets, keeps Orleans' defaults when neither is set, and
@@ -3427,10 +3272,7 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.GraceServerReadsBothOrleansPortsOrNeither() =
         let configuration (settings: (string * string) list) =
-            Microsoft
-                .Extensions
-                .Configuration
-                .MemoryConfigurationBuilderExtensions
+            Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions
                 .AddInMemoryCollection(
                     Microsoft.Extensions.Configuration.ConfigurationBuilder(),
                     settings
@@ -3444,7 +3286,7 @@ type TestRunIsolationTests() =
         let gateway = Constants.EnvironmentVariables.OrleansGatewayPort
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(read [ silo, "11112"; gateway, "30001" ], Is.EqualTo(Some(11112, 30001)))
                 Assert.That(read [], Is.EqualTo(None: (int * int) option))
 
@@ -3469,15 +3311,7 @@ type TestRunIsolationTests() =
         let endpoint (address: System.Net.IPAddress) (port: int) = System.Net.IPEndPoint(address, port)
         let other = endpoint (System.Net.IPAddress.Parse "127.0.0.1") 5000
 
-        let alone =
-            Grace.Server.Program.describeSharedOrleansPorts
-                [
-                    endpoint advertised 11112
-                    endpoint advertised 30001
-                    other
-                ]
-                11112
-                30001
+        let alone = Grace.Server.Program.describeSharedOrleansPorts [ endpoint advertised 11112; endpoint advertised 30001; other ] 11112 30001
 
         let sharedGateway =
             Grace.Server.Program.describeSharedOrleansPorts
@@ -3500,25 +3334,15 @@ type TestRunIsolationTests() =
                 30001
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(alone, Is.Empty)
                 Assert.That(sharedGateway.Length, Is.EqualTo 1, $"%A{sharedGateway}")
 
-                Assert.That(
-                    sharedGateway
-                    |> List.forall (fun message -> message.Contains "30001"),
-                    Is.True,
-                    $"%A{sharedGateway}"
-                )
+                Assert.That(sharedGateway |> List.forall (fun message -> message.Contains "30001"), Is.True, $"%A{sharedGateway}")
 
                 Assert.That(sharedOnAnotherAddress.Length, Is.EqualTo 1, $"%A{sharedOnAnotherAddress}")
 
-                Assert.That(
-                    sharedOnAnotherAddress
-                    |> List.forall (fun message -> message.Contains "11112"),
-                    Is.True,
-                    $"%A{sharedOnAnotherAddress}"
-                ))
+                Assert.That(sharedOnAnotherAddress |> List.forall (fun message -> message.Contains "11112"), Is.True, $"%A{sharedOnAnotherAddress}"))
         )
 
     /// A silo set up by Grace.Server's useOrleansPorts listens on its silo and gateway ports on loopback only, whatever
@@ -3534,15 +3358,8 @@ type TestRunIsolationTests() =
 
             /// The addresses this machine listens on for the silo and gateway ports, as "port address".
             let listenersOn (siloPort: int) (gatewayPort: int) =
-                System
-                    .Net
-                    .NetworkInformation
-                    .IPGlobalProperties
-                    .GetIPGlobalProperties()
-                    .GetActiveTcpListeners()
-                |> Seq.filter (fun listener ->
-                    listener.Port = siloPort
-                    || listener.Port = gatewayPort)
+                System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
+                |> Seq.filter (fun listener -> listener.Port = siloPort || listener.Port = gatewayPort)
                 |> Seq.map (fun listener -> listener.Port, listener.Address)
                 |> Seq.toList
 
@@ -3551,13 +3368,10 @@ type TestRunIsolationTests() =
             let startSiloAsync (siloPort: int) (gatewayPort: int) =
                 task {
                     let host =
-                        Microsoft
-                            .Extensions
-                            .Hosting
-                            .OrleansSiloGenericHostExtensions
+                        Microsoft.Extensions.Hosting.OrleansSiloGenericHostExtensions
                             .UseOrleans(
                                 Microsoft.Extensions.Hosting.Host.CreateDefaultBuilder(),
-                                Action<Orleans.Hosting.ISiloBuilder> (fun siloBuilder ->
+                                Action<Orleans.Hosting.ISiloBuilder>(fun siloBuilder ->
                                     Orleans.Hosting.CoreHostingExtensions.UseDevelopmentClustering(
                                         siloBuilder,
                                         System.Net.IPEndPoint(System.Net.IPAddress.Loopback, siloPort)
@@ -3566,7 +3380,7 @@ type TestRunIsolationTests() =
 
                                     Microsoft.Extensions.DependencyInjection.OptionsServiceCollectionExtensions.Configure<Orleans.Configuration.ClusterOptions>(
                                         siloBuilder.Services,
-                                        Action<Orleans.Configuration.ClusterOptions> (fun options ->
+                                        Action<Orleans.Configuration.ClusterOptions>(fun options ->
                                             options.ClusterId <- $"grace-port-check-{gatewayPort}"
                                             options.ServiceId <- "grace-port-check")
                                     )
@@ -3597,10 +3411,10 @@ type TestRunIsolationTests() =
                                 let bound = listenersOn siloPort gatewayPort
                                 do! host.StopAsync()
                                 return None, bound
-                            with
-                            | ex -> return Some ex, boundWhileStarting
-                        with
-                        | ex -> return Some ex, []
+                            with ex ->
+                                return Some ex, boundWhileStarting
+                        with ex ->
+                            return Some ex, []
                     finally
                         host.Dispose()
                 }
@@ -3616,26 +3430,19 @@ type TestRunIsolationTests() =
                         sharer.Dispose()
                 }
 
-            let failure =
-                shared
-                |> Option.map (fun ex -> ex.ToString())
-                |> Option.defaultValue ""
+            let failure = shared |> Option.map (fun ex -> ex.ToString()) |> Option.defaultValue ""
 
             let offLoopback =
                 aloneListeners
                 |> List.filter (fun (_, address) -> not (System.Net.IPAddress.IsLoopback address))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(offLoopback, Is.Empty, $"The silo listens off loopback: %A{aloneListeners}")
 
                     Assert.That(
-                        aloneListeners
-                        |> List.map fst
-                        |> List.distinct
-                        |> List.sort,
-                        Is.EqualTo [ pool.SiloPortBase
-                                     pool.GatewayPortBase ],
+                        aloneListeners |> List.map fst |> List.distinct |> List.sort,
+                        Is.EqualTo [ pool.SiloPortBase; pool.GatewayPortBase ],
                         "The silo listens on both its silo and gateway ports."
                     )
 
@@ -3653,7 +3460,7 @@ type TestRunIsolationTests() =
             let! secondLaunch = azuriteDataFolderAsync debugLocalProfile
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(firstLaunch, Is.EqualTo(System.IO.Path.Combine(Program.LocalStateRoot, "azurite")))
                     Assert.That(secondLaunch, Is.EqualTo(firstLaunch)))
             )
@@ -3664,10 +3471,13 @@ type TestRunIsolationTests() =
     member _.TestRunKeepsItsAzuriteDataInItsRunFolder() =
         task {
             let! dataFolder =
-                azuriteDataFolderAsync [ "GRACE_TESTING", "1"
-                                         "GRACE_TEST_RUN_ID", liveRunId
-                                         "GRACE_TEST_FIXED_PORTS", null
-                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+                azuriteDataFolderAsync
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", null
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                    ]
 
             Assert.That(dataFolder, Is.EqualTo(System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "azurite")))
         }
@@ -3694,18 +3504,18 @@ type TestRunIsolationTests() =
             let launchSettings =
                 orleansPortSettings
                 @ serviceBusSettings
-                  @ [
-                      Constants.EnvironmentVariables.OperationsSqlConnectionString
-                      Constants.EnvironmentVariables.OrleansClusterId
-                      Constants.EnvironmentVariables.OrleansServiceId
-                      Constants.EnvironmentVariables.GraceListenAddressFile
-                      Constants.EnvironmentVariables.GraceLogDirectory
-                      Constants.EnvironmentVariables.ApplicationInsightsConnectionString
-                      "ASPNETCORE_URLS"
-                      "OTLP_ENDPOINT_URL"
-                      "TEMP"
-                      "TMP"
-                  ]
+                @ [
+                    Constants.EnvironmentVariables.OperationsSqlConnectionString
+                    Constants.EnvironmentVariables.OrleansClusterId
+                    Constants.EnvironmentVariables.OrleansServiceId
+                    Constants.EnvironmentVariables.GraceListenAddressFile
+                    Constants.EnvironmentVariables.GraceLogDirectory
+                    Constants.EnvironmentVariables.ApplicationInsightsConnectionString
+                    "ASPNETCORE_URLS"
+                    "OTLP_ENDPOINT_URL"
+                    "TEMP"
+                    "TMP"
+                ]
 
             try
                 let! namesA, hostPortsA = containerNamesAndHostPortsAsync [| planA.Marker |] (launchEnvironment planA)
@@ -3719,7 +3529,7 @@ type TestRunIsolationTests() =
                 let setting name (launch: Map<string, string option>) = launch[name]
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(
                             (setting Constants.EnvironmentVariables.OperationsSqlConnectionString launchA = Some "Server=dev.invalid;Database=dev"),
                             Is.True
@@ -3730,11 +3540,7 @@ type TestRunIsolationTests() =
                         Assert.That(namesA, Is.EquivalentTo planA.ContainerNames, "A stop removes the containers the AppHost creates.")
                         Assert.That(namesB, Is.EquivalentTo planB.ContainerNames, "A stop removes the containers the AppHost creates.")
 
-                        Assert.That(
-                            namesA
-                            |> List.filter (fun name -> List.contains name namesB),
-                            Is.Empty
-                        )
+                        Assert.That(namesA |> List.filter (fun name -> List.contains name namesB), Is.Empty)
 
                         Assert.That(hostPortsA, Is.EqualTo noHostPorts, "Worktree A asks for no fixed host port.")
                         Assert.That(hostPortsB, Is.EqualTo noHostPorts, "Worktree B asks for no fixed host port.")
@@ -3793,9 +3599,7 @@ type TestRunIsolationTests() =
             let alias = "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
             let original = Environment.GetEnvironmentVariable alias
 
-            let runId =
-                "wt-"
-                + Guid.NewGuid().ToString("N").Substring(0, 12)
+            let runId = "wt-" + Guid.NewGuid().ToString("N").Substring(0, 12)
 
             let marker = Program.IsolatedRunArgumentPrefix + runId
 
@@ -3825,9 +3629,7 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.IsolatedStackGivesTheServiceBusKeyToGraceServerAlone() =
         task {
-            let runId =
-                "wt-"
-                + Guid.NewGuid().ToString("N").Substring(0, 12)
+            let runId = "wt-" + Guid.NewGuid().ToString("N").Substring(0, 12)
 
             let marker = Program.IsolatedRunArgumentPrefix + runId
 
@@ -3870,18 +3672,12 @@ type TestRunIsolationTests() =
                         |> List.map (fun _ -> resource.Name))
 
                 Assert.Multiple(
-                    Action (fun () ->
-                        Assert.That(
-                            settings
-                            |> List.map (fun (resource, _, _) -> resource.Name),
-                            Does.Contain "grace-server"
-                        )
+                    Action(fun () ->
+                        Assert.That(settings |> List.map (fun (resource, _, _) -> resource.Name), Does.Contain "grace-server")
 
                         Assert.That(
                             settings
-                            |> List.filter (fun (resource, _, failures) ->
-                                resource.Name = "grace-server"
-                                && not (List.isEmpty failures)),
+                            |> List.filter (fun (resource, _, failures) -> resource.Name = "grace-server" && not (List.isEmpty failures)),
                             Is.Empty,
                             "Every Grace.Server callback ran, so every Grace.Server setting was read."
                         )
@@ -3911,9 +3707,7 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.IsolatedGraceServerSendsNothingToAzureMonitorWhateverItsConfigurationSays() =
         task {
-            let runId =
-                "wt-"
-                + Guid.NewGuid().ToString("N").Substring(0, 12)
+            let runId = "wt-" + Guid.NewGuid().ToString("N").Substring(0, 12)
 
             let marker = Program.IsolatedRunArgumentPrefix + runId
 
@@ -3949,7 +3743,7 @@ type TestRunIsolationTests() =
 
             let processEnvironment (launch: Map<string, string option>) name =
                 match launch.TryFind name with
-                | Some (Some value) -> value
+                | Some(Some value) -> value
                 | _ -> null
 
             try
@@ -3963,15 +3757,10 @@ type TestRunIsolationTests() =
                         ]
 
                 // The default launch's own Application Insights value is never read here; its process has none.
-                let! debugLocal =
-                    graceServerLaunchEnvironmentAsync
-                        debugLocalProfile
-                        [
-                            Constants.EnvironmentVariables.AzureMonitorDisabled
-                        ]
+                let! debugLocal = graceServerLaunchEnvironmentAsync debugLocalProfile [ Constants.EnvironmentVariables.AzureMonitorDisabled ]
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(
                             Grace.Server.Application.resolveAzureMonitorConnectionString (processEnvironment isolated) configuration,
                             Is.Empty,
@@ -3997,9 +3786,7 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.LocalTracesGoToTheAspireDashboardUnlessConfigured() =
         task {
-            let runId =
-                "wt-"
-                + Guid.NewGuid().ToString("N").Substring(0, 12)
+            let runId = "wt-" + Guid.NewGuid().ToString("N").Substring(0, 12)
 
             let configuredEndpoint = "http://collector.invalid:4317"
 
@@ -4014,21 +3801,12 @@ type TestRunIsolationTests() =
                 ]
 
             /// DebugLocal's launch with the given grace:otlp_endpoint.
-            let debugLocalRun configured =
-                debugLocalProfile
-                @ [ "grace__otlp_endpoint", configured ]
+            let debugLocalRun configured = debugLocalProfile @ [ "grace__otlp_endpoint", configured ]
 
             /// The endpoint Grace.Server exports traces to, and the one Aspire gave it.
             let endpointsAsync args environment =
                 task {
-                    let! settings =
-                        graceServerLaunchEnvironmentWithArgsAsync
-                            args
-                            environment
-                            [
-                                "OTLP_ENDPOINT_URL"
-                                "OTEL_EXPORTER_OTLP_ENDPOINT"
-                            ]
+                    let! settings = graceServerLaunchEnvironmentWithArgsAsync args environment [ "OTLP_ENDPOINT_URL"; "OTEL_EXPORTER_OTLP_ENDPOINT" ]
 
                     return settings["OTLP_ENDPOINT_URL"], settings["OTEL_EXPORTER_OTLP_ENDPOINT"]
                 }
@@ -4039,15 +3817,10 @@ type TestRunIsolationTests() =
                 let! blank, _ = endpointsAsync [||] (debugLocalRun " ")
                 let! hosted, _ = endpointsAsync [||] (testRun liveRunId null)
 
-                let! isolated, _ =
-                    endpointsAsync
-                        [|
-                            Program.IsolatedRunArgumentPrefix + runId
-                        |]
-                        (testRun runId configuredEndpoint)
+                let! isolated, _ = endpointsAsync [| Program.IsolatedRunArgumentPrefix + runId |] (testRun runId configuredEndpoint)
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(aspireChoice.IsSome, Is.True)
                         Assert.That(debugLocal, Is.EqualTo aspireChoice)
                         Assert.That(configured, Is.EqualTo(Some configuredEndpoint))
@@ -4062,48 +3835,17 @@ type TestRunIsolationTests() =
     /// Only an isolated DebugLocal launch runs the AppHost without the Aspire dashboard, and only with its own run id.
     [<Test>]
     member _.OnlyAnIsolatedLaunchRunsWithoutTheDashboard() =
-        let marker =
-            Program.IsolatedRunArgumentPrefix
-            + "wt-000000001258"
+        let marker = Program.IsolatedRunArgumentPrefix + "wt-000000001258"
 
         Assert.Multiple(
-            Action (fun () ->
-                Assert.That(
-                    Program
-                        .CreateBuilderOptions(
-                            [| marker |]
-                        )
-                        .DisableDashboard,
-                    Is.True
-                )
+            Action(fun () ->
+                Assert.That(Program.CreateBuilderOptions([| marker |]).DisableDashboard, Is.True)
 
-                Assert.That(
-                    Program
-                        .CreateBuilderOptions(
-                            [| "--other"; marker |]
-                        )
-                        .Args,
-                    Is.EqualTo([| "--other"; marker |])
-                )
+                Assert.That(Program.CreateBuilderOptions([| "--other"; marker |]).Args, Is.EqualTo([| "--other"; marker |]))
 
-                Assert.That(
-                    Program
-                        .CreateBuilderOptions(
-                            [||]
-                        )
-                        .DisableDashboard,
-                    Is.False,
-                    "DebugLocal keeps its dashboard."
-                )
+                Assert.That(Program.CreateBuilderOptions([||]).DisableDashboard, Is.False, "DebugLocal keeps its dashboard.")
 
-                Assert.That(
-                    Program
-                        .CreateBuilderOptions(
-                            [| Program.IsolatedRunArgumentPrefix |]
-                        )
-                        .DisableDashboard,
-                    Is.False
-                )
+                Assert.That(Program.CreateBuilderOptions([| Program.IsolatedRunArgumentPrefix |]).DisableDashboard, Is.False)
 
                 Assert.That(Program.GetIsolatedRunId([| marker |]), Is.EqualTo "wt-000000001258")
                 Assert.That(Program.GetIsolatedRunId([| "--grace-isolated-run-idx=wt-1" |]), Is.Null))
@@ -4113,9 +3855,7 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.AnIsolatedLaunchMustBeItsOwnRun() =
         task {
-            let runId =
-                "wt-"
-                + Guid.NewGuid().ToString("N").Substring(0, 12)
+            let runId = "wt-" + Guid.NewGuid().ToString("N").Substring(0, 12)
 
             let launch =
                 [
@@ -4134,18 +3874,11 @@ type TestRunIsolationTests() =
                 task {
                     try
                         try
-                            let! _ =
-                                readAppHostModelWithArgsAsync
-                                    [|
-                                        Program.IsolatedRunArgumentPrefix
-                                        + "wt-000000001258"
-                                    |]
-                                    launch
-                                    (fun _ -> ())
+                            let! _ = readAppHostModelWithArgsAsync [| Program.IsolatedRunArgumentPrefix + "wt-000000001258" |] launch (fun _ -> ())
 
                             return None
-                        with
-                        | error -> return Some(string error)
+                        with error ->
+                            return Some(string error)
                     finally
                         Console.SetOut original
                 }
@@ -4163,9 +3896,7 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.RunScopedServiceBusNeverFallsBackToTheDevelopersSettings() =
         task {
-            let runId =
-                "wt-"
-                + Guid.NewGuid().ToString("N").Substring(0, 12)
+            let runId = "wt-" + Guid.NewGuid().ToString("N").Substring(0, 12)
 
             let developerServiceBus =
                 [
@@ -4197,14 +3928,17 @@ type TestRunIsolationTests() =
                 let! debugLocal = graceServerLaunchEnvironmentAsync (debugLocalProfile @ developerServiceBus) serviceBusSettings
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(
                             isolated,
                             Is.EqualTo(
-                                Map.ofList [ Constants.EnvironmentVariables.AzureServiceBusConnectionString, None
-                                             Constants.EnvironmentVariables.AzureServiceBusNamespace, Some ""
-                                             Constants.EnvironmentVariables.AzureServiceBusTopic, Some "grace-test-1258"
-                                             Constants.EnvironmentVariables.AzureServiceBusSubscription, Some "grace-server" ]
+                                Map.ofList
+                                    [
+                                        Constants.EnvironmentVariables.AzureServiceBusConnectionString, None
+                                        Constants.EnvironmentVariables.AzureServiceBusNamespace, Some ""
+                                        Constants.EnvironmentVariables.AzureServiceBusTopic, Some "grace-test-1258"
+                                        Constants.EnvironmentVariables.AzureServiceBusSubscription, Some "grace-server"
+                                    ]
                             )
                         )
 
