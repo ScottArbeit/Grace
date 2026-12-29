@@ -3678,10 +3678,40 @@ module Watch =
             do! admitCallbacks ()
         }
 
-    /// Applies a Watch-owned incremental status change and remembers its committed local-status revision.
-    let private applyGraceStatusIncrementalAndRecordRevision graceStatus directoryVersions differences =
-        runWatchOwnedLocalStatusWrite (fun () ->
-            Grace.CLI.LocalStateDb.applyStatusIncrementalWithRevision (Current().GraceStatusFile) graceStatus directoryVersions differences)
+    /// A competing status writer committed after Watch began reading its input.
+    exception private WatchStatusChanged of int64 * int64
+
+    /// Each processing pass owns separate callbacks for metadata and full status. Capture before reading so
+    /// a switch during the read also invalidates the write. The timer's last observed revision can advance independently.
+    let private revisionCheckedStatusClients (readStatus: unit -> Task<GraceStatus>) =
+        let mutable basis = None
+
+        /// Read the revision and status without holding the timer gate over scans or network calls.
+        let read () =
+            task {
+                let path = Current().GraceStatusFile
+                let! revision = Grace.CLI.LocalStateDb.readLocalStatusRevision path
+                let! status = readStatus ()
+                basis <- Some(path, revision)
+                return status
+            }
+
+        /// Record only a committed revision. A conflict must stop publication and pending-work retirement.
+        let apply status versions differences =
+            let path, expected =
+                basis
+                |> Option.defaultWith (fun () -> invalidOp "Watch status write without a preceding read.")
+
+            runWatchOwnedLocalStatusWrite (fun () ->
+                task {
+                    let! result = Grace.CLI.LocalStateDb.applyStatusIncrementalIfRevision path expected status versions differences
+
+                    match result with
+                    | Ok revision -> return revision
+                    | Error actual -> return raise (WatchStatusChanged(expected, actual))
+                })
+
+        read, apply
 
     /// Exposes deterministic local-status revision processing without starting the foreground timer.
     let internal processLocalStatusRevisionCheckForWatchTests readRevision revisionAdvanced revisionUntrusted =
@@ -8301,16 +8331,29 @@ module Watch =
             ApplyGraceStatusIncremental: GraceStatus -> List<LocalDirectoryVersion> -> List<FileSystemDifference> -> Task<unit>
         }
 
+    /// Only remote operations can be substituted while exercising the production processing loop.
+    type private UploadClient = (unit -> bool) -> GetUploadMetadataForFilesParameters -> FilePath -> Task<unit>
+
+    let private remoteClientsForTests = AsyncLocal<(UploadClient * WatchSaveClients) option>()
+
+    /// Scope the fake server to this asynchronous test without replacing either SQLite writer.
+    let internal useRemoteClientsForWatchTests upload clients =
+        let previous = remoteClientsForTests.Value
+        remoteClientsForTests.Value <- Some(upload, clients)
+
+        { new IDisposable with
+            member _.Dispose() = remoteClientsForTests.Value <- previous
+        }
+
     /// The production calls for one of Watch's automatic saves.
-    let private defaultWatchSaveClients correlationId =
+    let private defaultWatchSaveClients applyStatus correlationId =
         {
             BuildUpdatedGraceStatus = fun graceStatus differences -> getNewGraceStatusAndDirectoryVersions graceStatus differences
             Recovery = defaultMissingDirectoryVersionRecoveryOperations (fun () -> statusSideEffectStillAllowed "file-content upload") correlationId
             ReadSavedTree = fun rootDirectoryId -> getSavedDirectoryVersionsForRootDirectory rootDirectoryId correlationId
             CreateSaveReference = fun rootDirectoryVersion message -> createSaveReference rootDirectoryVersion message correlationId
             UpdateObjectCache = updateObjectCacheFile
-            ApplyGraceStatusIncremental =
-                fun graceStatus directoryVersions differences -> applyGraceStatusIncrementalAndRecordRevision graceStatus directoryVersions differences
+            ApplyGraceStatusIncremental = fun graceStatus directoryVersions differences -> applyStatus graceStatus directoryVersions differences
         }
 
     /// The longest Save message Grace Server accepts, in UTF-16 characters.
@@ -8520,8 +8563,16 @@ module Watch =
         }
 
     /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
-    let updateGraceStatusFromDifferences graceStatus (differences: List<FileSystemDifference>) correlationId =
-        updateGraceStatusFromDifferencesWith (defaultWatchSaveClients correlationId) graceStatus differences correlationId
+    let private updateGraceStatusFromDifferences applyStatus graceStatus (differences: List<FileSystemDifference>) correlationId =
+        let clients = defaultWatchSaveClients applyStatus correlationId
+
+        let configured =
+            match remoteClientsForTests.Value with
+            | None -> clients
+            | Some(_, remote) ->
+                { clients with Recovery = remote.Recovery; ReadSavedTree = remote.ReadSavedTree; CreateSaveReference = remote.CreateSaveReference }
+
+        updateGraceStatusFromDifferencesWith configured graceStatus differences correlationId
 
     /// Runs one automatic save through Watch's background status update with injected clients, while Watch's confidence
     /// in the update follows `trustPredicate`.
@@ -8529,7 +8580,7 @@ module Watch =
         runWithStatusSideEffectTrustPredicate trustPredicate (fun () -> updateGraceStatusFromDifferencesWith clients graceStatus differences correlationId)
 
     /// Updates the Grace Status file's Index with updates detected from the file system.
-    let updateGraceStatus graceStatus correlationId =
+    let private updateGraceStatus applyStatus graceStatus correlationId =
         task {
             let runtimeMode = currentGraceWatchRuntimeMode ()
 
@@ -8539,7 +8590,7 @@ module Watch =
             else
                 // Get the list of differences between what's in the working directory, and what Grace Index knows about.
                 let! differences = scanForDifferencesWithWatchIgnoreSnapshot graceStatus
-                return! updateGraceStatusFromDifferences graceStatus differences correlationId
+                return! updateGraceStatusFromDifferences applyStatus graceStatus differences correlationId
         }
 
     /// Reads cached file version for upload skip from ParseResult, local configuration, or Grace ids.
@@ -8889,8 +8940,9 @@ module Watch =
                 && processedAnyFile
                 && pendingFileBatchStatusApplicationStillTrusted resyncAttempt
             then
-                graceStatus <- { graceStatus with LastSuccessfulFileUpload = lastFileUploadInstant }
-                do! applyGraceStatusIncrementalClient graceStatus Seq.empty Seq.empty
+                let uploaded = { graceStatusFromDisk with LastSuccessfulFileUpload = lastFileUploadInstant }
+                do! applyGraceStatusIncrementalClient uploaded Seq.empty Seq.empty
+                graceStatus <- uploaded
 
             return processedAnyFile
         }
@@ -9097,7 +9149,7 @@ module Watch =
                             let! graceStatusSnapshot = readGraceStatusFileClient ()
                             graceStatus <- graceStatusSnapshot
 
-                            let! scanDerivedDifferences = _scanForDifferencesClient graceStatus
+                            let! scanDerivedDifferences = _scanForDifferencesClient graceStatusSnapshot
 
                             if not (wasLastScanForDifferencesSuccessful ()) then
                                 failwith "scan-derived resync did not complete successfully"
@@ -9107,7 +9159,7 @@ module Watch =
                                     updateGraceStatusFromDifferencesWhenTrusted
                                         resyncStatusUpdateStillTrusted
                                         updateGraceStatusFromDifferencesClient
-                                        graceStatus
+                                        graceStatusSnapshot
                                         scanDerivedDifferences
                                         correlationId
                                 else
@@ -9243,7 +9295,10 @@ module Watch =
 
                             graceStatus <- GraceStatus.Default
                             GC.Collect(2, GCCollectionMode.Forced, blocking = true, compacting = true)
-                    with ex ->
+                    with
+                    | WatchStatusChanged(expected, actual) ->
+                        requestGraceWatchExplicitResync $"Watch resync read revision {expected}, but status advanced to {actual}"
+                    | ex ->
                         suspendGraceWatchAttemptAfterFailedRecovery resyncAttempt $"resync failed before the durable status boundary: {ex.Message}"
 
                         logToAnsiConsole
@@ -9398,7 +9453,7 @@ module Watch =
                                                 updateGraceStatusFromDifferencesWhenTrusted
                                                     statusUpdateStillTrusted
                                                     updateGraceStatusFromDifferencesClient
-                                                    graceStatus
+                                                    graceStatusSnapshot
                                                     statusDifferencesForApply.Applicable
                                                     correlationId
                                         with ex ->
@@ -9561,7 +9616,10 @@ module Watch =
                     // Reset the in-memory Grace Status to empty to minimize memory usage.
                     graceStatus <- GraceStatus.Default
                     GC.Collect(2, GCCollectionMode.Forced, blocking = true, compacting = true)
-                with ex ->
+                with
+                | WatchStatusChanged(expected, actual) ->
+                    requestGraceWatchExplicitResync $"Watch upload read revision {expected}, but status advanced to {actual}"
+                | ex ->
                     logToAnsiConsole
                         Colors.Error
                         $"Error in processChangedFiles: Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
@@ -9627,14 +9685,22 @@ module Watch =
 
     /// Coordinates process changed files behavior for this CLI command path.
     let processChangedFiles () =
+        let upload =
+            match remoteClientsForTests.Value with
+            | None -> copyFileToObjectDirectoryAndUploadToStorageWhile
+            | Some(client, _) -> client
+
+        let readMeta, applyUpload = revisionCheckedStatusClients readGraceStatusMeta
+        let readStatus, applySave = revisionCheckedStatusClients readGraceStatusFile
+
         processChangedFilesWithGuardedClients
-            readGraceStatusMeta
-            readGraceStatusFile
-            copyFileToObjectDirectoryAndUploadToStorageWhile
-            updateGraceStatus
+            readMeta
+            readStatus
+            upload
+            (updateGraceStatus applySave)
             scanForDifferencesWithWatchIgnoreSnapshot
-            updateGraceStatusFromDifferences
-            applyGraceStatusIncrementalAndRecordRevision
+            (updateGraceStatusFromDifferences applySave)
+            applyUpload
             updateGraceWatchInterprocessFile
 
     /// Coordinates queue startup difference for watch behavior for this CLI command path.

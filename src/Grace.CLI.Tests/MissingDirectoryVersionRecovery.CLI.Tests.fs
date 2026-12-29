@@ -1,6 +1,8 @@
 namespace Grace.CLI.Tests
 
 open FsUnit
+open Grace.CLI
+open Grace.CLI.Command
 open Grace.CLI.Services
 open Grace.Shared
 open Grace.Types.Branch
@@ -1108,9 +1110,8 @@ module MissingDirectoryVersionRecoveryTests =
     /// What one save through Watch's background status update did locally.
     type private WatchBackgroundSave = { Result: GraceStatus option; ObjectCacheWrites: List<LocalDirectoryVersion list>; SaveMessages: List<string> }
 
-    /// Runs one save through Watch's background status update, the caller `grace watch` uses, against the fake server.
-    /// Watch's confidence in the update follows `trusted`.
-    let private watchBackgroundSave (fixture: Fixture) (trusted: unit -> bool) =
+    /// Builds local Watch clients backed by the test server.
+    let private backgroundClients (fixture: Fixture) =
         let objectCacheWrites = List<LocalDirectoryVersion list>()
         let saveMessages = List<string>()
 
@@ -1154,6 +1155,13 @@ module MissingDirectoryVersionRecoveryTests =
                         Task.FromResult(())
             }
 
+        clients, objectCacheWrites, saveMessages
+
+    /// Runs one save through Watch's background status update, the caller `grace watch` uses, against the fake server.
+    /// Watch's confidence in the update follows `trusted`.
+    let private watchBackgroundSave (fixture: Fixture) (trusted: unit -> bool) =
+        let clients, objectCacheWrites, saveMessages = backgroundClients fixture
+
         withTemporaryConfiguration (fun () ->
             // Watch uploads changed files before its status update runs, and records what it uploaded.
             match (fixture.Server.UploadFileVersions fixture.LocalBytes fixture.ChangedFiles).GetAwaiter().GetResult() with
@@ -1176,6 +1184,282 @@ module MissingDirectoryVersionRecoveryTests =
                 { Result = result; ObjectCacheWrites = objectCacheWrites; SaveMessages = saveMessages }
             finally
                 Grace.CLI.Command.Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ())
+
+    /// Force the switch before the simulated server returns to Watch. No timer or process scheduling decides the order.
+    [<TestCase("save-last")>]
+    [<TestCase("upload-last")>]
+    [<TestCase("save-first")>]
+    [<TestCase("upload-first")>]
+    [<TestCase("local-edit")>]
+    [<TestCase("repeat")>]
+    [<TestCase("refreshed")>]
+    let WatchSwitch2011 (order: string) =
+        withTemporaryConfiguration (fun () ->
+            let run (work: Task<'a>) = work.GetAwaiter().GetResult()
+
+            let require =
+                function
+                | Ok value -> value
+                | Error message -> failwith message
+
+            let f = fixture ()
+            let config = Current()
+            let db = config.GraceStatusFile
+
+            for KeyValue(path, bytes) in f.LocalBytes do
+                let full = Path.Combine(config.RootDirectory, string path)
+                Directory.CreateDirectory(Path.GetDirectoryName full) |> ignore
+                File.WriteAllBytes(full, bytes)
+
+            let previousParse = parseResult
+
+            use cleanup =
+                { new IDisposable with
+                    member _.Dispose() =
+                        parseResult <- previousParse
+                        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                }
+
+            parseResult <- System.CommandLine.RootCommand().Parse(Array.empty<string>)
+            // Give unchanged files the same hashes and write times the production resync scan will read.
+            let child = Path.Combine(config.RootDirectory, "a", "child.txt")
+            File.WriteAllText(child, "original child bytes")
+
+            let changes =
+                f.LocalBytes.Keys
+                |> Seq.map (fun path -> FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File path)
+
+            let initial, _ = getNewGraceStatusAndDirectoryVersions f.PreviousStatus changes |> run
+
+            for dv in initial.Index.Values do
+                f.Server.Store[dv.DirectoryVersionId] <- dv.ToDirectoryVersion
+
+            LocalStateDb.replaceStatusSnapshot db initial |> run
+            LocalStateDb.upsertObjectCache db initial.Index.Values |> run
+            File.WriteAllBytes(child, f.LocalBytes[f.Differences[0].RelativePath])
+            let a = LocalStateDb.readStatusSnapshot db |> run
+            let b, _ = getNewGraceStatusAndDirectoryVersions a f.Differences |> run
+            let hashes (s: GraceStatus) = s.RootDirectorySha256Hash, s.RootDirectoryBlake3Hash
+            hashes a |> should not' (equal (hashes b))
+
+            let selected =
+                WorkingDirectoryUpdateContracts.Target.create
+                    config.RepositoryId
+                    config.BranchId
+                    b.RootDirectoryId
+                    b.RootDirectorySha256Hash
+                    b.RootDirectoryBlake3Hash
+                |> require
+
+            let previous, reference = Guid.NewGuid(), Guid.NewGuid()
+
+            let op =
+                WorkingDirectoryUpdateContracts.Operation.branchSwitch previous reference selected
+                |> require
+
+            let details = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchFinalization(previous, reference)
+
+            let reopen () =
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                LocalStateDb.invalidateInitializationCacheForLocalStateRepair db
+                LocalStateDb.readStatusSnapshot db |> run
+
+            let verify revision (meta: GraceStatus) (rows: GraceStatus) completion =
+                let actual = reopen ()
+                let recorded = LocalStateDb.readWorkingDirectoryUpdateCompletion db selected op |> run
+                let rev = LocalStateDb.readLocalStatusRevision db |> run
+
+                let root =
+                    actual.Index.Values
+                    |> Seq.filter (fun dv -> dv.RelativePath = Constants.RootDirectoryPath)
+                    |> Seq.exactlyOne
+
+                TestContext.Out.WriteLine(
+                    $"{order} revision={rev} meta={actual.RootDirectoryId} row={root.DirectoryVersionId} B={b.RootDirectoryId} completion={recorded} hashesMatchB={hashes actual = hashes b}"
+                )
+
+                rev |> should equal revision
+                recorded |> should equal completion
+                actual.RootDirectoryId |> should equal meta.RootDirectoryId
+                hashes actual |> should equal (hashes meta)
+                actual.LastSuccessfulFileUpload |> should equal meta.LastSuccessfulFileUpload
+                actual.Index.Count |> should equal rows.Index.Count
+
+                for KeyValue(id, expected) in rows.Index do
+                    let saved = actual.Index[id]
+
+                    (saved.RelativePath, saved.Sha256Hash, saved.Blake3Hash)
+                    |> should equal (expected.RelativePath, expected.Sha256Hash, expected.Blake3Hash)
+
+                    saved.Directories
+                    |> Seq.sort
+                    |> Seq.toArray
+                    |> should equal (expected.Directories |> Seq.sort |> Seq.toArray)
+
+                    let files (dv: LocalDirectoryVersion) =
+                        dv.Files
+                        |> Seq.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+                        |> Seq.sort
+                        |> Seq.toArray
+
+                    files saved |> should equal (files expected)
+
+            let terminal = Some LocalStateDb.WorkingDirectoryUpdateCompletion.Terminal
+
+            let switch revision =
+                LocalStateDb.commitWorkingDirectoryUpdateCompletion db b b.Index.Values details selected op
+                |> run
+                |> should equal revision
+
+                verify revision b b (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Pending)
+                LocalStateDb.finalizeWorkingDirectoryUpdateCompletion db selected op |> run
+                verify revision b b terminal
+
+            try
+                verify 1L a a None
+
+                if order = "refreshed" then
+                    switch 2L
+                    let rebuilt, changes = getNewGraceStatusAndDirectoryVersions (reopen ()) f.Differences |> run
+                    changes.Count |> should equal 0
+                    rebuilt.RootDirectoryId |> should equal b.RootDirectoryId
+                    verify 2L b b terminal
+                else
+                    let uploadFirst = order = "upload-first"
+                    let uploadLast = order = "upload-last"
+                    let withEdit = order = "local-edit" || order = "repeat"
+                    let roots = List<LocalDirectoryVersion>()
+                    let defaults, _, _ = backgroundClients f
+                    let mutable uploads = 0
+
+                    /// The switch lands before Watch receives the upload response or the Save response.
+                    let upload _ _ path =
+                        task {
+                            uploads <- uploads + 1
+                            let! version = createLocalFileVersion (FileInfo(string path))
+                            let file = Option.get version
+                            f.LocalBytes[file.RelativePath] <- File.ReadAllBytes(string path)
+
+                            match! f.Server.UploadFileVersions f.LocalBytes [ file ] with
+                            | Error e -> failwith e.Error
+                            | Ok uploaded -> Watch.recordUploadedFileVersionForWatchTests uploaded[0]
+
+                            if uploadLast && uploads = 1 then
+                                switch 2L
+                                Watch.setKnownLocalStatusRevisionForWatchTests 2L
+
+                            if uploadFirst then
+                                // Leave another upload queued so this pass stops after bookkeeping.
+                                Watch.queueStartupDifferenceForWatch (
+                                    FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File (RelativePath "root.txt")
+                                )
+                        }
+
+                    /// Compete again during the first recovery Save without changing B's contents.
+                    let createReference root message =
+                        task {
+                            let! response = defaults.CreateSaveReference root message
+                            roots.Add(root)
+
+                            if roots.Count = 1 && order <> "save-first" then
+                                switch 3L
+                                Watch.setKnownLocalStatusRevisionForWatchTests 3L
+                            elif roots.Count = 2 && order = "repeat" then
+                                do! LocalStateDb.replaceStatusSnapshot db b
+                                Watch.setKnownLocalStatusRevisionForWatchTests 4L
+
+                            return response
+                        }
+
+                    Watch.clearPendingWatchWorkForTests ()
+                    clearShouldIgnoreCache ()
+                    Watch.resetWatchIgnoreSnapshotForWatchTests ()
+                    Watch.queueStartupDifferenceForWatch f.Differences[0]
+                    use remote = Watch.useRemoteClientsForWatchTests upload { defaults with CreateSaveReference = createReference }
+                    let tick () = Watch.processChangedFiles () |> run
+                    tick ()
+                    uploads |> should equal 1
+                    roots.Count |> should equal (if uploadFirst || uploadLast then 0 else 1)
+
+                    if roots.Count = 1 then
+                        (roots[0].Sha256Hash, roots[0].Blake3Hash) |> should equal (hashes b)
+                        roots[0].DirectoryVersionId |> should not' (equal b.RootDirectoryId)
+
+                    if uploadFirst then
+                        let stored = reopen ()
+
+                        stored.LastSuccessfulFileUpload
+                        |> should not' (equal a.LastSuccessfulFileUpload)
+
+                        verify 2L stored a None
+                        stored.RootDirectoryId |> should equal a.RootDirectoryId
+                        switch 3L
+                    elif order = "save-first" then
+                        let stored = reopen ()
+                        stored.RootDirectoryId |> should equal roots[0].DirectoryVersionId
+                        hashes stored |> should equal (hashes b)
+                        verify 3L stored stored None
+                        switch 4L
+                    else
+                        let revision = if uploadLast then 2L else 3L
+                        verify revision b b terminal
+                        Watch.isGraceWatchResyncPendingForWatchTests () |> should equal true
+
+                        if withEdit then
+                            let path = Path.Combine(config.RootDirectory, "a", "child.txt")
+                            File.WriteAllText(path, "a distinct edit made after the switch")
+                            let edited = createLocalFileVersion (FileInfo path) |> run |> Option.get
+                            // Recovery may first queue the newly edited file for upload.
+                            tick ()
+
+                            if roots.Count = 1 then
+                                tick ()
+
+                            roots.Count |> should equal 2
+
+                            if order = "repeat" then
+                                verify 4L b b terminal
+                                Watch.isGraceWatchResyncPendingForWatchTests () |> should equal true
+                                tick ()
+                                roots.Count |> should equal 3
+
+                            let saved = reopen ()
+                            saved.RootDirectoryId |> should equal roots[roots.Count - 1].DirectoryVersionId
+                            hashes saved |> should not' (equal (hashes b))
+
+                            for dv in b.Index.Values do
+                                if dv.RelativePath = "a/b" || dv.RelativePath = "c" then
+                                    saved.Index.ContainsKey(dv.DirectoryVersionId) |> should equal true
+
+                            let file =
+                                saved.Index.Values
+                                |> Seq.collect (fun dv -> dv.Files)
+                                |> Seq.find (fun x -> x.RelativePath = edited.RelativePath)
+
+                            (file.Sha256Hash, file.Blake3Hash)
+                            |> should equal (edited.Sha256Hash, edited.Blake3Hash)
+
+                            verify (if order = "repeat" then 5L else 4L) saved saved terminal
+                        else
+                            tick ()
+                            verify revision b b terminal
+                            roots.Count |> should equal (if uploadLast then 0 else 1)
+
+                    Watch.isGraceWatchResyncPendingForWatchTests () |> should equal false
+
+                    Watch.currentGraceWatchRuntimeModeForWatchTests ()
+                    |> should equal GraceWatchRuntimeMode.HealthyIncremental
+
+            finally
+                Watch.clearPendingWatchWorkForTests ()
+                Watch.resetWatchIgnoreSnapshotForWatchTests ()
+                clearShouldIgnoreCache ()
+
+                if File.Exists(IpcFileName()) then
+                    File.Delete(IpcFileName())
+
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools())
+
 
     /// Runs one Watch save that changes `c/sibling.txt` and deletes `deletedPaths`, and returns the Save message.
     let private watchSaveMessage (deletedPaths: string seq) =
