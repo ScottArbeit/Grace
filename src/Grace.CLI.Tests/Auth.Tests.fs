@@ -400,6 +400,271 @@ module AuthTests =
 
         property.GetBoolean() |> should equal expected
 
+    /// Parses output options without starting the CLI or loading the user's configuration.
+    let private captureAuthOutputWithArgs (args: string array) render =
+        let command = System.CommandLine.Command("authenticate")
+        command.Options.Add(Grace.CLI.Common.Options.output)
+        command.Options.Add(Grace.CLI.Common.Options.select)
+        let parsed = command.Parse(args)
+        parsed.Errors.Count |> should equal 0
+
+        use stdout = new StringWriter()
+        use stderr = new StringWriter()
+        let originalOut, originalError, originalConsole = Console.Out, Console.Error, AnsiConsole.Console
+
+        try
+            Console.SetOut(stdout)
+            Console.SetError(stderr)
+            setAnsiConsoleOutput stdout
+            AnsiConsole.Console.Profile.Width <- 200
+            let result = render parsed
+            result, stdout.ToString(), stderr.ToString()
+        finally
+            Console.SetOut(originalOut)
+            Console.SetError(originalError)
+            AnsiConsole.Console <- originalConsole
+
+    /// Removes Spectre styling only from human-readable stdout, leaving stderr and machine output untouched.
+    let private captureAuthOutput mode render =
+        let result, stdout, stderr = captureAuthOutputWithArgs [| "--output"; mode |] render
+
+        let text =
+            match mode with
+            | "Normal"
+            | "Verbose" -> System.Text.RegularExpressions.Regex.Replace(stdout, @"\x1b\[[0-9;]*m", String.Empty)
+            | _ -> stdout
+
+        result, text, stderr
+
+    /// Exercises --select both with the default output mode and with explicit verbose output.
+    let private captureSelection verbose field render =
+        let output = if verbose then [| "--output"; "Verbose" |] else [||]
+        captureAuthOutputWithArgs (Array.append output [| "--select"; field |]) render
+
+    /// Renders a synthetic login result after the prompt so any extra stdout text breaks JSON parsing.
+    let private captureLoginOutput mode prompt =
+        let exitCode, stdout, stderr =
+            captureAuthOutput mode (fun parsed ->
+                prompt parsed
+                Auth.renderLoginSuccess parsed "test-login" (Some "test-user"))
+
+        exitCode |> should equal 0
+
+        match mode with
+        | "Json" ->
+            let value = assertAuthStatusJson stdout
+            value.GetString() |> should equal "Authenticated."
+        | "Minimal"
+        | "Silent" -> stdout |> should equal String.Empty
+        | _ ->
+            stderr |> should equal String.Empty
+            stdout |> should contain "Signed in. test-user"
+
+        stdout, stderr
+
+    /// Supplies only synthetic device instructions and a distinct private polling code.
+    let private deviceResponse complete : Auth.DeviceCodeResponse =
+        {
+            DeviceCode = "private-polling-code"
+            UserCode = "TEST-1234"
+            VerificationUri = "https://example.invalid/device"
+            VerificationUriComplete = complete
+            ExpiresIn = 300
+            IntervalSeconds = 5
+        }
+
+    /// Checks both provider responses, including a complete URL that does not display the user code.
+    [<TestCase("Json")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    let ``device login shows only the user instructions on the expected stream`` (mode: string) =
+        let completeUrl = "https://example.invalid/complete"
+
+        for complete in [ None; Some completeUrl ] do
+            let device = deviceResponse complete
+            let stdout, stderr = captureLoginOutput mode (fun parsed -> Auth.writeDevicePrompt parsed device)
+
+            (stdout + stderr)
+            |> should not' (contain device.DeviceCode)
+
+            match mode, complete with
+            | ("Normal"
+              | "Verbose"),
+              Some url ->
+                stdout
+                |> should contain $"Complete sign-in: {url}"
+
+                stdout |> should not' (contain device.UserCode)
+            | ("Normal"
+              | "Verbose"),
+              None ->
+                stdout
+                |> should contain $"Open: {device.VerificationUri}"
+
+                stdout
+                |> should contain $"Code: {device.UserCode}"
+            | _ ->
+                stderr
+                |> should contain (defaultArg complete device.VerificationUri)
+
+                stderr
+                |> should contain $"Code: {device.UserCode}"
+
+    /// Checks the manual browser instructions without opening a browser or listening for a callback.
+    [<TestCase("Json")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    let ``failed browser launch shows the URL and reason on the expected stream`` (mode: string) =
+        let url = "https://example.invalid/login"
+        let reason = "No browser [test]"
+        let stdout, stderr = captureLoginOutput mode (fun parsed -> Auth.writeBrowserPrompt parsed url reason)
+        let prompt = if mode = "Normal" || mode = "Verbose" then stdout else stderr
+
+        prompt
+        |> should contain $"Open this URL in your browser to continue: {url}"
+
+        prompt
+        |> should contain $"Automatic launch failed: {reason}"
+
+    /// Login returns a string, so a field selection must emit just the JSON error after either prompt.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``login keeps prompts and the signed in message out of selector errors`` (verbose: bool) =
+        let device = deviceResponse None
+        let url = "https://example.invalid/login"
+        let reason = "No browser [test]"
+
+        for useDevice in [ true; false ] do
+            let exitCode, stdout, stderr =
+                captureSelection verbose "Subject" (fun parsed ->
+                    if useDevice then
+                        Auth.writeDevicePrompt parsed device
+                    else
+                        Auth.writeBrowserPrompt parsed url reason
+
+                    Auth.renderLoginSuccess parsed "test-login" (Some "test-user"))
+
+            exitCode |> should equal -1
+            use document = parseJsonOutput stdout
+
+            document
+                .RootElement
+                .GetProperty("Error")
+                .GetString()
+            |> should contain "--select path 'Subject'"
+
+            (stdout + stderr)
+            |> should not' (contain "test-user")
+
+            (stdout + stderr)
+            |> should not' (contain device.DeviceCode)
+
+            if useDevice then
+                stderr |> should contain device.VerificationUri
+                stderr |> should contain device.UserCode
+            else
+                stderr |> should contain url
+                stderr |> should contain reason
+
+    /// Selection must return a single JSON boolean, including false, or one JSON error for a missing field.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``token status keeps text out of selected values and selector errors`` (verbose: bool) =
+        /// Reports the same synthetic invalid token for every field.
+        let select field = captureSelection verbose field (fun parsed -> Auth.renderTokenStatus parsed "test-status" (Error "Invalid test token"))
+
+        for field, expected in [ "Present", true; "Valid", false ] do
+            let exitCode, stdout, stderr = select field
+            exitCode |> should equal 0
+            stderr |> should equal String.Empty
+            use document = parseJsonOutput stdout
+
+            document.RootElement.GetBoolean()
+            |> should equal expected
+
+        let exitCode, stdout, stderr = select "Missing"
+        exitCode |> should equal -1
+        stderr |> should equal String.Empty
+        use document = parseJsonOutput stdout
+
+        document
+            .RootElement
+            .GetProperty("Error")
+            .GetString()
+        |> should contain "--select path 'Missing'"
+
+    /// Checks the JSON envelope for each outcome of the local token check, including explicit false values.
+    [<Test>]
+    let ``token status reports presence validity and errors without printing the token`` () =
+        let token = "synthetic-token-never-print"
+        let reason = "GRACE_TOKEN is invalid."
+
+        for result, present, valid, error in
+            [
+                Ok None, false, false, None
+                Ok(Some token), true, true, None
+                Error reason, true, false, Some reason
+            ] do
+            let exitCode, stdout, stderr = captureAuthOutput "Json" (fun parsed -> Auth.renderTokenStatus parsed "test-status" result)
+            exitCode |> should equal 0
+            stderr |> should equal String.Empty
+            stdout |> should not' (contain token)
+            let value = assertAuthStatusJson stdout
+            assertBooleanProperty value "Present" present
+            assertBooleanProperty value "Valid" valid
+
+            match error with
+            | Some message ->
+                value.GetProperty("Error").GetString()
+                |> should equal message
+            | None -> isMissingOrNull value "Error" |> should equal true
+
+    /// Invalid tokens still produce a successful status report in the other output modes.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Minimal")>]
+    let ``token status keeps the existing text and exit code for an invalid token`` (mode: string) =
+        let reason = "Invalid [test] token"
+        let exitCode, stdout, stderr = captureAuthOutput mode (fun parsed -> Auth.renderTokenStatus parsed "test-status" (Error reason))
+        exitCode |> should equal 0
+        stderr |> should equal String.Empty
+
+        if mode = "Normal" || mode = "Verbose" then
+            stdout |> should contain "GRACE_TOKEN:"
+            stdout |> should contain "GRACE_TOKEN valid:"
+
+            stdout
+            |> should contain $"GRACE_TOKEN error: {reason}"
+
+            stdout
+            |> should contain "Local token storage is disabled."
+        else
+            stdout |> should equal String.Empty
+
+    /// Checks the fields scripts can discover before requesting token status.
+    [<Test>]
+    let ``token status schema describes the three status fields`` () =
+        let identity = CommandOutputContract.commandIdentity [ "authenticate"; "token" ] "status"
+
+        let entry =
+            CommandOutputContract.tryFind identity
+            |> Option.get
+
+        use schema = JsonDocument.Parse(Grace.Shared.Utilities.serialize entry.ReturnValueContract.Schema)
+
+        schema
+            .RootElement
+            .GetProperty("properties")
+            .EnumerateObject()
+        |> Seq.map (fun field -> field.Name)
+        |> Set.ofSeq
+        |> should equal (set [ "Present"; "Valid"; "Error" ])
+
     /// Asserts that serialized auth status json matches the expected contract.
     let private assertSerializedAuthStatusJson (status: Auth.AuthStatusOutput) =
         use document =
