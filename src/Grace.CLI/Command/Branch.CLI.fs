@@ -2510,7 +2510,10 @@ module Branch =
 
         /// Printable ASCII has a fixed cell width. Two colons can delimit an emoji alias.
         let simple (text: string) =
-            not (isNull text)
+            // MarkupLine must wrap a trailing space together with its newline, even if the console shrinks.
+            // An empty source line still ends in the space after the line number.
+            not (String.IsNullOrEmpty text)
+            && not (text.EndsWith(' '))
             && not (text.AsSpan().ContainsAnyExceptInRange(' ', '~'))
             && text.IndexOf(':') = text.LastIndexOf(':')
 
