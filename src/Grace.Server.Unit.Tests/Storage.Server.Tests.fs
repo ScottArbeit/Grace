@@ -27,7 +27,7 @@ type StorageContentBlockSdkContract() =
 
     /// Extracts storage Parameter Type from the scenario result so assertions stay focused on server unit storage behavior.
     let getStorageParameterType typeName =
-        typeof<Parameters.Storage.StorageParameters>.Assembly.GetType ($"Grace.Shared.Parameters.Storage+{typeName}", throwOnError = false)
+        typeof<Parameters.Storage.StorageParameters>.Assembly.GetType($"Grace.Shared.Parameters.Storage+{typeName}", throwOnError = false)
 
     let bytes (value: string) = Encoding.UTF8.GetBytes value
 
@@ -51,10 +51,7 @@ type StorageContentBlockSdkContract() =
         let blocks =
             blockPayloads
             |> Array.map (fun payload ->
-                let contentLength =
-                    payload.Chunks
-                    |> Array.sumBy (fun chunk -> chunk.Length)
-                    |> int64
+                let contentLength = payload.Chunks |> Array.sumBy (fun chunk -> chunk.Length) |> int64
 
                 let block = ContentBlock.Create(payload.Address, offset, contentLength)
                 offset <- offset + contentLength
@@ -115,7 +112,7 @@ type StorageContentBlockSdkContract() =
         let parameterType = getStorageParameterType parameterTypeName
         Assert.That(parameterType, Is.Not.Null)
 
-        let storageType = typeof<Grace.SDK.AgentSession>.Assembly.GetType ("Grace.SDK.Storage", throwOnError = false)
+        let storageType = typeof<Grace.SDK.AgentSession>.Assembly.GetType("Grace.SDK.Storage", throwOnError = false)
         Assert.That(storageType, Is.Not.Null, "Grace.SDK.Storage should be available as an SDK module.")
 
         let methodInfo: MethodInfo = storageType.GetMethod(methodName, BindingFlags.Public ||| BindingFlags.Static)
@@ -131,41 +128,17 @@ type StorageContentBlockSdkContract() =
         assertContentBlockParameterShape "GetContentBlockUploadUriParameters"
         assertContentBlockParameterShape "GetContentBlockDownloadUriParameters"
 
-        Assert.That(
-            (getStorageParameterType "GetContentBlockUploadUriParameters")
-                .GetProperty("UploadSessionId"),
-            Is.Not.Null
-        )
+        Assert.That((getStorageParameterType "GetContentBlockUploadUriParameters").GetProperty("UploadSessionId"), Is.Not.Null)
 
-        Assert.That(
-            (getStorageParameterType "GetContentBlockUploadUriParameters")
-                .GetProperty("AuthorizedScope"),
-            Is.Not.Null
-        )
+        Assert.That((getStorageParameterType "GetContentBlockUploadUriParameters").GetProperty("AuthorizedScope"), Is.Not.Null)
 
-        Assert.That(
-            (getStorageParameterType "GetContentBlockDownloadUriParameters")
-                .GetProperty("AuthorizedScope"),
-            Is.Not.Null
-        )
+        Assert.That((getStorageParameterType "GetContentBlockDownloadUriParameters").GetProperty("AuthorizedScope"), Is.Not.Null)
 
-        Assert.That(
-            (getStorageParameterType "GetContentBlockDownloadUriParameters")
-                .GetProperty("ManifestAddress"),
-            Is.Not.Null
-        )
+        Assert.That((getStorageParameterType "GetContentBlockDownloadUriParameters").GetProperty("ManifestAddress"), Is.Not.Null)
 
-        Assert.That(
-            (getStorageParameterType "GetContentBlockDownloadUriParameters")
-                .GetProperty("StoragePoolId"),
-            Is.Not.Null
-        )
+        Assert.That((getStorageParameterType "GetContentBlockDownloadUriParameters").GetProperty("StoragePoolId"), Is.Not.Null)
 
-        Assert.That(
-            (getStorageParameterType "GetContentBlockDownloadUriParameters")
-                .GetProperty("Manifest"),
-            Is.Null
-        )
+        Assert.That((getStorageParameterType "GetContentBlockDownloadUriParameters").GetProperty("Manifest"), Is.Null)
 
     /// Verifies that content Block Sas Sdk Methods Match Shared Parameter Contracts.
     [<Test>]
@@ -277,10 +250,7 @@ type StorageContentBlockSdkContract() =
             {
                 StoragePoolId = storagePoolId
                 RepositoryId = repositoryId
-                AuthorizedScopes =
-                    [|
-                        DedupeIndex.normalizeScopePath scope
-                    |]
+                AuthorizedScopes = [| DedupeIndex.normalizeScopePath scope |]
                 ManifestAddress = manifestAddress
                 ContentBlockAddresses = [| contentBlockAddress |]
             }
@@ -354,10 +324,7 @@ type StorageContentBlockSdkContract() =
                 Task.FromResult(Ok signedUri)
 
             use services =
-                ServiceCollection()
-                    .AddGiraffe()
-                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                    .BuildServiceProvider()
+                ServiceCollection().AddGiraffe().AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
 
             let parameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
             parameters.OwnerId <- $"{ownerId}"
@@ -378,9 +345,9 @@ type StorageContentBlockSdkContract() =
             context.Request.ContentType <- "application/json"
             context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(parameters, Constants.JsonSerializerOptions)))
             context.Response.Body <- new MemoryStream()
-            context.Items[ Constants.CorrelationId ] <- correlationId
+            context.Items[Constants.CorrelationId] <- correlationId
 
-            context.Items[ nameof GraceIds ] <-
+            context.Items[nameof GraceIds] <-
                 { GraceIds.Default with
                     OwnerId = ownerId
                     OwnerIdString = $"{ownerId}"
@@ -424,13 +391,13 @@ type StorageContentBlockSdkContract() =
         parameters.OperationId <- "   "
 
         match Storage.validateConfirmCommandBeforeMaterialization parameters "corr-confirm-operation-id" with
-        | Ok () -> Assert.Fail("Expected blank OperationId to be rejected before staged bytes can be materialized.")
+        | Ok() -> Assert.Fail("Expected blank OperationId to be rejected before staged bytes can be materialized.")
         | Error error -> Assert.That(error.Error, Is.EqualTo("UploadSession command requires a non-empty operation id."))
 
         parameters.OperationId <- "op-confirm-valid"
 
         match Storage.validateConfirmCommandBeforeMaterialization parameters "corr-confirm-operation-id" with
-        | Ok () -> ()
+        | Ok() -> ()
         | Error error -> Assert.Fail($"Expected non-empty OperationId to pass pre-materialization validation, got {error.Error}.")
 
     /// Verifies that download Placement Resolution Keeps Historical Path Manifest Evidence After Replacement.
@@ -491,14 +458,7 @@ type StorageContentBlockSdkContract() =
                 record otherStoragePoolId oldManifestAddress oldContentBlockAddress
             ]
 
-        let lookup =
-            scopedLookup
-                records
-                [
-                    oldMetadata
-                    replacementMetadata
-                    otherPoolMetadata
-                ]
+        let lookup = scopedLookup records [ oldMetadata; replacementMetadata; otherPoolMetadata ]
 
         Assert.That(lookup storagePoolId repositoryId authorizedScope oldManifestAddress oldContentBlockAddress, Is.EqualTo(Some oldMetadata))
         Assert.That(lookup storagePoolId repositoryId authorizedScope newManifestAddress newContentBlockAddress, Is.EqualTo(Some replacementMetadata))
@@ -526,7 +486,7 @@ type StorageContentBlockSdkContract() =
         let otherRepositoryId = Guid.Parse("1a43c6b7-164d-47de-810e-940c61133365")
 
         match Storage.validateRepositoryExistsForStorageRequest requestRepositoryId RepositoryDto.Default "corr-missing-repo-session" with
-        | Ok () -> Assert.Fail("Expected RepositoryDto.Default to be rejected before storage session routing.")
+        | Ok() -> Assert.Fail("Expected RepositoryDto.Default to be rejected before storage session routing.")
         | Error error ->
             Assert.That(error.Error, Does.Contain("RepositoryId does not exist"))
             Assert.That(error.CorrelationId, Is.EqualTo("corr-missing-repo-session"))
@@ -534,7 +494,7 @@ type StorageContentBlockSdkContract() =
         let mismatchedRepository = { RepositoryDto.Default with RepositoryId = otherRepositoryId; UpdatedAt = Some Constants.DefaultTimestamp }
 
         match Storage.validateRepositoryExistsForStorageRequest requestRepositoryId mismatchedRepository "corr-mismatched-repo-session" with
-        | Ok () -> Assert.Fail("Expected mismatched Repository.Get result to be rejected.")
+        | Ok() -> Assert.Fail("Expected mismatched Repository.Get result to be rejected.")
         | Error error ->
             Assert.That(error.Error, Does.Contain($"{otherRepositoryId}"))
             Assert.That(error.Error, Does.Contain($"{requestRepositoryId}"))
@@ -543,7 +503,7 @@ type StorageContentBlockSdkContract() =
 
         match Storage.validateRepositoryExistsForStorageRequest requestRepositoryId matchingRepository "corr-existing-repo-session" with
         | Error error -> Assert.Fail($"Expected existing repository to be accepted, got {error.Error}.")
-        | Ok () -> Assert.Pass()
+        | Ok() -> Assert.Pass()
 
     /// Verifies that upload Session Repository Validation Rejects Cross Repository Session.
     [<Test>]
@@ -555,7 +515,7 @@ type StorageContentBlockSdkContract() =
             { UploadSessionDto.Default with UploadSessionId = Guid.Parse("b16cf0e8-ef17-49ea-92b6-9f9e3896594d"); RepositoryId = recordedRepositoryId }
 
         match Storage.validateUploadSessionRepositoryId requestRepositoryId session "corr-cross-repo-session" with
-        | Ok () -> Assert.Fail("Expected a session from a different repository to be rejected.")
+        | Ok() -> Assert.Fail("Expected a session from a different repository to be rejected.")
         | Error error ->
             Assert.That(error.Error, Does.Contain("RepositoryId must match the request repository"))
             Assert.That(error.Error, Does.Contain($"{recordedRepositoryId}"))
@@ -564,7 +524,7 @@ type StorageContentBlockSdkContract() =
 
         match Storage.validateUploadSessionRepositoryId recordedRepositoryId session "corr-same-repo-session" with
         | Error error -> Assert.Fail($"Expected matching repository session to be accepted, got {error.Error}.")
-        | Ok () -> Assert.Pass()
+        | Ok() -> Assert.Pass()
 
     /// Verifies that start Manifest Upload Session Rejects Broad Authorized Scope.
     [<TestCase("/", "repository root")>]
@@ -572,7 +532,7 @@ type StorageContentBlockSdkContract() =
     [<TestCase("/team//", "directory path")>]
     member _.StartManifestUploadSessionRejectsBroadAuthorizedScope(scope: string, expectedMessage: string) =
         match Storage.validateStartManifestUploadSessionAuthorizedScope "corr-broad-start-scope" scope with
-        | Ok () -> Assert.Fail($"Expected broad AuthorizedScope '{scope}' to be rejected.")
+        | Ok() -> Assert.Fail($"Expected broad AuthorizedScope '{scope}' to be rejected.")
         | Error error ->
             Assert.That(error.Error, Does.Contain(expectedMessage))
             Assert.That(error.CorrelationId, Is.EqualTo("corr-broad-start-scope"))
@@ -584,7 +544,7 @@ type StorageContentBlockSdkContract() =
     member _.StartManifestUploadSessionAcceptsExactFileAuthorizedScope(scope: string) =
         match Storage.validateStartManifestUploadSessionAuthorizedScope "corr-exact-start-scope" scope with
         | Error error -> Assert.Fail($"Expected exact file AuthorizedScope to be accepted, got {error.Error}.")
-        | Ok () -> Assert.Pass()
+        | Ok() -> Assert.Pass()
 
     /// Verifies that content Block Address Validation Normalizes Uppercase Blake3 Before Route Use.
     [<Test>]
@@ -600,7 +560,7 @@ type StorageContentBlockSdkContract() =
     [<Test>]
     member _.StartManifestUploadSessionRejectsUnsupportedChunkingSuiteBeforeFinalizeCanPersistIt() =
         match Storage.validateSupportedManifestChunkingSuite "corr-start-suite" (ChunkingSuiteId "other-suite") with
-        | Ok () -> Assert.Fail("Expected unsupported manifest chunking suite to be rejected before upload session start.")
+        | Ok() -> Assert.Fail("Expected unsupported manifest chunking suite to be rejected before upload session start.")
         | Error error ->
             Assert.That(error.Error, Does.Contain("ChunkingSuiteId"))
             Assert.That(error.Error, Does.Contain(RabinChunking.SuiteName))
@@ -608,7 +568,7 @@ type StorageContentBlockSdkContract() =
 
         match Storage.validateSupportedManifestChunkingSuite "corr-start-rabin-suite" (ChunkingSuiteId RabinChunking.SuiteName) with
         | Error error -> Assert.Fail($"Expected Rabin suite to be accepted, got {error.Error}.")
-        | Ok () -> Assert.Pass()
+        | Ok() -> Assert.Pass()
 
     /// Verifies that finalize Replay Pre Hydration Validation Accepts Payloadless Durable Manifest.
     [<Test>]
@@ -626,7 +586,7 @@ type StorageContentBlockSdkContract() =
             }
 
         match Storage.validateFinalizeReplayManifestBeforeHydration session manifest.ManifestAddress manifest "corr-payloadless-replay" with
-        | Ok () -> Assert.Pass()
+        | Ok() -> Assert.Pass()
         | Error error -> Assert.Fail($"Expected payload-less replay manifest shape to validate before hydration, got {error.Error}.")
 
     /// Verifies that finalize Replay Pre Hydration Validation Rejects Tampered Block List Without Payloads.
@@ -646,15 +606,10 @@ type StorageContentBlockSdkContract() =
 
         let tamperedBlock = ContentBlock.Create(ContentBlockAddress "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", 0L, manifest.Size)
 
-        let tamperedManifest =
-            { manifest with
-                Blocks =
-                    [ tamperedBlock ]
-                    |> System.Collections.Generic.List<ContentBlock>
-            }
+        let tamperedManifest = { manifest with Blocks = [ tamperedBlock ] |> System.Collections.Generic.List<ContentBlock> }
 
         match Storage.validateFinalizeReplayManifestBeforeHydration session manifest.ManifestAddress tamperedManifest "corr-tampered-replay" with
-        | Ok () -> Assert.Fail("Expected payload-less replay with a tampered block list to fail before hydration.")
+        | Ok() -> Assert.Fail("Expected payload-less replay with a tampered block list to fail before hydration.")
         | Error error ->
             Assert.That(error.Error, Does.Contain("stable replay manifest address"))
             Assert.That(error.CorrelationId, Is.EqualTo("corr-tampered-replay"))
@@ -799,34 +754,19 @@ type StorageContentBlockSdkContract() =
         )
 
         Assert.That(
-            Storage.claimedReuseRangesCoverManifestBlock
-                10L
-                [|
-                    first
-                    { second with OrdinalStart = 2 }
-                |],
+            Storage.claimedReuseRangesCoverManifestBlock 10L [| first; { second with OrdinalStart = 2 } |],
             Is.False,
             "Fresh finalization must reject claimed-range covers with an ordinal gap."
         )
 
         Assert.That(
-            Storage.claimedReuseRangesCoverManifestBlock
-                10L
-                [|
-                    first
-                    { second with OrdinalStart = 0 }
-                |],
+            Storage.claimedReuseRangesCoverManifestBlock 10L [| first; { second with OrdinalStart = 0 } |],
             Is.False,
             "Fresh finalization must reject overlapping ordinal windows that do not form a complete block cover."
         )
 
         Assert.That(
-            Storage.claimedReuseRangesCoverManifestBlock
-                10L
-                [|
-                    first
-                    { second with PhysicalLength = 7L }
-                |],
+            Storage.claimedReuseRangesCoverManifestBlock 10L [| first; { second with PhysicalLength = 7L } |],
             Is.False,
             "Fresh finalization must reject claimed ranges that run past the manifest block length."
         )
@@ -1056,15 +996,24 @@ type DownloadListingTests() =
 
             let callers = Array.init 200 (fun i -> lookup (i + 1))
             let tree = listing repository root 1000
-            if outcome = "incomplete" then tree[0].DirectoryVersion.Directories.Add(Guid.NewGuid())
-            if outcome = "failed" then pending.SetException(IOException())
-            else pending.SetResult tree
+
+            if outcome = "incomplete" then
+                tree[0].DirectoryVersion.Directories.Add(Guid.NewGuid())
+
+            if outcome = "failed" then
+                pending.SetException(IOException())
+            else
+                pending.SetResult tree
 
             let! results = Task.WhenAll callers
             Assert.That(reads, Is.EqualTo 1)
-            results |> Array.iteri (fun i result ->
-                if outcome = "failed" then Assert.That(result.IsNone, Is.True)
-                else Assert.That(result, Is.EqualTo(Some(int64 (i + 1)))))
+
+            results
+            |> Array.iteri (fun i result ->
+                if outcome = "failed" then
+                    Assert.That(result.IsNone, Is.True)
+                else
+                    Assert.That(result, Is.EqualTo(Some(int64 (i + 1)))))
 
             let retry () =
                 Interlocked.Increment(&reads) |> ignore
@@ -1081,15 +1030,21 @@ type DownloadListingTests() =
         task {
             use cache = new Storage.DownloadListings(limit, TimeSpan.FromSeconds 30.)
             let stripe id = Operators.hash (struct (repository, id)) &&& 255
-            let other = Seq.initInfinite (fun _ -> Guid.NewGuid()) |> Seq.find (fun id -> stripe id = stripe root)
+
+            let other =
+                Seq.initInfinite (fun _ -> Guid.NewGuid())
+                |> Seq.find (fun id -> stripe id = stripe root)
+
             let pending = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
             let slow = cache.Find(repository, root, request 1, fun () -> pending.Task)
             let fast = cache.Find(repository, other, request 2, fun () -> Task.FromResult(listing repository other 2))
+
             try
                 let! found = fast.WaitAsync(TimeSpan.FromSeconds 5.)
                 Assert.That(found.IsSome, Is.True)
             finally
                 pending.SetResult(listing repository root 1)
+
             let! found = slow
             Assert.That(found.IsSome, Is.True)
         }
