@@ -3017,19 +3017,10 @@ module LocalStateDb =
             """
             (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
 
-    /// Applies object-cache directory metadata through the caller's already-open SQLite transaction.
+    /// Write every DirectoryVersion before checking child links so parents may precede their children in the batch.
+    /// Both passes and all child lookups use the caller's open transaction.
     let private upsertObjectCacheRows (connection: SqliteConnection) (directoriesToUpsert: LocalDirectoryVersion array) (switchIndex: GraceIndex option) =
-        let knownDirectoryIds = HashSet<string>(StringComparer.OrdinalIgnoreCase)
-
-        use knownDirectoryIdsCommand = connection.CreateCommand()
-        knownDirectoryIdsCommand.CommandText <- "SELECT directory_version_id FROM object_cache_directories;"
-
-        use knownDirectoryIdsReader = knownDirectoryIdsCommand.ExecuteReader()
-
-        while knownDirectoryIdsReader.Read() do
-            knownDirectoryIds.Add(knownDirectoryIdsReader.GetString(0)) |> ignore
-
-        knownDirectoryIdsReader.Close()
+        let knownDirectoryIds = HashSet<DirectoryVersionId>()
 
         directoriesToUpsert
         |> Array.iter (fun directory ->
@@ -3055,7 +3046,33 @@ module LocalStateDb =
                     parameters.AddWithValue("$last_write", directory.LastWriteTimeUtc.Ticks)
                     |> ignore)
 
-            knownDirectoryIds.Add(directoryVersionId) |> ignore)
+            knownDirectoryIds.Add(directory.DirectoryVersionId) |> ignore)
+
+        use findChild = connection.CreateCommand()
+        findChild.CommandText <- "SELECT 1 FROM object_cache_directories WHERE directory_version_id = $id LIMIT 1;"
+        let lookupId = findChild.Parameters.Add("$id", SqliteType.Text)
+
+        // Reuse the edge insert as well as the lookup when a parent has many previously cached children.
+        use upsertChild = connection.CreateCommand()
+
+        upsertChild.CommandText <-
+            "INSERT INTO object_cache_directory_children (parent_directory_version_id, child_directory_version_id, ordinal) VALUES ($parent_directory_version_id, $child_directory_version_id, $ordinal) ON CONFLICT(parent_directory_version_id, child_directory_version_id) DO UPDATE SET ordinal = excluded.ordinal;"
+
+        let parentParameter = upsertChild.Parameters.Add("$parent_directory_version_id", SqliteType.Text)
+        let childParameter = upsertChild.Parameters.Add("$child_directory_version_id", SqliteType.Text)
+        let ordinalParameter = upsertChild.Parameters.Add("$ordinal", SqliteType.Integer)
+
+        /// On an index miss, preserve the original case-insensitive check. SQLite still enforces the exact spelling of the foreign key.
+        let hasCaseInsensitiveMatch childId =
+            use command = connection.CreateCommand()
+            command.CommandText <- "SELECT directory_version_id FROM object_cache_directories;"
+            use reader = command.ExecuteReader()
+            let mutable found = false
+
+            while not found && reader.Read() do
+                found <- String.Equals(reader.GetString(0), childId, StringComparison.OrdinalIgnoreCase)
+
+            found
 
         directoriesToUpsert
         |> Array.iter (fun directory ->
@@ -3085,24 +3102,23 @@ module LocalStateDb =
 
                     directory.Files :> seq<LocalFileVersion>
 
+            parentParameter.Value <- directoryVersionId
+
             directory.Directories
             |> Seq.iteri (fun ordinal childDirectoryVersionId ->
                 let childId = childDirectoryVersionId.ToString()
 
-                if not (knownDirectoryIds.Contains(childId)) then
-                    invalidOp
-                        $"Cannot upsert object cache because child DirectoryVersionId {childDirectoryVersionId} is missing. Parent DirectoryVersionId: {directory.DirectoryVersionId}."
+                // The first pass and earlier lookups have already checked every ID in the set.
+                if knownDirectoryIds.Add(childDirectoryVersionId) then
+                    lookupId.Value <- childId
 
-                executeNonQueryWithParams
-                    connection
-                    "INSERT INTO object_cache_directory_children (parent_directory_version_id, child_directory_version_id, ordinal) VALUES ($parent_directory_version_id, $child_directory_version_id, $ordinal) ON CONFLICT(parent_directory_version_id, child_directory_version_id) DO UPDATE SET ordinal = excluded.ordinal;"
-                    (fun parameters ->
-                        parameters.AddWithValue("$parent_directory_version_id", directoryVersionId)
-                        |> ignore
+                    if isNull (findChild.ExecuteScalar()) && not (hasCaseInsensitiveMatch childId) then
+                        invalidOp
+                            $"Cannot upsert object cache because child DirectoryVersionId {childDirectoryVersionId} is missing. Parent DirectoryVersionId: {directory.DirectoryVersionId}."
 
-                        parameters.AddWithValue("$child_directory_version_id", childId) |> ignore
-
-                        parameters.AddWithValue("$ordinal", ordinal) |> ignore))
+                childParameter.Value <- childId
+                ordinalParameter.Value <- ordinal
+                upsertChild.ExecuteNonQuery() |> ignore)
 
             filesToInsert
             |> Seq.iter (fun file ->

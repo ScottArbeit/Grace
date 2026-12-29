@@ -2888,6 +2888,8 @@ paths:
                 $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/setSearchVisibility:
@@ -2921,6 +2923,8 @@ paths:
                 $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/setDescription:
@@ -2954,6 +2958,8 @@ paths:
                 $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/listOrganizations:
@@ -2993,6 +2999,8 @@ paths:
                   type: string
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/delete:
