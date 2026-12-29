@@ -2868,26 +2868,28 @@ module Services =
                     processChangedDirectoriesBottomUp previousGraceStatus newGraceStatus changedDirectoryVersions newDirectoryVersions
                 | None -> ()
 
-    /// Normalizes Grace ids for directory difference path by keeping explicit scope values and clearing implicit child scopes.
+    /// Compare directory observations with forward slashes and no trailing separator.
     let private normalizeDirectoryDifferencePath (relativePath: RelativePath) =
-        let normalized = normalizeFilePath $"{relativePath}"
-
-        if normalized = Constants.RootDirectoryPath then
-            Constants.RootDirectoryPath
+        if isNull relativePath then
+            String.Empty
         else
-            normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            relativePath.Replace('\\', '/').TrimEnd('/')
 
-    /// Evaluates is directory path in subtree against parsed options and command state.
-    let private isDirectoryPathInSubtree (subtreeRoot: RelativePath) (candidate: RelativePath) =
-        let normalizedSubtreeRoot = normalizeDirectoryDifferencePath subtreeRoot
-        let normalizedCandidate = normalizeDirectoryDifferencePath candidate
+    /// Probe the path and its slash-delimited ancestors without allocating a string per ancestor.
+    let private tryFindDeletedSubtree (subtrees: Dictionary<RelativePath, List<LocalDirectoryVersion>>) (path: RelativePath) =
+        let lookup = subtrees.GetAlternateLookup<ReadOnlySpan<char>>()
+        let mutable subtree = Unchecked.defaultof<List<LocalDirectoryVersion>>
+        let mutable length = path.Length
 
-        normalizedCandidate.Equals(normalizedSubtreeRoot, StringComparison.Ordinal)
-        || normalizedCandidate.StartsWith($"{normalizedSubtreeRoot}/", StringComparison.Ordinal)
+        while length >= 0 && not (lookup.TryGetValue(path.AsSpan(0, length), &subtree)) do
+            length <- path.AsSpan(0, length).LastIndexOf('/')
 
-    /// Coordinates select top level deleted directories behavior for this CLI command path.
+        if length < 0 then ValueNone else ValueSome subtree
+
+    /// Keep shallowest deletions in observation order within each depth, including paths missing from the index.
     let private selectTopLevelDeletedDirectories (differences: IEnumerable<FileSystemDifference>) =
-        let topLevelDeletedDirectories = List<RelativePath>()
+        let orderedPaths = List<RelativePath>()
+        let subtrees = Dictionary<RelativePath, List<LocalDirectoryVersion>>(StringComparer.Ordinal)
 
         let deletedDirectories =
             differences
@@ -2897,16 +2899,11 @@ module Services =
                 .OrderBy(fun relativePath -> countSegments relativePath)
 
         for deletedDirectory in deletedDirectories do
-            let ancestorAlreadyDeleted =
-                topLevelDeletedDirectories
-                |> Seq.exists (fun existingDeletedDirectory ->
-                    not (existingDeletedDirectory.Equals(deletedDirectory, StringComparison.Ordinal))
-                    && isDirectoryPathInSubtree existingDeletedDirectory deletedDirectory)
+            if tryFindDeletedSubtree subtrees deletedDirectory |> ValueOption.isNone then
+                orderedPaths.Add(deletedDirectory)
+                subtrees.Add(deletedDirectory, List<LocalDirectoryVersion>())
 
-            if not ancestorAlreadyDeleted then
-                topLevelDeletedDirectories.Add(deletedDirectory)
-
-        topLevelDeletedDirectories
+        orderedPaths, subtrees
 
     /// Remove exact old spellings before comparing the remaining and added entries as a single snapshot.
     let internal tryFindSavePathCollision (status: GraceStatus) (differences: List<FileSystemDifference>) =
@@ -2942,77 +2939,61 @@ module Services =
 
         tryFindRepositoryPathCollision paths
 
-    /// Tries to map find surviving directory version and returns a GraceError instead of throwing on unsupported input.
-    let private tryFindSurvivingDirectoryVersion
-        (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
-        (newGraceStatus: GraceStatus)
-        (relativePath: RelativePath)
-        =
-
-        let mutable changedDirectoryVersion = LocalDirectoryVersion.Default
-
-        if changedDirectoryVersions.TryGetValue(relativePath, &changedDirectoryVersion) then
-            Some changedDirectoryVersion
-        else
-            let directoryVersion = newGraceStatus.Index.Values.FirstOrDefault((fun dv -> dv.RelativePath = relativePath), LocalDirectoryVersion.Default)
-
-            if directoryVersion.DirectoryVersionId <> Guid.Empty then
-                Some directoryVersion
-            else
-                None
-
-    /// Coordinates rec behavior for this CLI command path.
+    /// Prefer a pending change at each level and climb past absent or untracked parents.
     let rec private tryFindNearestSurvivingParentDirectoryVersion
         (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
-        (newGraceStatus: GraceStatus)
+        (directoriesByPath: Dictionary<RelativePath, LocalDirectoryVersion>)
         (relativePath: RelativePath)
         =
-
         match getParentPath relativePath with
         | None -> None
         | Some parentPath ->
-            match tryFindSurvivingDirectoryVersion changedDirectoryVersions newGraceStatus parentPath with
-            | Some parentDirectoryVersion -> Some parentDirectoryVersion
-            | None -> tryFindNearestSurvivingParentDirectoryVersion changedDirectoryVersions newGraceStatus parentPath
+            match changedDirectoryVersions.TryGetValue(parentPath) with
+            | true, parent -> Some parent
+            | _ ->
+                match directoriesByPath.TryGetValue(parentPath) with
+                | true, parent when parent.DirectoryVersionId <> Guid.Empty -> Some parent
+                | _ -> tryFindNearestSurvivingParentDirectoryVersion changedDirectoryVersions directoriesByPath parentPath
 
-    /// Coordinates process directory deletion behavior for this CLI command path.
-    let private processDirectoryDeletion
+    /// Group the disjoint removals in one pass over the index after directory additions and changes.
+    let private processDirectoryDeletions
         (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
         (newGraceStatus: GraceStatus)
-        (relativePath: RelativePath)
+        (differences: IEnumerable<FileSystemDifference>)
         =
+        let orderedPaths, subtrees = selectTopLevelDeletedDirectories differences
 
-        if relativePath = Constants.RootDirectoryPath then
-            ()
-        else
-            let deletedDirectoryVersions = newGraceStatus.Index.Values.Where(fun dv -> isDirectoryPathInSubtree relativePath dv.RelativePath).ToList()
+        // The root can suppress an explicit ./child observation but cannot itself be removed.
+        orderedPaths.Remove(Constants.RootDirectoryPath) |> ignore
 
-            let deletedDirectoryVersion = deletedDirectoryVersions.FirstOrDefault((fun dv -> dv.RelativePath = relativePath), LocalDirectoryVersion.Default)
+        if orderedPaths.Count > 0 then
+            let directoriesByPath = Dictionary<RelativePath, LocalDirectoryVersion>(newGraceStatus.Index.Count, StringComparer.Ordinal)
 
-            if deletedDirectoryVersion.DirectoryVersionId <> Guid.Empty then
-                for deletedDirectoryVersion in deletedDirectoryVersions do
-                    let mutable removedDirectoryVersion = LocalDirectoryVersion.Default
+            // Keep the first exact spelling in index order. Only subtree membership uses normalized paths.
+            for directory in newGraceStatus.Index.Values do
+                if not (isNull directory.RelativePath) then
+                    directoriesByPath.TryAdd(directory.RelativePath, directory) |> ignore
 
-                    newGraceStatus.Index.TryRemove(deletedDirectoryVersion.DirectoryVersionId, &removedDirectoryVersion)
-                    |> ignore
+                match tryFindDeletedSubtree subtrees (normalizeDirectoryDifferencePath directory.RelativePath) with
+                | ValueSome subtree -> subtree.Add(directory)
+                | ValueNone -> ()
 
-                    let mutable changedRemovedDirectoryVersion = LocalDirectoryVersion.Default
+            // No selected root can remove an ancestor of another selected root.
+            for path in orderedPaths do
+                match directoriesByPath.TryGetValue(path) with
+                | true, deleted when deleted.DirectoryVersionId <> Guid.Empty ->
+                    let mutable removed = Unchecked.defaultof<LocalDirectoryVersion>
 
-                    changedDirectoryVersions.TryRemove(deletedDirectoryVersion.RelativePath, &changedRemovedDirectoryVersion)
-                    |> ignore
+                    for directory in subtrees[path] do
+                        newGraceStatus.Index.TryRemove(directory.DirectoryVersionId, &removed) |> ignore
+                        changedDirectoryVersions.TryRemove(directory.RelativePath, &removed) |> ignore
 
-                match tryFindNearestSurvivingParentDirectoryVersion changedDirectoryVersions newGraceStatus relativePath with
-                | Some parentDirectoryVersion ->
-                    parentDirectoryVersion.Directories.Remove(deletedDirectoryVersion.DirectoryVersionId)
-                    |> ignore
-
-                    changedDirectoryVersions.AddOrUpdate(
-                        parentDirectoryVersion.RelativePath,
-                        (fun _ -> parentDirectoryVersion),
-                        (fun _ _ -> parentDirectoryVersion)
-                    )
-                    |> ignore
-                | None -> ()
+                    match tryFindNearestSurvivingParentDirectoryVersion changedDirectoryVersions directoriesByPath path with
+                    | Some parent ->
+                        parent.Directories.Remove(deleted.DirectoryVersionId) |> ignore
+                        changedDirectoryVersions[parent.RelativePath] <- parent
+                    | None -> ()
+                | _ -> ()
 
     /// Main refactored function
     let getNewGraceStatusAndDirectoryVersions (previousGraceStatus: GraceStatus) (differences: IEnumerable<FileSystemDifference>) =
@@ -3057,8 +3038,7 @@ module Services =
                     | None -> ()
                 | Delete -> ()
 
-            for deletedDirectory in selectTopLevelDeletedDirectories differences do
-                processDirectoryDeletion changedDirectoryVersions newGraceStatus deletedDirectory
+            processDirectoryDeletions changedDirectoryVersions newGraceStatus differences
 
             // Process file changes (Add/Change/Delete)
             for difference in differences.Where(fun d -> isFileChange d) do

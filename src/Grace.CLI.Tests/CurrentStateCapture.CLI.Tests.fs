@@ -712,6 +712,55 @@ module CurrentStateCaptureCliTests =
             |> Seq.map (fun directoryVersion -> directoryVersion.RelativePath)
             |> should equivalent [ RelativePath "src"; Constants.RootDirectoryPath ])
 
+    /// Removing disjoint subtrees together must preserve prefix siblings and the previous status.
+    [<Test>]
+    let ``batched directory deletes remove each subtree once and keep a sibling with the same prefix`` () =
+        withTempRepo (fun root configuration ->
+            Directory.CreateDirectory(Path.Combine(root, "src")) |> ignore
+
+            /// Build each version from the hashes of its direct children.
+            let directory path children = completeDirectoryVersion configuration (Guid.NewGuid()) path children Seq.empty
+
+            let nested = directory "src/old/nested" []
+            let old = directory "src/old" [ nested ]
+            let keep = directory "src/older" []
+            let src = directory "src" [ old; keep ]
+            let docs = directory "docs" []
+            let previousRoot = directory Constants.RootDirectoryPath [ src; docs ]
+            let previous = graceStatusFromDirectories previousRoot [ previousRoot; src; old; nested; keep; docs ]
+
+            let differences =
+                [ "src/old/nested"; "docs"; @"src\old\"; "src/old"; "missing" ]
+                |> Seq.map (FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.Directory)
+                |> List<FileSystemDifference>
+
+            let updated, rebuilt = (getNewGraceStatusAndDirectoryVersions previous differences).Result
+            let expected = directory Constants.RootDirectoryPath [ directory "src" [ keep ] ]
+            let updatedSrcId = updated.Index[updated.RootDirectoryId].Directories |> Seq.exactlyOne
+
+            updated.RootDirectorySha256Hash |> should equal expected.Sha256Hash
+            updated.RootDirectoryBlake3Hash |> should equal expected.Blake3Hash
+            updated.Index.Count |> should equal 3
+
+            rebuilt
+            |> Seq.map (fun dv -> dv.RelativePath)
+            |> Seq.toList
+            |> should equal [ "src"; Constants.RootDirectoryPath ]
+
+            updated.Index[updatedSrcId].Directories
+            |> Seq.toList
+            |> should equal [ keep.DirectoryVersionId ]
+
+            updated.Index.ContainsKey(keep.DirectoryVersionId) |> should equal true
+
+            previousRoot.Directories
+            |> Seq.toList
+            |> should equal [ src.DirectoryVersionId; docs.DirectoryVersionId ]
+
+            src.Directories
+            |> Seq.toList
+            |> should equal [ old.DirectoryVersionId; keep.DirectoryVersionId ])
+
     /// Verifies that directory delete preserves sibling that differs only by case.
     [<Test>]
     let ``directory delete preserves sibling that differs only by case`` () =
