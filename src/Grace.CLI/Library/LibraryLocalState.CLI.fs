@@ -251,14 +251,21 @@ module internal LibraryLocalState =
 
         items.ToArray()
 
-    /// Loads operation facts on the caller's connection, including the active completion transaction when supplied.
-    let private readOperationsWith (connection: SqliteConnection) transaction (repositoryId: Guid) =
+    /// Applies the same JSON and routing checks to a single updated row and to a full read in capture order.
+    let private readMatching (connection: SqliteConnection) transaction (repositoryId: Guid) (operationId: Guid option) =
         use command = connection.CreateCommand()
 
         transaction |> Option.iter (fun value -> command.Transaction <- value)
 
-        command.CommandText <-
-            "SELECT operation_json,direction,terminal,echo_pending,created_at_ticks FROM library_operations WHERE repository_id=$repository ORDER BY created_at_ticks,operation_id;"
+        match operationId with
+        | None ->
+            command.CommandText <-
+                "SELECT operation_json,direction,terminal,echo_pending,created_at_ticks FROM library_operations WHERE repository_id=$repository ORDER BY created_at_ticks,operation_id;"
+        | Some id ->
+            command.CommandText <-
+                "SELECT operation_json,direction,terminal,echo_pending,created_at_ticks FROM library_operations WHERE repository_id=$repository AND operation_id=$operation;"
+
+            command.Parameters.AddWithValue("$operation", id.ToString("D")) |> ignore
 
         command.Parameters.AddWithValue("$repository", repositoryId.ToString("D"))
         |> ignore
@@ -280,6 +287,9 @@ module internal LibraryLocalState =
             operations.Add operation
 
         operations.ToArray()
+
+    /// Loads operation facts on the caller's connection, including the active completion transaction when supplied.
+    let private readOperationsWith connection transaction repositoryId = readMatching connection transaction repositoryId None
 
     /// Loads operations in capture order, preserving separate saved sources even when content repeats.
     let readOperations dbPath repositoryId =
@@ -564,8 +574,8 @@ module internal LibraryLocalState =
             ]
         |> ignore
 
-    /// Updates a pending operation only if its exact previously read input remains current.
-    let updateOperation dbPath (repositoryId: Guid) (expected: PendingOperation) (updated: PendingOperation) =
+    /// Rejects changes to saved input or a previously frozen request before attempting the write.
+    let private checkUpdate (expected: PendingOperation) (updated: PendingOperation) =
         if
             expected.OperationId <> updated.OperationId
             || not (LibraryOperation.sameIntent expected updated)
@@ -588,8 +598,8 @@ module internal LibraryLocalState =
         then
             invalidOp "Library saved input or submitted request cannot be changed."
 
-        use connection = openConnection dbPath
-
+    /// Commits one transition only if the exact pending operation is still current.
+    let private writeUpdate connection (repositoryId: Guid) (expected: PendingOperation) (updated: PendingOperation) =
         let changed =
             execute
                 connection
@@ -608,6 +618,72 @@ module internal LibraryLocalState =
 
         if changed <> 1 then
             invalidOp "Library pending operation changed before persistence."
+
+    /// Updates one operation outside a submission pass, keeping the original connection lifetime.
+    let updateOperation dbPath repositoryId expected updated =
+        checkUpdate expected updated
+        use connection = openConnection dbPath
+        writeUpdate connection repositoryId expected updated
+
+    /// Owns one non-pooled connection for the sequential submissions under the root lease. Each write still commits
+    /// separately. The validation transaction ends before any catalog check, upload or submission can suspend.
+    let withSubmissionOperations dbPath repositoryId submit =
+        task {
+            use connection = openConnection dbPath
+
+            /// An unsupported pragma returns no row. Only a known counter can justify a narrower read.
+            let counter transaction sql =
+                use command = connection.CreateCommand()
+                transaction |> Option.iter (fun value -> command.Transaction <- value)
+                command.CommandText <- sql
+
+                match command.ExecuteScalar() with
+                | :? int64 as value -> Some value
+                | _ -> None
+
+            // Sample before reading. A later commit on any other connection, including a replacement transaction,
+            // invalidates the initial scan for the rest of this pass.
+            let version = counter None "PRAGMA main.data_version;"
+            let pending = readOperationsWith connection None repositoryId
+            let mutable writes = 0L
+            let mutable previous = None
+
+            /// Freeze, upload and receipt updates between validations all touch the same operation.
+            let update expected updated =
+                checkUpdate expected updated
+                writeUpdate connection repositoryId expected updated
+                writes <- writes + 1L
+                previous <- Some expected.OperationId
+
+            /// Only an independent capture can resolve its edit base without any predecessors. Check for external
+            /// commits and extra writes such as triggers in the same snapshot as the fresh read of our last update.
+            let validate (operation: PendingOperation) =
+                match operation.Work, version with
+                | OperationWork.SavedFile({ Base = (SavedBase.MaterializedItem _ | SavedBase.NewFile _) }, SavedFileProgress.Captured), Some initial ->
+                    use tx = connection.BeginTransaction(deferred = true)
+
+                    let unchanged =
+                        counter (Some tx) "PRAGMA main.data_version;" = Some initial
+                        && counter (Some tx) "SELECT total_changes();" = Some writes
+
+                    let rows =
+                        match unchanged, previous with
+                        | true, None -> Array.empty
+                        | true, Some key ->
+                            let changed = readMatching connection (Some tx) repositoryId (Some key)
+
+                            if changed.Length = 1 && changed[0].OperationId = key then
+                                Array.empty
+                            else
+                                readOperationsWith connection (Some tx) repositoryId
+                        | _ -> readOperationsWith connection (Some tx) repositoryId
+
+                    tx.Commit()
+                    rows
+                | _ -> readOperationsWith connection None repositoryId
+
+            return! submit pending validate update
+        }
 
     /// Retires only an unprepared namespace intent with an exact definitive rejection, preserving its receipt and all materialized state.
     let retireRejectedRename dbPath (repositoryId: Guid) (operation: PendingOperation) =
