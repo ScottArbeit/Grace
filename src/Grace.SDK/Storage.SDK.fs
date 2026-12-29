@@ -139,17 +139,23 @@ module Storage =
     let internal contentBlockPlacementFromUri (blobUriWithSasToken: Uri) etag =
         contentBlockPlacementFromUriUsingConfiguredEndpoint null String.Empty blobUriWithSasToken etag
 
-    /// Builds the local object-cache file name, including Blake3 when the FileVersion carries one.
-    let internal getLocalObjectCacheFileName (fileVersion: FileVersion) =
-        if String.IsNullOrWhiteSpace(string fileVersion.Blake3Hash) then
-            fileVersion.GetObjectFileName
-        else
-            let file = FileInfo($"{fileVersion.RelativePath}")
+    /// Deserialized FileVersions can bypass CreateWithHashes. Check syntax before using a digest in a path or request.
+    let internal hasValidFileBlake3 (fileVersion: FileVersion) =
+        not (isNull (box fileVersion))
+        && not (isNull fileVersion.Blake3Hash)
+        && Constants.Blake3FullHashRegex.IsMatch fileVersion.Blake3Hash
 
-            if file.Extension = String.Empty then
-                $"{file.Name}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}"
-            else
-                $"{file.Name.Replace(file.Extension, String.Empty)}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}{file.Extension}"
+    /// Builds the current cache name only for a FileVersion with a full BLAKE3 digest.
+    let internal getLocalObjectCacheFileName (fileVersion: FileVersion) =
+        if not (hasValidFileBlake3 fileVersion) then
+            invalidArg (nameof fileVersion) "Expected a BLAKE3 hash of 64 lowercase hexadecimal characters."
+
+        let file = FileInfo($"{fileVersion.RelativePath}")
+
+        if file.Extension = String.Empty then
+            $"{file.Name}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}"
+        else
+            $"{file.Name.Replace(file.Extension, String.Empty)}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}{file.Extension}"
 
     /// Reads a string response and attaches SDK lifecycle diagnostics to either success or error results.
     let internal readStringResponseWithLifecycle (response: HttpResponseMessage) correlationId errorPrefix =
@@ -189,6 +195,15 @@ module Storage =
             do! gzStream.CopyToAsync(fileWriter)
         }
 
+    /// Checks the downloaded bytes against the recorded BLAKE3 digest before publishing the file.
+    let private hasExpectedContent (fileVersion: FileVersion) (path: string) =
+        task {
+            use stream = File.Open(path, fileStreamOptionsRead)
+
+            let! blake3Hash = computeBlake3ForFile stream
+            return blake3Hash = fileVersion.Blake3Hash
+        }
+
     /// Deletes a temporary file if it exists. One that can't be deleted is harmless, because its name is never used again.
     let private deleteTemporaryFile (path: string) =
         try
@@ -197,16 +212,25 @@ module Storage =
         | :? IOException
         | :? UnauthorizedAccessException -> ()
 
-    /// Gets a file from object storage and saves it to the local object directory.
-    let GetFileFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId =
+    /// Reject invalid file metadata before the transfer can request a download URI.
+    let internal downloadWithTransfer fileVersion correlationId transfer =
+        if hasValidFileBlake3 fileVersion then
+            transfer ()
+        else
+            Task.FromResult(Error(GraceError.Create "A valid FileVersion BLAKE3 hash is required." correlationId))
+
+    /// Downloads a validated FileVersion into the local object cache.
+    let private transferFile (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId () =
         task {
             try
+                let objectFileName = getLocalObjectCacheFileName fileVersion
+
                 match Current().ObjectStorageProvider with
                 | AzureBlobStorage ->
                     // Get the URI to use when downloading the file. This includes a SAS token.
                     let httpClient = ClientIdentity.getHttpClient correlationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getDownloadUri"
                     let jsonContent = createJsonContent getDownloadUriParameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 
@@ -215,13 +239,13 @@ module Storage =
                         let blobUriWithSasToken = downloadUriReturnValue.ReturnValue
                         //logToConsole $"response.StatusCode: {response.StatusCode}; blobUriWithSasToken: {blobUriWithSasToken}"
 
-                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, getLocalObjectCacheFileName fileVersion)
+                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, objectFileName)
 
                         Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath))
                         |> ignore
 
                         // Every later command trusts a file that has its final name in the object cache. So the file gets that name only
-                        // when it is complete, even if this process is killed.
+                        // when it is complete and its content hash is right, even if this process is killed.
                         let downloadPath = getTemporarySiblingPath objectFilePath
                         let decompressedPath = getTemporarySiblingPath objectFilePath
 
@@ -231,17 +255,26 @@ module Storage =
                             let! azureResponse = blobClient.DownloadToAsync(downloadPath)
 
                             if not <| azureResponse.IsError then
-                                if fileVersion.IsBinary then
-                                    File.Move(downloadPath, objectFilePath, overwrite = true)
-                                else
+                                if not fileVersion.IsBinary then
                                     do! decompressFile downloadPath decompressedPath
-                                    File.Move(decompressedPath, objectFilePath, overwrite = true)
 
-                                return
-                                    GraceReturnValue.Create "Retrieved all files from object storage." correlationId
-                                    |> fun value ->
-                                        value.enhance downloadUriReturnValue.Properties
-                                        |> Ok
+                                let completedPath = if fileVersion.IsBinary then downloadPath else decompressedPath
+
+                                match! hasExpectedContent fileVersion completedPath with
+                                | true ->
+                                    File.Move(completedPath, objectFilePath, overwrite = true)
+
+                                    return
+                                        GraceReturnValue.Create "Retrieved all files from object storage." correlationId
+                                        |> fun value ->
+                                            value.enhance downloadUriReturnValue.Properties
+                                            |> Ok
+                                | false ->
+                                    let error = GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId
+
+                                    return
+                                        error.enhance downloadUriReturnValue.Properties
+                                        |> Error
                             else
                                 let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
 
@@ -260,9 +293,13 @@ module Storage =
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
             with
             | ex ->
-                logToConsole $"Exception downloading {fileVersion.GetObjectFileName}: {ex.Message}"
+                logToConsole $"Exception downloading file: {ex.Message}"
                 return Error(GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
         }
+
+    /// Gets a file from object storage and saves it to the local object directory.
+    let GetFileFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId =
+        downloadWithTransfer fileVersion correlationId (transferFile getDownloadUriParameters fileVersion correlationId)
 
     /// Gets upload metadata (including upload URLs with SAS tokens) for a list of files to be uploaded to object storage.
     let GetUploadMetadataForFiles (parameters: GetUploadMetadataForFilesParameters) =
@@ -270,12 +307,17 @@ module Storage =
             let correlationId = parameters.CorrelationId
 
             try
-                if parameters.FileVersions.Length > 0 then
+                if
+                    parameters.FileVersions
+                    |> Array.exists (hasValidFileBlake3 >> not)
+                then
+                    return Error(GraceError.Create "A valid FileVersion BLAKE3 hash is required." correlationId)
+                elif parameters.FileVersions.Length > 0 then
                     match Current().ObjectStorageProvider with
                     | AzureBlobStorage ->
                         let httpClient = ClientIdentity.getHttpClient correlationId
                         do! Auth.addAuthorizationHeader httpClient
-                        let serviceUrl = $"{Current().ServerUri}/storage/getUploadMetadataForFiles"
+                        let serviceUrl = $"{resolveGraceServerUri ()}/storage/getUploadMetadataForFiles"
                         let jsonContent = createJsonContent parameters
                         let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 
@@ -321,7 +363,7 @@ module Storage =
         =
         task {
             try
-                //logToConsole $"In SDK.Storage.SaveFileToObjectStorageWithMetadata: fileVersion.RelativePath: {fileVersion.RelativePath}."
+                let objectFileName = getLocalObjectCacheFileName fileVersion
                 let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, fileVersion.RelativePath))
 
                 metadata[nameof CorrelationId] <- correlationId
@@ -331,7 +373,6 @@ module Storage =
                 metadata[nameof RepositoryId] <- $"{Current().RepositoryId}"
                 metadata[nameof Sha256Hash] <- fileVersion.Sha256Hash
                 metadata[nameof Blake3Hash] <- fileVersion.Blake3Hash
-                metadata["UncompressedSize"] <- $"{fileInfo.Length}"
 
                 match Current().ObjectStorageProvider with
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -362,7 +403,7 @@ module Storage =
                                     $"""attachment; creation-date="{fileVersion.CreatedAt.ToString(InstantPattern.General.PatternText, CultureInfo.InvariantCulture)}" """
                             )
 
-                        let objectFilePath = Path.Combine(Current().ObjectDirectory, string fileVersion.RelativePath, getLocalObjectCacheFileName fileVersion)
+                        let objectFilePath = Path.Combine(Current().ObjectDirectory, string fileVersion.RelativePath, objectFileName)
 
                         let normalizedObjectFilePath = Path.GetFullPath(objectFilePath)
 
@@ -394,9 +435,14 @@ module Storage =
                                     // If the file is not a binary file, gzip it, and stream the compressed file to Blob Storage.
                                     blobUploadOptions.HttpHeaders.ContentEncoding <- "gzip"
                                     use memoryStream = new MemoryStream(64 * 1024) // Setting initial capacity larger than most files will need.
-                                    use gzipStream = new GZipStream(stream = memoryStream, compressionLevel = CompressionLevel.SmallestSize, leaveOpen = false)
-                                    do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
-                                    do! gzipStream.FlushAsync()
+
+                                    // GZipStream writes the last block and the checksum only when it is disposed, so dispose it before uploading.
+                                    do!
+                                        task {
+                                            use gzipStream = new GZipStream(memoryStream, CompressionLevel.SmallestSize, leaveOpen = true)
+                                            do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
+                                        }
+
                                     memoryStream.Position <- 0
 
                                     if memoryStream.Length > 1024L * 1024L then
@@ -558,7 +604,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getUploadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getUploadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readStringResponseWithLifecycle response parameters.CorrelationId (getErrorMessage StorageError.FailedToGetUploadUrls)
@@ -580,7 +626,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getDownloadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readDownloadUriResponse response parameters.CorrelationId
@@ -603,7 +649,7 @@ module Storage =
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     httpClient.Timeout <- httpClient.Timeout + timeToShareLink
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockUploadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getContentBlockUploadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readStringResponseWithLifecycle response parameters.CorrelationId (getErrorMessage StorageError.FailedToGetUploadUrls)
@@ -625,7 +671,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getContentBlockDownloadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readDownloadUriResponse response parameters.CorrelationId
@@ -646,7 +692,7 @@ module Storage =
             try
                 let httpClient = ClientIdentity.getHttpClient correlationId
                 do! Auth.addAuthorizationHeader httpClient
-                let serviceUrl = $"{Current().ServerUri}/storage/discoverContentBlocks"
+                let serviceUrl = $"{resolveGraceServerUri ()}/storage/discoverContentBlocks"
                 let jsonContent = createJsonContent parameters
                 let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 

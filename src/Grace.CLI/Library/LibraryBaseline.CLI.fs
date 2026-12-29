@@ -33,14 +33,10 @@ module internal LibraryBaseline =
 
     /// Resolves a validated Library path beneath this working copy without following a path outside it.
     let private fullPath (configuration: GraceConfiguration) relative =
-        let normalized =
-            normalizeRepositoryRelativePath relative
-            |> Result.defaultWith invalidOp
+        let normalized = normalizeRepositoryRelativePath relative |> Result.defaultWith invalidOp
 
         let root =
-            Path
-                .GetFullPath(configuration.RootDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar)
+            Path.GetFullPath(configuration.RootDirectory).TrimEnd(Path.DirectorySeparatorChar)
             + string Path.DirectorySeparatorChar
 
         let path = Path.GetFullPath(Path.Combine(root, normalized.Replace('/', Path.DirectorySeparatorChar)))
@@ -50,31 +46,32 @@ module internal LibraryBaseline =
 
         path
 
-    /// Checks ordinary physical directories through the working root immediately before an affected filesystem decision.
-    let private requireParents (configuration: GraceConfiguration) (path: string) =
-        let root =
-            Path
-                .GetFullPath(configuration.RootDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar)
+    /// Checks each parent up to and including the working root.
+    let requireParentsWith directoryExists (getAttributes: string -> FileAttributes) (rootDirectory: string) (path: string) =
+        let root = Path.GetFullPath(rootDirectory).TrimEnd(Path.DirectorySeparatorChar)
 
         let mutable parent = Path.GetDirectoryName(path)
 
-        while parent.Length >= root.Length do
+        while not (isNull parent) && parent.Length >= root.Length do
             if
-                not (Directory.Exists(parent))
-                || File
-                    .GetAttributes(parent)
-                    .HasFlag(FileAttributes.ReparsePoint)
+                not (directoryExists parent)
+                || (getAttributes parent).HasFlag(FileAttributes.ReparsePoint)
             then
                 invalidOp "Library baseline filesystem ancestry changed."
 
             parent <- Path.GetDirectoryName(parent)
 
+    /// Reads the current filesystem immediately before each baseline decision.
+    let private requireParents (configuration: GraceConfiguration) path =
+        requireParentsWith Directory.Exists File.GetAttributes configuration.RootDirectory path
+
     /// Keeps initial acquisition restricted to empty ordinary local folders for every Library in the repository, and
     /// returns their full paths.
     let private requireEmptyRoots (configuration: GraceConfiguration) (catalog: LibraryCatalogDto) =
-        if catalog.RepositoryId <> configuration.RepositoryId
-           || catalog.Libraries.Length = 0 then
+        if
+            catalog.RepositoryId <> configuration.RepositoryId
+            || catalog.Libraries.Length = 0
+        then
             invalidOp "Library onboarding requires at least one Library in this repository."
 
         catalog.Libraries
@@ -85,13 +82,8 @@ module internal LibraryBaseline =
             if
                 File.Exists(root)
                 || (Directory.Exists(root)
-                    && (File
-                            .GetAttributes(root)
-                            .HasFlag(FileAttributes.ReparsePoint)
-                        || not (
-                            Directory.EnumerateFileSystemEntries(root)
-                            |> Seq.isEmpty
-                        )))
+                    && (File.GetAttributes(root).HasFlag(FileAttributes.ReparsePoint)
+                        || not (Directory.EnumerateFileSystemEntries(root) |> Seq.isEmpty)))
             then
                 invalidOp $"Library onboarding requires an empty ordinary local folder for every Library; '{library}' isn't."
 
@@ -140,8 +132,7 @@ module internal LibraryBaseline =
 
             requireEmptyRoots configuration catalog |> ignore
 
-            roots
-            |> Array.iter (fun root -> Directory.CreateDirectory(root) |> ignore)
+            roots |> Array.iter (fun root -> Directory.CreateDirectory(root) |> ignore)
 
             let selected = selection configuration page
             saveBaselinePage configuration.GraceStatusFile None selected page false
@@ -151,27 +142,20 @@ module internal LibraryBaseline =
     /// Acquires all immutable metadata before installation and replaces only expired, uninstalled selections.
     let private acquire observe (remote: Remote) (configuration: GraceConfiguration) (cancellationToken: CancellationToken) =
         task {
-            let mutable acquiring =
-                not
-                    (current configuration)
-                        .Baseline
-                        .Value
-                        .MetadataComplete
+            let mutable acquiring = not (current configuration).Baseline.Value.MetadataComplete
 
             while acquiring do
                 cancellationToken.ThrowIfCancellationRequested()
                 let expected = current configuration
                 do! check remote configuration expected
 
-                requireEmptyRoots configuration expected.Catalog
-                |> ignore
+                requireEmptyRoots configuration expected.Catalog |> ignore
 
                 let baseline = expected.Baseline.Value
                 let! page = remote.Continue baseline.BootstrapId expected.BaselinePageToken.Value
                 do! check remote configuration expected
 
-                requireEmptyRoots configuration expected.Catalog
-                |> ignore
+                requireEmptyRoots configuration expected.Catalog |> ignore
 
                 match page with
                 | Some page -> saveBaselinePage configuration.GraceStatusFile (Some expected) expected page false
@@ -192,12 +176,7 @@ module internal LibraryBaseline =
 
                 observe "page"
 
-                acquiring <-
-                    not
-                        (current configuration)
-                            .Baseline
-                            .Value
-                            .MetadataComplete
+                acquiring <- not (current configuration).Baseline.Value.MetadataComplete
         }
 
     /// Validates the complete live parent graph and returns parent-first work without resolving tombstone history.
@@ -221,10 +200,7 @@ module internal LibraryBaseline =
             match paths.TryGetValue item.ItemId with
             | true, path -> path
             | _ ->
-                if
-                    item.Tombstone.IsSome || item.Namespace.IsNone
-                    || not (visiting.Add item.ItemId)
-                then
+                if item.Tombstone.IsSome || item.Namespace.IsNone || not (visiting.Add item.ItemId) then
                     invalidOp "Baseline live ancestry is invalid."
 
                 let ns = item.Namespace.Value
@@ -234,32 +210,24 @@ module internal LibraryBaseline =
                     | "root", Some root, None when expected.Catalog.Libraries |> Array.contains root -> root
                     | "item", None, Some id ->
                         match items.TryGetValue id with
-                        | true, parent when
-                            parent.ItemKind = ItemKind.Directory
-                            && parent.Tombstone.IsNone
-                            ->
-                            resolve parent
+                        | true, parent when parent.ItemKind = ItemKind.Directory && parent.Tombstone.IsNone -> resolve parent
                         | _ -> invalidOp "Baseline parent is not a selected live directory."
                     | _ -> invalidOp "Baseline parent is outside the selected Library."
 
                 let path = parent + "/" + ns.Name
 
-                let normalized =
-                    normalizeRepositoryRelativePath path
-                    |> Result.defaultWith invalidOp
+                let normalized = normalizeRepositoryRelativePath path |> Result.defaultWith invalidOp
 
-                if
-                    normalized <> path || ns.Name.Contains('/')
-                    || ns.Name.Contains('\\')
-                then
+                if normalized <> path || ns.Name.Contains('/') || ns.Name.Contains('\\') then
                     invalidOp "Baseline item name is invalid."
 
-                if item.ItemKind = ItemKind.File
-                   && (item.Content.IsNone || item.ContentRevision.IsNone) then
+                if
+                    item.ItemKind = ItemKind.File
+                    && (item.Content.IsNone || item.ContentRevision.IsNone)
+                then
                     invalidOp "Baseline file has no selected content revision."
 
-                if item.ItemKind <> ItemKind.File
-                   && item.ItemKind <> ItemKind.Directory then
+                if item.ItemKind <> ItemKind.File && item.ItemKind <> ItemKind.Directory then
                     invalidOp "Baseline item kind is invalid."
 
                 visiting.Remove item.ItemId |> ignore
@@ -297,39 +265,36 @@ module internal LibraryBaseline =
         requireParents configuration target
 
         if File.Exists(target) || Directory.Exists(target) then
-            if File
-                .GetAttributes(target)
-                   .HasFlag(FileAttributes.ReparsePoint) then
+            if File.GetAttributes(target).HasFlag(FileAttributes.ReparsePoint) then
                 invalidOp "Baseline target became a reparse point."
 
-        if LibraryFilesystem.fingerprint target
-           <> expectedFingerprint item then
+        if LibraryFilesystem.fingerprint target <> expectedFingerprint item then
             invalidOp "Installed baseline content changed before completion."
 
-    /// Captures the already installed parent records used to publish one selected live item.
+    /// Captures the already installed parent records used to publish one selected live item. Reads them from the database
+    /// on every call, so a later check sees what another process changed.
     let private materializedParents (configuration: GraceConfiguration) (item: LibraryItemDto) =
-        let items = readItems configuration.GraceStatusFile configuration.RepositoryId
-
         /// Walks only the live chain required by this item, retaining each exact installed parent record.
-        let rec parents (parent: LibraryParentDto) =
+        let rec parents connection (parent: LibraryParentDto) =
             match parent.ItemId with
             | None -> []
             | Some id ->
                 let ancestor =
-                    items
-                    |> Array.find (fun value ->
+                    tryReadItemWith connection configuration.RepositoryId id
+                    |> Option.filter (fun value ->
                         value.ItemId = id
                         && value.ItemKind = ItemKind.Directory
                         && value.Tombstone.IsNone)
+                    |> Option.defaultWith (fun () -> invalidOp "Baseline parent is not an installed live directory.")
 
-                ancestor
-                :: parents ancestor.Namespace.Value.Parent
+                ancestor :: parents connection ancestor.Namespace.Value.Parent
 
-        if item.Tombstone.IsSome then
+        if item.Tombstone.IsSome || item.Namespace.Value.Parent.ItemId.IsNone then
             [||]
         else
-            parents item.Namespace.Value.Parent
-            |> List.toArray
+            use connection = openConnection configuration.GraceStatusFile
+
+            parents connection item.Namespace.Value.Parent |> List.toArray
 
     /// Installs one prepared item; publication residue is reusable only when it matches the exact selected result.
     let private installItem observe (remote: Remote) (configuration: GraceConfiguration) (expected: RepositoryState) (original: PendingOperation) relative =
@@ -343,8 +308,7 @@ module internal LibraryBaseline =
                     let target = fullPath configuration relative
                     requireParents configuration target
 
-                    if LibraryFilesystem.fingerprint target
-                       |> Option.isSome then
+                    if LibraryFilesystem.fingerprint target |> Option.isSome then
                         invalidOp "Unprepared baseline target is occupied."
 
                 let preparation =
@@ -357,6 +321,13 @@ module internal LibraryBaseline =
                         ExpectedAncestry = materializedParents configuration item
                     }
 
+                // Saving the preparation rewrites this row's routing columns, which would hide a row that was already damaged.
+                if
+                    tryReadOperation configuration.GraceStatusFile configuration.RepositoryId operation.OperationId
+                    <> Some operation
+                then
+                    invalidOp "Baseline selected work changed before preparation."
+
                 let prepared = LibraryOperation.prepare preparation operation
 
                 updateOperation configuration.GraceStatusFile configuration.RepositoryId operation prepared
@@ -365,12 +336,12 @@ module internal LibraryBaseline =
 
             /// Rechecks exact work and ordinary ancestry at the final point before publication and local completion.
             let revalidate () =
-                if current configuration <> expected
-                   || materializedParents configuration item
-                      <> operation.ExpectedAncestry
-                   || (readOperations configuration.GraceStatusFile configuration.RepositoryId
-                       |> Array.tryFind (fun op -> op.OperationId = operation.OperationId))
-                      <> Some operation then
+                if
+                    current configuration <> expected
+                    || materializedParents configuration item <> operation.ExpectedAncestry
+                    || tryReadOperation configuration.GraceStatusFile configuration.RepositoryId operation.OperationId
+                       <> Some operation
+                then
                     invalidOp "Baseline prepared work changed before publication."
 
                 if item.Tombstone.IsNone then
@@ -378,19 +349,13 @@ module internal LibraryBaseline =
                     requireParents configuration target
 
                     if File.Exists(target) || Directory.Exists(target) then
-                        if File
-                            .GetAttributes(target)
-                               .HasFlag(FileAttributes.ReparsePoint) then
+                        if File.GetAttributes(target).HasFlag(FileAttributes.ReparsePoint) then
                             invalidOp "Baseline target became a reparse point."
 
                     if
                         item.ItemKind = ItemKind.Directory
                         && Directory.Exists(target)
-                        && not
-                            (
-                                Directory.EnumerateFileSystemEntries(target)
-                                |> Seq.isEmpty
-                            )
+                        && not (Directory.EnumerateFileSystemEntries(target) |> Seq.isEmpty)
                     then
                         invalidOp "Uncompleted baseline directory gained a local entry."
 
@@ -403,10 +368,7 @@ module internal LibraryBaseline =
                     if
                         File.Exists(target)
                         || (Directory.Exists(target)
-                            && not (
-                                Directory.EnumerateFileSystemEntries(target)
-                                |> Seq.isEmpty
-                            ))
+                            && not (Directory.EnumerateFileSystemEntries(target) |> Seq.isEmpty))
                     then
                         invalidOp "Uncompleted baseline directory contains a local obstruction."
 
@@ -417,10 +379,7 @@ module internal LibraryBaseline =
                     if
                         File.Exists(target)
                         || (Directory.Exists(target)
-                            && not (
-                                Directory.EnumerateFileSystemEntries(target)
-                                |> Seq.isEmpty
-                            ))
+                            && not (Directory.EnumerateFileSystemEntries(target) |> Seq.isEmpty))
                     then
                         invalidOp "Baseline directory became occupied."
 
@@ -431,16 +390,17 @@ module internal LibraryBaseline =
 
                     let actual = LibraryFilesystem.fingerprint target
 
-                    if actual.IsSome
-                       && actual <> expectedFingerprint item then
+                    if actual.IsSome && actual <> expectedFingerprint item then
                         invalidOp "Prepared baseline target contains a local obstruction."
 
                     if actual.IsNone then
                         let! bytes = remote.Read item
                         let received = LibraryFilesystem.content bytes
 
-                        if Some $"{received.Blake3Hash}:{received.Sha256Hash}:{received.Size}"
-                           <> expectedFingerprint item then
+                        if
+                            Some $"{received.Blake3Hash}:{received.Sha256Hash}:{received.Size}"
+                            <> expectedFingerprint item
+                        then
                             invalidOp "Baseline download does not match its selected revision."
 
                         observe "beforePublish"
@@ -454,7 +414,10 @@ module internal LibraryBaseline =
 
             do! check remote configuration expected
             revalidate ()
-            if item.Tombstone.IsNone then verify configuration relative item
+
+            if item.Tombstone.IsNone then
+                verify configuration relative item
+
             completeBaselineItem configuration.GraceStatusFile expected operation
             observe "item"
         }
@@ -496,9 +459,7 @@ module internal LibraryBaseline =
 
                 let selected =
                     completed
-                    |> Array.choose (fun op ->
-                        op.BaselineItem
-                        |> Option.filter (fun item -> item.Tombstone.IsNone))
+                    |> Array.choose (fun op -> op.BaselineItem |> Option.filter (fun item -> item.Tombstone.IsNone))
                     |> Array.sortBy (fun item -> item.ItemId)
 
                 if materialized <> selected then

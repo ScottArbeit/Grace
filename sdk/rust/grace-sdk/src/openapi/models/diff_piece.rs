@@ -11,25 +11,27 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
+/// DiffPiece : One line, or part of a line, in a diff. Grace leaves out Type when the piece is unchanged, and leaves out Text when an imaginary piece only fills space opposite an inserted or deleted line.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiffPiece {
     #[serde(rename = "Position", skip_serializing_if = "Option::is_none")]
     pub position: Option<i32>,
     #[serde(rename = "SubPieces", skip_serializing_if = "Option::is_none")]
     pub sub_pieces: Option<Vec<models::DiffPiece>>,
-    #[serde(rename = "Text")]
-    pub text: String,
-    #[serde(rename = "Type")]
-    pub r#type: models::ChangeType,
+    #[serde(rename = "Text", skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(rename = "Type", skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<models::ChangeType>,
 }
 
 impl DiffPiece {
-    pub fn new(text: String, r#type: models::ChangeType) -> DiffPiece {
+    /// One line, or part of a line, in a diff. Grace leaves out Type when the piece is unchanged, and leaves out Text when an imaginary piece only fills space opposite an inserted or deleted line.
+    pub fn new() -> DiffPiece {
         DiffPiece {
             position: None,
             sub_pieces: None,
-            text,
-            r#type,
+            text: None,
+            r#type: None,
         }
     }
 }

@@ -13,14 +13,9 @@ open System.Threading
 open System.Threading.Tasks
 open Grace.Types.Common
 open Grace.Types
-open FSharp.Control
-open Grace.Shared.Validation.Errors
 
 /// Groups shared helpers for common.
 module Common =
-    let okResult: Result<unit, TestError> = Result.Ok()
-    let errorResult: Result<unit, TestError> = Result.Error TestError.TestFailed
-
     /// Tries to resolve get guid property without failing the caller.
     let tryGetGuidProperty (value: obj) =
         let mutable parsed = Guid.Empty
@@ -72,8 +67,8 @@ module Services =
 
     let mutable ownerId = String.Empty
     let mutable organizationId = String.Empty
-    let mutable repositoryIds: string [] = Array.empty
-    let mutable repositoryDefaultBranchIds: string [] = Array.empty
+    let mutable repositoryIds: string[] = Array.empty
+    let mutable repositoryDefaultBranchIds: string[] = Array.empty
 
     let mutable serviceBusConnectionString = String.Empty
     let mutable serviceBusTopic = String.Empty
@@ -81,7 +76,6 @@ module Services =
     let mutable serviceBusTestSubscription = String.Empty
     let mutable graceServerBaseAddress = String.Empty
     let mutable testUserId = String.Empty
-    let mutable testUserClaims: string list = []
 
     /// Defines log to test console behavior for the surrounding tests used by the server integration general scenario.
     let logToTestConsole (message: string) =
@@ -100,13 +94,7 @@ module Services =
                 ||| BindingFlags.Public
                 ||| BindingFlags.NonPublic
             ))
-        |> Seq.filter (fun methodInfo ->
-            methodInfo
-                .GetCustomAttributes(
-                    typeof<TestAttribute>,
-                    true
-                )
-                .Length > 0)
+        |> Seq.filter (fun methodInfo -> methodInfo.GetCustomAttributes(typeof<TestAttribute>, true).Length > 0)
         |> Seq.length
 
     /// Creates a client for the test user that counts the connections it opens, so a test can prove that its
@@ -116,7 +104,7 @@ module Services =
         let handler = new SocketsHttpHandler(MaxConnectionsPerServer = 1)
 
         handler.ConnectCallback <-
-            Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<IO.Stream>> (fun context cancellationToken ->
+            Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<IO.Stream>>(fun context cancellationToken ->
                 Interlocked.Increment(&opened.contents) |> ignore
 
                 ValueTask<IO.Stream>(
@@ -126,21 +114,16 @@ module Services =
                         try
                             do! socket.ConnectAsync(context.DnsEndPoint, cancellationToken)
                             return new Sockets.NetworkStream(socket, ownsSocket = true) :> IO.Stream
-                        with
-                        | ex ->
+                        with ex ->
                             socket.Dispose()
 
-                            Runtime
-                                .ExceptionServices
-                                .ExceptionDispatchInfo
-                                .Capture(ex)
-                                .Throw()
+                            Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
 
                             return Unchecked.defaultof<IO.Stream>
                     }
                 ))
 
-        let client = new HttpClient(handler, BaseAddress = Client.BaseAddress)
+        let client = new HttpClient(new PublishedAnswerCheck(handler), BaseAddress = Client.BaseAddress)
         client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
         client, (fun () -> Volatile.Read(&opened.contents))
 
@@ -181,7 +164,6 @@ type Setup() =
             serviceBusTopic <- hostState.ServiceBusTopic
             serviceBusServerSubscription <- hostState.ServiceBusServerSubscription
             serviceBusTestSubscription <- hostState.ServiceBusTestSubscription
-            testUserClaims <- [ "engineering"; "contributors" ]
 
             Client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
 
@@ -225,8 +207,7 @@ type Setup() =
 
             let! getOwnerResponse = Client.PostAsync("/owner/get", createJsonContent getOwnerParameters)
 
-            getOwnerResponse.EnsureSuccessStatusCode()
-            |> ignore
+            getOwnerResponse.EnsureSuccessStatusCode() |> ignore
 
             let! getOwnerReturnValue = deserializeContent<GraceReturnValue<Owner.OwnerDto>> getOwnerResponse
             Assert.That(getOwnerReturnValue.ReturnValue.OwnerId, Is.EqualTo(Guid.Parse(ownerId)))
@@ -256,8 +237,7 @@ type Setup() =
                 let error = deserialize<GraceError> content
                 logToTestConsole $"StatusCode: {organizationResponse.StatusCode}; Content: {error}"
 
-            organizationResponse.EnsureSuccessStatusCode()
-            |> ignore
+            organizationResponse.EnsureSuccessStatusCode() |> ignore
 
             do!
                 Parallel.ForEachAsync(
@@ -331,8 +311,8 @@ type Setup() =
                         else
                             let! body = response.Content.ReadAsStringAsync()
                             logCleanupFailure label $"StatusCode: {response.StatusCode}; Content: {body}"
-                    with
-                    | ex -> logCleanupFailure label ex.Message
+                    with ex ->
+                        logCleanupFailure label ex.Message
                 }
 
             if cleanupEnabled then
@@ -369,12 +349,13 @@ type Setup() =
                         ownerDeleteParameters.Force <- true
 
                         do! tryPost $"owner {ownerId}" "/owner/delete" (createJsonContent ownerDeleteParameters)
-                with
-                | ex -> logCleanupFailure "cleanup" ex.Message
+                with ex ->
+                    logCleanupFailure "cleanup" ex.Message
             else
                 logToTestConsole "Skipping server-side cleanup (set GRACE_TEST_SERVER_CLEANUP=1 to enable)."
 
-            if not (isNull Client) then Client.Dispose()
+            if not (isNull Client) then
+                Client.Dispose()
 
             do! AspireTestHost.stopAsync HostState
 
@@ -401,11 +382,7 @@ type General() =
             Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("text/html"))
             Assert.That(response.Headers.Contains(Constants.CorrelationIdHeaderKey), Is.True)
 
-            Assert.That(
-                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
-                |> Seq.head,
-                Is.EqualTo(correlationId)
-            )
+            Assert.That(response.Headers.GetValues(Constants.CorrelationIdHeaderKey) |> Seq.head, Is.EqualTo(correlationId))
 
             Assert.That(content, Does.Contain("Grace"))
         }

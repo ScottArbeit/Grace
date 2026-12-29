@@ -58,8 +58,8 @@ module Branch =
     let private updateConfigurationForCommand configuration =
         try
             updateConfiguration configuration
-        with
-        | ex -> raise (ConfigurationWriteFailure ex)
+        with ex ->
+            raise (ConfigurationWriteFailure ex)
 
     /// Derives the retry-stable child Rebase identity owned by one caller-selected Promotion identity.
     let internal buildPromotionRebaseReferenceId (promotionReferenceId: ReferenceId) =
@@ -302,13 +302,7 @@ module Branch =
                 Arity = ArgumentArity.ExactlyOne,
                 DefaultValueFactory = (fun _ -> "last-changed")
             ))
-                .AcceptOnlyFromAmong(
-                    [|
-                        "last-changed"
-                        "introduced"
-                        "both"
-                    |]
-                )
+                .AcceptOnlyFromAmong([| "last-changed"; "introduced"; "both" |])
 
         let annotateMaxReferences =
             new Option<int>(
@@ -323,17 +317,15 @@ module Branch =
 
         let blake3Hash = HashOptions.blake3HashOption "The full or partial BLAKE3 hash value of the version."
 
+        // System.CommandLine gives Option<bool> an implicit default of false, which defeats Required. Nullable<bool> has none.
         let enabled =
-            new Option<bool>(
+            new Option<Nullable<bool>>(
                 OptionName.Enabled,
                 [||],
-                Required = false,
+                Required = true,
                 Description = "True to enable the feature; false to disable it.",
-                DefaultValueFactory = (fun _ -> false)
+                Arity = ArgumentArity.ZeroOrOne
             )
-
-        let includeDeleted =
-            new Option<bool>(OptionName.IncludeDeleted, [| "-d" |], Required = false, Description = "Include deleted branches in the result. [default: false]")
 
         let showEvents =
             new Option<bool>(OptionName.ShowEvents, [| "-e" |], Required = false, Description = "Include actor events in the result. [default: false]")
@@ -344,15 +336,7 @@ module Branch =
                 Required = false,
                 Description = "A list of reference types allowed in this branch.",
                 Arity = ArgumentArity.ZeroOrOne,
-                DefaultValueFactory =
-                    (fun _ ->
-                        [|
-                            Commit
-                            Checkpoint
-                            Save
-                            Tag
-                            External
-                        |])
+                DefaultValueFactory = (fun _ -> [| Commit; Checkpoint; Save; Tag; External |])
             )
 
         let reassignChildBranches =
@@ -454,114 +438,89 @@ module Branch =
     let mustBeAValidGuid (parseResult: ParseResult) (parameters: CommonParameters) (option: Option) (value: string) (error: BranchError) =
         let mutable guid = Guid.Empty
 
-        if parseResult.GetResult(option) <> null
-           && not <| String.IsNullOrEmpty(value)
-           && (Guid.TryParse(value, &guid) = false
-               || guid = Guid.Empty) then
+        if
+            parseResult.GetResult(option) <> null
+            && not <| String.IsNullOrEmpty(value)
+            && (Guid.TryParse(value, &guid) = false || guid = Guid.Empty)
+        then
             Error(GraceError.Create (getErrorMessage error) (getCorrelationId parseResult))
         else
             Ok(parseResult, parameters)
 
     /// Validates must be avalid grace name and adds a parser error when the command input is not acceptable.
     let mustBeAValidGraceName (parseResult: ParseResult) (parameters: CommonParameters) (option: Option) (value: string) (error: BranchError) =
-        if parseResult.GetResult(option) <> null
-           && not <| Constants.GraceNameRegex.IsMatch(value) then
+        if
+            parseResult.GetResult(option) <> null
+            && not <| Constants.GraceNameRegex.IsMatch(value)
+        then
             Error(GraceError.Create (getErrorMessage error) (getCorrelationId parseResult))
         else
             Ok(parseResult, parameters)
 
     /// Validates one of these options must be provided and adds a parser error when the command input is not acceptable.
     let oneOfTheseOptionsMustBeProvided (parseResult: ParseResult) (options: Option array) (error: BranchError) =
-        match options
-              |> Array.tryFind (fun opt -> not <| isNull (parseResult.GetResult(opt)))
-            with
+        match options |> Array.tryFind (fun opt -> not <| isNull (parseResult.GetResult(opt))) with
         | Some opt -> Ok(parseResult)
         | None -> Error(GraceError.Create (getErrorMessage error) (getCorrelationId parseResult))
 
     /// Adjusts parameters to account for whether Id's or Name's were specified by the user, or should be taken from default values.
     let normalizeIdsAndNames<'T when 'T :> CommonParameters> (parseResult: ParseResult) (parameters: 'T) =
-        if parseResult.GetResult(Options.ownerId).Implicit
-           && not
-              <| isNull (parseResult.GetResult(Options.ownerName))
-           && not
-              <| parseResult.GetResult(Options.ownerName).Implicit then
+        if
+            parseResult.GetResult(Options.ownerId).Implicit
+            && not <| isNull (parseResult.GetResult(Options.ownerName))
+            && not <| parseResult.GetResult(Options.ownerName).Implicit
+        then
             parameters.OwnerId <- String.Empty
 
-        if parseResult
-            .GetResult(
-                Options.organizationId
-            )
-               .Implicit
-           && not
-              <| isNull (parseResult.GetResult(Options.organizationName))
-           && not
-              <| parseResult
-                  .GetResult(
-                      Options.organizationName
-                  )
-                  .Implicit then
+        if
+            parseResult.GetResult(Options.organizationId).Implicit
+            && not <| isNull (parseResult.GetResult(Options.organizationName))
+            && not <| parseResult.GetResult(Options.organizationName).Implicit
+        then
             parameters.OrganizationId <- String.Empty
 
-        if parseResult
-            .GetResult(
-                Options.repositoryId
-            )
-               .Implicit
-           && not
-              <| isNull (parseResult.GetResult(Options.repositoryName))
-           && not
-              <| parseResult
-                  .GetResult(
-                      Options.repositoryName
-                  )
-                  .Implicit then
+        if
+            parseResult.GetResult(Options.repositoryId).Implicit
+            && not <| isNull (parseResult.GetResult(Options.repositoryName))
+            && not <| parseResult.GetResult(Options.repositoryName).Implicit
+        then
             parameters.RepositoryId <- String.Empty
 
         parameters
 
-    /// Coordinates common validations behavior for this CLI command path.
-    let private CommonValidations parseResult =
-        let ``Message must not be empty`` (parseResult: ParseResult) =
-            if parseResult.CommandResult.Command.Options.FirstOrDefault(fun option -> option.Name = OptionName.Message)
-               <> null then
-                let message =
-                    parseResult
-                        .GetValue<string>(OptionName.Message)
-                        .Trim()
+    /// Refuses a blank message or one longer than 2048 characters. Only a command that doesn't require a message can leave it out.
+    let internal CommonValidations (parseResult: ParseResult) =
+        let messageOption = parseResult.CommandResult.Command.Options.FirstOrDefault(fun option -> option.Name = OptionName.Message)
 
-                if not <| String.IsNullOrEmpty(message) then
-                    Ok(parseResult)
-                else
-                    Error(GraceError.Create (getErrorMessage BranchError.MessageIsRequired) (getCorrelationId parseResult))
-            else
-                Ok(parseResult)
+        /// Builds the error result for a message this command can't accept.
+        let refuse (error: BranchError) = Error(GraceError.Create (getErrorMessage error) (getCorrelationId parseResult))
 
-        let ``Message must be less than 2048 characters`` (parseResult: ParseResult) =
-            if parseResult.CommandResult.Command.Options.FirstOrDefault(fun option -> option.Name = OptionName.Message)
-               <> null then
-                let message =
-                    parseResult
-                        .GetValue<string>(OptionName.Message)
-                        .Trim()
+        if isNull messageOption then
+            Ok(parseResult)
+        else
+            match parseResult.GetValue<string>(OptionName.Message) with
+            | null when not messageOption.Required -> Ok(parseResult)
+            | message when String.IsNullOrWhiteSpace(message) -> refuse BranchError.MessageIsRequired
+            | message when message.Trim().Length > 2048 -> refuse BranchError.StringIsTooLong
+            | _ -> Ok(parseResult)
 
-                if message.Length <= 2048 then
-                    Ok(parseResult)
-                else
-                    Error(GraceError.Create (getErrorMessage BranchError.StringIsTooLong) (getCorrelationId parseResult))
-            else
-                Ok(parseResult)
-
-        (parseResult)
-        |> ``Message must not be empty``
-        >>= ``Message must be less than 2048 characters``
+    /// Refuses a missing message when a command runs. Promote uses this instead of a required option, which would also
+    /// make the parser refuse --schema and --examples without a message.
+    let internal requireMessage (parseResult: ParseResult) =
+        if isNull (parseResult.GetValue<string>(OptionName.Message)) then
+            Error(GraceError.Create (getErrorMessage BranchError.MessageIsRequired) (getCorrelationId parseResult))
+        else
+            CommonValidations parseResult
 
     /// Validates branch name must not be empty and adds a parser error when the command input is not acceptable.
     let private ``BranchName must not be empty`` (parseResult: ParseResult) =
         let graceIds = getNormalizedIdsAndNames parseResult
 
-        if (parseResult.CommandResult.Command.Options.Contains(Options.branchNameRequired)
-            || parseResult.CommandResult.Command.Options.Contains(Options.branchName))
-           && not <| String.IsNullOrEmpty(graceIds.BranchName) then
+        if
+            (parseResult.CommandResult.Command.Options.Contains(Options.branchNameRequired)
+             || parseResult.CommandResult.Command.Options.Contains(Options.branchName))
+            && not <| String.IsNullOrEmpty(graceIds.BranchName)
+        then
             Ok parseResult
         else
             Error(GraceError.Create (getErrorMessage BranchError.BranchNameIsRequired) (getCorrelationId parseResult))
@@ -593,9 +552,7 @@ module Branch =
 
         if hashCount = 0 then
             Ok false
-        elif hashCount = 1
-             && not hasBranchSelector
-             && not hasReferenceSelector then
+        elif hashCount = 1 && not hasBranchSelector && not hasReferenceSelector then
             Ok true
         else
             Error "Branch switch accepts exactly one hash selector without a Branch or Reference selector."
@@ -612,26 +569,33 @@ module Branch =
     let internal tryCreateBranchSelectorReferenceTarget ownerId organizationId repositoryId requestedBranchId requestedBranchName (selectedBranch: BranchDto) =
         let latestReference = selectedBranch.LatestReference
 
-        if selectedBranch.OwnerId <> ownerId
-           || selectedBranch.OrganizationId <> organizationId
-           || selectedBranch.RepositoryId <> repositoryId then
+        if
+            selectedBranch.OwnerId <> ownerId
+            || selectedBranch.OrganizationId <> organizationId
+            || selectedBranch.RepositoryId <> repositoryId
+        then
             Error "The selected Branch does not belong to the configured repository."
         elif selectedBranch.BranchId = BranchId.Empty then
             Error "The selected Branch response has an empty Branch ID."
-        elif requestedBranchId <> BranchId.Empty
-             && selectedBranch.BranchId <> requestedBranchId then
+        elif
+            requestedBranchId <> BranchId.Empty
+            && selectedBranch.BranchId <> requestedBranchId
+        then
             Error "The selected Branch response does not match the requested Branch ID."
-        elif requestedBranchId = BranchId.Empty
-             && (String.IsNullOrWhiteSpace requestedBranchName
-                 || not (String.Equals(string selectedBranch.BranchName, requestedBranchName, StringComparison.OrdinalIgnoreCase))) then
+        elif
+            requestedBranchId = BranchId.Empty
+            && (String.IsNullOrWhiteSpace requestedBranchName
+                || not (String.Equals(string selectedBranch.BranchName, requestedBranchName, StringComparison.OrdinalIgnoreCase)))
+        then
             Error "The selected Branch response does not match the requested Branch name."
         elif latestReference.ReferenceId = ReferenceId.Empty then
             Error "The selected Branch does not have a latest Reference."
-        elif latestReference.OwnerId <> ownerId
-             || latestReference.OrganizationId <> organizationId
-             || latestReference.RepositoryId <> repositoryId
-             || latestReference.BranchId
-                <> selectedBranch.BranchId then
+        elif
+            latestReference.OwnerId <> ownerId
+            || latestReference.OrganizationId <> organizationId
+            || latestReference.RepositoryId <> repositoryId
+            || latestReference.BranchId <> selectedBranch.BranchId
+        then
             Error "The selected Branch latest Reference does not belong to that Branch."
         elif latestReference.DirectoryId = DirectoryVersionId.Empty then
             Error "The selected Branch latest Reference has an empty target root."
@@ -645,12 +609,13 @@ module Branch =
         | Some selectedBranchId ->
             if reference.ReferenceId <> target.ReferenceId then
                 Error "The server returned a different Reference than the exact selected Reference."
-            elif reference.OwnerId <> ownerId
-                 || reference.OrganizationId <> organizationId
-                 || reference.RepositoryId <> repositoryId then
+            elif
+                reference.OwnerId <> ownerId
+                || reference.OrganizationId <> organizationId
+                || reference.RepositoryId <> repositoryId
+            then
                 Error "The exact selected Reference does not belong to the configured repository."
-            elif reference.BranchId = BranchId.Empty
-                 || reference.BranchId <> selectedBranchId then
+            elif reference.BranchId = BranchId.Empty || reference.BranchId <> selectedBranchId then
                 Error "The exact selected Reference does not belong to the selected Branch."
             elif reference.DirectoryId = DirectoryVersionId.Empty then
                 Error "The exact selected Reference has an empty target root."
@@ -662,11 +627,13 @@ module Branch =
         match target.SelectedBranchId with
         | None -> Ok()
         | Some selectedBranchId ->
-            if selectedBranch.OwnerId <> ownerId
-               || selectedBranch.OrganizationId <> organizationId
-               || selectedBranch.RepositoryId <> repositoryId
-               || selectedBranch.BranchId <> reference.BranchId
-               || selectedBranch.BranchId <> selectedBranchId then
+            if
+                selectedBranch.OwnerId <> ownerId
+                || selectedBranch.OrganizationId <> organizationId
+                || selectedBranch.RepositoryId <> repositoryId
+                || selectedBranch.BranchId <> reference.BranchId
+                || selectedBranch.BranchId <> selectedBranchId
+            then
                 Error "The server returned a Branch that does not match the exact selected Reference."
             else
                 Ok()
@@ -689,6 +656,18 @@ module Branch =
 
     /// Selects the Reference-only WDU admission from the current Branch Save capability.
     let internal referenceOnlySwitchRoute saveEnabled = if saveEnabled then ReferenceWithSave else ReferenceWithoutSave
+
+    /// If Save was disabled after selection, keep the bound Reference and use the normal no-Save workflow
+    /// before reading status or preparing a Save. A Branch selector must not resolve a second latest Reference.
+    let internal runSwitchAfterBranchRead
+        (selection: ReferenceSwitchTarget option)
+        (currentBranch: BranchDto)
+        (withoutSave: ReferenceSwitchTarget -> 'T)
+        (continueSwitch: unit -> 'T)
+        =
+        match selection with
+        | Some selected when not currentBranch.SaveEnabled -> withoutSave selected
+        | _ -> continueSwitch ()
 
     /// Persists the server-saved status, rereads its complete SQLite graph and revision, and seals the WDU admission before target preparation.
     let internal sealSavedBranchPhase
@@ -726,11 +705,11 @@ module Branch =
                     return
                         WorkingDirectoryUpdateContracts.AcceptedBranchPhase.noSave status persistedRevision configuration.BranchId
                         |> Result.mapError (fun error -> GraceError.Create error correlationId)
-            with
-            | ex -> return Error(GraceError.Create $"Save admission failed before target preparation: {ex.Message}" correlationId)
+            with ex ->
+                return Error(GraceError.Create $"Save admission failed before target preparation: {ex.Message}" correlationId)
         }
 
-    /// Builds a Reference target status only from the complete server-selected graph, without retaining Save predecessor descendants.
+    /// Builds local status from only the DirectoryVersions the server returned for the selected version, so no entry from the previous status can remain.
     let internal selectedReferenceTargetStatus (savePredecessorStatus: GraceStatus) (selectedDirectories: IEnumerable<LocalDirectoryVersion>) =
         let selectedIndex = GraceIndex()
 
@@ -738,9 +717,10 @@ module Branch =
             selectedIndex.AddOrUpdate(directory.DirectoryVersionId, directory, (fun _ _ -> directory))
             |> ignore
 
-        match selectedIndex.Values
-              |> Seq.tryFind (fun directory -> directory.RelativePath = Constants.RootDirectoryPath)
-            with
+        match
+            selectedIndex.Values
+            |> Seq.tryFind (fun directory -> directory.RelativePath = Constants.RootDirectoryPath)
+        with
         | None -> Error "The server-selected DirectoryVersion graph does not contain a root directory."
         | Some rootDirectory ->
             Ok
@@ -753,6 +733,15 @@ module Branch =
                     LastSuccessfulFileUpload = savePredecessorStatus.LastSuccessfulFileUpload
                 }
 
+    /// Builds local status from a whole-tree server response, and returns it only when it is one complete tree with matching hashes.
+    let internal validatedSelectedTreeStatus (currentStatus: GraceStatus) (directoryVersionDtos: IEnumerable<DirectoryVersionDto>) =
+        directoryVersionDtos
+        |> Seq.map (fun dto -> confirmedLocalDirectoryVersion dto.DirectoryVersion DateTime.UtcNow)
+        |> selectedReferenceTargetStatus currentStatus
+        |> Result.bind (fun selectedStatus ->
+            Grace.CLI.LocalStateDb.validateCompleteStatusTree selectedStatus
+            |> Result.map (fun () -> selectedStatus))
+
     /// Projects one WDU outcome into the public outcome name, message, and process exit status shared by human and JSON output.
     let internal projectHashSwitchOutcome outcome =
         match outcome with
@@ -760,7 +749,7 @@ module Branch =
         | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ -> "Unchanged", String.Empty, 0
         | WorkingDirectoryUpdateContracts.Outcome.Rejected failure -> "Rejected", WorkingDirectoryUpdateContracts.Failure.reason failure, -1
         | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete failure -> "UpdateIncomplete", WorkingDirectoryUpdateContracts.Failure.reason failure, -1
-        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure) ->
+        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(_, failure) ->
             "FinalizationIncomplete", WorkingDirectoryUpdateContracts.Failure.reason failure, -1
 
     /// Checks whether file content hashes match is true for the parsed command input.
@@ -789,6 +778,22 @@ module Branch =
             let referenceId = parseResult.GetValue(Options.referenceId)
             if referenceId = ReferenceId.Empty then ReferenceId.NewGuid() else referenceId
 
+    /// A name alone clears the implicit ID. If the caller supplied both, both must match.
+    let private matchesConfiguredSelector parseResult idOption (id, name) (configuredId, configuredName) =
+        (isOptionResultImplicit parseResult idOption || id = configuredId)
+        && (isNull name
+            || String.Equals(name, configuredName, StringComparison.OrdinalIgnoreCase))
+
+    /// Only a Branch in the working directory's Repository can use or replace its local state.
+    let private matchesConfiguredRepository parseResult (ids: GraceIds) (current: GraceConfiguration) =
+        matchesConfiguredSelector parseResult OptionName.OwnerId (ids.OwnerId, ids.OwnerName) (current.OwnerId, current.OwnerName)
+        && matchesConfiguredSelector
+            parseResult
+            OptionName.OrganizationId
+            (ids.OrganizationId, ids.OrganizationName)
+            (current.OrganizationId, current.OrganizationName)
+        && matchesConfiguredSelector parseResult OptionName.RepositoryId (ids.RepositoryId, ids.RepositoryName) (current.RepositoryId, current.RepositoryName)
+
     /// Builds the branch create request from the single identity resolved for verbose output and server submission.
     let internal buildCreateParameters (parseResult: ParseResult) (graceIds: GraceIds) (parentBranchId: string) (parentBranchName: string) =
         let initialPermissions =
@@ -814,10 +819,107 @@ module Branch =
             CorrelationId = graceIds.CorrelationId
         )
 
+    /// The saved state and server call that selecting a newly created Branch uses, so tests can supply them in memory.
+    type internal CreatedBranchOperations =
+        {
+            SaveConfiguration: GraceConfiguration -> unit
+            ReadLocalStatus: unit -> Task<GraceStatus option>
+            ReadBoundary: RepositoryId -> BranchId -> Task<ReferenceMaterializationBoundaryDto option>
+            ResolveBoundary: ResolveReferenceEventBoundaryParameters -> Task<GraceResult<ReferenceMaterializationBoundaryDto>>
+            EstablishBoundary: GraceStatus -> ReferenceMaterializationBoundaryDto -> CancellationToken -> Task<ReferenceMaterializationBoundaryDto>
+        }
+
+    /// Selects a newly created Branch in the local configuration, then saves the remote-event boundary that Watch requires
+    /// for that Branch at startup. The boundary pairs the root already on disk with a cursor from the server, so working
+    /// files and local status don't change. A folder with no saved root has nothing to pair, and a Branch that already has a
+    /// boundary keeps it.
+    let internal selectCreatedBranch
+        (operations: CreatedBranchOperations)
+        (configuration: GraceConfiguration)
+        (branchId: BranchId)
+        (branchName: BranchName)
+        (correlationId: CorrelationId)
+        (cancellationToken: CancellationToken)
+        : Task<Result<unit, GraceError>>
+        =
+        task {
+            configuration.BranchId <- branchId
+            configuration.BranchName <- branchName
+            operations.SaveConfiguration configuration
+
+            try
+                match! operations.ReadLocalStatus() with
+                | Some status when status.RootDirectoryId <> DirectoryVersionId.Empty ->
+                    match! operations.ReadBoundary configuration.RepositoryId branchId with
+                    | Some _ -> return Ok()
+                    | None ->
+                        let parameters =
+                            ResolveReferenceEventBoundaryParameters(
+                                OwnerId = $"{configuration.OwnerId}",
+                                OwnerName = configuration.OwnerName,
+                                OrganizationId = $"{configuration.OrganizationId}",
+                                OrganizationName = configuration.OrganizationName,
+                                RepositoryId = $"{configuration.RepositoryId}",
+                                RepositoryName = configuration.RepositoryName,
+                                BranchId = $"{branchId}",
+                                BranchName = branchName,
+                                DirectoryVersionId = status.RootDirectoryId,
+                                Sha256Hash = status.RootDirectorySha256Hash,
+                                Blake3Hash = status.RootDirectoryBlake3Hash,
+                                CorrelationId = correlationId
+                            )
+
+                        match! operations.ResolveBoundary parameters with
+                        | Error error -> return invalidOp error.Error
+                        | Ok resolved ->
+                            let boundary = resolved.ReturnValue
+
+                            if
+                                boundary.RepositoryId <> configuration.RepositoryId
+                                || boundary.BranchId <> branchId
+                            then
+                                invalidOp "Grace Server returned a remote-event boundary for a different Branch."
+
+                            let! _ = operations.EstablishBoundary status boundary cancellationToken
+                            return Ok()
+                | _ -> return Ok()
+            with ex ->
+                return
+                    Error(
+                        GraceError.Create
+                            $"Branch {branchName} was created and selected, but its remote-event boundary could not be saved, so grace watch can't start on it yet: {ex.Message}"
+                            correlationId
+                    )
+        }
+
+    /// Selects a created Branch with the real configuration file, local state database, and Grace Server.
+    let private createdBranchOperations =
+        {
+            SaveConfiguration = updateConfigurationForCommand
+            ReadLocalStatus =
+                fun () ->
+                    task {
+                        // Reading a missing database would create it, so check first.
+                        if File.Exists(Current().GraceStatusFile) then
+                            let! status = readGraceStatusMeta ()
+                            return Some status
+                        else
+                            return None
+                    }
+            ReadBoundary = fun repositoryId branchId -> Grace.CLI.LocalStateDb.readRemoteReferenceBoundary (Current().GraceStatusFile) repositoryId branchId
+            ResolveBoundary = Grace.SDK.Branch.ResolveReferenceEventBoundary
+            EstablishBoundary =
+                fun status boundary cancellationToken ->
+                    Grace.CLI.LocalStateDb.establishRemoteReferenceBoundaryIfAbsent (Current().GraceStatusFile) status boundary cancellationToken
+        }
+
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
-    type Create() =
+    type Create internal (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>, createBranch: CreateBranchParameters -> Task<GraceResult<string>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Production calls use the SDK for both operations.
+        new() = Create(Branch.Get, Branch.Create)
 
         /// Runs the asynchronous create action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -828,10 +930,7 @@ module Branch =
                     if parseResult |> verbose then
                         printParseResultWithResolvedValues parseResult (Some graceIds)
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> CommonValidations
-                        >>= ``BranchName must not be empty``
+                    let validateIncomingParameters = parseResult |> CommonValidations >>= ``BranchName must not be empty``
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -839,23 +938,19 @@ module Branch =
                         let parentBranchNameResult = parseResult.GetResult(Options.parentBranchName)
                         let parentBranchIdResult = parseResult.GetResult(Options.parentBranchId)
 
-                        let parentBranchNameExplicit =
-                            not <| isNull parentBranchNameResult
-                            && not parentBranchNameResult.Implicit
+                        let parentBranchNameExplicit = not <| isNull parentBranchNameResult && not parentBranchNameResult.Implicit
 
-                        let parentBranchIdExplicit =
-                            not <| isNull parentBranchIdResult
-                            && not parentBranchIdResult.Implicit
+                        let parentBranchIdExplicit = not <| isNull parentBranchIdResult && not parentBranchIdResult.Implicit
 
                         let parentBranchName =
-                            let suppliedParentBranchName =
-                                parseResult.GetValue(Options.parentBranchName)
-                                |> valueOrEmpty
+                            let suppliedParentBranchName = parseResult.GetValue(Options.parentBranchName) |> valueOrEmpty
 
-                            if not parentBranchNameExplicit
-                               && not parentBranchIdExplicit
-                               && suppliedParentBranchName = String.Empty
-                               && parentBranchId = Guid.Empty then
+                            if
+                                not parentBranchNameExplicit
+                                && not parentBranchIdExplicit
+                                && suppliedParentBranchName = String.Empty
+                                && parentBranchId = Guid.Empty
+                            then
                                 Current().BranchName
                             else
                                 suppliedParentBranchName
@@ -886,7 +981,7 @@ module Branch =
                                                     CorrelationId = graceIds.CorrelationId
                                                 )
 
-                                            match! Branch.Get(currentBranchParameters) with
+                                            match! getBranch currentBranchParameters with
                                             | Ok returnValue ->
                                                 let currentBranch = returnValue.ReturnValue
                                                 // If current branch supports promotions, use it as parent
@@ -917,27 +1012,42 @@ module Branch =
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! response = Branch.Create(parameters)
+                                            let! response = createBranch parameters
                                             t0.Increment(100.0)
                                             return response
                                         })
                             else
-                                Branch.Create(parameters)
+                                createBranch parameters
 
                         match result with
-                        | Ok returnValue ->
-                            if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                let newConfig = Current()
-                                newConfig.BranchId <- Guid.Parse($"{returnValue.Properties[nameof BranchId]}")
-                                newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
-                                updateConfigurationForCommand newConfig
+                        | Ok _ when
+                            not (parseResult.GetValue(Options.doNotSwitch))
+                            && not (matchesConfiguredRepository parseResult graceIds (Current()))
+                            ->
+                            if hasOutput parseResult && not (hasSelect parseResult) then
+                                AnsiConsole.WriteLine(
+                                    $"Created Branch {parameters.BranchName}. This working copy did not switch because the supplied selectors do not match its configuration."
+                                )
 
                             return result |> renderOutput parseResult
+                        | Ok returnValue ->
+                            if parseResult.GetValue(Options.doNotSwitch) then
+                                return result |> renderOutput parseResult
+                            else
+                                let! selected =
+                                    selectCreatedBranch
+                                        createdBranchOperations
+                                        (Current())
+                                        (Guid.Parse($"{returnValue.Properties[nameof BranchId]}"))
+                                        $"{returnValue.Properties[nameof BranchName]}"
+                                        (getCorrelationId parseResult)
+                                        cancellationToken
+
+                                match selected with
+                                | Ok() -> return result |> renderOutput parseResult
+                                | Error error -> return GraceResult.Error error |> renderOutput parseResult
                         | Error _ -> return result |> renderOutput parseResult
-                    | Error error ->
-                        return
-                            GraceResult.Error error
-                            |> renderOutput parseResult
+                    | Error error -> return GraceResult.Error error |> renderOutput parseResult
                 with
                 | ConfigurationWriteFailure ex ->
                     let graceError = GraceError.Create ex.Message (parseResult |> getCorrelationId)
@@ -951,26 +1061,21 @@ module Branch =
 
     /// Reads recursive size impl from ParseResult, local configuration, or Grace ids.
     let private getRecursiveSizeImpl (parseResult: ParseResult) : Tasks.Task<int> =
-        if parseResult |> verbose then printParseResult parseResult
+        if parseResult |> verbose then
+            printParseResult parseResult
 
         let graceIds = parseResult |> getNormalizedIdsAndNames
         let validateIncomingParameters = parseResult |> CommonValidations
         let correlationId = getCorrelationId parseResult
 
         match validateIncomingParameters with
-        | Error error ->
-            Task.FromResult(
-                GraceResult.Error error
-                |> renderOutput parseResult
-            )
+        | Error error -> Task.FromResult(GraceResult.Error error |> renderOutput parseResult)
         | Ok _ ->
             let referenceId =
                 if isNull (parseResult.GetResult(Options.referenceId)) then
                     String.Empty
                 else
-                    parseResult
-                        .GetValue(Options.referenceId)
-                        .ToString()
+                    parseResult.GetValue(Options.referenceId).ToString()
 
             let sha256Hash = getSha256HashPrefix parseResult
 
@@ -1028,8 +1133,7 @@ module Branch =
             task {
                 try
                     return! getRecursiveSizeImpl parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
                     return renderOutput parseResult (GraceResult.Error graceError)
@@ -1075,44 +1179,37 @@ module Branch =
                     )
                 //logToAnsiConsole Colors.Verbose $"In printContents: directoryVersion.RelativePath: {directoryVersion.RelativePath}"
                 let rightAlignedDirectoryVersionId =
-                    (String.replicate
-                        (longestRelativePath
-                         - directoryVersion.RelativePath.Length)
-                        " ")
+                    (String.replicate (longestRelativePath - directoryVersion.RelativePath.Length) " ")
                     + $"({directoryVersion.DirectoryVersionId})"
 
                 AnsiConsole.MarkupLine(
-                    $"[{Colors.Highlighted}]{formatInstantAligned directoryVersion.CreatedAt}   {formatListContentsVersionHash hashDisplayMode directoryVersion.Blake3Hash directoryVersion.Sha256Hash}  {directoryVersion.Size, 13:N0}  /{directoryVersion.RelativePath}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
+                    $"[{Colors.Highlighted}]{formatInstantAligned directoryVersion.CreatedAt}   {formatListContentsVersionHash hashDisplayMode directoryVersion.Blake3Hash directoryVersion.Sha256Hash}  {directoryVersion.Size, 13:N0}  /{Markup.Escape(directoryVersion.RelativePath)}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
                 )
                 //if parseResult.CommandResult.Command.Options.Contains(Options.listFiles) then
                 let sortedFiles = directoryVersion.Files.OrderBy(fun f -> f.RelativePath)
 
                 for file in sortedFiles do
                     AnsiConsole.MarkupLine(
-                        $"[{Colors.Verbose}]{formatInstantAligned file.CreatedAt}   {formatListContentsVersionHash hashDisplayMode file.Blake3Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {file.RelativePath.Split('/').LastOrDefault()}[/]"
+                        $"[{Colors.Verbose}]{formatInstantAligned file.CreatedAt}   {formatListContentsVersionHash hashDisplayMode file.Blake3Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {Markup.Escape(file.RelativePath.Split('/').LastOrDefault())}[/]"
                     ))
 
     /// Routes the list contents command from parsed options through validation, the SDK call, and result rendering.
     let private listContentsImpl (parseResult: ParseResult) : Tasks.Task<int> =
-        if parseResult |> verbose then printParseResult parseResult
+        if parseResult |> verbose then
+            printParseResult parseResult
 
         let graceIds = parseResult |> getNormalizedIdsAndNames
         let validateIncomingParameters = parseResult |> CommonValidations
         let correlationId = getCorrelationId parseResult
 
         match validateIncomingParameters with
-        | Error error ->
-            Task.FromResult(
-                GraceResult.Error error
-                |> renderOutput parseResult
-            )
+        | Error error -> Task.FromResult(GraceResult.Error error |> renderOutput parseResult)
         | Ok _ ->
             let referenceId =
                 if isNull (parseResult.GetResult Options.referenceId) then
                     String.Empty
                 else
-                    (parseResult.GetValue Options.referenceId)
-                        .ToString()
+                    (parseResult.GetValue Options.referenceId).ToString()
 
             let sha256Hash = getSha256HashPrefix parseResult
 
@@ -1159,8 +1256,7 @@ module Branch =
                 match result with
                 | Ok returnValue ->
                     let directoryVersions =
-                        returnValue
-                            .ReturnValue
+                        returnValue.ReturnValue
                             .Select(fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
                             .OrderBy(fun dv -> dv.RelativePath)
                             .ToArray()
@@ -1176,7 +1272,7 @@ module Branch =
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of files: {fileCount}; total file size: {totalFileSize:N0}.[/]")
 
                     match tryGetRootVersionHashes directoryVersions with
-                    | Some (rootBlake3Hash, rootSha256Hash) ->
+                    | Some(rootBlake3Hash, rootSha256Hash) ->
                         let hashDisplayMode = HashOptions.bindVersionHashDisplayMode parseResult
 
                         AnsiConsole.MarkupLine(
@@ -1203,8 +1299,7 @@ module Branch =
             task {
                 try
                     return! listContentsImpl parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
                     return renderOutput parseResult (GraceResult.Error graceError)
@@ -1218,7 +1313,8 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -1251,21 +1347,15 @@ module Branch =
                                 Branch.SetName(parameters)
 
                         return result |> renderOutput parseResult
-                    | Error error ->
-                        return
-                            GraceResult.Error error
-                            |> renderOutput parseResult
-                with
-                | ex ->
+                    | Error error -> return GraceResult.Error error |> renderOutput parseResult
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
-    /// Routes the assign command from parsed options through validation, the SDK call, and result rendering.
-    let private assignImpl (parseResult: ParseResult) : Tasks.Task<int> =
-        if parseResult |> verbose then printParseResult parseResult
-
+    /// Validates the parsed options and builds the request for branch assign.
+    let internal buildAssignParameters (parseResult: ParseResult) =
         let graceIds = parseResult |> getNormalizedIdsAndNames
         let correlationId = getCorrelationId parseResult
         let validateIncomingParameters = parseResult |> CommonValidations
@@ -1273,20 +1363,12 @@ module Branch =
         let requiredInputs =
             oneOfTheseOptionsMustBeProvided
                 parseResult
-                [|
-                    Options.directoryVersionId
-                    Options.sha256Hash
-                    Options.blake3Hash
-                |]
+                [| Options.directoryVersionId; Options.sha256Hash; Options.blake3Hash |]
                 BranchError.EitherDirectoryVersionIdOrSha256HashRequired
 
         match validateIncomingParameters, requiredInputs with
         | Error error, _
-        | _, Error error ->
-            Task.FromResult(
-                GraceResult.Error error
-                |> renderOutput parseResult
-            )
+        | _, Error error -> Error error
         | Ok _, Ok _ ->
             let directoryVersionId =
                 if isNull (parseResult.GetResult(Options.directoryVersionId)) then
@@ -1298,7 +1380,7 @@ module Branch =
 
             let blake3Hash = getBlake3HashPrefix parseResult
 
-            let parameters =
+            Ok(
                 Parameters.Branch.AssignParameters(
                     OwnerId = graceIds.OwnerIdString,
                     OwnerName = graceIds.OwnerName,
@@ -1312,9 +1394,19 @@ module Branch =
                     DirectoryVersionId = directoryVersionId,
                     Sha256Hash = sha256Hash,
                     Blake3Hash = blake3Hash,
+                    Message = valueOrEmpty (parseResult.GetValue(Options.message)),
                     CorrelationId = correlationId
                 )
+            )
 
+    /// Sends a valid assign request and renders the result.
+    let private assignImpl (parseResult: ParseResult) : Tasks.Task<int> =
+        if parseResult |> verbose then
+            printParseResult parseResult
+
+        match buildAssignParameters parseResult with
+        | Error error -> Task.FromResult(GraceResult.Error error |> renderOutput parseResult)
+        | Ok parameters ->
             task {
                 let! result =
                     if parseResult |> hasOutput then
@@ -1343,15 +1435,15 @@ module Branch =
             task {
                 try
                     return! assignImpl parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
-    /// Validates and clean message from parsed options and returns a correlated GraceError when input is invalid.
-    let private validateAndCleanMessage (message: string) (correlationId: CorrelationId) : Result<string, GraceError> =
+    /// Cleans the message text and refuses control characters. Empty text stays empty, because CommonValidations decides
+    /// whether the command can leave its message out.
+    let internal validateAndCleanMessage (message: string) (correlationId: CorrelationId) : Result<string, GraceError> =
 
         // Helpers local to this function to keep things simple.
         /// Builds a correlated GraceError for validation failures in this command path.
@@ -1361,14 +1453,9 @@ module Branch =
         // you can hoist them to module-level if you want them compiled once.
         let disallowedControlChars = Regex("[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]", RegexOptions.Compiled)
         let bidiControls = Regex("[\u202A-\u202E\u2066-\u2069]", RegexOptions.Compiled)
-        let nonWhitespace = Regex(@"\S", RegexOptions.Compiled)
 
         // 1. Normalize newlines to '\n'
-        let step1 =
-            message
-                .Trim()
-                .Replace("\r\n", "\n")
-                .Replace("\r", "\n")
+        let step1 = message.Trim().Replace("\r\n", "\n").Replace("\r", "\n")
 
         // 2. Trim trailing whitespace per line
         let step2 =
@@ -1383,12 +1470,10 @@ module Branch =
             let mutable start = 0
             let mutable finish = lines.Length - 1
 
-            while start <= finish
-                  && String.IsNullOrWhiteSpace lines[start] do
+            while start <= finish && String.IsNullOrWhiteSpace lines[start] do
                 start <- start + 1
 
-            while finish >= start
-                  && String.IsNullOrWhiteSpace lines[finish] do
+            while finish >= start && String.IsNullOrWhiteSpace lines[finish] do
                 finish <- finish - 1
 
             if start > finish then "" else String.concat "\n" lines[start..finish]
@@ -1398,16 +1483,10 @@ module Branch =
 
         // 5. Actual validations
 
-        // 5a. Must contain at least one non-whitespace character
-        if
-            String.IsNullOrEmpty cleaned
-            || not (nonWhitespace.IsMatch cleaned)
-        then
-            fail "Message must contain at least one non-whitespace character."
-        // 5b. Disallow unwanted control characters
-        elif disallowedControlChars.IsMatch cleaned then
+        // 5a. Disallow unwanted control characters
+        if disallowedControlChars.IsMatch cleaned then
             fail "Message contains disallowed control characters."
-        // 5c. Disallow bidi control characters
+        // 5b. Disallow bidi control characters
         elif bidiControls.IsMatch cleaned then
             fail "Message contains disallowed Unicode bidi control characters."
         else
@@ -1493,7 +1572,7 @@ module Branch =
         | SaveStopped error -> error
         | ex -> GraceError.Create $"{ExceptionResponse.Create ex}" correlationId
 
-    /// Uploads a save's new DirectoryVersions, reading the previous tree through `readSavedTree`. A previous root the
+    /// Uploads a save's new DirectoryVersions, using `readSavedTree` when local references are incomplete. A previous root the
     /// server no longer has is read as the typed missing answer, so the save proceeds from local status and its own
     /// answer names what to rebuild.
     let internal uploadSaveDirectoryVersionsWith
@@ -1505,17 +1584,9 @@ module Branch =
         (uploadedFileVersions: FileVersion array)
         =
         task {
-            let! savedDirectoryVersionsResult = readSavedTree previousGraceStatus.RootDirectoryId
+            let! savedTreeResult = resolveSaveInputs recoveryOperations previousGraceStatus readSavedTree newDirectoryVersions uploadedFileVersions
 
-            let! savedTreeResult =
-                resolveSavedTreeFileVersions
-                    recoveryOperations
-                    previousGraceStatus.RootDirectoryId
-                    savedDirectoryVersionsResult
-                    newDirectoryVersions
-                    uploadedFileVersions
-
-            let savedDirectoryVersions, uploadedFileVersions =
+            let savedDirectoryVersions, uploadedFileVersions, serverDirectories =
                 match savedTreeResult with
                 | Ok resolved -> resolved
                 | Error error -> raise (SaveStopped(saveStoppedError "Error retrieving saved directory versions" error))
@@ -1532,13 +1603,13 @@ module Branch =
                     (syncGraceStatusRootDirectoryHash newGraceStatus)
                     newDirectoryVersions
                     directoryVersionsToSave
-                    savedDirectoryVersions
-                with
+                    serverDirectories
+            with
             | Ok outcome -> return { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
             | Error error -> return raise (SaveStopped(saveStoppedError "Error uploading directory versions" error))
         }
 
-    /// Uploads a save's new DirectoryVersions, reading the previous tree from Grace Server.
+    /// Uploads a save's new DirectoryVersions, reading the previous tree from Grace Server only when needed.
     let private uploadSaveDirectoryVersions
         (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
         (previousGraceStatus: GraceStatus)
@@ -1565,7 +1636,7 @@ module Branch =
         =
         task {
             match! createReferenceWithRecovery recoveryOperations createReference outcome with
-            | Ok (returnValue, finalOutcome) ->
+            | Ok(returnValue, finalOutcome) ->
                 do! applyGraceStatusIncremental finalOutcome.GraceStatus finalOutcome.NewDirectoryVersions differences
                 return Ok returnValue
             | Error error -> return Error error
@@ -1577,7 +1648,8 @@ module Branch =
     let private createReferenceHandler (parseResult: ParseResult) (message: string) (command: CreateReferenceCommand) (commandType: string) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 let validateIncomingParameters = parseResult |> CommonValidations
                 let referenceMessage = validateAndCleanMessage message (getCorrelationId parseResult)
@@ -1659,7 +1731,8 @@ module Branch =
                                         localDifferences <- differences
                                         //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
                                         stopOnFileErrors ()
-                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+
+                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                         stopOnFileErrors ()
                                         //logToAnsiConsole Colors.Verbose $"newFileVersions: {serialize newFileVersions}"
                                         t1.Value <- 100.0
@@ -1674,8 +1747,7 @@ module Branch =
                                         rootDirectoryVersion.Value <-
                                             (newGraceStatus.RootDirectoryId,
                                              newGraceStatus.RootDirectorySha256Hash,
-                                             newGraceStatus.Index[newGraceStatus.RootDirectoryId]
-                                                 .Blake3Hash)
+                                             newGraceStatus.Index[newGraceStatus.RootDirectoryId].Blake3Hash)
 
                                         t2.Value <- 100.0
 
@@ -1803,9 +1875,9 @@ module Branch =
                                                         applyGraceStatusIncrementalIfRevision
                                                         (fun root -> createReference (root.DirectoryVersionId, root.Sha256Hash, root.Blake3Hash))
                                                         watchRoot
-                                                    with
+                                                with
                                                 | Error error -> return Error error
-                                                | Ok (returnValue, _) -> return Ok returnValue
+                                                | Ok(returnValue, _) -> return Ok returnValue
                                             }
                                         | Some outcome ->
                                             createReferenceAndApplyStatus
@@ -1820,15 +1892,25 @@ module Branch =
                                 })
                 | Error error, _ -> return Error error
                 | _, Error error -> return Error error
-            with
-            | ex -> return Error(saveFailureError ex (parseResult |> getCorrelationId))
+            with ex ->
+                return Error(saveFailureError ex (parseResult |> getCorrelationId))
         }
 
-    /// Routes the promotion command from parsed options through validation, the SDK call, and result rendering.
-    let private promotionHandler (parseResult: ParseResult) (message: string) =
+    /// Validates Promote, promotes to the parent Branch and rebases the current Branch using the supplied operations.
+    let internal promotionHandlerWith
+        (readStatus: unit -> Task<GraceStatus>)
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (getParent: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (getReferences: Parameters.Repository.GetReferencesByReferenceIdParameters -> Task<GraceResult<seq<ReferenceDto>>>)
+        (promote: PromoteParameters -> Task<GraceResult<string>>)
+        (rebase: RebaseParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        (message: string)
+        =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 let validateIncomingParameters = parseResult |> CommonValidations
                 let sanitizedMessage = message.Trim()
@@ -1838,194 +1920,197 @@ module Branch =
                 | Ok _ ->
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    if parseResult |> hasOutput then
-                        return!
-                            progress
-                                .Columns(progressColumns)
-                                .StartAsync(fun progressContext ->
-                                    task {
-                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading Grace status file.[/]")
+                    return!
+                        (progressForOutput parseResult)
+                            .Columns(progressColumns)
+                            .StartAsync(fun progressContext ->
+                                task {
+                                    let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading Grace status file.[/]")
 
-                                        let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Checking if the promotion is valid.[/]", autoStart = false)
+                                    let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Checking if the promotion is valid.[/]", autoStart = false)
 
-                                        let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]", autoStart = false)
+                                    let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]", autoStart = false)
 
-                                        // Read Grace status file.
-                                        let! graceStatus = readGraceStatusFile ()
-                                        let rootDirectoryId = graceStatus.RootDirectoryId
-                                        let rootDirectorySha256Hash = graceStatus.RootDirectorySha256Hash
-                                        t0.Value <- 100.0
+                                    // Read Grace status file.
+                                    let! graceStatus = readStatus ()
+                                    let rootDirectoryId = graceStatus.RootDirectoryId
+                                    let rootDirectorySha256Hash = graceStatus.RootDirectorySha256Hash
+                                    t0.Value <- 100.0
 
-                                        // Check if the promotion is valid; i.e. it's allowed by the ReferenceTypes enabled in the repository.
-                                        t1.StartTask()
-                                        // For single-step promotion, the current branch's latest commit will become the parent branch's next promotion.
-                                        // If our current state is not the latest commit, print a warning message.
+                                    // Check if the promotion is valid; i.e. it's allowed by the ReferenceTypes enabled in the repository.
+                                    t1.StartTask()
+                                    // For single-step promotion, the current branch's latest commit will become the parent branch's next promotion.
+                                    // If our current state is not the latest commit, print a warning message.
 
-                                        // Get the Dto for the current branch. That will have its latest commit.
-                                        let branchGetParameters =
-                                            GetBranchParameters(
-                                                BranchId = graceIds.BranchIdString,
-                                                BranchName = graceIds.BranchName,
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OwnerName = graceIds.OwnerName,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                OrganizationName = graceIds.OrganizationName,
-                                                RepositoryId = graceIds.RepositoryIdString,
-                                                RepositoryName = graceIds.RepositoryName,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
+                                    // Get the Dto for the current branch. That will have its latest commit.
+                                    let branchGetParameters =
+                                        GetBranchParameters(
+                                            BranchId = graceIds.BranchIdString,
+                                            BranchName = graceIds.BranchName,
+                                            OwnerId = graceIds.OwnerIdString,
+                                            OwnerName = graceIds.OwnerName,
+                                            OrganizationId = graceIds.OrganizationIdString,
+                                            OrganizationName = graceIds.OrganizationName,
+                                            RepositoryId = graceIds.RepositoryIdString,
+                                            RepositoryName = graceIds.RepositoryName,
+                                            CorrelationId = graceIds.CorrelationId
+                                        )
 
-                                        //logToAnsiConsole
-                                        //    Colors.Verbose
-                                        //    $"In promotionHandler: branchGetParameters:{Environment.NewLine}{serialize branchGetParameters}"
+                                    //logToAnsiConsole
+                                    //    Colors.Verbose
+                                    //    $"In promotionHandler: branchGetParameters:{Environment.NewLine}{serialize branchGetParameters}"
 
-                                        let! branchResult = Branch.Get(branchGetParameters)
+                                    let! branchResult = getBranch branchGetParameters
 
-                                        match branchResult with
-                                        | Ok branchReturnValue ->
-                                            // If we succeeded, get the parent branch Dto. That will have its latest promotion.
-                                            let! parentBranchResult = Branch.GetParentBranch(branchGetParameters)
+                                    match branchResult with
+                                    | Ok branchReturnValue ->
+                                        // If we succeeded, get the parent branch Dto. That will have its latest promotion.
+                                        let! parentBranchResult = getParent branchGetParameters
 
-                                            match parentBranchResult with
-                                            | Ok parentBranchReturnValue ->
-                                                // Yay, we have both Dto's.
-                                                let branchDto = branchReturnValue.ReturnValue
+                                        match parentBranchResult with
+                                        | Ok parentBranchReturnValue ->
+                                            // Yay, we have both Dto's.
+                                            let branchDto = branchReturnValue.ReturnValue
 
-                                                //logToAnsiConsole Colors.Verbose $"In promotionHandler: branchDto:{Environment.NewLine}{serialize branchDto}"
+                                            //logToAnsiConsole Colors.Verbose $"In promotionHandler: branchDto:{Environment.NewLine}{serialize branchDto}"
 
-                                                let parentBranchDto = parentBranchReturnValue.ReturnValue
+                                            let parentBranchDto = parentBranchReturnValue.ReturnValue
 
-                                                let referenceIds =
-                                                    concreteReferenceIds [ branchDto.LatestCommit
-                                                                           branchDto.LatestPromotion ]
+                                            let referenceIds = concreteReferenceIds [ branchDto.LatestCommit; branchDto.LatestPromotion ]
 
-                                                if referenceIds.Length > 0 then
-                                                    let getReferencesByReferenceIdParameters =
-                                                        Parameters.Repository.GetReferencesByReferenceIdParameters(
-                                                            OwnerId = graceIds.OwnerIdString,
-                                                            OwnerName = graceIds.OwnerName,
-                                                            OrganizationId = graceIds.OrganizationIdString,
-                                                            OrganizationName = graceIds.OrganizationName,
-                                                            RepositoryId = graceIds.RepositoryIdString,
-                                                            RepositoryName = graceIds.RepositoryName,
-                                                            ReferenceIds = referenceIds,
-                                                            CorrelationId = graceIds.CorrelationId
-                                                        )
+                                            if referenceIds.Length > 0 then
+                                                let getReferencesByReferenceIdParameters =
+                                                    Parameters.Repository.GetReferencesByReferenceIdParameters(
+                                                        OwnerId = graceIds.OwnerIdString,
+                                                        OwnerName = graceIds.OwnerName,
+                                                        OrganizationId = graceIds.OrganizationIdString,
+                                                        OrganizationName = graceIds.OrganizationName,
+                                                        RepositoryId = graceIds.RepositoryIdString,
+                                                        RepositoryName = graceIds.RepositoryName,
+                                                        ReferenceIds = referenceIds,
+                                                        CorrelationId = graceIds.CorrelationId
+                                                    )
 
-                                                    //logToAnsiConsole
-                                                    //    Colors.Verbose
-                                                    //    $"In promotionHandler: getReferencesByReferenceIdParameters:{Environment.NewLine}{serialize getReferencesByReferenceIdParameters}"
+                                                //logToAnsiConsole
+                                                //    Colors.Verbose
+                                                //    $"In promotionHandler: getReferencesByReferenceIdParameters:{Environment.NewLine}{serialize getReferencesByReferenceIdParameters}"
 
-                                                    match! Repository.GetReferencesByReferenceId(getReferencesByReferenceIdParameters) with
-                                                    | Ok returnValue ->
-                                                        let references = returnValue.ReturnValue
+                                                match! getReferences getReferencesByReferenceIdParameters with
+                                                | Ok returnValue ->
+                                                    let references = returnValue.ReturnValue
 
-                                                        let latestPromotableReference =
-                                                            references
-                                                                .OrderByDescending(fun reference -> reference.CreatedAt)
-                                                                .First()
-                                                        // If the current branch's latest reference is not the latest commit - i.e. they've done more work in the branch
-                                                        //   after the commit they're expecting to promote - print a warning.
-                                                        //match getReferencesByReferenceIdResult with
-                                                        //| Ok returnValue ->
-                                                        //    let references = returnValue.ReturnValue
-                                                        //    if referenceDto.DirectoryId <> graceStatus.RootDirectoryId then
-                                                        //        logToAnsiConsole Colors.Important $"Note: the branch has been updated since the latest commit."
-                                                        //| Error error -> () // I don't really care if this call fails, it's just a warning message.
-                                                        t1.Value <- 100.0
+                                                    let latestPromotableReference = references.OrderByDescending(fun reference -> reference.CreatedAt).First()
+                                                    // If the current branch's latest reference is not the latest commit - i.e. they've done more work in the branch
+                                                    //   after the commit they're expecting to promote - print a warning.
+                                                    //match getReferencesByReferenceIdResult with
+                                                    //| Ok returnValue ->
+                                                    //    let references = returnValue.ReturnValue
+                                                    //    if referenceDto.DirectoryId <> graceStatus.RootDirectoryId then
+                                                    //        logToAnsiConsole Colors.Important $"Note: the branch has been updated since the latest commit."
+                                                    //| Error error -> () // I don't really care if this call fails, it's just a warning message.
+                                                    t1.Value <- 100.0
 
-                                                        // If the current branch is based on the parent's latest promotion, then we can proceed with the promotion.
-                                                        if branchDto.BasedOn.ReferenceId = parentBranchDto.LatestPromotion.ReferenceId then
-                                                            t2.StartTask()
+                                                    // If the current branch is based on the parent's latest promotion, then we can proceed with the promotion.
+                                                    if branchDto.BasedOn.ReferenceId = parentBranchDto.LatestPromotion.ReferenceId then
+                                                        t2.StartTask()
 
-                                                            let promotionParameters =
-                                                                Parameters.Branch.PromoteParameters(
-                                                                    BranchId = $"{parentBranchDto.BranchId}",
+                                                        let promotionParameters =
+                                                            Parameters.Branch.PromoteParameters(
+                                                                BranchId = $"{parentBranchDto.BranchId}",
+                                                                OwnerId = graceIds.OwnerIdString,
+                                                                OwnerName = graceIds.OwnerName,
+                                                                OrganizationId = graceIds.OrganizationIdString,
+                                                                OrganizationName = graceIds.OrganizationName,
+                                                                RepositoryId = graceIds.RepositoryIdString,
+                                                                RepositoryName = graceIds.RepositoryName,
+                                                                ReferenceId = newPromotionReferenceId,
+                                                                DirectoryVersionId = latestPromotableReference.DirectoryId,
+                                                                Sha256Hash = latestPromotableReference.Sha256Hash,
+                                                                Blake3Hash = latestPromotableReference.Blake3Hash,
+                                                                Message = sanitizedMessage,
+                                                                SourceBranchId = branchDto.BranchId,
+                                                                BasedOn = branchDto.BasedOn.ReferenceId,
+                                                                CorrelationId = graceIds.CorrelationId
+                                                            )
+
+                                                        let! promotionResult = promote promotionParameters
+
+                                                        match promotionResult with
+                                                        | Ok returnValue ->
+                                                            //logToAnsiConsole Colors.Verbose $"Succeeded doing promotion."
+
+                                                            //logToAnsiConsole
+                                                            //    Colors.Verbose
+                                                            //    $"{serialize (returnValue.Properties.OrderBy(fun kvp -> kvp.Key))}"
+
+                                                            let promotionReferenceId = returnValue.Properties["ReferenceId"].ToString()
+                                                            //let promotionReferenceId = returnValue.Properties.Item(nameof ReferenceId) :?> string
+
+                                                            let rebaseParameters =
+                                                                Parameters.Branch.RebaseParameters(
+                                                                    BranchId = $"{branchDto.BranchId}",
+                                                                    RepositoryId = $"{branchDto.RepositoryId}",
                                                                     OwnerId = graceIds.OwnerIdString,
                                                                     OwnerName = graceIds.OwnerName,
                                                                     OrganizationId = graceIds.OrganizationIdString,
                                                                     OrganizationName = graceIds.OrganizationName,
-                                                                    RepositoryId = graceIds.RepositoryIdString,
-                                                                    RepositoryName = graceIds.RepositoryName,
-                                                                    ReferenceId = newPromotionReferenceId,
-                                                                    DirectoryVersionId = latestPromotableReference.DirectoryId,
-                                                                    Sha256Hash = latestPromotableReference.Sha256Hash,
-                                                                    Blake3Hash = latestPromotableReference.Blake3Hash,
-                                                                    Message = sanitizedMessage,
-                                                                    SourceBranchId = branchDto.BranchId,
-                                                                    BasedOn = branchDto.BasedOn.ReferenceId,
-                                                                    CorrelationId = graceIds.CorrelationId
+                                                                    ReferenceId = buildPromotionRebaseReferenceId newPromotionReferenceId,
+                                                                    BasedOn = Guid.Parse(promotionReferenceId)
                                                                 )
 
-                                                            let! promotionResult = Branch.Promote(promotionParameters)
+                                                            let! rebaseResult = rebase rebaseParameters
+                                                            t2.Value <- 100.0
 
-                                                            match promotionResult with
+                                                            match rebaseResult with
                                                             | Ok returnValue ->
-                                                                //logToAnsiConsole Colors.Verbose $"Succeeded doing promotion."
+                                                                //logToAnsiConsole Colors.Verbose $"Succeeded doing rebase."
 
-                                                                //logToAnsiConsole
-                                                                //    Colors.Verbose
-                                                                //    $"{serialize (returnValue.Properties.OrderBy(fun kvp -> kvp.Key))}"
+                                                                return promotionResult
+                                                            | Error error -> return Error error
+                                                        | Error error ->
+                                                            t2.Value <- 100.0
+                                                            return Error error
 
-                                                                let promotionReferenceId = returnValue.Properties[ "ReferenceId" ].ToString()
-                                                                //let promotionReferenceId = returnValue.Properties.Item(nameof ReferenceId) :?> string
-
-                                                                let rebaseParameters =
-                                                                    Parameters.Branch.RebaseParameters(
-                                                                        BranchId = $"{branchDto.BranchId}",
-                                                                        RepositoryId = $"{branchDto.RepositoryId}",
-                                                                        OwnerId = graceIds.OwnerIdString,
-                                                                        OwnerName = graceIds.OwnerName,
-                                                                        OrganizationId = graceIds.OrganizationIdString,
-                                                                        OrganizationName = graceIds.OrganizationName,
-                                                                        ReferenceId = buildPromotionRebaseReferenceId newPromotionReferenceId,
-                                                                        BasedOn = Guid.Parse(promotionReferenceId)
-                                                                    )
-
-                                                                let! rebaseResult = Branch.Rebase(rebaseParameters)
-                                                                t2.Value <- 100.0
-
-                                                                match rebaseResult with
-                                                                | Ok returnValue ->
-                                                                    //logToAnsiConsole Colors.Verbose $"Succeeded doing rebase."
-
-                                                                    return promotionResult
-                                                                | Error error -> return Error error
-                                                            | Error error ->
-                                                                t2.Value <- 100.0
-                                                                return Error error
-
-                                                        else
-                                                            return
-                                                                Error(
-                                                                    GraceError.Create
-                                                                        (getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion)
-                                                                        (parseResult |> getCorrelationId)
-                                                                )
-                                                    | Error error ->
-                                                        t2.Value <- 100.0
-                                                        return Error error
-                                                else
-                                                    return
-                                                        Error(
-                                                            GraceError.Create
-                                                                (getErrorMessage BranchError.PromotionNotAvailableBecauseThereAreNoPromotableReferences)
-                                                                (parseResult |> getCorrelationId)
-                                                        )
-                                            | Error error ->
-                                                t1.Value <- 100.0
-                                                return Error error
+                                                    else
+                                                        return
+                                                            Error(
+                                                                GraceError.Create
+                                                                    (getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion)
+                                                                    (parseResult |> getCorrelationId)
+                                                            )
+                                                | Error error ->
+                                                    t2.Value <- 100.0
+                                                    return Error error
+                                            else
+                                                return
+                                                    Error(
+                                                        GraceError.Create
+                                                            (getErrorMessage BranchError.PromotionNotAvailableBecauseThereAreNoPromotableReferences)
+                                                            (parseResult |> getCorrelationId)
+                                                    )
                                         | Error error ->
                                             t1.Value <- 100.0
                                             return Error error
-                                    })
-                    else
-                        // Same result, with no output.
-                        return Error(GraceError.Create "Need to implement the else clause." (parseResult |> getCorrelationId))
+                                    | Error error ->
+                                        t1.Value <- 100.0
+                                        return Error error
+                                })
                 | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
+
+    /// Runs Promote with the current status and the Branch and Repository SDK operations.
+    let private promotionHandler parseResult message =
+        promotionHandlerWith
+            readGraceStatusFile
+            Branch.Get
+            Branch.GetParentBranch
+            Repository.GetReferencesByReferenceId
+            Branch.Promote
+            Branch.Rebase
+            parseResult
+            message
 
     /// Executes the promote command by binding ParseResult values to the SDK request and CLI output contract.
     type Promote() =
@@ -2035,18 +2120,20 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let message =
-                        parseResult.GetValue(Options.message)
-                        |> valueOrEmpty
+                    let message = parseResult.GetValue(Options.message) |> valueOrEmpty
 
-                    let! result = promotionHandler parseResult message
+                    let! result =
+                        match requireMessage parseResult with
+                        | Ok _ -> promotionHandler parseResult message
+                        | Error error -> Task.FromResult(Error error)
+
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2059,13 +2146,12 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let message =
-                        parseResult.GetValue(Options.messageRequired)
-                        |> valueOrEmpty
+                    let message = parseResult.GetValue(Options.messageRequired) |> valueOrEmpty
 
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.Commit(parameters) }
@@ -2073,8 +2159,7 @@ module Branch =
                     let! result = createReferenceHandler parseResult message command (nameof(Commit).ToLowerInvariant())
 
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2087,13 +2172,12 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let message =
-                        parseResult.GetValue(Options.message)
-                        |> valueOrEmpty
+                    let message = parseResult.GetValue(Options.message) |> valueOrEmpty
 
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.Checkpoint(parameters) }
@@ -2101,8 +2185,7 @@ module Branch =
                     let! result = createReferenceHandler parseResult message command (nameof(Checkpoint).ToLowerInvariant())
 
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2115,13 +2198,12 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let message =
-                        parseResult.GetValue(Options.message)
-                        |> valueOrEmpty
+                    let message = parseResult.GetValue(Options.message) |> valueOrEmpty
 
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.Save(parameters) }
@@ -2129,8 +2211,7 @@ module Branch =
                     let! result = createReferenceHandler parseResult message command (nameof(Save).ToLowerInvariant())
 
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2143,13 +2224,12 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let message =
-                        parseResult.GetValue(Options.messageRequired)
-                        |> valueOrEmpty
+                    let message = parseResult.GetValue(Options.messageRequired) |> valueOrEmpty
 
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.Tag(parameters) }
@@ -2157,8 +2237,7 @@ module Branch =
                     let! result = createReferenceHandler parseResult message command (nameof(Tag).ToLowerInvariant())
 
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2171,13 +2250,12 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let message =
-                        parseResult.GetValue(Options.messageRequired)
-                        |> valueOrEmpty
+                    let message = parseResult.GetValue(Options.messageRequired) |> valueOrEmpty
 
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.CreateExternal(parameters) }
@@ -2185,8 +2263,7 @@ module Branch =
                     let! result = createReferenceHandler parseResult message command ("External".ToLowerInvariant())
 
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2237,10 +2314,7 @@ module Branch =
 
                 Error(GraceError.Create $"Unknown Reference type(s): {invalidText}. Allowed values: {validText}." correlationId)
             else
-                tokens
-                |> Array.choose tryParseReferenceType
-                |> Array.distinct
-                |> Ok
+                tokens |> Array.choose tryParseReferenceType |> Array.distinct |> Ok
 
     /// Evaluates is windows drive rooted path against parsed options and command state.
     let private isWindowsDriveRootedPath (path: string) =
@@ -2288,12 +2362,7 @@ module Branch =
 
                 { StartLine = startLine; EndLine = effectiveEndLine }
             else
-                let parts =
-                    lineRange.Split(
-                        ',',
-                        StringSplitOptions.TrimEntries
-                        ||| StringSplitOptions.RemoveEmptyEntries
-                    )
+                let parts = lineRange.Split(',', StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries)
 
                 if parts.Length <> 2 then
                     { StartLine = 0; EndLine = -1 }
@@ -2303,7 +2372,7 @@ module Branch =
                     | _ -> { StartLine = 0; EndLine = -1 }
 
         match validateLineRange parsedRange with
-        | Ok () -> Ok parsedRange
+        | Ok() -> Ok parsedRange
         | Error errors ->
             let errorText = String.Join(" ", errors)
             Error(GraceError.Create $"Invalid annotation line range: {errorText}" correlationId)
@@ -2332,9 +2401,7 @@ module Branch =
     let private sourceReferenceText label (source: AnnotationSourceRow * AnnotationSourceReference) =
         let sourceRow, sourceReference = source
 
-        let createdBy =
-            sourceReference.CreatedBy
-            |> Option.defaultValue "unknown Reference creator"
+        let createdBy = sourceReference.CreatedBy |> Option.defaultValue "unknown Reference creator"
 
         let referenceText =
             if String.IsNullOrWhiteSpace(sourceReference.ReferenceText) then
@@ -2361,27 +2428,19 @@ module Branch =
 
         AnsiConsole.MarkupLine($"[{Colors.Important}]{Markup.Escape(lineHeader)}[/]")
 
-        let sourceRows =
-            span.SourceRowIds
-            |> Array.choose (tryGetSourceRowAndReference annotation)
+        let sourceRows = span.SourceRowIds |> Array.choose (tryGetSourceRowAndReference annotation)
 
         match showMode, sourceRows with
-        | (LastChanged
-          | Both),
-          rows when rows.Length > 0 ->
+        | (LastChanged | Both), rows when rows.Length > 0 ->
             let sourceText = sourceReferenceText "Last changed Reference" rows[0]
             AnsiConsole.MarkupLine($"  [{Colors.Deemphasized}]{Markup.Escape(sourceText)}[/]")
         | _ -> ()
 
         match showMode, sourceRows with
-        | (Introduced
-          | Both),
-          rows when rows.Length > 1 ->
+        | (Introduced | Both), rows when rows.Length > 1 ->
             let sourceText = sourceReferenceText "Introduced Reference" rows[1]
             AnsiConsole.MarkupLine($"  [{Colors.Deemphasized}]{Markup.Escape(sourceText)}[/]")
-        | (Introduced
-          | Both),
-          rows when rows.Length > 0 ->
+        | (Introduced | Both), rows when rows.Length > 0 ->
             let sourceText = sourceReferenceText "Introduced Reference" rows[0]
             AnsiConsole.MarkupLine($"  [{Colors.Deemphasized}]{Markup.Escape(sourceText)}[/]")
         | _ -> ()
@@ -2396,10 +2455,7 @@ module Branch =
 
     /// Renders branch annotation human output results only when the selected output mode includes human-readable console text.
     let internal renderBranchAnnotationHumanOutput parseResult showMode (annotation: BranchAnnotationDto) =
-        if
-            (parseResult |> hasOutput)
-            && not (parseResult |> hasSelect)
-        then
+        if (parseResult |> hasOutput) && not (parseResult |> hasSelect) then
             AnsiConsole.MarkupLine($"[{Colors.Important}]Branch annotation for {Markup.Escape(annotation.Path)} at Reference {annotation.TargetReferenceId}[/]")
 
             annotation.Spans
@@ -2408,10 +2464,62 @@ module Branch =
 
             AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {annotation.Spans.Length} annotation spans.[/]")
 
-    /// Runs the annotate handler flow with an injected service function so tests can exercise the command without the real SDK call.
+    /// Resolve a different Branch once and bind the annotation to the exact Reference returned by that lookup.
+    let private latestAnnotationReference (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>) (ids: GraceIds) =
+        task {
+            let parameters =
+                GetBranchParameters(
+                    OwnerId = ids.OwnerIdString,
+                    OwnerName = ids.OwnerName,
+                    OrganizationId = ids.OrganizationIdString,
+                    OrganizationName = ids.OrganizationName,
+                    RepositoryId = ids.RepositoryIdString,
+                    RepositoryName = ids.RepositoryName,
+                    BranchId = ids.BranchIdString,
+                    BranchName = ids.BranchName,
+                    CorrelationId = ids.CorrelationId
+                )
+
+            match! getBranch parameters with
+            | Error error -> return Error error
+            | Ok response ->
+                let selected = response.ReturnValue
+
+                /// A name-only selector leaves its ID empty until the lookup returns.
+                let resolvedId requested resolved = if requested = Guid.Empty then resolved else requested
+
+                let ownerId = resolvedId ids.OwnerId selected.OwnerId
+                let organizationId = resolvedId ids.OrganizationId selected.OrganizationId
+                let repositoryId = resolvedId ids.RepositoryId selected.RepositoryId
+
+                match tryCreateBranchSelectorReferenceTarget ownerId organizationId repositoryId ids.BranchId ids.BranchName selected with
+                | Error message -> return Error(GraceError.Create message ids.CorrelationId)
+                | Ok _ when
+                    not (isNull ids.BranchName)
+                    && not (String.Equals(ids.BranchName, selected.BranchName, StringComparison.OrdinalIgnoreCase))
+                    ->
+                    return Error(GraceError.Create "The selected Branch response does not match the requested Branch name." ids.CorrelationId)
+                | Ok reference ->
+                    let resolved =
+                        { ids with
+                            OwnerId = ownerId
+                            OwnerIdString = string ownerId
+                            OrganizationId = organizationId
+                            OrganizationIdString = string organizationId
+                            RepositoryId = repositoryId
+                            RepositoryIdString = string repositoryId
+                            BranchId = selected.BranchId
+                            BranchIdString = string selected.BranchId
+                        }
+
+                    return Ok(resolved, reference.ReferenceId)
+        }
+
+    /// Validate the request before resolving a Reference or capturing the working directory.
     let internal annotateHandlerWith
         (annotateCommand: BranchAnnotateCommand)
         (resolveTargetReference: BranchAnnotateTargetReferenceResolver)
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
         (parseResult: ParseResult)
         =
         task {
@@ -2443,8 +2551,7 @@ module Branch =
                     lineRangeText
                     (parseResult.GetValue(Options.annotateStartLine))
                     (parseResult.GetValue(Options.annotateEndLine))
-                    (not (isNull endLineResult)
-                     && not endLineResult.Implicit)
+                    (not (isNull endLineResult) && not endLineResult.Implicit)
 
             let referenceTypesText =
                 if isNull (parseResult.GetResult(Options.annotateReferenceTypes)) then
@@ -2462,10 +2569,27 @@ module Branch =
             | _, _, _, Error errors ->
                 let errorText = String.Join(" ", errors)
                 return Error(GraceError.Create $"Invalid --max-references: {errorText}" correlationId)
-            | Ok path, Ok lineRange, Ok referenceTypes, Ok () ->
-                match! resolveTargetReference explicitReferenceId correlationId with
+            | Ok path, Ok lineRange, Ok referenceTypes, Ok() ->
+                /// Only the configured Branch can use a Save made from the working directory.
+                let usesConfiguredBranch () =
+                    let current = Current()
+
+                    matchesConfiguredRepository parseResult graceIds current
+                    && matchesConfiguredSelector parseResult OptionName.BranchId (graceIds.BranchId, graceIds.BranchName) (current.BranchId, current.BranchName)
+
+                let! selection =
+                    task {
+                        if explicitReferenceId.IsSome || usesConfiguredBranch () then
+                            let! capture = resolveTargetReference explicitReferenceId correlationId
+
+                            return capture |> Result.map (fun value -> graceIds, value.TargetReferenceId)
+                        else
+                            return! latestAnnotationReference getBranch graceIds
+                    }
+
+                match selection with
                 | Error error -> return Error error
-                | Ok targetReference ->
+                | Ok(graceIds, referenceId) ->
                     let parameters =
                         AnnotateParameters(
                             OwnerId = graceIds.OwnerIdString,
@@ -2476,7 +2600,7 @@ module Branch =
                             RepositoryName = graceIds.RepositoryName,
                             BranchId = graceIds.BranchIdString,
                             BranchName = graceIds.BranchName,
-                            TargetReferenceId = targetReference.TargetReferenceId,
+                            TargetReferenceId = referenceId,
                             Path = path,
                             StartLine = lineRange.StartLine,
                             EndLine = lineRange.EndLine,
@@ -2497,25 +2621,22 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
-                    let! result =
-                        annotateHandlerWith (fun parameters -> Branch.Annotate parameters) resolveCliCurrentStateTargetReferenceForBranchAnnotate parseResult
+                    let! result = annotateHandlerWith Branch.Annotate resolveCliCurrentStateTargetReferenceForBranchAnnotate Branch.Get parseResult
 
                     let rendered = result |> renderOutput parseResult
 
                     match result with
                     | Ok returnValue ->
-                        let showMode =
-                            parseResult.GetValue(Options.annotateShow)
-                            |> parseBranchAnnotateShow
+                        let showMode = parseResult.GetValue(Options.annotateShow) |> parseBranchAnnotateShow
 
                         renderBranchAnnotationHumanOutput parseResult showMode returnValue.ReturnValue
                     | Error _ -> ()
 
                     return rendered
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2524,7 +2645,8 @@ module Branch =
     let private enableFeatureHandler (parseResult: ParseResult) (enabled: bool) (command: EnableFeatureCommand) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -2552,8 +2674,8 @@ module Branch =
                     | Ok returnValue -> return Ok(GraceReturnValue.Create (returnValue.ReturnValue) graceIds.CorrelationId)
                     | Error error -> return Error error
                 | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
     /// Executes the enable assign command by binding ParseResult values to the SDK request and CLI output contract.
@@ -2565,14 +2687,13 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableAssign(parameters) }
 
                     let! result = enableFeatureHandler parseResult enabled command
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2586,14 +2707,13 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnablePromotion(parameters) }
 
                     let! result = enableFeatureHandler parseResult enabled command
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2607,14 +2727,13 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableCommit(parameters) }
 
                     let! result = enableFeatureHandler parseResult enabled command
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2628,14 +2747,13 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableCheckpoint(parameters) }
 
                     let! result = enableFeatureHandler parseResult enabled command
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2649,14 +2767,13 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableSave(parameters) }
 
                     let! result = enableFeatureHandler parseResult enabled command
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2670,14 +2787,13 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableTag(parameters) }
 
                     let! result = enableFeatureHandler parseResult enabled command
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2691,14 +2807,13 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableExternal(parameters) }
 
                     let! result = enableFeatureHandler parseResult enabled command
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2712,14 +2827,13 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableAutoRebase(parameters) }
 
                     let! result = enableFeatureHandler parseResult enabled command
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2732,7 +2846,8 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -2771,8 +2886,7 @@ module Branch =
 
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -2786,9 +2900,9 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
-                    let includeDeleted = parseResult.GetValue(Options.includeDeleted)
                     let showEvents = parseResult.GetValue(Options.showEvents)
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -2806,7 +2920,6 @@ module Branch =
                                 RepositoryName = graceIds.RepositoryName,
                                 BranchId = graceIds.BranchIdString,
                                 BranchName = graceIds.BranchName,
-                                IncludeDeleted = includeDeleted,
                                 CorrelationId = graceIds.CorrelationId
                             )
 
@@ -2842,7 +2955,6 @@ module Branch =
                                         RepositoryName = graceIds.RepositoryName,
                                         BranchId = graceIds.BranchIdString,
                                         BranchName = graceIds.BranchName,
-                                        IncludeDeleted = includeDeleted,
                                         CorrelationId = graceIds.CorrelationId
                                     )
 
@@ -2869,7 +2981,8 @@ module Branch =
                                         sb.AppendLine($"{Markup.Escape(line)},") |> ignore
                                         AnsiConsole.MarkupLine $"[{Colors.Verbose}]{Markup.Escape(line)}[/]"
 
-                                    if sb.Length > 0 then sb.Remove(sb.Length - 1, 1) |> ignore
+                                    if sb.Length > 0 then
+                                        sb.Remove(sb.Length - 1, 1) |> ignore
 
                                     AnsiConsole.WriteLine()
                                     return 0
@@ -2878,8 +2991,7 @@ module Branch =
                                 return 0
                         | Error graceError -> return renderOutput parseResult (GraceResult.Error graceError)
                     | Error graceError -> return renderOutput parseResult (GraceResult.Error graceError)
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
                     return renderOutput parseResult (GraceResult.Error graceError)
@@ -2914,7 +3026,8 @@ module Branch =
 
     /// Reads reference handler impl from ParseResult, local configuration, or Grace ids.
     let private getReferenceHandlerImpl (parseResult: ParseResult) (maxCount: int) (query: GetReferenceQuery) =
-        if parseResult |> verbose then printParseResult parseResult
+        if parseResult |> verbose then
+            printParseResult parseResult
 
         let validateIncomingParameters = parseResult |> CommonValidations
         let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -2971,15 +3084,13 @@ module Branch =
         task {
             try
                 return! getReferenceHandlerImpl parseResult maxCount query
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
     /// Builds the Spectre table that displays branch references and their metadata.
-    let private createReferenceTable (parseResult: ParseResult) (references: ReferenceDto array) =
-        let sortedResults =
-            references
-            |> Array.sortByDescending (fun row -> row.CreatedAt)
+    let internal createReferenceTable (parseResult: ParseResult) (references: ReferenceDto array) =
+        let sortedResults = references |> Array.sortByDescending (fun row -> row.CreatedAt)
 
         let table = Table(Border = TableBorder.Rounded, ShowHeaders = true)
 
@@ -2996,16 +3107,8 @@ module Branch =
 
         if parseResult |> verbose then
             table
-                .AddColumns(
-                    [|
-                        TableColumn($"[{Colors.Deemphasized}]ReferenceId[/]")
-                    |]
-                )
-                .AddColumns(
-                    [|
-                        TableColumn($"[{Colors.Deemphasized}]Root DirectoryVersionId[/]")
-                    |]
-                )
+                .AddColumns([| TableColumn($"[{Colors.Deemphasized}]ReferenceId[/]") |])
+                .AddColumns([| TableColumn($"[{Colors.Deemphasized}]Root DirectoryVersionId[/]") |])
             |> ignore
 
         for row in sortedResults do
@@ -3022,7 +3125,7 @@ module Branch =
                 table.AddRow(
                     [|
                         $"{getDiscriminatedUnionCaseName (row.ReferenceType)}"
-                        $"{row.ReferenceText}"
+                        Markup.Escape($"{row.ReferenceText}")
                         versionHash
                         ago row.CreatedAt
                         $"[{Colors.Deemphasized}]{referenceTime}[/]"
@@ -3034,7 +3137,7 @@ module Branch =
                 table.AddRow(
                     [|
                         $"{getDiscriminatedUnionCaseName (row.ReferenceType)}"
-                        $"{row.ReferenceText}"
+                        Markup.Escape($"{row.ReferenceText}")
                         versionHash
                         ago row.CreatedAt
                         $"[{Colors.Deemphasized}]{referenceTime}[/]"
@@ -3046,7 +3149,7 @@ module Branch =
 
     /// Formats print reference table data for Spectre.Console output.
     let printReferenceTable (table: Table) (references: ReferenceDto array) branchName referenceName =
-        AnsiConsole.MarkupLine($"[{Colors.Important}]{referenceName} in branch {branchName}:[/]")
+        AnsiConsole.MarkupLine($"[{Colors.Important}]{referenceName} in branch {Markup.Escape(string branchName)}:[/]")
         AnsiConsole.Write(table)
         AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {references.Length} rows.[/]")
 
@@ -3078,8 +3181,7 @@ module Branch =
 
                     let! result = getReferenceHandler parseResult maxCount query
                     return renderReferencesOutput parseResult "References" result
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -3098,8 +3200,7 @@ module Branch =
 
                     let! result = getReferenceHandler parseResult maxCount query
                     return renderReferencesOutput parseResult "Promotions" result
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -3118,8 +3219,7 @@ module Branch =
 
                     let! result = getReferenceHandler parseResult maxCount query
                     return renderReferencesOutput parseResult "Commits" result
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -3161,8 +3261,7 @@ module Branch =
 
                     let! result = getReferenceHandler parseResult maxCount query
                     return renderReferencesOutput parseResult "Checkpoints" result
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -3181,8 +3280,7 @@ module Branch =
 
                     let! result = getReferenceHandler parseResult maxCount query
                     return renderReferencesOutput parseResult "Saves" result
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -3201,8 +3299,7 @@ module Branch =
 
                     let! result = getReferenceHandler parseResult maxCount query
                     return renderReferencesOutput parseResult "Tags" result
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
@@ -3221,11 +3318,27 @@ module Branch =
 
                     let! result = getReferenceHandler parseResult maxCount query
                     return renderReferencesOutput parseResult "Externals" result
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
+
+    /// Return a normal switch failure before starting the Save when the final paths collide.
+    let internal prepareSwitchSave (correlationId: CorrelationId) build (status: GraceStatus) (differences: List<FileSystemDifference>) =
+        match tryFindSavePathCollision status differences with
+        | Some message -> Error(GraceError.Create message correlationId)
+        | None -> Ok(build status differences)
+
+    /// Render failures from either the current Branch read or the remaining switch steps.
+    let internal reportSwitchError (parseResult: ParseResult) (error: GraceError) =
+        if parseResult |> json then
+            writeJsonErrorStdout error
+        elif parseResult |> verbose then
+            AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
+        else
+            AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
+
+        -1
 
     /// Executes the switch parameters command by binding ParseResult values to the SDK request and CLI output contract.
     type SwitchParameters() =
@@ -3251,13 +3364,26 @@ module Branch =
                 && referenceDto.DirectoryId = selectedRootDirectoryId)
             |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
 
-    /// Builds the hash-selected switch download request. When a visible current-branch Reference has the selected root,
-    /// its id goes in ReferenceId as the reachability proof the server requires before it issues a download URI.
-    let internal buildHashSwitchDownloadUriParameters
-        (graceIds: GraceIds)
-        (directoryIds: IEnumerable<DirectoryVersionId>)
-        (currentBranchReferences: ReferenceDto array)
-        =
+    /// Use the Reference that GetVersion confirmed for this root. Never use the echoed request or search Branch history.
+    let internal hashSwitchReferenceId (version: GraceReturnValue<IEnumerable<DirectoryVersionId>>) =
+        let mutable referenceId = ReferenceId.Empty
+
+        match version.Properties.TryGetValue(nameof ReferenceId) with
+        | true, value when
+            Guid.TryParse(string value, &referenceId)
+            && referenceId <> ReferenceId.Empty
+            && not (Seq.isEmpty version.ReturnValue)
+            ->
+            Ok referenceId
+        | _ ->
+            Error(
+                GraceError.Create
+                    "Branch switch could not resolve a visible reference for file downloads from the selected directory version."
+                    version.CorrelationId
+            )
+
+    /// Supply the selected ReferenceId for the server's download checks.
+    let private buildHashSwitchDownloadUriParameters (graceIds: GraceIds) (referenceId: ReferenceId) =
         Storage.GetDownloadUriParameters(
             OwnerId = graceIds.OwnerIdString,
             OwnerName = graceIds.OwnerName,
@@ -3265,9 +3391,7 @@ module Branch =
             OrganizationName = graceIds.OrganizationName,
             RepositoryId = graceIds.RepositoryIdString,
             RepositoryName = graceIds.RepositoryName,
-            ReferenceId =
-                (trySelectSwitchDownloadReference directoryIds currentBranchReferences
-                 |> Option.defaultValue ReferenceId.Empty),
+            ReferenceId = referenceId,
             CorrelationId = graceIds.CorrelationId
         )
 
@@ -3292,10 +3416,7 @@ module Branch =
 
     /// Builds the branch-switch refusal reason for an untrusted Watch IPC snapshot.
     let private branchSwitchWatchCleanPreflightRefusalReason updateMarkerExists (inspection: GraceWatchStatusInspection) =
-        let modeText =
-            inspection.EffectiveMode
-            |> Option.map string
-            |> Option.defaultValue "unknown"
+        let modeText = inspection.EffectiveMode |> Option.map string |> Option.defaultValue "unknown"
 
         match updateMarkerExists, inspection.Status with
         | true, _ -> Some "the Grace update marker already exists for the current branch; another Grace-owned working-tree update may be in progress."
@@ -3318,15 +3439,9 @@ module Branch =
             else
                 Some
                     "the Grace Watch status does not match the current repository root, repository ID, or branch ID; persisted IDs are authoritative, and names are only a legacy fallback when IDs are empty."
-        | false, Some _ when
-            inspection.EffectiveMode
-            <> Some GraceWatchRuntimeMode.HealthyIncremental
-            ->
+        | false, Some _ when inspection.EffectiveMode <> Some GraceWatchRuntimeMode.HealthyIncremental ->
             Some $"Grace Watch mode is {modeText}; branch switch requires healthy/current incremental mode with no scan or apply confidence loss."
-        | false, Some status when
-            status.Mode
-            <> GraceWatchRuntimeMode.HealthyIncremental
-            ->
+        | false, Some status when status.Mode <> GraceWatchRuntimeMode.HealthyIncremental ->
             Some "the Grace Watch status is resynchronizing because it lacks trusted root or directory index data."
         | false, Some status when not status.IsWorkingTreeClean -> Some "Grace Watch reports a dirty working tree."
         | false, Some status when status.HasPendingWatchWork -> Some "Grace Watch reports pending local observations or pending status apply work."
@@ -3335,8 +3450,7 @@ module Branch =
                 "the Grace Watch status does not match the saved Grace configuration. Wait a few seconds and try again. If this continues, run `grace connect` again to save the configuration."
         | false, Some _ when not inspection.IsUsable ->
             let flags =
-                if isNull inspection.SafetyFlags
-                   || inspection.SafetyFlags.Length = 0 then
+                if isNull inspection.SafetyFlags || inspection.SafetyFlags.Length = 0 then
                     "none"
                 else
                     String.Join(", ", inspection.SafetyFlags)
@@ -3365,8 +3479,7 @@ module Branch =
                         )
                 else
                     return Ok()
-            with
-            | ex ->
+            with ex ->
                 return
                     Error(
                         GraceError.Create
@@ -3383,11 +3496,13 @@ module Branch =
         (durablePendingWorkBoundary: string)
         =
         task {
-            if operations.UpdateMarkerExists()
-               && (ownedMarker
-                   |> Option.map (fun ownsMarker -> ownsMarker ())
-                   |> Option.defaultValue false
-                   |> not) then
+            if
+                operations.UpdateMarkerExists()
+                && (ownedMarker
+                    |> Option.map (fun ownsMarker -> ownsMarker ())
+                    |> Option.defaultValue false
+                    |> not)
+            then
                 return
                     Error(
                         GraceError.Create
@@ -3399,7 +3514,7 @@ module Branch =
 
                 match validateBranchSwitchWatchCleanPreflight false inspection with
                 | Error reason -> return Error(GraceError.Create $"Branch switch refused before mutation: {reason}" correlationId)
-                | Ok () -> return! validateBranchSwitchDurablePendingWorkSummary operations correlationId durablePendingWorkBoundary
+                | Ok() -> return! validateBranchSwitchDurablePendingWorkSummary operations correlationId durablePendingWorkBoundary
         }
 
     /// Runs the branch-switch Watch-clean preflight without suppressing later filesystem observations.
@@ -3416,12 +3531,12 @@ module Branch =
         runBranchSwitchWatchCleanPreflightWithOwnedMarker
             operations
             correlationId
-            (Some (fun () ->
+            (Some(fun () ->
                 try
                     File.Exists(updateMarkerFileName)
                     && String.Equals(File.ReadAllText(updateMarkerFileName), markerText, StringComparison.Ordinal)
-                with
-                | _ -> false))
+                with _ ->
+                    false))
             " after update marker creation"
 
     /// Writes branch-switch marker content through an injectable writer so failure cleanup can be tested deterministically.
@@ -3431,8 +3546,7 @@ module Branch =
         (markerText: string)
         =
         task {
-            Directory.CreateDirectory(Path.GetDirectoryName(updateMarkerFileName))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(updateMarkerFileName)) |> ignore
 
             let mutable markerCreatedByThisInvocation = false
 
@@ -3441,11 +3555,11 @@ module Branch =
                 markerCreatedByThisInvocation <- true
                 use writer = new StreamWriter(fileStream, Encoding.UTF8)
                 do! writeMarkerText writer markerText
-            with
-            | ex ->
+            with ex ->
                 if markerCreatedByThisInvocation then
                     try
-                        if File.Exists(updateMarkerFileName) then File.Delete(updateMarkerFileName)
+                        if File.Exists(updateMarkerFileName) then
+                            File.Delete(updateMarkerFileName)
                     with
                     | :? IOException -> ()
                     | :? UnauthorizedAccessException -> ()
@@ -3478,8 +3592,7 @@ module Branch =
         try
             let completedFileName = updateMarkerFileName + ".completed"
 
-            Directory.CreateDirectory(Path.GetDirectoryName(completedFileName))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(completedFileName)) |> ignore
 
             File.WriteAllText(completedFileName, serializeGraceUpdateMarkerCompletion GraceUpdateMarkerPurpose.BranchTransition DateTime.UtcNow)
         with
@@ -3552,14 +3665,14 @@ module Branch =
 
             match leaseResult with
             | Error error -> return Error error
-            | Ok () ->
+            | Ok() ->
                 try
                     match! runBranchSwitchWatchCleanPreflight operations correlationId with
                     | Error error -> return Error error
-                    | Ok () ->
+                    | Ok() ->
                         match! runBranchSwitchWatchCleanPreflight operations correlationId with
                         | Error error -> return Error error
-                        | Ok () ->
+                        | Ok() ->
                             let! workflowResult = workflow ()
                             return Ok workflowResult
                 finally
@@ -3588,15 +3701,14 @@ module Branch =
 
             match! runBranchSwitchWatchCleanPreflight operations correlationId with
             | Error error -> return Error error
-            | Ok () ->
+            | Ok() ->
                 let! markerResult =
                     task {
                         try
                             do! createBranchSwitchUpdateMarker updateMarkerFileName markerText
                             markerCreatedByThisInvocation <- true
                             return Ok()
-                        with
-                        | :? IOException ->
+                        with :? IOException ->
                             return
                                 Error(
                                     GraceError.Create
@@ -3607,11 +3719,11 @@ module Branch =
 
                 match markerResult with
                 | Error error -> return Error error
-                | Ok () ->
+                | Ok() ->
                     try
                         match! runBranchSwitchWatchCleanPreflightAfterOwnedMarker operations correlationId updateMarkerFileName markerText with
                         | Error error -> return Error error
-                        | Ok () ->
+                        | Ok() ->
                             let! result = operation ()
                             writeBranchSwitchUpdateMarkerCompleted updateMarkerFileName
                             return Ok result
@@ -3678,10 +3790,7 @@ module Branch =
                         match! Branch.GetVersion versionParameters with
                         | Error error -> return renderOutput parseResult (GraceResult.Error error)
                         | Ok versionResult ->
-                            let directoryIds =
-                                versionResult.ReturnValue
-                                |> Seq.distinct
-                                |> Seq.toArray
+                            let directoryIds = versionResult.ReturnValue |> Seq.distinct |> Seq.toArray
 
                             // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
                             // could not read, so the checks below are what prove the tree is complete.
@@ -3707,10 +3816,7 @@ module Branch =
                                     |> Seq.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
                                     |> HashSet
 
-                                if
-                                    directoryIds
-                                    |> Array.exists (returnedIds.Contains >> not)
-                                then
+                                if directoryIds |> Array.exists (returnedIds.Contains >> not) then
                                     let error =
                                         GraceError.Create
                                             "The server did not return the complete selected DirectoryVersion graph."
@@ -3718,10 +3824,7 @@ module Branch =
 
                                     return renderOutput parseResult (GraceResult.Error error)
                                 else
-                                    let targetStatus = updateGraceStatusWithNewDirectoryVersionsFromServer currentStatus directoryDtos
-                                    let targetDirectories = targetStatus.Index.Values |> Seq.toArray
-
-                                    match Grace.CLI.LocalStateDb.validateCompleteStatusTree targetStatus with
+                                    match validatedSelectedTreeStatus currentStatus directoryDtos with
                                     | Error validationError ->
                                         let error =
                                             GraceError.Create
@@ -3729,31 +3832,13 @@ module Branch =
                                                 (getCorrelationId parseResult)
 
                                         return renderOutput parseResult (GraceResult.Error error)
-                                    | Ok () ->
-                                        let getReferencesParameters =
-                                            GetReferencesParameters(
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OwnerName = graceIds.OwnerName,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                OrganizationName = graceIds.OrganizationName,
-                                                RepositoryId = graceIds.RepositoryIdString,
-                                                RepositoryName = graceIds.RepositoryName,
-                                                BranchId = $"{currentBranch.BranchId}",
-                                                MaxCount = Int32.MaxValue,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
+                                    | Ok targetStatus ->
+                                        let targetDirectories = targetStatus.Index.Values |> Seq.toArray
 
-                                        let! currentBranchReferences =
-                                            task {
-                                                match! Branch.GetReferences getReferencesParameters with
-                                                | Ok referencesReturnValue -> return Ok referencesReturnValue.ReturnValue
-                                                | Error error -> return Error error
-                                            }
-
-                                        match currentBranchReferences with
+                                        match hashSwitchReferenceId versionResult with
                                         | Error error -> return renderOutput parseResult (GraceResult.Error error)
-                                        | Ok currentBranchReferences ->
-                                            let getDownloadUriParameters = buildHashSwitchDownloadUriParameters graceIds directoryIds currentBranchReferences
+                                        | Ok referenceId ->
+                                            let getDownloadUriParameters = buildHashSwitchDownloadUriParameters graceIds referenceId
 
                                             let targetFiles =
                                                 targetDirectories
@@ -3763,18 +3848,16 @@ module Branch =
                                             match!
                                                 downloadFileVersionsFromObjectStorage
                                                     getDownloadUriParameters
-                                                    (targetFiles
-                                                     |> Seq.map (fun file -> file.ToFileVersion))
+                                                    (targetFiles |> Seq.map (fun file -> file.ToFileVersion))
                                                     (getCorrelationId parseResult)
-                                                with
+                                            with
                                             | Error error ->
                                                 return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
                                             | Ok _ ->
                                                 let manifestEntries =
                                                     seq {
                                                         for directory in targetDirectories do
-                                                            if directory.RelativePath
-                                                               <> Constants.RootDirectoryPath then
+                                                            if directory.RelativePath <> Constants.RootDirectoryPath then
                                                                 yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
 
                                                             for file in directory.Files do
@@ -3793,11 +3876,12 @@ module Branch =
                                                     let preparedFiles = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 
                                                     for file in targetFiles do
-                                                        preparedFiles[string file.RelativePath] <- Path.Combine(
-                                                            configuration.ObjectDirectory,
-                                                            string file.RelativePath,
-                                                            getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
-                                                        )
+                                                        preparedFiles[string file.RelativePath] <-
+                                                            Path.Combine(
+                                                                configuration.ObjectDirectory,
+                                                                string file.RelativePath,
+                                                                getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
+                                                            )
 
                                                     let reader = new BranchSwitchPreparedReader(preparedFiles)
 
@@ -3864,8 +3948,7 @@ module Branch =
                                                                 $"Branch working directory {outcomeName}: DirectoryVersion {targetStatus.RootDirectoryId}.{suffix}"
 
                                                         return exitCode
-                with
-                | ex ->
+                with ex ->
                     let error = GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult)
                     return renderOutput parseResult (GraceResult.Error error)
             }
@@ -3942,10 +4025,7 @@ module Branch =
                                 selectedBranch
                             |> Result.defaultWith (ReferenceSwitchValidationFailure >> raise)
 
-                            let directoryIds =
-                                versionResult.ReturnValue
-                                |> Seq.distinct
-                                |> Seq.toArray
+                            let directoryIds = versionResult.ReturnValue |> Seq.distinct |> Seq.toArray
 
                             if target.SelectedBranchId.IsSome then
                                 tryValidateReferenceTargetGraphRoot reference directoryIds
@@ -3975,10 +4055,7 @@ module Branch =
                                     |> Seq.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
                                     |> HashSet
 
-                                if
-                                    directoryIds
-                                    |> Array.exists (returnedIds.Contains >> not)
-                                then
+                                if directoryIds |> Array.exists (returnedIds.Contains >> not) then
                                     return
                                         renderOutput
                                             parseResult
@@ -3988,10 +4065,7 @@ module Branch =
                                                     (getCorrelationId parseResult)
                                             ))
                                 else
-                                    let targetStatus = updateGraceStatusWithNewDirectoryVersionsFromServer currentStatus directoryDtos
-                                    let targetDirectories = targetStatus.Index.Values |> Seq.toArray
-
-                                    match Grace.CLI.LocalStateDb.validateCompleteStatusTree targetStatus with
+                                    match validatedSelectedTreeStatus currentStatus directoryDtos with
                                     | Error validationError ->
                                         return
                                             renderOutput
@@ -4001,7 +4075,9 @@ module Branch =
                                                         $"The selected DirectoryVersion graph is incomplete: {validationError}"
                                                         (getCorrelationId parseResult)
                                                 ))
-                                    | Ok () ->
+                                    | Ok targetStatus ->
+                                        let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+
                                         let getDownloadUriParameters =
                                             Storage.GetDownloadUriParameters(
                                                 OwnerId = graceIds.OwnerIdString,
@@ -4022,18 +4098,16 @@ module Branch =
                                         match!
                                             downloadFileVersionsFromObjectStorage
                                                 getDownloadUriParameters
-                                                (targetFiles
-                                                 |> Seq.map (fun file -> file.ToFileVersion))
+                                                (targetFiles |> Seq.map (fun file -> file.ToFileVersion))
                                                 (getCorrelationId parseResult)
-                                            with
+                                        with
                                         | Error error ->
                                             return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
                                         | Ok _ ->
                                             let manifestEntries =
                                                 seq {
                                                     for directory in targetDirectories do
-                                                        if directory.RelativePath
-                                                           <> Constants.RootDirectoryPath then
+                                                        if directory.RelativePath <> Constants.RootDirectoryPath then
                                                             yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
 
                                                         for file in directory.Files do
@@ -4052,11 +4126,12 @@ module Branch =
                                                 let preparedFiles = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 
                                                 for file in targetFiles do
-                                                    preparedFiles[string file.RelativePath] <- Path.Combine(
-                                                        configuration.ObjectDirectory,
-                                                        string file.RelativePath,
-                                                        getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
-                                                    )
+                                                    preparedFiles[string file.RelativePath] <-
+                                                        Path.Combine(
+                                                            configuration.ObjectDirectory,
+                                                            string file.RelativePath,
+                                                            getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
+                                                        )
 
                                                 let reader = new BranchSwitchPreparedReader(preparedFiles)
 
@@ -4182,7 +4257,8 @@ module Branch =
 
                     let showOutput = parseResult |> hasOutput
 
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     // Validate the incoming parameters.
                     /// Validates incoming parameters from parsed options and returns a correlated GraceError when input is invalid.
@@ -4199,13 +4275,12 @@ module Branch =
                                 |]
                                 BranchError.EitherToBranchIdOrToBranchNameIsRequired
 
-                        match parseResult
-                              |> CommonValidations
-                              >>= ``Either ToBranchId or ToBranchName must be provided if no Sha256Hash or ReferenceId``
-                            with
-                        | Ok result ->
-                            Ok(showOutput, parseResult, parameters)
-                            |> returnTask
+                        match
+                            parseResult
+                            |> CommonValidations
+                            >>= ``Either ToBranchId or ToBranchName must be provided if no Sha256Hash or ReferenceId``
+                        with
+                        | Ok result -> Ok(showOutput, parseResult, parameters) |> returnTask
                         | Error error -> Error error |> returnTask
 
                     // 0. Get the branchDto for the current branch.
@@ -4268,37 +4343,46 @@ module Branch =
                         =
                         task {
                             t |> startProgressTask showOutput
-                            let mutable newDirectoryVersions = List<LocalDirectoryVersion>()
 
-                            if currentBranch.SaveEnabled then
-                                let! (updatedGraceStatus, newVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                            let preparation =
+                                if currentBranch.SaveEnabled then
+                                    prepareSwitchSave (getCorrelationId parseResult) getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                else
+                                    Ok(returnTask (newGraceStatus, List<LocalDirectoryVersion>()))
+
+                            match preparation with
+                            | Error error -> return Error error
+                            | Ok work ->
+                                let! (updatedGraceStatus, newVersions) = work
                                 newGraceStatus <- updatedGraceStatus
-                                newDirectoryVersions <- newVersions
-                                savedDirectoryVersions <- newVersions
-                                savedDifferences <- differences
 
-                            rootDirectoryId <- newGraceStatus.RootDirectoryId
-                            rootDirectorySha256Hash <- newGraceStatus.RootDirectorySha256Hash
-                            directoryIdsInNewGraceStatus <- newGraceStatus.Index.Keys.ToHashSet()
-                            t |> setProgressTaskValue showOutput 100.0
-                            return Ok(showOutput, parseResult, parameters, currentBranch, differences, newDirectoryVersions)
+                                if currentBranch.SaveEnabled then
+                                    savedDirectoryVersions <- newVersions
+                                    savedDifferences <- differences
+
+                                rootDirectoryId <- newGraceStatus.RootDirectoryId
+                                rootDirectorySha256Hash <- newGraceStatus.RootDirectorySha256Hash
+                                directoryIdsInNewGraceStatus <- newGraceStatus.Index.Keys.ToHashSet()
+                                t |> setProgressTaskValue showOutput 100.0
+                                return Ok(showOutput, parseResult, parameters, currentBranch, differences, newVersions)
                         }
 
                     // 4. Upload changed files to object storage.
                     let uploadChangedFilesToObjectStorage
                         (t: ProgressTask)
-                        (showOutput,
-                         parseResult: ParseResult,
-                         parameters: SwitchParameters,
-                         currentBranch: BranchDto,
-                         differences: List<FileSystemDifference>,
-                         newDirectoryVersions: List<LocalDirectoryVersion>)
+                        (
+                            showOutput,
+                            parseResult: ParseResult,
+                            parameters: SwitchParameters,
+                            currentBranch: BranchDto,
+                            differences: List<FileSystemDifference>,
+                            newDirectoryVersions: List<LocalDirectoryVersion>
+                        )
                         =
                         task {
                             t |> startProgressTask showOutput
 
-                            if currentBranch.SaveEnabled
-                               && newDirectoryVersions.Any() then
+                            if currentBranch.SaveEnabled && newDirectoryVersions.Any() then
                                 let newFileVersions = getChangedFileVersionsReferencedByUpdatedDirectories differences newDirectoryVersions
 
                                 logToAnsiConsole
@@ -4336,18 +4420,19 @@ module Branch =
                     // 5. Upload new directory versions.
                     let uploadNewDirectoryVersions
                         (t: ProgressTask)
-                        (showOutput,
-                         parseResult: ParseResult,
-                         parameters: SwitchParameters,
-                         currentBranch: BranchDto,
-                         newDirectoryVersions: List<LocalDirectoryVersion>,
-                         uploadedFileVersions: FileVersion array)
+                        (
+                            showOutput,
+                            parseResult: ParseResult,
+                            parameters: SwitchParameters,
+                            currentBranch: BranchDto,
+                            newDirectoryVersions: List<LocalDirectoryVersion>,
+                            uploadedFileVersions: FileVersion array
+                        )
                         =
                         task {
                             t |> startProgressTask showOutput
 
-                            if currentBranch.SaveEnabled
-                               && newDirectoryVersions.Any() then
+                            if currentBranch.SaveEnabled && newDirectoryVersions.Any() then
                                 let saveParameters = SaveDirectoryVersionsParameters(BranchId = string currentBranch.BranchId)
                                 saveParameters.OwnerId <- graceIds.OwnerIdString
                                 saveParameters.OwnerName <- graceIds.OwnerName
@@ -4358,7 +4443,11 @@ module Branch =
                                 saveParameters.CorrelationId <- getCorrelationId parseResult
 
                                 let! savedDirectoryVersionsResult =
-                                    getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId (getCorrelationId parseResult)
+                                    getSavedDirectoryVersionsForSave
+                                        previousGraceStatus
+                                        newDirectoryVersions
+                                        uploadedFileVersions
+                                        (getCorrelationId parseResult)
 
                                 let savedDirectoryVersions =
                                     match savedDirectoryVersionsResult with
@@ -4373,6 +4462,7 @@ module Branch =
 
                                 match! DirectoryVersion.SaveDirectoryVersions saveParameters with
                                 | Ok returnValue ->
+                                    retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                     t |> setProgressTaskValue showOutput 100.0
 
                                     return Ok(showOutput, parseResult, parameters, currentBranch, $"Save created prior to branch switch.")
@@ -4463,8 +4553,9 @@ module Branch =
                                 && String.IsNullOrWhiteSpace(switchParameters.Blake3Hash)
 
                             if isSaveReferenceSwitch then
-                                match! sealSavedBranchPhase (Current()) newGraceStatus savedDirectoryVersions savedDifferences (getCorrelationId parseResult)
-                                    with
+                                match!
+                                    sealSavedBranchPhase (Current()) newGraceStatus savedDirectoryVersions savedDifferences (getCorrelationId parseResult)
+                                with
                                 | Ok acceptedPhase ->
                                     savedAcceptedPhase <- Some acceptedPhase
                                     t |> setProgressTaskValue showOutput 100.0
@@ -4663,10 +4754,7 @@ module Branch =
                                         newBranch
                                     |> Result.defaultWith (ReferenceSwitchValidationFailure >> raise)
 
-                                    let directoryIds =
-                                        versionReturnValue.ReturnValue
-                                        |> Seq.distinct
-                                        |> Seq.toArray
+                                    let directoryIds = versionReturnValue.ReturnValue |> Seq.distinct |> Seq.toArray
 
                                     if exactReferenceTarget.SelectedBranchId.IsSome then
                                         tryValidateReferenceTargetGraphRoot reference directoryIds
@@ -4716,7 +4804,7 @@ module Branch =
                                 let directoryIds = returnValue.ReturnValue
                                 t |> setProgressTaskValue showOutput 100.0
 
-                                match! resolveDownloadReferenceForDirectoryIds currentBranch directoryIds parseResult with
+                                match hashSwitchReferenceId returnValue with
                                 | Error error -> return Error error
                                 | Ok downloadReferenceId ->
                                     return Ok(showOutput, parseResult, parameters, currentBranch, currentBranch, directoryIds, downloadReferenceId)
@@ -4727,27 +4815,18 @@ module Branch =
                     let getVersionToSwitchTo (t: ProgressTask) (showOutput, parseResult: ParseResult, parameters: SwitchParameters, currentBranch: BranchDto) =
                         t |> startProgressTask showOutput
 
-                        if not
-                           <| String.IsNullOrEmpty(switchParameters.ToBranchId)
-                           || not
-                              <| String.IsNullOrEmpty(switchParameters.ToBranchName) then
+                        if
+                            not <| String.IsNullOrEmpty(switchParameters.ToBranchId)
+                            || not <| String.IsNullOrEmpty(switchParameters.ToBranchName)
+                        then
                             getVersionToSwitchToFromBranch t (showOutput, parseResult, parameters, currentBranch)
-                        elif
-                            not
-                            <| String.IsNullOrEmpty(switchParameters.ReferenceId)
-                        then
+                        elif not <| String.IsNullOrEmpty(switchParameters.ReferenceId) then
                             getVersionToSwitchToFromReference t (showOutput, parseResult, parameters, currentBranch)
-                        elif
-                            not
-                            <| String.IsNullOrEmpty(switchParameters.Sha256Hash)
-                        then
+                        elif not <| String.IsNullOrEmpty(switchParameters.Sha256Hash) then
                             let sha256Hash, blake3Hash = switchHashLocatorEvidence switchParameters.Sha256Hash switchParameters.Blake3Hash
 
                             getVersionToSwitchToFromHash sha256Hash blake3Hash t (showOutput, parseResult, parameters, currentBranch)
-                        elif
-                            not
-                            <| String.IsNullOrEmpty(switchParameters.Blake3Hash)
-                        then
+                        elif not <| String.IsNullOrEmpty(switchParameters.Blake3Hash) then
                             getVersionToSwitchToFromHash String.Empty switchParameters.Blake3Hash t (showOutput, parseResult, parameters, currentBranch)
                         else
                             Task.FromResult(
@@ -4769,8 +4848,7 @@ module Branch =
 
                             let mutable resultError: GraceError option = None
 
-                            while pendingDirectoryIds.Count > 0
-                                  && resultError.IsNone do
+                            while pendingDirectoryIds.Count > 0 && resultError.IsNone do
                                 let batch = List<DirectoryVersionId>()
 
                                 while pendingDirectoryIds.Count > 0 do
@@ -4805,11 +4883,9 @@ module Branch =
                                         |> Seq.iter (fun directoryVersionDto ->
                                             let directoryVersion = directoryVersionDto.DirectoryVersion
 
-                                            fetchedBatchIds.Add(directoryVersion.DirectoryVersionId)
-                                            |> ignore
+                                            fetchedBatchIds.Add(directoryVersion.DirectoryVersionId) |> ignore
 
-                                            knownDirectoryIds.Add(directoryVersion.DirectoryVersionId)
-                                            |> ignore
+                                            knownDirectoryIds.Add(directoryVersion.DirectoryVersionId) |> ignore
 
                                             fetchedDirectoryVersions[directoryVersion.DirectoryVersionId] <- directoryVersionDto)
 
@@ -4896,10 +4972,7 @@ module Branch =
                                             |> Seq.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
                                             |> HashSet
 
-                                        if
-                                            selectedDirectoryIds
-                                            |> Array.exists (returnedIds.Contains >> not)
-                                        then
+                                        if selectedDirectoryIds |> Array.exists (returnedIds.Contains >> not) then
                                             return
                                                 Error(
                                                     GraceError.Create
@@ -4909,7 +4982,7 @@ module Branch =
                                         else
                                             let selectedDirectories =
                                                 directoryDtos
-                                                |> Seq.map (fun directory -> directory.DirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
+                                                |> Seq.map (fun directory -> confirmedLocalDirectoryVersion directory.DirectoryVersion DateTime.UtcNow)
                                                 |> Seq.toArray
 
                                             let targetStatus =
@@ -4926,7 +4999,7 @@ module Branch =
                                                             $"The selected DirectoryVersion graph is incomplete: {validationError}"
                                                             (getCorrelationId parseResult)
                                                     )
-                                            | Ok () ->
+                                            | Ok() ->
                                                 let getDownloadUriParameters =
                                                     Storage.GetDownloadUriParameters(
                                                         OwnerId = graceIds.OwnerIdString,
@@ -4947,17 +5020,15 @@ module Branch =
                                                 match!
                                                     downloadFileVersionsFromObjectStorage
                                                         getDownloadUriParameters
-                                                        (targetFiles
-                                                         |> Seq.map (fun file -> file.ToFileVersion))
+                                                        (targetFiles |> Seq.map (fun file -> file.ToFileVersion))
                                                         (getCorrelationId parseResult)
-                                                    with
+                                                with
                                                 | Error error -> return Error(GraceError.Create error (getCorrelationId parseResult))
                                                 | Ok _ ->
                                                     let manifestEntries =
                                                         seq {
                                                             for directory in targetDirectories do
-                                                                if directory.RelativePath
-                                                                   <> Constants.RootDirectoryPath then
+                                                                if directory.RelativePath <> Constants.RootDirectoryPath then
                                                                     yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
 
                                                                 for file in directory.Files do
@@ -4975,11 +5046,12 @@ module Branch =
                                                         let preparedFiles = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 
                                                         for file in targetFiles do
-                                                            preparedFiles[string file.RelativePath] <- Path.Combine(
-                                                                configuration.ObjectDirectory,
-                                                                string file.RelativePath,
-                                                                getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
-                                                            )
+                                                            preparedFiles[string file.RelativePath] <-
+                                                                Path.Combine(
+                                                                    configuration.ObjectDirectory,
+                                                                    string file.RelativePath,
+                                                                    getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
+                                                                )
 
                                                         let reader = new BranchSwitchPreparedReader(preparedFiles)
 
@@ -5058,7 +5130,7 @@ module Branch =
                                                                             (WorkingDirectoryUpdateContracts.Failure.reason failure)
                                                                             (getCorrelationId parseResult)
                                                                     )
-                                                            | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure) ->
+                                                            | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(_, failure) ->
                                                                 return
                                                                     Error(
                                                                         GraceError.Create
@@ -5070,13 +5142,15 @@ module Branch =
                     /// 8. Updates the selected target through WDU for Save-enabled Reference admission or the preserved legacy branch route.
                     let updateWorkingDirectory
                         (t: ProgressTask)
-                        (showOutput,
-                         parseResult: ParseResult,
-                         parameters: SwitchParameters,
-                         currentBranch: BranchDto,
-                         newBranch: BranchDto,
-                         directoryIds: IEnumerable<DirectoryVersionId>,
-                         downloadReferenceId: ReferenceId)
+                        (
+                            showOutput,
+                            parseResult: ParseResult,
+                            parameters: SwitchParameters,
+                            currentBranch: BranchDto,
+                            newBranch: BranchDto,
+                            directoryIds: IEnumerable<DirectoryVersionId>,
+                            downloadReferenceId: ReferenceId
+                        )
                         =
                         task {
                             t |> startProgressTask showOutput
@@ -5102,11 +5176,7 @@ module Branch =
                             else
 
                                 let missingDirectoryIds =
-                                    directoryIds
-                                        .Where(fun directoryId ->
-                                            not
-                                            <| directoryIdsInNewGraceStatus.Contains(directoryId))
-                                        .ToList()
+                                    directoryIds.Where(fun directoryId -> not <| directoryIdsInNewGraceStatus.Contains(directoryId)).ToList()
 
                                 if parseResult |> verbose then
                                     logToAnsiConsole Colors.Verbose $"In updateWorkingDirectory: missingDirectoryIds.Count: {missingDirectoryIds.Count()}."
@@ -5119,8 +5189,14 @@ module Branch =
                                             Colors.Verbose
                                             $"In updateWorkingDirectory: newDirectoryVersions.Count: {newDirectoryVersionDtos.Count()}."
 
-                                    let graceStatusWithNewDirectoryVersionsFromServer =
-                                        updateGraceStatusWithNewDirectoryVersionsFromServer newGraceStatus newDirectoryVersionDtos
+                                    let selected = updateGraceStatusWithNewDirectoryVersionsFromServer newGraceStatus newDirectoryVersionDtos
+
+                                    // The missing-only response can reuse local entries, but must still cover the selected version.
+                                    if
+                                        Seq.tryHead directoryIds <> Some selected.RootDirectoryId
+                                        || directoryIds |> Seq.exists (selected.Index.ContainsKey >> not)
+                                    then
+                                        raise (ReferenceSwitchValidationFailure "The server did not return the complete selected DirectoryVersion graph.")
 
                                     let mutable isError = false
 
@@ -5138,11 +5214,12 @@ module Branch =
                                         )
 
                                     for directoryVersionDto in newDirectoryVersionDtos do
-                                        match! (downloadFileVersionsFromObjectStorage
-                                                    getDownloadUriParameters
-                                                    directoryVersionDto.DirectoryVersion.Files
-                                                    (getCorrelationId parseResult))
-                                            with
+                                        match!
+                                            (downloadFileVersionsFromObjectStorage
+                                                getDownloadUriParameters
+                                                directoryVersionDto.DirectoryVersion.Files
+                                                (getCorrelationId parseResult))
+                                        with
                                         | Ok _ -> ()
                                         | Error error ->
                                             if parseResult |> verbose then
@@ -5180,7 +5257,7 @@ module Branch =
                                                         do!
                                                             updateWorkingDirectory
                                                                 newGraceStatus
-                                                                graceStatusWithNewDirectoryVersionsFromServer
+                                                                selected
                                                                 newDirectoryVersionDtos
                                                                 getDownloadUriParameters.ReferenceId
                                                                 (getCorrelationId parseResult)
@@ -5189,21 +5266,21 @@ module Branch =
                                                         // Save the new Grace Status.
                                                         do!
                                                             applyBranchSwitchLocalState
-                                                                (fun () -> writeGraceStatusFile graceStatusWithNewDirectoryVersionsFromServer)
+                                                                (fun () -> writeGraceStatusFile selected)
                                                                 (fun () ->
                                                                     let configuration = Current()
                                                                     configuration.BranchId <- newBranch.BranchId
                                                                     configuration.BranchName <- newBranch.BranchName
                                                                     updateConfigurationForCommand configuration)
-                                                                (fun () -> upsertObjectCache graceStatusWithNewDirectoryVersionsFromServer.Index.Values)
+                                                                (fun () -> upsertObjectCache selected.Index.Values)
 
                                                         t |> setProgressTaskValue showOutput 100.0
                                                     })
 
                                         match workingTreeUpdateResult with
                                         | Error error -> return Error error
-                                        | Ok () ->
-                                            newGraceStatus <- graceStatusWithNewDirectoryVersionsFromServer
+                                        | Ok() ->
+                                            newGraceStatus <- selected
                                             rootDirectoryId <- newGraceStatus.RootDirectoryId
                                             rootDirectorySha256Hash <- newGraceStatus.RootDirectorySha256Hash
                                             directoryIdsInNewGraceStatus <- newGraceStatus.Index.Keys.ToHashSet()
@@ -5222,14 +5299,11 @@ module Branch =
                                     return Error(GraceError.Create $"{error}" (parseResult |> getCorrelationId))
                         }
 
-                    /// Coordinates generate result behavior for this CLI command path.
-                    let generateResult (progressTasks: ProgressTask array) =
+                    /// Continues with the Branch already read under the workflow lease.
+                    let continueSwitch (progressTasks: ProgressTask array) state =
                         task {
                             let! result =
-                                (showOutput, parseResult, switchParameters)
-                                |> validateIncomingParameters
-                                >>=! getCurrentBranch progressTasks[0]
-                                >>=! readGraceStatusFile progressTasks[1]
+                                readGraceStatusFile progressTasks[1] state
                                 >>=! scanForDifferences progressTasks[2]
                                 >>=! getNewGraceStatusAndDirectoryVersions progressTasks[3]
                                 >>=! uploadChangedFilesToObjectStorage progressTasks[4]
@@ -5242,13 +5316,25 @@ module Branch =
 
                             match result with
                             | Ok _ -> return 0
-                            | Error error ->
-                                if parseResult |> verbose then
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
-                                else
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
+                            | Error error -> return reportSwitchError parseResult error
+                        }
 
-                                return -1
+                    /// Use the second current Branch read to choose the workflow before any local changes.
+                    let generateResult (progressTasks: ProgressTask array) =
+                        task {
+                            let! current =
+                                (showOutput, parseResult, switchParameters) |> validateIncomingParameters
+                                >>=! getCurrentBranch progressTasks[0]
+
+                            match current with
+                            | Error error -> return reportSwitchError parseResult error
+                            | Ok((_, _, _, currentBranch) as state) ->
+                                return!
+                                    runSwitchAfterBranchRead
+                                        resolvedReferenceTarget
+                                        currentBranch
+                                        (fun selected -> referenceSelectedHandler selected parseResult cancellationToken)
+                                        (fun () -> continueSwitch progressTasks state)
                         }
 
                     if showOutput then
@@ -5263,7 +5349,10 @@ module Branch =
                                         let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]{UIString.getString ReadingGraceStatus}[/]", autoStart = false)
 
                                         let t2 =
-                                            progressContext.AddTask($"[{Color.DodgerBlue1}]{UIString.getString ScanningWorkingDirectory}[/]", autoStart = false)
+                                            progressContext.AddTask(
+                                                $"[{Color.DodgerBlue1}]{UIString.getString ScanningWorkingDirectory}[/]",
+                                                autoStart = false
+                                            )
 
                                         let t3 =
                                             progressContext.AddTask(
@@ -5283,36 +5372,32 @@ module Branch =
                                             progressContext.AddTask($"[{Color.DodgerBlue1}]{UIString.getString GettingLatestVersion}[/]", autoStart = false)
 
                                         let t8 =
-                                            progressContext.AddTask($"[{Color.DodgerBlue1}]{UIString.getString UpdatingWorkingDirectory}[/]", autoStart = false)
+                                            progressContext.AddTask(
+                                                $"[{Color.DodgerBlue1}]{UIString.getString UpdatingWorkingDirectory}[/]",
+                                                autoStart = false
+                                            )
 
                                         let t9 =
                                             progressContext.AddTask($"[{Color.DodgerBlue1}]{UIString.getString CreatingSaveReference}[/]", autoStart = false)
 
-                                        return!
-                                            generateResult [| t0
-                                                              t1
-                                                              t2
-                                                              t3
-                                                              t4
-                                                              t5
-                                                              t6
-                                                              t7
-                                                              t8
-                                                              t9 |]
+                                        return! generateResult [| t0; t1; t2; t3; t4; t5; t6; t7; t8; t9 |]
                                     })
                     else
                         // If we're not showing output, we don't need to create the progress tasks.
                         return!
-                            generateResult [| emptyTask
-                                              emptyTask
-                                              emptyTask
-                                              emptyTask
-                                              emptyTask
-                                              emptyTask
-                                              emptyTask
-                                              emptyTask
-                                              emptyTask
-                                              emptyTask |]
+                            generateResult
+                                [|
+                                    emptyTask
+                                    emptyTask
+                                    emptyTask
+                                    emptyTask
+                                    emptyTask
+                                    emptyTask
+                                    emptyTask
+                                    emptyTask
+                                    emptyTask
+                                    emptyTask
+                                |]
                 with
                 | ConfigurationWriteFailure ex ->
                     return renderOutput parseResult (GraceResult.Error(GraceError.Create ex.Message (parseResult |> getCorrelationId)))
@@ -5343,16 +5428,14 @@ module Branch =
                 requestedBranchId <> Guid.Empty
                 || not (String.IsNullOrWhiteSpace requestedBranchName)
 
-            let hasReferenceSelector =
-                parseResult.GetValue(Options.referenceId)
-                <> Guid.Empty
+            let hasReferenceSelector = parseResult.GetValue(Options.referenceId) <> Guid.Empty
 
             task {
                 match!
                     match testOperations with
                     | Some operations -> operations.ResumePending cancellationToken
                     | None -> WorkingDirectoryUpdate.resumePendingReferenceFinalization cancellationToken
-                    with
+                with
                 | Some outcome ->
                     let outcomeName, message, exitCode = projectHashSwitchOutcome outcome
 
@@ -5360,7 +5443,7 @@ module Branch =
                         match outcome with
                         | WorkingDirectoryUpdateContracts.Outcome.Updated receipt
                         | WorkingDirectoryUpdateContracts.Outcome.Unchanged receipt
-                        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (receipt, _) ->
+                        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(receipt, _) ->
                             WorkingDirectoryUpdateContracts.Receipt.target receipt
                             |> WorkingDirectoryUpdateContracts.Target.rootDirectoryVersionId
                         | WorkingDirectoryUpdateContracts.Outcome.Rejected _
@@ -5369,8 +5452,8 @@ module Branch =
                     let branchId =
                         try
                             Current().BranchId
-                        with
-                        | _ -> branchIdBeforeFinalization
+                        with _ ->
+                            branchIdBeforeFinalization
 
                     let output = referenceSwitchOutput outcomeName message branchId directoryVersionId
 
@@ -5463,24 +5546,20 @@ module Branch =
                                 | Ok target ->
                                     let! route = resolveReferenceRoute ()
 
-                                    return
-                                        route
-                                        |> Result.map (fun value -> Some target, value)
+                                    return route |> Result.map (fun value -> Some target, value)
                             elif isExactReferenceSelector then
                                 let target = { ReferenceId = parseResult.GetValue(Options.referenceId); SelectedBranchId = None }
 
                                 let! route = resolveReferenceRoute ()
 
-                                return
-                                    route
-                                    |> Result.map (fun value -> Some target, value)
+                                return route |> Result.map (fun value -> Some target, value)
                             else
                                 return Ok(None, None)
                         }
 
                     match referenceSelection with
                     | Error error -> return renderOutput parseResult (GraceResult.Error error)
-                    | Ok (referenceTarget, referenceRoute) ->
+                    | Ok(referenceTarget, referenceRoute) ->
                         match classifyHashSelectedSwitch sha256Hash blake3Hash hasBranchSelector hasReferenceSelector with
                         | Ok true -> return! hashSelectedDirectoryVersionHandler parseResult cancellationToken
                         | Error message ->
@@ -5510,7 +5589,8 @@ module Branch =
                                         let switchLeaseFileName = branchSwitchWorkflowLeaseFileName updateMarkerFileName
                                         let switchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
 
-                                        if parseResult |> verbose then printParseResult parseResult
+                                        if parseResult |> verbose then
+                                            printParseResult parseResult
 
                                         let preflightOperations =
                                             {
@@ -5674,9 +5754,7 @@ module Branch =
                                         //logToAnsiConsole Colors.Verbose $"Second diff: {Markup.Escape(serialize diffParameters)}"
                                         let! secondDiff = Diff.GetDiff(diffParameters)
 
-                                        let returnValue =
-                                            Result.partition [ firstDiff
-                                                               secondDiff ]
+                                        let returnValue = Result.partition [ firstDiff; secondDiff ]
 
                                         return returnValue
                                     else
@@ -5711,8 +5789,10 @@ module Branch =
                                 // Identify which files have been changed in the first diff, but not in the second diff.
                                 //   We can just download and copy these files into place in the working directory.
                                 for fileDifference in diff1.Differences do
-                                    if not
-                                       <| diff2.Differences.Any(fun d -> d.RelativePath = fileDifference.RelativePath) then
+                                    if
+                                        not
+                                        <| diff2.Differences.Any(fun d -> d.RelativePath = fileDifference.RelativePath)
+                                    then
                                         // Copy different file version into place - similar to how we do it for switch
                                         filesToDownload.Add(fileDifference)
 
@@ -5745,7 +5825,7 @@ module Branch =
 
                                     directoryVersionDtos
                                     |> Seq.map (fun dv -> dv.DirectoryVersion)
-                                    |> Seq.map (fun dv -> dv.ToLocalDirectoryVersion(dv.CreatedAt.ToDateTimeUtc()))
+                                    |> Seq.map (fun dv -> confirmedLocalDirectoryVersion dv (dv.CreatedAt.ToDateTimeUtc()))
                                     |> Seq.map (fun dv -> dv.Files)
                                     |> Seq.concat
                                     |> Seq.iter (fun file ->
@@ -5807,7 +5887,7 @@ module Branch =
 
                                         for diff1Difference in diff1.Differences do
                                             let diff2DifferenceQuery =
-                                                diff2.Differences.Where (fun d ->
+                                                diff2.Differences.Where(fun d ->
                                                     d.RelativePath = diff1Difference.RelativePath
                                                     && d.FileSystemEntryType = FileSystemEntryType.File
                                                     && d.DifferenceType = DifferenceType.Change)
@@ -5843,12 +5923,7 @@ module Branch =
 
                                         /// Create new directory versions and updates Grace Status with them.
                                         let getNewGraceStatusAndDirectoryVersions
-                                            (
-                                                showOutput,
-                                                graceStatus,
-                                                currentBranch: BranchDto,
-                                                differences: IEnumerable<FileSystemDifference>
-                                            )
+                                            (showOutput, graceStatus, currentBranch: BranchDto, differences: IEnumerable<FileSystemDifference>)
                                             =
                                             task {
                                                 if differences.Count() > 0 then
@@ -5863,18 +5938,14 @@ module Branch =
                                         /// Upload new DirectoryVersion records to the server.
                                         let uploadNewDirectoryVersions (currentBranch: BranchDto) (newDirectoryVersions: List<LocalDirectoryVersion>) =
                                             task {
-                                                if currentBranch.SaveEnabled
-                                                   && newDirectoryVersions.Any() then
+                                                if currentBranch.SaveEnabled && newDirectoryVersions.Any() then
                                                     let saveParameters = SaveDirectoryVersionsParameters(BranchId = string currentBranch.BranchId)
                                                     saveParameters.OwnerId <- graceIds.OwnerIdString
                                                     saveParameters.OrganizationId <- graceIds.OrganizationIdString
                                                     saveParameters.RepositoryId <- graceIds.RepositoryIdString
                                                     saveParameters.CorrelationId <- graceIds.CorrelationId
 
-                                                    saveParameters.DirectoryVersions <-
-                                                        newDirectoryVersions
-                                                            .Select(fun dv -> dv.ToDirectoryVersion)
-                                                            .ToList()
+                                                    saveParameters.DirectoryVersions <- newDirectoryVersions.Select(fun dv -> dv.ToDirectoryVersion).ToList()
 
                                                     match! DirectoryVersion.SaveDirectoryVersions saveParameters with
                                                     | Ok returnValue -> return Ok()
@@ -5890,7 +5961,7 @@ module Branch =
                                             // Update the GraceStatus file with the new file versions (and therefore new LocalDirectoryVersion's) we just put in place.
                                             // filesToDownload is, conveniently, the list of files we're changing in the rebase.
                                             match! getNewGraceStatusAndDirectoryVersions (true, graceStatus, branchDto, filesToDownload) with
-                                            | Ok (updatedGraceStatus, newDirectoryVersions) ->
+                                            | Ok(updatedGraceStatus, newDirectoryVersions) ->
                                                 // Ensure that previous DirectoryVersions for a given path are deleted from GraceStatus.
                                                 newDirectoryVersions
                                                 |> Seq.iter (fun localDirectoryVersion ->
@@ -5900,9 +5971,7 @@ module Branch =
                                                     if directoryVersionsWithSameRelativePath.Count() > 1 then
                                                         // Delete all but the most recent DirectoryVersion for this path.
                                                         directoryVersionsWithSameRelativePath
-                                                        |> Seq.where (fun dv ->
-                                                            dv.DirectoryVersionId
-                                                            <> localDirectoryVersion.DirectoryVersionId)
+                                                        |> Seq.where (fun dv -> dv.DirectoryVersionId <> localDirectoryVersion.DirectoryVersionId)
                                                         |> Seq.iter (fun dv ->
                                                             let mutable localDirectoryVersion = LocalDirectoryVersion.Default
 
@@ -5979,29 +6048,57 @@ module Branch =
                 return -1
         }
 
-    /// Executes the rebase command by binding ParseResult values to the SDK request and CLI output contract.
-    type Rebase() =
+    /// Runs Rebase with the working directory's status and the caller's ReferenceId.
+    type Rebase internal (run: GraceIds -> ParseResult -> Task<int>) =
         inherit AsynchronousCommandLineAction()
 
-        /// Runs the asynchronous rebase action when System.CommandLine dispatches the parsed command.
+        /// Reads local status before applying the parent Branch's changes.
+        new() =
+            Rebase(fun graceIds parseResult ->
+                task {
+                    let! graceStatus = readGraceStatusFile ()
+                    return! rebaseHandler graceIds graceStatus (getOrCreateReferenceId parseResult)
+                })
+
+        /// Check the Branch and its parents before creating the Watch marker or reading local status.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                Directory.CreateDirectory(Path.GetDirectoryName(updateInProgressFileName ()))
-                |> ignore
+                let current = Current()
+                let ids = getNormalizedIdsAndNames parseResult
 
-                try
-                    if parseResult |> verbose then printParseResult parseResult
+                /// An explicit name clears the implicit ID. When both are supplied, both must match.
+                let matches idOption (id, name) (configuredId, configuredName) =
+                    (isOptionResultImplicit parseResult idOption || id = configuredId)
+                    && (isNull name
+                        || String.Equals(name, configuredName, StringComparison.OrdinalIgnoreCase))
 
-                    do! File.WriteAllTextAsync(updateInProgressFileName (), "`grace rebase` is in progress.")
+                let matchesConfiguration =
+                    matches OptionName.OwnerId (ids.OwnerId, ids.OwnerName) (current.OwnerId, current.OwnerName)
+                    && matches OptionName.OrganizationId (ids.OrganizationId, ids.OrganizationName) (current.OrganizationId, current.OrganizationName)
+                    && matches OptionName.RepositoryId (ids.RepositoryId, ids.RepositoryName) (current.RepositoryId, current.RepositoryName)
+                    && matches OptionName.BranchId (ids.BranchId, ids.BranchName) (current.BranchId, current.BranchName)
 
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let! graceStatus = readGraceStatusFile ()
+                if current.BranchId = BranchId.Empty || not matchesConfiguration then
+                    let error =
+                        GraceError.Create
+                            "Rebase requires the configured Branch, Repository, Organization and Owner. Switch to the Branch you want to rebase first."
+                            ids.CorrelationId
 
-                    let! result = rebaseHandler graceIds graceStatus (getOrCreateReferenceId parseResult)
-                    return result
-                finally
-                    if File.Exists(updateInProgressFileName ()) then
-                        File.Delete(updateInProgressFileName ())
+                    return renderOutput parseResult (GraceResult.Error error)
+                else
+                    // A name alone leaves the normalized ID empty. Save and Rebase both need the configured ID.
+                    let graceIds = { ids with BranchId = current.BranchId; BranchIdString = string current.BranchId }
+                    let marker = updateInProgressFileName ()
+
+                    try
+                        if parseResult |> verbose then
+                            printParseResult parseResult
+
+                        do! File.WriteAllTextAsync(marker, "`grace rebase` is in progress.")
+                        return! run graceIds parseResult
+                    finally
+                        if File.Exists(marker) then
+                            File.Delete(marker)
             }
 
     /// Models parent branch references state values passed between the parser and branch handlers.
@@ -6019,8 +6116,7 @@ module Branch =
 
     /// Reads parent branch references state from ParseResult, local configuration, or Grace ids.
     let private getParentBranchReferencesState (graceIds: GraceIds) (branchDto: BranchDto) =
-        if branchDto.ParentBranchId
-           <> Constants.DefaultParentBranchId then
+        if branchDto.ParentBranchId <> Constants.DefaultParentBranchId then
             let getParentBranchReferencesParameters =
                 GetReferencesParameters(
                     BranchId = $"{branchDto.ParentBranchId}",
@@ -6082,43 +6178,51 @@ module Branch =
             let sb = stringBuilderPool.Get()
 
             try
-                if branchDto.PromotionEnabled then sb.Append("Promotion/") |> ignore
-                if branchDto.CommitEnabled then sb.Append("Commit/") |> ignore
-                if branchDto.CheckpointEnabled then sb.Append("Checkpoint/") |> ignore
-                if branchDto.SaveEnabled then sb.Append("Save/") |> ignore
-                if branchDto.TagEnabled then sb.Append("Tag/") |> ignore
-                if branchDto.ExternalEnabled then sb.Append("External/") |> ignore
+                if branchDto.PromotionEnabled then
+                    sb.Append("Promotion/") |> ignore
+
+                if branchDto.CommitEnabled then
+                    sb.Append("Commit/") |> ignore
+
+                if branchDto.CheckpointEnabled then
+                    sb.Append("Checkpoint/") |> ignore
+
+                if branchDto.SaveEnabled then
+                    sb.Append("Save/") |> ignore
+
+                if branchDto.TagEnabled then
+                    sb.Append("Tag/") |> ignore
+
+                if branchDto.ExternalEnabled then
+                    sb.Append("External/") |> ignore
 
                 if sb.Length > 0 && sb[sb.Length - 1] = '/' then
                     sb.Remove(sb.Length - 1, 1) |> ignore
 
                 sb.ToString()
             finally
-                if not <| isNull sb then stringBuilderPool.Return(sb)
+                if not <| isNull sb then
+                    stringBuilderPool.Return(sb)
 
         let ownerLabel = Utilities.getLocalizedString Text.StringResourceName.Owner
         let organizationLabel = Utilities.getLocalizedString Text.StringResourceName.Organization
         let repositoryLabel = Utilities.getLocalizedString Text.StringResourceName.Repository
         let branchLabel = Utilities.getLocalizedString Text.StringResourceName.Branch
 
-        let headerLength =
-            ownerLabel.Length
-            + organizationLabel.Length
-            + repositoryLabel.Length
-            + 6
+        let headerLength = ownerLabel.Length + organizationLabel.Length + repositoryLabel.Length + 6
 
         let column1 = TableColumn(String.replicate headerLength horizontalLineChar)
 
         let basedOnMessage =
-            if branchDto.BasedOn.ReferenceId = parentBranchDto.LatestPromotion.ReferenceId
-               || branchDto.ParentBranchId = Constants.DefaultParentBranchId then
+            if
+                branchDto.BasedOn.ReferenceId = parentBranchDto.LatestPromotion.ReferenceId
+                || branchDto.ParentBranchId = Constants.DefaultParentBranchId
+            then
                 $"[{Colors.Added}]Based on latest promotion[/]"
             else
                 $"[{Colors.Important}]Not based on latest promotion[/]"
 
-        let referenceTable =
-            (createReferenceTable parseResult mostRecentReferences)
-                .Expand()
+        let referenceTable = (createReferenceTable parseResult mostRecentReferences).Expand()
 
         let ownerOrgRepoHeader =
             if parseResult |> verbose then
@@ -6143,12 +6247,9 @@ module Branch =
                 [| latestCommit; latestCheckpoint |]
                 |> Array.sortByDescending (fun r -> r.CreatedAt)
 
-            (createReferenceTable parseResult sortedReferences)
-                .Expand()
+            (createReferenceTable parseResult sortedReferences).Expand()
 
-        let outerTable =
-            Table(Border = TableBorder.None, ShowHeaders = false)
-                .AddColumns(column1)
+        let outerTable = Table(Border = TableBorder.None, ShowHeaders = false).AddColumns(column1)
 
         let branchTable = Table(ShowHeaders = false, Border = TableBorder.None, Expand = true)
 
@@ -6164,14 +6265,11 @@ module Branch =
         branchPanel.Header <- PanelHeader(branchHeader, Justify.Left)
         branchPanel.Border <- BoxBorder.Double
 
-        outerTable.AddRow(branchPanel).AddEmptyRow()
-        |> ignore
+        outerTable.AddRow(branchPanel).AddEmptyRow() |> ignore
 
         match parentBranchReferencesState with
         | References parentBranchReferences ->
-            let parentBranchReferencesTable =
-                (createReferenceTable parseResult parentBranchReferences)
-                    .Expand()
+            let parentBranchReferencesTable = (createReferenceTable parseResult parentBranchReferences).Expand()
 
             let parentBranchTable = Table(ShowHeaders = false, Border = TableBorder.None, Expand = true)
 
@@ -6179,10 +6277,7 @@ module Branch =
                 .AddColumn(column1)
                 .AddEmptyRow()
                 .AddRow($"[{Colors.Important}] Most recent references:[/]")
-                .AddRow(
-                    Padder(parentBranchReferencesTable)
-                        .Padding(1, 0, 0, 0)
-                )
+                .AddRow(Padder(parentBranchReferencesTable).Padding(1, 0, 0, 0))
             |> ignore
 
             let parentBranchPanel = Panel(parentBranchTable, Expand = true)
@@ -6190,14 +6285,9 @@ module Branch =
             parentBranchPanel.Border <- BoxBorder.Double
             outerTable.AddRow(parentBranchPanel) |> ignore
         | FetchError error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-        | NoParentBranch ->
-            outerTable.AddRow($"[{Colors.Important}]Parent branch[/]: None")
-            |> ignore
+        | NoParentBranch -> outerTable.AddRow($"[{Colors.Important}]Parent branch[/]: None") |> ignore
 
-        outerTable
-            .AddEmptyRow()
-            .AddRow(ownerOrgRepoHeader)
-        |> ignore
+        outerTable.AddEmptyRow().AddRow(ownerOrgRepoHeader) |> ignore
 
         AnsiConsole.Write(outerTable)
 
@@ -6206,7 +6296,9 @@ module Branch =
     /// Routes the status handler command from parsed options through validation, the SDK call, and result rendering.
     let private statusHandlerImpl (parseResult: ParseResult) =
         task {
-            if parseResult |> verbose then printParseResult parseResult
+            if parseResult |> verbose then
+                printParseResult parseResult
+
             do! Auth.ensureAccessToken parseResult
             let graceIds = parseResult |> getNormalizedIdsAndNames
 
@@ -6283,10 +6375,7 @@ module Branch =
                                 |> Seq.map (fun change -> string change.RelativePath)
                                 |> String.concat Environment.NewLine
 
-                        if
-                            parseResult |> hasOutput
-                            && not (parseResult |> json)
-                        then
+                        if parseResult |> hasOutput && not (parseResult |> json) then
                             Console.WriteLine(summary)
 
                         return renderOutput parseResult (Ok(GraceReturnValue.Create summary correlation))
@@ -6311,7 +6400,8 @@ module Branch =
 
     /// Routes the delete handler command from parsed options through validation, the SDK call, and result rendering.
     let private deleteHandlerImpl (parseResult: ParseResult) =
-        if parseResult |> verbose then printParseResult parseResult
+        if parseResult |> verbose then
+            printParseResult parseResult
 
         let graceIds = parseResult |> getNormalizedIdsAndNames
 
@@ -6323,13 +6413,9 @@ module Branch =
             let force = parseResult.GetValue(Options.force)
             let reassignChildBranches = parseResult.GetValue(Options.reassignChildBranches)
 
-            let newParentBranchId =
-                parseResult.GetValue(Options.newParentBranchId)
-                |> valueOrEmpty
+            let newParentBranchId = parseResult.GetValue(Options.newParentBranchId) |> valueOrEmpty
 
-            let newParentBranchName =
-                parseResult.GetValue(Options.newParentBranchName)
-                |> valueOrEmpty
+            let newParentBranchName = parseResult.GetValue(Options.newParentBranchName) |> valueOrEmpty
 
             // Validate that --force and --reassign-child-branches are not both specified
             if force && reassignChildBranches then
@@ -6373,8 +6459,8 @@ module Branch =
         task {
             try
                 return! deleteHandlerImpl parseResult
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
     /// Executes the delete command by binding ParseResult values to the SDK request and CLI output contract.
@@ -6388,8 +6474,7 @@ module Branch =
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let! result = deleteHandler parseResult
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
                     return renderOutput parseResult (GraceResult.Error graceError)
@@ -6399,20 +6484,18 @@ module Branch =
     let private updateParentBranchHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let validateIncomingParameters = parseResult |> CommonValidations
 
                 match validateIncomingParameters with
                 | Ok _ ->
-                    let newParentBranchId =
-                        parseResult.GetValue(Options.newParentBranchId)
-                        |> valueOrEmpty
+                    let newParentBranchId = parseResult.GetValue(Options.newParentBranchId) |> valueOrEmpty
 
-                    let newParentBranchName =
-                        parseResult.GetValue(Options.newParentBranchName)
-                        |> valueOrEmpty
+                    let newParentBranchName = parseResult.GetValue(Options.newParentBranchName) |> valueOrEmpty
 
                     let updateParentBranchParameters =
                         Parameters.Branch.UpdateParentBranchParameters(
@@ -6444,8 +6527,8 @@ module Branch =
                     else
                         return! Branch.UpdateParentBranch(updateParentBranchParameters)
                 | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
     /// Executes the update parent branch command by binding ParseResult values to the SDK request and CLI output contract.
@@ -6459,8 +6542,7 @@ module Branch =
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let! result = updateParentBranchHandler parseResult
                     return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
                     return renderOutput parseResult (GraceResult.Error graceError)
@@ -6756,7 +6838,6 @@ module Branch =
 
         let getCommand =
             new Command("get", Description = "Gets details for the branch.")
-            |> addOption Options.includeDeleted
             |> addOption Options.showEvents
             |> addCommonOptions
 

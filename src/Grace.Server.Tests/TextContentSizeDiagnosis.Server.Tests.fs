@@ -238,7 +238,4 @@ type TextContentSizeDiagnosisHttpTests() =
 
             Assert.That(zero.DeclaredTextContentUtf8Bytes, Is.Zero)
             Assert.That(zero.DistinctTextContentCount, Is.Zero)
-            let responsePath = IO.Path.Combine(TestContext.CurrentContext.WorkDirectory, "text-content-size-zero-response.json")
-            IO.File.WriteAllText(responsePath, zeroJson)
-            TestContext.AddTestAttachment(responsePath, "Actual admin known-zero response for the PowerShell operator contract check.")
         }

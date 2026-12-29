@@ -6,11 +6,39 @@ open Grace.Types.Common
 open Grace.Types.WorkItem
 open System
 open System.Collections.Generic
+open System.Runtime.ExceptionServices
+open System.Threading.Tasks
 
 /// Contains Grace Server work item attachments behavior and supporting helpers.
 module WorkItemAttachments =
     /// Represents work item attachment used by Grace Server APIs and background services.
     type internal WorkItemAttachment = { ArtifactId: ArtifactId; Metadata: ArtifactMetadata; AttachmentType: string }
+
+    /// Read up to eight Artifacts at a time. Process each batch in link order so completion order can't change the result or first error.
+    let internal iterLinkedArtifactMetadata
+        (read: ArtifactId -> Task<ArtifactMetadata option>)
+        (artifactIds: ArtifactId list)
+        (consume: ArtifactId -> ArtifactMetadata option -> unit)
+        =
+        task {
+            /// Keep failures in their original positions, including exceptions thrown before the read returns a task.
+            let readOne artifactId =
+                task {
+                    try
+                        let! metadata = read artifactId
+                        return Ok(artifactId, metadata)
+                    with
+                    | ex -> return Error(ExceptionDispatchInfo.Capture ex)
+                }
+
+            for batch in Seq.chunkBySize 8 artifactIds do
+                let! results = batch |> Array.map readOne |> Task.WhenAll
+
+                for result in results do
+                    match result with
+                    | Ok (artifactId, metadata) -> consume artifactId metadata
+                    | Error failure -> failure.Throw()
+        }
 
     /// Implements equals ignore case for the server request pipeline.
     let private equalsIgnoreCase (expected: string) (actual: string) =

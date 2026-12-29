@@ -18,8 +18,8 @@
  * @export
  */
 export const SearchVisibility = {
-    Visible: 'Visible',
-    NotVisible: 'NotVisible'
+    Visible: 'visible',
+    NotVisible: 'notVisible'
 } as const;
 export type SearchVisibility = typeof SearchVisibility[keyof typeof SearchVisibility];
 

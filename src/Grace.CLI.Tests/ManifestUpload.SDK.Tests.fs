@@ -6,7 +6,6 @@ open Grace.SDK
 open Grace.Shared
 open Grace.Shared.Parameters.Storage
 open Grace.Shared.Utilities
-open Grace.Shared.Validation.Errors
 open Grace.Types.ContentBlockMetadata
 open Grace.Types.Common
 open Grace.Types.UploadSession
@@ -200,6 +199,68 @@ type ManifestUploadSdkTests() =
         Assert.That(Storage.isExistingContentBlockUploadConflict leaseConflict, Is.False)
         Assert.That(Storage.isExistingContentBlockUploadConflict forbidden, Is.False)
 
+    /// A bad second entry must refuse the entire metadata request before provider selection.
+    [<Test>]
+    member _.UploadMetadataRejectsMixedBlake3Batch() =
+        task {
+            let valid = FileVersion.CreateWithHashes "a.bin" (String.replicate 64 "a") (String.replicate 64 "b") "" true 1L
+            let invalid = FileVersion(RelativePath = "b.bin", Sha256Hash = valid.Sha256Hash, Blake3Hash = "bad")
+            let parameters = ManifestUploadSdkTests.UploadParameters "invalid-batch" [| valid; invalid |]
+
+            match! Storage.GetUploadMetadataForFiles parameters with
+            | Ok _ -> Assert.Fail "Accepted a batch containing an invalid digest."
+            | Error error -> Assert.That(error.Error, Does.Contain "BLAKE3")
+        }
+
+    /// Reject the missing digest before looking for a local file or starting a session.
+    [<Test>]
+    member _.ManifestUploadRejectsMissingBlake3BeforePlanning() =
+        task {
+            let file = FileVersion(RelativePath = "a.bin", Sha256Hash = String.replicate 64 "a")
+            let request = ManifestUploadSdkTests.CreateRequest "" file "missing-blake3"
+
+            match! ManifestUpload.uploadFileWithClient Unchecked.defaultof<_> request with
+            | Ok _ -> Assert.Fail "Accepted a manifest upload without BLAKE3."
+            | Error error -> Assert.That(error.Error, Does.Contain "BLAKE3")
+        }
+
+    /// An invalid digest must leave caller-supplied metadata untouched.
+    [<Test>]
+    member _.WholeFileUploadRejectsInvalidBlake3BeforeMetadataChanges() =
+        task {
+            let file = FileVersion(RelativePath = "a.bin", Sha256Hash = String.replicate 64 "a", Blake3Hash = "bad")
+            let metadata = Dictionary<string, string>()
+
+            match! Storage.SaveFileToObjectStorageWithMetadata RepositoryId.Empty file (Uri "https://example.invalid/") metadata "invalid-upload" with
+            | Ok _ -> Assert.Fail "Accepted an invalid upload digest."
+            | Error error -> Assert.That(error.Error, Does.Contain "BLAKE3")
+
+            Assert.That(metadata, Is.Empty)
+        }
+
+    /// A missing digest must stop the download before requesting a URI or transferring bytes.
+    [<Test>]
+    member _.WholeFileDownloadRejectsMissingBlake3() =
+        task {
+            let file = FileVersion(RelativePath = "a.bin", Sha256Hash = String.replicate 64 "a")
+            let parameters = GetDownloadUriParameters(CorrelationId = "invalid-download")
+            let mutable transfers = 0
+
+            let transfer () =
+                transfers <- transfers + 1
+                Task.FromResult(Error(GraceError.Create "Unexpected transfer" parameters.CorrelationId))
+
+            let! result = Storage.downloadWithTransfer file parameters.CorrelationId transfer
+            Assert.That(transfers, Is.Zero)
+
+            let! publicResult = Storage.GetFileFromObjectStorage parameters file parameters.CorrelationId
+
+            for response in [ result; publicResult ] do
+                match response with
+                | Ok _ -> Assert.Fail "Accepted a download without BLAKE3."
+                | Error error -> Assert.That(error.Error, Does.Contain "BLAKE3")
+        }
+
     /// Verifies that whole file local object cache name includes blake3.
     [<Test>]
     member _.WholeFileLocalObjectCacheNameIncludesBlake3() =
@@ -207,31 +268,43 @@ type ManifestUploadSdkTests() =
             FileVersion.CreateWithHashes
                 (RelativePath "src/cache/whole-file.txt")
                 (Sha256Hash "sha256-value")
-                (Blake3Hash "blake3-value")
+                (Blake3Hash(String.replicate 64 "a"))
                 String.Empty
                 false
                 10L
 
         Assert.That(fileVersion.GetObjectFileName, Is.EqualTo("whole-file_sha256-value.txt"))
-        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo("whole-file_sha256-value_blake3-value.txt"))
+        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo($"whole-file_sha256-value_{fileVersion.Blake3Hash}.txt"))
 
     /// Verifies that whole file local object cache name includes blake3 for extensionless files.
     [<Test>]
     member _.WholeFileLocalObjectCacheNameIncludesBlake3ForExtensionlessFiles() =
         let fileVersion =
-            FileVersion.CreateWithHashes (RelativePath "Dockerfile") (Sha256Hash "sha256-value") (Blake3Hash "blake3-value") String.Empty false 10L
+            FileVersion.CreateWithHashes (RelativePath "Dockerfile") (Sha256Hash "sha256-value") (Blake3Hash(String.replicate 64 "a")) String.Empty false 10L
 
         Assert.That(fileVersion.GetObjectFileName, Is.EqualTo("Dockerfile_sha256-value"))
-        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo("Dockerfile_sha256-value_blake3-value"))
+        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo($"Dockerfile_sha256-value_{fileVersion.Blake3Hash}"))
 
     /// Verifies that upload metadata matching includes blake3 when path and sha collide.
     [<Test>]
     member _.UploadMetadataMatchingIncludesBlake3WhenPathAndShaCollide() =
         let firstFileVersion =
-            FileVersion.CreateWithHashes (RelativePath "src/cache/collision.txt") (Sha256Hash "same-sha256") (Blake3Hash "first-blake3") String.Empty false 10L
+            FileVersion.CreateWithHashes
+                (RelativePath "src/cache/collision.txt")
+                (Sha256Hash "same-sha256")
+                (Blake3Hash(String.replicate 64 "a"))
+                String.Empty
+                false
+                10L
 
         let secondFileVersion =
-            FileVersion.CreateWithHashes (RelativePath "src/cache/collision.txt") (Sha256Hash "same-sha256") (Blake3Hash "second-blake3") String.Empty false 10L
+            FileVersion.CreateWithHashes
+                (RelativePath "src/cache/collision.txt")
+                (Sha256Hash "same-sha256")
+                (Blake3Hash(String.replicate 64 "b"))
+                String.Empty
+                false
+                10L
 
         let uploadMetadata: Parameters.Storage.UploadMetadata =
             {
@@ -259,7 +332,7 @@ type ManifestUploadSdkTests() =
             LocalFileVersion.CreateWithHashes
                 (RelativePath "src/cache/collision.txt")
                 (Sha256Hash "same-sha256")
-                (Blake3Hash "selected-blake3")
+                (Blake3Hash(String.replicate 64 "d"))
                 false
                 10L
                 (NodaTime.Instant.FromUtc(2026, 6, 22, 12, 0))
@@ -525,8 +598,13 @@ type ManifestUploadSdkTests() =
     member _.UploadFilesToObjectStorageFallsBackOnlyForNonManifestResults() =
         task {
             let correlationId = "corr-cli-manifest-fallback-routing"
-            let manifestFile = FileVersion.CreateWithHashes "large.bin" (Sha256Hash "manifest-sha") (Blake3Hash "manifest-blake3") String.Empty true 2048L
-            let ineligibleFile = FileVersion.CreateWithHashes "small.fs" (Sha256Hash "ineligible-sha") (Blake3Hash "ineligible-blake3") String.Empty false 128L
+
+            let manifestFile =
+                FileVersion.CreateWithHashes "large.bin" (Sha256Hash "manifest-sha") (Blake3Hash(String.replicate 64 "e")) String.Empty true 2048L
+
+            let ineligibleFile =
+                FileVersion.CreateWithHashes "small.fs" (Sha256Hash "ineligible-sha") (Blake3Hash(String.replicate 64 "f")) String.Empty false 128L
+
             let manifestAttempts = ResizeArray<string>()
             let wholeFileFallbacks = ResizeArray<FileVersion array>()
 
@@ -1725,8 +1803,8 @@ type ManifestUploadSdkTests() =
     member _.WholeFileUploadStartsNoBlobWriteWhenConfidenceIsLostDuringTheMetadataRequest() =
         task {
             let correlationId = "corr-cli-whole-file-confidence-lost"
-            let first = FileVersion.CreateWithHashes "first.fs" (Sha256Hash "first-sha") (Blake3Hash "first-blake3") String.Empty false 64L
-            let second = FileVersion.CreateWithHashes "second.fs" (Sha256Hash "second-sha") (Blake3Hash "second-blake3") String.Empty false 64L
+            let first = FileVersion.CreateWithHashes "first.fs" (Sha256Hash "first-sha") (Blake3Hash(String.replicate 64 "a")) String.Empty false 64L
+            let second = FileVersion.CreateWithHashes "second.fs" (Sha256Hash "second-sha") (Blake3Hash(String.replicate 64 "b")) String.Empty false 64L
             /// Watch's confidence in the save, dropped while the upload metadata request is in flight.
             let mutable trusted = true
             let mutable metadataRequests = 0
@@ -1772,9 +1850,9 @@ type ManifestUploadSdkTests() =
     member _.UploadStartsNoLaterFileWhenConfidenceIsLostDuringAnEarlierFile() =
         task {
             let correlationId = "corr-cli-upload-loop-confidence-lost"
-            let first = FileVersion.CreateWithHashes "first.bin" (Sha256Hash "first-sha") (Blake3Hash "first-blake3") String.Empty true 2048L
-            let second = FileVersion.CreateWithHashes "second.bin" (Sha256Hash "second-sha") (Blake3Hash "second-blake3") String.Empty true 2048L
-            let third = FileVersion.CreateWithHashes "third.fs" (Sha256Hash "third-sha") (Blake3Hash "third-blake3") String.Empty false 64L
+            let first = FileVersion.CreateWithHashes "first.bin" (Sha256Hash "first-sha") (Blake3Hash(String.replicate 64 "a")) String.Empty true 2048L
+            let second = FileVersion.CreateWithHashes "second.bin" (Sha256Hash "second-sha") (Blake3Hash(String.replicate 64 "b")) String.Empty true 2048L
+            let third = FileVersion.CreateWithHashes "third.fs" (Sha256Hash "third-sha") (Blake3Hash(String.replicate 64 "c")) String.Empty false 64L
             /// Watch's confidence in the save, dropped while the first file uploads.
             let mutable trusted = true
             let manifestAttempts = ResizeArray<string>()

@@ -21,7 +21,6 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Logging
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server organization behavior and supporting helpers.
@@ -29,8 +28,6 @@ module Organization =
 
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> OrganizationParameters> = 'T -> ValueTask<Result<unit, OrganizationError>> array
-
-    let activitySource = new ActivitySource("Organization")
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Organization.Server")
 
@@ -49,7 +46,6 @@ module Organization =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let commandName = context.Items["Command"] :?> string
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
@@ -209,7 +205,6 @@ module Organization =
         (answer: 'U -> HttpContext -> Task<HttpContext option>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -295,8 +290,7 @@ module Organization =
                             parameters.CorrelationId
                             OrganizationIdAlreadyExists
                         Organization.organizationNameIsUniqueWithinOwner
-                            parameters.OwnerId
-                            parameters.OwnerName
+                            None
                             parameters.OrganizationName
                             context
                             parameters.CorrelationId
@@ -341,6 +335,12 @@ module Organization =
                         String.isNotEmpty parameters.NewName OrganizationError.OrganizationNameIsRequired
                         String.isValidGraceName parameters.NewName OrganizationError.InvalidOrganizationName
                         Organization.organizationIsNotDeleted context parameters.CorrelationId OrganizationError.OrganizationIsDeleted
+                        Organization.organizationNameIsUniqueWithinOwner
+                            (Some (getGraceIds context).OrganizationId)
+                            parameters.NewName
+                            context
+                            parameters.CorrelationId
+                            OrganizationError.OrganizationNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.
