@@ -45,29 +45,20 @@ module OrganizationRecordedOwnerChild =
             let context = grainContext ()
             let runtime = DispatchProxy.Create<IGrainRuntime, PhysicalDeletionTestGrainProxy>()
 
-            let flags =
-                BindingFlags.Instance
-                ||| BindingFlags.Public
-                ||| BindingFlags.NonPublic
+            let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
 
-            typeof<Grain>
-                .GetProperty("GrainContext", flags)
-                .SetValue(actor, context)
+            typeof<Grain>.GetProperty("GrainContext", flags).SetValue(actor, context)
 
-            typeof<Grain>
-                .GetField("<Runtime>k__BackingField", flags)
-                .SetValue(actor, runtime)
+            typeof<Grain>.GetField("<Runtime>k__BackingField", flags).SetValue(actor, runtime)
 
-            do!
-                (actor :> IGrainBase)
-                    .OnActivateAsync(CancellationToken.None)
+            do! (actor :> IGrainBase).OnActivateAsync(CancellationToken.None)
 
             return actor
         }
 
     /// A rename naming the owner Grace recorded for the organization, then a rename naming no owner, as Grace's own
-    /// internal callers send. Returns each answer, the name after each, and how many events storage holds.
-    let private actorCommandsAsync () =
+    /// internal callers send. Returns the answers, resulting names, stored event count and cleared name keys.
+    let private actorCommandsAsync (cleared: ResizeArray<string>) =
         task {
             let created: Organization.OrganizationEvent =
                 { Event = Organization.OrganizationEventType.Created(organizationId, "recorded", recordedOwner); Metadata = EventMetadata.New "created" "test" }
@@ -81,7 +72,7 @@ module OrganizationRecordedOwnerChild =
                     let metadata = EventMetadata.New correlationId "test"
 
                     namedOwner
-                    |> Option.iter (fun ownerId -> metadata.Properties[ nameof OwnerId ] <- $"{ownerId}")
+                    |> Option.iter (fun ownerId -> metadata.Properties[nameof OwnerId] <- $"{ownerId}")
 
                     match! organizationActor.Handle command metadata with
                     | Ok _ -> return "Ok"
@@ -100,6 +91,7 @@ module OrganizationRecordedOwnerChild =
                     NoOwner = noOwnerAnswer
                     NameAtEnd = atEnd.OrganizationName
                     StoredAtEnd = state.DurableEvents.Count
+                    ClearedNames = cleared.ToArray()
                 |}
                 |> box
         }
@@ -113,7 +105,23 @@ module OrganizationRecordedOwnerChild =
 
             let outcome =
                 match scenario with
-                | ActorCommands -> actorCommandsAsync().GetAwaiter().GetResult()
+                | ActorCommands ->
+                    let cleared = ResizeArray<string>()
+
+                    let factory =
+                        Grace.Server.Tests.ActorTestHarness.grainFactory (fun kind key ->
+                            if kind <> typeof<IOrganizationNameActor> then
+                                failwith $"Unexpected grain {kind.Name}."
+
+                            Grace.Server.Tests.ActorTestHarness.clearingNameGrain<IOrganizationNameActor> key "ClearOrganizationId" cleared.Add)
+
+                    let previous = Grace.Actors.Context.orleansClient
+                    Grace.Actors.Context.setOrleansClient factory
+
+                    try
+                        actorCommandsAsync(cleared).GetAwaiter().GetResult()
+                    finally
+                        Grace.Actors.Context.setOrleansClient previous
                 | other -> failwith $"Unknown scenario {other}."
 
             Console.WriteLine(
@@ -122,8 +130,7 @@ module OrganizationRecordedOwnerChild =
             )
 
             0
-        with
-        | ex ->
+        with ex ->
             Console.WriteLine($"ERROR {ex}")
             2
 
@@ -141,11 +148,7 @@ type OrganizationRecordedOwnerTests() =
         startInfo.RedirectStandardOutput <- true
         startInfo.RedirectStandardError <- true
 
-        startInfo.ArgumentList.Add(
-            typeof<OrganizationRecordedOwnerTests>
-                .Assembly
-                .Location
-        )
+        startInfo.ArgumentList.Add(typeof<OrganizationRecordedOwnerTests>.Assembly.Location)
 
         startInfo.ArgumentList.Add(OrganizationRecordedOwnerChild.Command)
         startInfo.ArgumentList.Add(scenario)
@@ -163,13 +166,9 @@ type OrganizationRecordedOwnerTests() =
             ] do
             startInfo.Environment.Remove(name) |> ignore
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.DebugEnvironment
-        ] <- "Local"
+        startInfo.Environment[Constants.EnvironmentVariables.DebugEnvironment] <- "Local"
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.AzureStorageConnectionString
-        ] <- "UseDevelopmentStorage=true"
+        startInfo.Environment[Constants.EnvironmentVariables.AzureStorageConnectionString] <- "UseDevelopmentStorage=true"
 
         use child = Diagnostics.Process.Start(startInfo)
         let standardOutput = child.StandardOutput.ReadToEndAsync()
@@ -200,23 +199,32 @@ type OrganizationRecordedOwnerTests() =
 
         Assert.That(root.GetProperty("RecordedOwner").GetString(), Is.EqualTo "Ok", "a rename naming the recorded owner runs.")
 
-        Assert.That(
-            root
-                .GetProperty("NameAfterRecordedOwner")
-                .GetString(),
-            Is.EqualTo "renamed-by-owner"
-        )
+        Assert.That(root.GetProperty("NameAfterRecordedOwner").GetString(), Is.EqualTo "renamed-by-owner")
 
         Assert.That(root.GetProperty("NoOwner").GetString(), Is.EqualTo "Ok", "a rename naming no owner runs.")
         Assert.That(root.GetProperty("NameAtEnd").GetString(), Is.EqualTo "renamed-unbound")
         Assert.That(root.GetProperty("StoredAtEnd").GetInt32(), Is.EqualTo 3)
+
+        let owner = OrganizationRecordedOwnerChild.recordedOwner
+
+        Assert.That(
+            root.GetProperty("ClearedNames").EnumerateArray()
+            |> Seq.map (fun key -> key.GetString()),
+            Is.EqualTo
+                [
+                    $"{owner}|recorded"
+                    $"{owner}|renamed-by-owner"
+                    $"{owner}|renamed-by-owner"
+                    $"{owner}|renamed-unbound"
+                ]
+        )
 
 /// The Organization grain interface plus IGrainBase, so Orleans helpers can read a test grain's identity.
 type IGatedOrganizationActor =
     inherit IOrganizationActor
     inherit IGrainBase
 
-/// Covers #1254's handoff from the Organization routes to the actor: delete, undelete and setName pass the owner the
+/// Covers #1254's handoff from the Organization routes to the actor: the six admin routes pass the owner the
 /// request was authorized under in the command metadata, which is what the actor's recorded-owner check compares.
 /// The Organization.Server handlers reach the actor through the process-wide grain factory, so this runs in the grain
 /// test process.
@@ -232,7 +240,7 @@ type OrganizationRecordedOwnerHandoffTests() =
             let sentOwners = Collections.Generic.List<string>()
 
             let organization =
-                Grace.Server.Tests.ActorTestHarness.dispatchProxy<IOrganizationActor> (fun methodInfo arguments ->
+                Grace.Server.Tests.ActorTestHarness.dispatchProxy<IOrganizationActor>(fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "IsDeleted" -> box (Task.FromResult isDeleted)
                     | "Handle" ->
@@ -256,17 +264,14 @@ type OrganizationRecordedOwnerHandoffTests() =
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
             use services =
-                ServiceCollection()
-                    .AddGiraffe()
-                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                    .BuildServiceProvider()
+                ServiceCollection().AddGiraffe().AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
 
             let correlationId = $"organization-owner-handoff-{organizationId:N}"
             let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
             context.RequestServices <- services
-            context.Items[ Constants.CorrelationId ] <- correlationId
+            context.Items[Constants.CorrelationId] <- correlationId
 
-            context.Items[ nameof GraceIds ] <-
+            context.Items[nameof GraceIds] <-
                 { GraceIds.Default with
                     OwnerId = ownerId
                     OwnerIdString = string ownerId
@@ -284,9 +289,7 @@ type OrganizationRecordedOwnerHandoffTests() =
             let previousLoggerFactory = ApplicationContext.loggerFactory
             ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
 
-            use activity =
-                (new Diagnostics.Activity("organization-owner-handoff"))
-                    .Start()
+            use activity = (new Diagnostics.Activity("organization-owner-handoff")).Start()
 
             try
                 do!
@@ -313,7 +316,7 @@ type OrganizationRecordedOwnerHandoffTests() =
 
     /// Each owner-bound route answers 200 and sends the actor one command whose metadata names the request's owner.
     [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
-    member _.``organization delete, undelete and setName pass the request's owner to the actor``() =
+    member _.``every organization admin route passes the request's owner to the actor``() =
         task {
             let deleteParameters = Parameters.Organization.DeleteOrganizationParameters()
             deleteParameters.DeleteReason <- "handoff test"
@@ -326,6 +329,18 @@ type OrganizationRecordedOwnerHandoffTests() =
                     "delete", Grace.Server.Organization.Delete, false, box deleteParameters
                     "undelete", Grace.Server.Organization.Undelete, true, box (Parameters.Organization.UndeleteOrganizationParameters())
                     "setName", Grace.Server.Organization.SetName, false, box setNameParameters
+                    "setType",
+                    Grace.Server.Organization.SetType,
+                    false,
+                    box (Parameters.Organization.SetOrganizationTypeParameters(OrganizationType = "Private"))
+                    "setSearchVisibility",
+                    Grace.Server.Organization.SetSearchVisibility,
+                    false,
+                    box (Parameters.Organization.SetOrganizationSearchVisibilityParameters(SearchVisibility = "NotVisible"))
+                    "setDescription",
+                    Grace.Server.Organization.SetDescription,
+                    false,
+                    box (Parameters.Organization.SetOrganizationDescriptionParameters(Description = "handoff test"))
                 ]
 
             for name, route, isDeleted, parameters in routes do

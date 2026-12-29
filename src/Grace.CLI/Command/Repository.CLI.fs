@@ -40,8 +40,8 @@ module Repository =
     let private updateConfigurationForCommand configuration =
         try
             updateConfiguration configuration
-        with
-        | ex -> raise (ConfigurationWriteFailure ex)
+        with ex ->
+            raise (ConfigurationWriteFailure ex)
 
     /// Defines the options parsed by the repository command handlers.
     module private Options =
@@ -272,7 +272,7 @@ module Repository =
                 DefaultValueFactory = (fun _ -> 0.8f)
             )
 
-        confidenceThreshold.Validators.Add (fun optionResult ->
+        confidenceThreshold.Validators.Add(fun optionResult ->
             let parseResult = optionResult.GetValueOrDefault<float32>()
 
             if parseResult < 0.0f || parseResult > 1.0f then
@@ -320,8 +320,7 @@ module Repository =
                 match Guid.TryParse(property key) with
                 | true, id when
                     id <> Guid.Empty
-                    && (String.IsNullOrEmpty requested
-                        || Guid.TryParse(requested) = (true, id))
+                    && (String.IsNullOrEmpty requested || Guid.TryParse(requested) = (true, id))
                     ->
                     Ok id
                 | _ -> Error key
@@ -339,11 +338,12 @@ module Repository =
             let repositoryName = property (nameof RepositoryName)
             let branchName = property (nameof BranchName)
 
-            match returnedId (nameof OwnerId) request.OwnerId,
-                  returnedId (nameof OrganizationId) request.OrganizationId,
-                  returnedId (nameof RepositoryId) request.RepositoryId,
-                  returnedId (nameof BranchId) String.Empty
-                with
+            match
+                returnedId (nameof OwnerId) request.OwnerId,
+                returnedId (nameof OrganizationId) request.OrganizationId,
+                returnedId (nameof RepositoryId) request.RepositoryId,
+                returnedId (nameof BranchId) String.Empty
+            with
             | Error key, _, _, _
             | _, Error key, _, _
             | _, _, Error key, _
@@ -385,9 +385,7 @@ module Repository =
                     if parseResult |> verbose then
                         printParseResultWithResolvedValues parseResult (Some graceIds)
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -408,7 +406,7 @@ module Repository =
                             let doNotSwitch = parseResult.GetValue(Options.doNotSwitch)
 
                             match saveCreatedRepository doNotSwitch Current updateConfigurationForCommand parameters returnValue with
-                            | Ok () -> ()
+                            | Ok() -> ()
                             | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
                         | Error _ -> ()
 
@@ -430,8 +428,7 @@ module Repository =
     let ``Directory must be a valid path`` (parseResult: ParseResult) =
         if
             parseResult.CommandResult.Command.Options.Contains(Options.directory)
-            && not
-               <| Directory.Exists(parseResult.GetValue(Options.directory))
+            && not <| Directory.Exists(parseResult.GetValue(Options.directory))
         then
             Error(GraceError.Create (RepositoryError.getErrorMessage InvalidDirectory) (getCorrelationId parseResult))
         else
@@ -439,12 +436,7 @@ module Repository =
 
     /// Builds the repository init output from the local status written by initialization, carrying both full root hashes.
     let internal toInitOutput (graceStatus: GraceStatus) : LocalOutputDto.RepositoryInitDto =
-        let fileCount =
-            graceStatus
-                .Index
-                .Values
-                .Select(fun directoryVersion -> directoryVersion.Files.Count)
-                .Sum()
+        let fileCount = graceStatus.Index.Values.Select(fun directoryVersion -> directoryVersion.Files.Count).Sum()
 
         let totalFileSize = graceStatus.Index.Values.Sum(fun directoryVersion -> directoryVersion.Files.Sum(fun f -> int64 f.Size))
 
@@ -484,7 +476,8 @@ module Repository =
     let private initHandler (parseResult: ParseResult) (parameters: InitParameters) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 let directoryIsValid = parseResult |> ``Directory must be a valid path``
 
@@ -510,6 +503,9 @@ module Repository =
                         let! repositoryIsEmpty = Repository.IsEmpty isEmptyParameters
 
                         match repositoryIsEmpty with
+                        | Ok isEmpty when isEmpty.ReturnValue && Current().ObjectStorageProvider <> AzureBlobStorage ->
+                            let message = unsupportedStorageMessage (Current().ObjectStorageProvider)
+                            return Error(GraceError.Create message (getCorrelationId parseResult))
                         | Ok isEmpty ->
                             if isEmpty.ReturnValue = true then
                                 let repositoryId = RepositoryId.Parse(parameters.RepositoryId)
@@ -563,6 +559,9 @@ module Repository =
 
                                                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
 
+                                                    tryFindSavePathCollision graceStatus (List<FileSystemDifference>())
+                                                    |> Option.iter invalidOp
+
                                                     t1.Value <- 100.0
 
                                                     // Local status is committed only after the complete tree and matching Reference succeed.
@@ -579,29 +578,13 @@ module Repository =
                                                             Constants.ParallelOptions,
                                                             (fun (ldv: LocalDirectoryVersion) ->
                                                                 for fileVersion in ldv.Files do
-                                                                    fileVersions.TryAdd(fileVersion.RelativePath, fileVersion)
-                                                                    |> ignore)
+                                                                    fileVersions.TryAdd(fileVersion.RelativePath, fileVersion) |> ignore)
                                                         )
 
                                                     let incrementAmount = 100.0 / double fileVersions.Count
 
-                                                    // Loop through the files, and copy them to the object cache if they don't already exist.
-                                                    let plr =
-                                                        Parallel.ForEach(
-                                                            fileVersions,
-                                                            Constants.ParallelOptions,
-                                                            (fun kvp _ ->
-                                                                let fileVersion = kvp.Value
-                                                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                                                if not <| File.Exists(fullObjectPath) then
-                                                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                                                    |> ignore // If the directory already exists, this will do nothing.
-
-                                                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
-
-                                                                t3.Increment(incrementAmount))
-                                                        )
+                                                    // Check every file in the object cache, and copy in the ones that are missing or damaged.
+                                                    do! ensureScannedFilesInObjectCache (fun () -> t3.Increment(incrementAmount)) fileVersions.Values
 
                                                     t3.Value <- 100.0
 
@@ -616,7 +599,6 @@ module Repository =
                                                     let mutable fileUploadFailed = false
 
                                                     match Current().ObjectStorageProvider with
-                                                    | ObjectStorageProvider.Unknown -> ()
                                                     | AzureBlobStorage ->
                                                         // Breaking the uploads into chunks allows us to interleave checking to see if files are already uploaded with actually uploading them when they don't.
                                                         let chunkSize = 32
@@ -655,13 +637,12 @@ module Repository =
                                                                                 let uploadMetadata = graceReturnValue.ReturnValue
                                                                                 // Increment the counter for the files that we don't have to upload.
                                                                                 t5.Increment(
-                                                                                    incrementAmount
-                                                                                    * double (fileVersions.Count() - uploadMetadata.Count)
+                                                                                    incrementAmount * double (fileVersions.Count() - uploadMetadata.Count)
                                                                                 )
 
                                                                                 let filesIndexedByIdentity =
                                                                                     Dictionary<RelativePath * Sha256Hash * Blake3Hash, LocalFileVersion>(
-                                                                                        fileVersions.Select (fun kvp ->
+                                                                                        fileVersions.Select(fun kvp ->
                                                                                             KeyValuePair(localFileVersionIdentity kvp.Value, kvp.Value))
                                                                                     )
 
@@ -708,7 +689,9 @@ module Repository =
                                                             ()
                                                         else
                                                             fileUploadFailed <- true
-                                                            if showProgress then AnsiConsole.MarkupLine($"{errors.Count} errors occurred.")
+
+                                                            if showProgress then
+                                                                AnsiConsole.MarkupLine($"{errors.Count} errors occurred.")
 
                                                             let mutable error = GraceError.Create String.Empty String.Empty
 
@@ -718,8 +701,7 @@ module Repository =
                                                                         AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
 
                                                             ()
-                                                    | AWSS3 -> ()
-                                                    | GoogleCloudStorage -> ()
+                                                    | provider -> invalidOp (unsupportedStorageMessage provider)
 
                                                     t5.Value <- 100.0
 
@@ -737,9 +719,7 @@ module Repository =
                                                     //   so we process the deepest paths first, and the new children exist before the parent is created.
                                                     //   Within each segment group, we'll parallelize the processing for performance.
                                                     let segmentGroups =
-                                                        graceStatus
-                                                            .Index
-                                                            .Values
+                                                        graceStatus.Index.Values
                                                             .GroupBy(fun dv -> countSegments dv.RelativePath)
                                                             .OrderByDescending(fun group -> group.Key)
 
@@ -765,20 +745,17 @@ module Repository =
                                                                             saveParameters.CorrelationId <- getCorrelationId parseResult
 
                                                                             saveParameters.DirectoryVersions <-
-                                                                                directoryVersionGroup
-                                                                                    .Select(fun dv -> dv.ToDirectoryVersion)
-                                                                                    .ToList()
+                                                                                directoryVersionGroup.Select(fun dv -> dv.ToDirectoryVersion).ToList()
 
                                                                             let! sdvResult = DirectoryVersion.SaveDirectoryVersions saveParameters
 
                                                                             match sdvResult with
-                                                                            | Ok result -> succeeded.Enqueue(result)
+                                                                            | Ok result ->
+                                                                                retainSavedReferences directoryVersionGroup saveParameters.DirectoryVersions
+                                                                                succeeded.Enqueue(result)
                                                                             | Error error -> errors.Enqueue(error)
 
-                                                                            t6.Increment(
-                                                                                incrementAmount
-                                                                                * double directoryVersionGroup.Length
-                                                                            )
+                                                                            t6.Increment(incrementAmount * double directoryVersionGroup.Length)
                                                                         }
                                                                     ))
                                                             )
@@ -794,7 +771,8 @@ module Repository =
                                                     while not <| errors.IsEmpty do
                                                         errors.TryDequeue(&error) |> ignore
 
-                                                        if error.Error.Contains("TRetval") then logToConsole $"********* {error.Error}"
+                                                        if error.Error.Contains("TRetval") then
+                                                            logToConsole $"********* {error.Error}"
 
                                                         if showProgress then
                                                             AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
@@ -803,7 +781,7 @@ module Repository =
                                                         invalidOp "Repository initialization could not publish every directory version."
 
                                                     let rootDirectoryVersion =
-                                                        graceStatus.Index.Values.First (fun directoryVersion ->
+                                                        graceStatus.Index.Values.First(fun directoryVersion ->
                                                             directoryVersion.RelativePath = Constants.RootDirectoryPath)
 
                                                     let enableSaveParameters =
@@ -831,7 +809,7 @@ module Repository =
                                                             rootDirectoryVersion
                                                             "Initialized repository from the existing working tree."
                                                             (getCorrelationId parseResult)
-                                                        with
+                                                    with
                                                     | Error error -> return invalidOp $"Repository initialization could not publish its Save: {error.Error}"
                                                     | Ok save ->
                                                         let referenceId =
@@ -861,16 +839,16 @@ module Repository =
                                                         | Ok boundaryResult ->
                                                             let boundary = boundaryResult.ReturnValue
 
-                                                            if boundary.DirectoryId
-                                                               <> rootDirectoryVersion.DirectoryVersionId
-                                                               || boundary.Sha256Hash
-                                                                  <> rootDirectoryVersion.Sha256Hash
-                                                               || boundary.Blake3Hash
-                                                                  <> rootDirectoryVersion.Blake3Hash
-                                                               || String.IsNullOrWhiteSpace boundary.EventCursor then
+                                                            if
+                                                                boundary.DirectoryId <> rootDirectoryVersion.DirectoryVersionId
+                                                                || boundary.Sha256Hash <> rootDirectoryVersion.Sha256Hash
+                                                                || boundary.Blake3Hash <> rootDirectoryVersion.Blake3Hash
+                                                                || String.IsNullOrWhiteSpace boundary.EventCursor
+                                                            then
                                                                 invalidOp "Repository initialization received a mismatched event boundary."
 
                                                             t2.StartTask()
+                                                            do! upsertObjectCache graceStatus.Index.Values
                                                             do! writeGraceStatusFileWithRemoteReferenceBoundary graceStatus boundary CancellationToken.None
                                                             t2.Value <- 100.0
                                                             return graceStatus
@@ -897,8 +875,8 @@ module Repository =
                     // Test on repositories with multiple branches and references - should fail.
                     | Error error -> return Error error
                 | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            with ex ->
+                return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
     /// Executes the init command by binding ParseResult values to the SDK request and CLI output contract.
@@ -909,13 +887,12 @@ module Repository =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -936,8 +913,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -955,10 +931,7 @@ module Repository =
 
     /// Builds the usage table rows and the coverage line, so a partial answer never reads as a total.
     let internal storageUsageLines (usage: Grace.Types.Usage.RepositoryStorageUsage) =
-        let counted =
-            usage.ContentClasses
-            |> List.filter (fun item -> item.Counted)
-            |> List.length
+        let counted = usage.ContentClasses |> List.filter (fun item -> item.Counted) |> List.length
 
         let coverage =
             match usage.Coverage with
@@ -984,7 +957,9 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
                     let parameters =
@@ -1004,24 +979,20 @@ module Repository =
                             table.AddColumns(
                                 [|
                                     TableColumn($"[{Colors.Important}]Content class[/]")
-                                    TableColumn($"[{Colors.Important}]Retained logical bytes[/]")
-                                        .RightAligned()
+                                    TableColumn($"[{Colors.Important}]Retained logical bytes[/]").RightAligned()
                                 |]
                             )
                             |> ignore
 
                             rows
-                            |> List.iter (fun (label, bytes) ->
-                                table.AddRow(Markup.Escape label, Markup.Escape bytes)
-                                |> ignore)
+                            |> List.iter (fun (label, bytes) -> table.AddRow(Markup.Escape label, Markup.Escape bytes) |> ignore)
 
                             AnsiConsole.Write(table)
                             AnsiConsole.MarkupLine($"[{Colors.Highlighted}]{Markup.Escape coverage}[/]")
 
                         return Ok graceReturnValue |> renderOutput parseResult
                     | Error graceError -> return Error graceError |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1036,17 +1007,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if
-                        parseResult |> verbose
-                        && not (parseResult |> json)
-                    then
+                    if parseResult |> verbose && not (parseResult |> json) then
                         printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1062,10 +1028,7 @@ module Repository =
                             )
 
                         let! result =
-                            if
-                                parseResult |> hasOutput
-                                && not (parseResult |> json)
-                            then
+                            if parseResult |> hasOutput && not (parseResult |> json) then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
@@ -1081,10 +1044,7 @@ module Repository =
                         match result with
                         | Ok graceReturnValue ->
                             // renderOutput writes the JSON document, and Silent writes nothing.
-                            if
-                                not (parseResult |> json)
-                                && not (parseResult |> silent)
-                            then
+                            if not (parseResult |> json) && not (parseResult |> silent) then
                                 let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
                                 AnsiConsole.Write(jsonText)
                                 AnsiConsole.WriteLine()
@@ -1093,8 +1053,7 @@ module Repository =
                         | Error graceError -> return Error graceError |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1109,12 +1068,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1171,17 +1130,14 @@ module Repository =
 
                                 // Get the parent branch names and latest promotions for all branches
                                 let parents =
-                                    allBranches.Select (fun branch ->
+                                    allBranches.Select(fun branch ->
                                         {|
                                             BranchId = branch.BranchId
                                             BranchName =
                                                 if branch.ParentBranchId = Constants.DefaultParentBranchId then
                                                     "root"
                                                 else
-                                                    allBranches
-                                                        .Where(fun br -> br.BranchId = branch.ParentBranchId)
-                                                        .Select(fun br -> br.BranchName)
-                                                        .First()
+                                                    allBranches.Where(fun br -> br.BranchId = branch.ParentBranchId).Select(fun br -> br.BranchName).First()
                                             LatestPromotion =
                                                 if branch.ParentBranchId = Constants.DefaultParentBranchId then
                                                     branch.LatestPromotion
@@ -1237,8 +1193,7 @@ module Repository =
                         | Error _ -> return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1253,12 +1208,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1270,9 +1225,7 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                Visibility =
-                                    (parseResult.GetValue(Options.visibility))
-                                        .ToString(),
+                                Visibility = (parseResult.GetValue(Options.visibility)).ToString(),
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -1294,8 +1247,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1310,12 +1262,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1349,8 +1301,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1365,12 +1316,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1404,8 +1355,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1420,12 +1370,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1459,8 +1409,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1475,12 +1424,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1514,8 +1463,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1530,12 +1478,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1569,8 +1517,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1585,12 +1532,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1624,8 +1571,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1640,12 +1586,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1678,8 +1624,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1695,12 +1640,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1735,8 +1680,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1751,12 +1695,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1790,8 +1734,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1806,12 +1749,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1845,8 +1788,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1861,12 +1803,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1901,8 +1843,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1917,12 +1858,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -1957,8 +1898,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1973,12 +1913,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -2011,8 +1951,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -2027,12 +1966,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -2044,12 +1983,7 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                AnonymousAccess =
-                                    parseResult
-                                        .GetValue(
-                                            Options.anonymousAccess
-                                        )
-                                        .Value,
+                                AnonymousAccess = parseResult.GetValue(Options.anonymousAccess).Value,
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -2070,8 +2004,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -2086,12 +2019,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -2103,12 +2036,7 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                AllowsLargeFiles =
-                                    parseResult
-                                        .GetValue(
-                                            Options.allowsLargeFiles
-                                        )
-                                        .Value,
+                                AllowsLargeFiles = parseResult.GetValue(Options.allowsLargeFiles).Value,
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -2129,8 +2057,7 @@ module Repository =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult

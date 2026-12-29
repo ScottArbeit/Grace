@@ -468,7 +468,63 @@ type SaveBoundaryActorTests() =
         | Ok () -> Assert.Fail("Expected an empty FileVersion BLAKE3 hash to be rejected.")
         | Error error -> Assert.That(error.Error, Does.Contain("FileVersion.Blake3Hash"))
 
-    /// Verifies that directory Version Hash Validation Rejects New Manifest Backed File Blake3 Gap.
+    /// Rejects collisions even when both hashes describe the supplied entries exactly.
+    [<TestCase("Foo.fs", "foo.fs", false)>]
+    [<TestCase("Café.fs", "CAFÉ.fs", false)>]
+    [<TestCase("Src/A.fs", "src\\A.fs", false)>]
+    [<TestCase("Src", "src", true)>]
+    member _.DirectoryVersionHashValidationRejectsSiblingCollision(first: string, second: string, directory: bool) =
+        let firstFile = fileWithHashes first (String('a', 64)) (String('b', 64)) 1L
+
+        let children =
+            if directory then
+                [
+                    hashedDirectory (Guid.NewGuid()) (RelativePath second) [] []
+                ]
+            else
+                []
+
+        let files =
+            if directory then
+                [ firstFile ]
+            else
+                [
+                    firstFile
+                    fileWithHashes second (String('c', 64)) (String('d', 64)) 2L
+                ]
+
+        let parent = hashedDirectory directoryVersionId (RelativePath "/") children files
+
+        match DirectoryVersionActor.validateDirectoryVersionHashesWithChildren "siblings" parent children with
+        | Ok () -> Assert.Fail("Accepted two entries in one Repository path slot.")
+        | Error error -> Assert.That(error.Error, Does.Contain("colliding"))
+
+    /// A different parent spelling does not make distinct file names collide.
+    [<Test>]
+    member _.DirectoryVersionHashValidationKeepsDistinctSiblingSpellings() =
+        let paths =
+            [
+                "Src/A.fs"
+                "src/B.fs"
+                "Café.fs"
+                "Cafe\u0301.fs"
+            ]
+
+        let files =
+            paths
+            |> List.map (fun path -> fileWithHashes path (String('a', 64)) (String('b', 64)) 1L)
+
+        let parent = hashedDirectory directoryVersionId (RelativePath "/") [] files
+        assertDirectoryHashesValid parent []
+
+        Assert.That(
+            parent.Files
+            |> Seq.map (fun file -> file.RelativePath)
+            |> Seq.toList,
+            Is.EqualTo(paths)
+        )
+
+    /// Rejects missing manifest file hashes.
     [<Test>]
     member _.DirectoryVersionHashValidationRejectsNewManifestBackedFileBlake3Gap() =
         let manifest = finalizedManifest ()

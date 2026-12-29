@@ -19,8 +19,8 @@
         <Compile Include="Resources\Text\Languages.Resources.fs" />
         <Compile Include="Resources\Text\en-US.fs" />
         <Compile Include="Resources\Utilities.Resources.fs" />
-        <Compile Include="Combinators.fs" />
         <Compile Include="Utilities.Shared.fs" />
+    <Compile Include="JsonSchemas.Shared.fs" />
         <Compile Include="ContentAddress.Shared.fs" />
         <Compile Include="ArtifactGrant.Shared.fs" />
         <Compile Include="StorageKeys.Shared.fs" />
@@ -38,8 +38,9 @@
         <Compile Include="AnnotationLineCore.Shared.fs" />
         <Compile Include="BaselineDrift.Shared.fs" />
         <Compile Include="Client\Theme.Shared.fs" />
-        <Compile Include="Client\Configuration.Shared.fs" />
+        <Compile Include="Client\RepositorySearch.Shared.fs" />
         <Compile Include="Client\UserConfiguration.Shared.fs" />
+        <Compile Include="Client\Configuration.Shared.fs" />
         <Compile Include="Parameters\Common.Parameters.fs" />
         <Compile Include="Parameters\Cache.Parameters.fs" />
         <Compile Include="Parameters\Auth.Parameters.fs" />
@@ -105,6 +106,7 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="Grace.CLI.Tests" />
+        <InternalsVisibleTo Include="Grace.Server.Tests" />
     </ItemGroup>
 
     <ItemGroup>

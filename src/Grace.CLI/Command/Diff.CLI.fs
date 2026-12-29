@@ -173,40 +173,6 @@ module Diff =
         let tag =
             new Option<string>(OptionName.Tag, Required = true, Description = "The tag to compare the current version to.", Arity = ArgumentArity.ExactlyOne)
 
-    /// Coordinates sha256 validations behavior for this CLI command path.
-    let private sha256Validations parseResult =
-        let graceIds = getNormalizedIdsAndNames parseResult
-
-        let ``Sha256Hash1 must be a valid SHA-256 hash value`` (parseResult: ParseResult) =
-            if parseResult.GetResult(Options.sha256Hash1) <> null
-               && not
-                  <| Constants.Sha256Regex.IsMatch(parseResult.GetValue(Options.sha256Hash1)) then
-                let properties = Dictionary<string, obj>()
-                properties.Add("repositoryId", graceIds.RepositoryId)
-                properties.Add("sha256Hash1", parseResult.GetValue(Options.sha256Hash1))
-                properties.Add("sha256Hash2", parseResult.GetValue(Options.sha256Hash2))
-
-                Error(GraceError.CreateWithMetadata null (getErrorMessage DiffError.InvalidSha256Hash) (graceIds.CorrelationId) properties)
-            else
-                Ok parseResult
-
-        let ``Sha256Hash2 must be a valid SHA-256 hash value`` (parseResult: ParseResult) =
-            if parseResult.GetResult(Options.sha256Hash2) <> null
-               && not
-                  <| Constants.Sha256Regex.IsMatch(parseResult.GetValue(Options.sha256Hash2)) then
-                let properties = Dictionary<string, obj>()
-                properties.Add("repositoryId", graceIds.RepositoryId)
-                properties.Add("sha256Hash1", parseResult.GetValue(Options.sha256Hash1))
-                properties.Add("sha256Hash2", parseResult.GetValue(Options.sha256Hash2))
-
-                Error(GraceError.Create (getErrorMessage DiffError.InvalidSha256Hash) (graceIds.CorrelationId))
-            else
-                Ok parseResult
-
-        parseResult
-        |> ``Sha256Hash1 must be a valid SHA-256 hash value``
-        >>= ``Sha256Hash2 must be a valid SHA-256 hash value``
-
     /// Shows control characters as visible text, so a file or path written by someone else cannot send commands to the reader's terminal. Tabs are kept.
     let private showControlCharacters (text: string) =
         /// Tests whether a terminal could act on the character instead of drawing it.
@@ -440,7 +406,7 @@ module Diff =
                                                 t1.StartTask()
                                                 let! differences = scanForDifferences previousGraceStatus
                                                 stopOnFileErrors fileErrors
-                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                                 stopOnFileErrors fileErrors
                                                 t1.Value <- 100.0
 
@@ -489,8 +455,10 @@ module Diff =
                                                         let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                         let! savedDirectoryVersionsResult =
-                                                            getSavedDirectoryVersionsForRootDirectory
-                                                                previousGraceStatus.RootDirectoryId
+                                                            getSavedDirectoryVersionsForSave
+                                                                previousGraceStatus
+                                                                newDirectoryVersions
+                                                                uploadedFileVersions
                                                                 (getCorrelationId parseResult)
 
                                                         let savedDirectoryVersions =
@@ -506,7 +474,7 @@ module Diff =
                                                                 newDirectoryVersions
 
                                                         match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                                                        | Ok returnValue -> ()
+                                                        | Ok returnValue -> retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                                         | Error error ->
                                                             raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
                                                     })
@@ -836,7 +804,7 @@ module Diff =
                                             t1.StartTask()
                                             let! differences = scanForDifferences previousGraceStatus
                                             stopOnFileErrors fileErrors
-                                            let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+                                            let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                             stopOnFileErrors fileErrors
                                             t1.Value <- 100.0
 
@@ -886,8 +854,10 @@ module Diff =
                                                     let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                     let! savedDirectoryVersionsResult =
-                                                        getSavedDirectoryVersionsForRootDirectory
-                                                            previousGraceStatus.RootDirectoryId
+                                                        getSavedDirectoryVersionsForSave
+                                                            previousGraceStatus
+                                                            newDirectoryVersions
+                                                            uploadedFileVersions
                                                             (getCorrelationId parseResult)
 
                                                     let savedDirectoryVersions =
@@ -903,7 +873,7 @@ module Diff =
                                                             newDirectoryVersions
 
                                                     match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                                                    | Ok returnValue -> ()
+                                                    | Ok returnValue -> retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                                     | Error error ->
                                                         raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
                                                 })
