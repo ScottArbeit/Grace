@@ -645,7 +645,66 @@ module Storage =
             | Error error -> return Error error
         }
 
-    /// Coordinates load claimed metadata for finalize with processing for Grace Server.
+    /// Bound a group of reads by the existing Grace Server storage limit.
+    let private claimedMetadataReadLimit = Constants.ServerStorageParallelOptions.MaxDegreeOfParallelism
+
+    /// Share the same limit across finalize requests, including reads that must run in sequence.
+    let private claimedMetadataReadSlots = new System.Threading.SemaphoreSlim(claimedMetadataReadLimit, claimedMetadataReadLimit)
+
+    /// Release the slot even if creating the proxy or reloading the actor fails.
+    let private readClaimedMetadata (claimedRange: ClaimedReuseRange) correlationId =
+        task {
+            do! claimedMetadataReadSlots.WaitAsync()
+
+            try
+                let metadataActor =
+                    grainFactory.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(
+                        Grace.Actors.ContentBlockMetadataActorKey.Create claimedRange.StoragePoolId claimedRange.ContentBlockAddress,
+                        correlationId
+                    )
+
+                return! metadataActor.Get correlationId
+            finally
+                claimedMetadataReadSlots.Release() |> ignore
+        }
+
+    /// While the current Get is pending, use free slots for the next distinct, single-candidate blocks.
+    let private startFollowingClaimedMetadataReads
+        (session: UploadSessionDto)
+        (blocks: ContentBlock array)
+        start
+        correlationId
+        (pending: Queue<ClaimedReuseRange array * Task<ContentBlockMetadata option>>)
+        =
+        let addresses = HashSet<ContentBlockAddress>()
+        let current = blocks[start]
+        addresses.Add current.Address |> ignore
+        let mutable reading = current.Size > 0L && not (String.IsNullOrWhiteSpace current.Address)
+        let mutable next = start + 1
+
+        // Avoid queuing extra reads on a busy server. WaitAsync enforces the limit if another request takes a slot first.
+        while reading
+              && next < blocks.Length
+              && next - start < claimedMetadataReadLimit
+              && claimedMetadataReadSlots.CurrentCount > 0 do
+            let block = blocks[next]
+
+            if
+                block.Size <= 0L
+                || String.IsNullOrWhiteSpace block.Address
+                || not (addresses.Add block.Address)
+            then
+                reading <- false
+            else
+                match claimedRangesForManifestBlockNewestFirst session block.Address with
+                | [| claimedRange |] as candidates when claimedRange.StoragePoolId = session.StoragePoolId ->
+                    let read = readClaimedMetadata claimedRange correlationId
+                    pending.Enqueue(candidates, read)
+                    reading <- not read.IsCompleted
+                    next <- next + 1
+                | _ -> reading <- false
+
+    /// Validate each result in manifest order, including failures from actor reads that finished out of order.
     let private loadClaimedMetadataForFinalizeWith
         (rangeMatches: ClaimedReuseRange -> ContentBlockMetadata -> bool)
         (evidenceMetadata: ClaimedReuseRange -> ContentBlockMetadata -> ContentBlockMetadata)
@@ -659,13 +718,19 @@ module Storage =
 
             let manifestBlocks = manifestBlocksRequiringClaimedMetadata requestContext.SessionForScope manifest
 
+            let pending = Queue<ClaimedReuseRange array * Task<ContentBlockMetadata option>>()
             let metadata = ResizeArray<ContentBlockMetadata>()
             let mutable error = None
             let mutable index = 0
 
             while error.IsNone && index < manifestBlocks.Length do
                 let block = manifestBlocks[index]
-                let candidates = claimedRangesForManifestBlockNewestFirst requestContext.SessionForScope block.Address
+
+                let candidates, prefetched =
+                    match pending.TryDequeue() with
+                    | true, (candidates, read) -> candidates, Some read
+                    | _ -> claimedRangesForManifestBlockNewestFirst requestContext.SessionForScope block.Address, None
+
                 let validatedCandidates = ResizeArray<ClaimedReuseRange * ContentBlockMetadata>()
                 let mutable firstError = None
                 let mutable candidateIndex = 0
@@ -682,13 +747,25 @@ module Storage =
                                         correlationId
                                 )
                     else
-                        let metadataActor =
-                            grainFactory.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(
-                                Grace.Actors.ContentBlockMetadataActorKey.Create claimedRange.StoragePoolId claimedRange.ContentBlockAddress,
-                                correlationId
-                            )
+                        let read =
+                            match prefetched with
+                            | Some read -> read
+                            | None -> readClaimedMetadata claimedRange correlationId
 
-                        let! authoritativeMetadata = metadataActor.Get correlationId
+                        if
+                            prefetched.IsNone
+                            && not read.IsCompleted
+                            && candidates.Length = 1
+                            && index + 1 < manifestBlocks.Length
+                        then
+                            startFollowingClaimedMetadataReads requestContext.SessionForScope manifestBlocks index correlationId pending
+
+                            if pending.Count > 0 then
+                                // Drain the group, then await each task in manifest order so a later exception cannot mask an earlier error.
+                                let group = Task.WhenAll(pending |> Seq.map (fun (_, later) -> later :> Task))
+                                do! group.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+
+                        let! authoritativeMetadata = read
 
                         match authoritativeMetadata with
                         | None ->
