@@ -2344,16 +2344,60 @@ module Watch =
         else
             differences, true
 
+    /// Finds the first tracked file for each resolved path within one batch of completed uploads.
+    let private createUploadedFileLookup (status: GraceStatus) =
+        let comparison = watchPathComparison
+        let versions = lazy status.Index.Values
+        let fileCount = lazy (versions.Value |> Seq.sumBy (fun version -> version.Files.Count))
+        let mutable filesExamined = 0L
+
+        // Each status read supplies fresh file lists. Keep the first equivalent path in the same order as the scan.
+        let filesByPath =
+            lazy
+                let files = Dictionary<string, LocalFileVersion>(fileCount.Value, stringComparerForWatchPathComparison comparison)
+
+                for version in versions.Value do
+                    for file in version.Files do
+                        files.TryAdd(normalizeRelativePath file.RelativePath, file) |> ignore
+
+                files
+
+        fun relativePath ->
+            // A final-file read can resume under a different path comparison policy.
+            let activeComparison = watchPathComparison
+
+            if activeComparison <> comparison then
+                tryFindTrackedFileWithComparison activeComparison status relativePath
+            else
+                let path = normalizeRelativePath relativePath
+
+                // Skip counting on the first lookup. Early hits can stay cheap even in a large batch.
+                // Build the index once earlier lookups have examined the equivalent of three full scans.
+                if not versions.IsValueCreated || filesExamined < 3L * int64 fileCount.Value then
+                    let matches = Predicate<LocalFileVersion>(fun file -> String.Equals(normalizeRelativePath file.RelativePath, path, comparison))
+
+                    versions.Value
+                    |> Seq.tryPick (fun version ->
+                        let files = version.Files
+                        let index = files.FindIndex(matches)
+                        filesExamined <- filesExamined + int64 (if index < 0 then files.Count else index + 1)
+                        if index < 0 then None else Some files[index])
+                else
+                    match filesByPath.Value.TryGetValue(path) with
+                    | true, file -> Some file
+                    | false, _ -> None
+
     /// Derives add and change differences from uploads already completed by the watch loop.
     let private deriveUploadedFileDifferences (status: GraceStatus) (processedFilePaths: seq<RelativePath>) =
         task {
             let differences = List<FileSystemDifference>()
             let unresolvedFilePaths = List<RelativePath>()
+            let findTrackedFile = createUploadedFileLookup status
 
             for relativePath in processedFilePaths |> distinctNormalizedRelativePathsForWatch do
                 match! tryFindUploadedFinalFileVersion relativePath with
                 | UploadedFinalFileVersionFound uploadedFileVersion ->
-                    match tryFindTrackedFile status uploadedFileVersion.RelativePath with
+                    match findTrackedFile uploadedFileVersion.RelativePath with
                     | Some trackedFile when uploadedFileContentChanged trackedFile uploadedFileVersion ->
                         recordUploadedFileVersionForCanonicalPath trackedFile.RelativePath uploadedFileVersion
                         differences.Add(FileSystemDifference.Create Change FileSystemEntryType.File trackedFile.RelativePath)
