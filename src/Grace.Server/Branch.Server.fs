@@ -3798,10 +3798,10 @@ module Branch =
                                 match parentBranch with
                                 | Some _ when not canReadParent ->
                                     return!
-                                        context
-                                        |> returnResult
-                                            StatusCodes.Status403Forbidden
-                                            (GraceError.Create "You don't have permission to read this Branch's parent Branch." correlationId)
+                                        (setStatusCode StatusCodes.Status403Forbidden
+                                         >=> text "You don't have permission to read this Branch's parent Branch.")
+                                            earlyReturn
+                                            context
                                 | Some parentBranchDto ->
                                     return!
                                         context

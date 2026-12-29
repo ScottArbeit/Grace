@@ -3077,13 +3077,26 @@ type BranchServer() =
                 Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{fst request} for a missing Branch: {missingBody}")
                 Assert.That((deserialize<GraceError> body).Error, Is.EqualTo((deserialize<GraceError> missingBody).Error), fst request)
 
-            for request in routes do
-                let! _ = returnValueAsync repositoryReader request
-                ()
+            let! parentForReader = returnValueAsync repositoryReader (getParentBranch granted.BranchId)
+            Assert.That(parentForReader, Does.Contain $"{main.BranchId}")
 
+            // Both readers get the same data, and it is the Save's own.
             for request in referenceRoutes granted.BranchId grantedReferenceId @ ownRoutes granted.BranchId do
-                let! _ = returnValueAsync branchReader request
-                ()
+                let! forReader = returnValueAsync repositoryReader request
+                let! forBranchReader = returnValueAsync branchReader request
+                Assert.That(forBranchReader, Is.EqualTo forReader, fst request)
+
+                match fst request with
+                | "/branch/getReference"
+                | "/branch/getReferences"
+                | "/branch/getSaves" -> Assert.That(forBranchReader, Does.Contain $"{grantedReferenceId}", fst request)
+                | "/branch/getEvents" -> Assert.That(forBranchReader, Does.Contain $"{granted.BranchId}", fst request)
+                | _ -> ()
+
+            for request, missingRequest in List.zip (referenceRoutes granted.BranchId grantedReferenceId) (referenceRoutes granted.BranchId (Guid.NewGuid())) do
+                let! found = returnValueAsync branchReader request
+                let! missing = returnValueAsync branchReader missingRequest
+                Assert.That(found, Is.Not.EqualTo missing, $"{fst request}: the Branch's own Reference is found.")
 
             // A Reference on a Branch the caller can't read answers as one that doesn't exist.
             for request, missingRequest in List.zip (referenceRoutes granted.BranchId otherReferenceId) (referenceRoutes granted.BranchId (Guid.NewGuid())) do
@@ -3096,8 +3109,7 @@ type BranchServer() =
             // The caller already knows the parent's ID from their own Branch, so the refusal says what is missing.
             let! parentStatus, parentBody = postAsync branchReader (getParentBranch granted.BranchId)
             Assert.That(parentStatus, Is.EqualTo HttpStatusCode.Forbidden, parentBody)
-            Assert.That((deserialize<GraceError> parentBody).Error, Does.Contain "parent Branch")
-            Assert.That(parentBody, Does.Not.Contain $"{main.BranchName}\"")
+            Assert.That(parentBody, Is.EqualTo "You don't have permission to read this Branch's parent Branch.")
 
             do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId $"{main.BranchId}" branchReaderId "BranchReader"
             let! parent = returnValueAsync branchReader (getParentBranch granted.BranchId)
