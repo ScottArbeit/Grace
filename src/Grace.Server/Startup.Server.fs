@@ -2585,7 +2585,6 @@ module Application =
             if env.IsDevelopment() then app.UseDeveloperExceptionPage() |> ignore
 
             app
-                //.UseMiddleware<FakeMiddleware>()
                 .UseMiddleware<HttpSecurityHeadersMiddleware>()
                 .UseW3CLogging()
                 .UseMiddleware<CorrelationIdMiddleware>()
@@ -2632,7 +2631,6 @@ module Application =
                         :> Task)
                 )
                 .UseStatusCodePages()
-                //.UseMiddleware<TimingMiddleware>()
                 .UseMiddleware<ValidateIdsMiddleware>()
                 // A handler that lets a failure escape still answers the retryable 503 when a visibility check could not run.
                 .Use(

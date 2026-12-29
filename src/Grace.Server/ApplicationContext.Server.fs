@@ -45,9 +45,6 @@ module ApplicationContext =
     let mutable private configuration: IConfiguration = null
     let Configuration () : IConfiguration = configuration
 
-    /// Global dictionary of timing information for each request.
-    let timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
-
     /// Orleans client instance for the application.
     let mutable grainFactory: IGrainFactory = null
 
@@ -453,7 +450,6 @@ module ApplicationContext =
                 setCosmosClient cosmosClient
                 Grace.Actors.Context.localEmulatorClient <- if emulatorConfigured then cosmosClient else null
                 setCosmosContainer cosmosContainer
-                setTimings timings
 
                 configurePubSubSettings () |> setPubSubSettings
 
