@@ -2745,7 +2745,7 @@ module PromotionSet =
                                 (GraceError.Create
                                     "Approval policy is invalid for apply because RequiredResponder is blank or policy identity is invalid."
                                     metadata.CorrelationId)
-                                    .enhance ("ApprovalSummary", summary)
+                                |> withApprovalSummary summary
                             )
                     | Error (MultipleMatchingApprovalPolicies matchingPolicies) ->
                         let summary =
@@ -2763,7 +2763,7 @@ module PromotionSet =
                                     "Multiple enabled approval policies match promotion apply scope; apply requires exactly one."
                                     metadata.CorrelationId)
                                     .enhance ("ApprovalPolicyCount", matchingPolicies.Length))
-                                    .enhance ("ApprovalSummary", summary)
+                                |> withApprovalSummary summary
                             )
                     | Ok Option.None ->
                         return
@@ -2813,7 +2813,7 @@ module PromotionSet =
                             return
                                 Error(
                                     (GraceError.Create "Approval request is not valid for the current apply attempt." metadata.CorrelationId)
-                                        .enhance ("ApprovalSummary", summary)
+                                    |> withApprovalSummary summary
                                 )
                         | Option.Some request when
                             request.Status = ApprovalRequestStatus.Approved
@@ -2835,7 +2835,7 @@ module PromotionSet =
                             return
                                 Error(
                                     (GraceError.Create "Approval is required before apply can continue." metadata.CorrelationId)
-                                        .enhance ("ApprovalSummary", summary)
+                                    |> withApprovalSummary summary
                                 )
                         | Option.Some request ->
                             /// Coordinates state logic for the PromotionSet actor.
@@ -2853,7 +2853,7 @@ module PromotionSet =
                             return
                                 Error(
                                     (GraceError.Create message metadata.CorrelationId)
-                                        .enhance ("ApprovalSummary", summary)
+                                    |> withApprovalSummary summary
                                 )
                         | Option.None ->
                             match! this.CreatePendingApprovalRequest({ requestTemplate with ApprovalRequestId = approvalRequestId }, metadata) with
@@ -2870,7 +2870,7 @@ module PromotionSet =
                                 return
                                     Error(
                                         (GraceError.Create "Approval is required before apply can continue." metadata.CorrelationId)
-                                            .enhance ("ApprovalSummary", summary)
+                                        |> withApprovalSummary summary
                                     )
             }
 

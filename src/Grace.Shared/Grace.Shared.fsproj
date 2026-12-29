@@ -104,6 +104,7 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="Grace.CLI.Tests" />
+        <InternalsVisibleTo Include="Grace.Actors" />
     </ItemGroup>
 
     <ItemGroup>
