@@ -235,6 +235,7 @@ type Owner() =
 
             let! stored = getOwnerAsync createdOwnerId
             Assert.That(stored.DeletedAt.IsNone, Is.True)
+            do! PublishedAnswerCheck.SaveForSdkDecoders("owner-delete.json", deleted)
         }
 
     /// Verifies the set type to public scenario.

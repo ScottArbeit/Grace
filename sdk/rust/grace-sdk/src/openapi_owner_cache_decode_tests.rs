@@ -12,6 +12,38 @@ use std::collections::HashMap;
 
 const ANSWERS_JSON: &str = include_str!("../../../../test-vectors/sdk/owner-cache-answers.json");
 
+/// Decode the same saved HTTP bodies as Python, without reserializing the JSON.
+#[test]
+#[ignore = "requires GRACE_SDK_RESPONSE_DIRECTORY from the hosted Owner and Cache tests"]
+fn saved_owner_and_cache_responses() {
+    let directory =
+        std::path::PathBuf::from(std::env::var_os("GRACE_SDK_RESPONSE_DIRECTORY").unwrap());
+    let read = |name: &str| std::fs::read(directory.join(name)).unwrap();
+    let body = read("owner-delete.json");
+    let deleted: GraceReturnValueOfString = serde_json::from_slice(&body).unwrap();
+    let prepared: GraceReturnValueOfDirectoryVersionZipPreparation =
+        serde_json::from_slice(&read("prepareDirectoryVersionZip.json")).unwrap();
+    let source: GraceReturnValueOfDirectoryVersionZipFillSource =
+        serde_json::from_slice(&read("redeemDirectoryVersionZipFill.json")).unwrap();
+    assert_eq!(
+        deleted.return_value,
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["ReturnValue"]
+    );
+    assert!(!prepared.return_value.permit.is_empty());
+    assert!(!source.return_value.source_uri.is_empty());
+    assert_eq!(prepared.return_value.artifact, source.return_value.artifact);
+}
+
+/// Check UUID validation independently of the string returned by delete.
+#[test]
+fn malformed_owner_id_is_rejected() {
+    let mut answers: serde_json::Value = serde_json::from_str(ANSWERS_JSON).unwrap();
+    let owner = &mut answers["LiveOwner"];
+    owner["ReturnValue"]["OwnerId"] = "not-a-uuid".into();
+    let error = serde_json::from_value::<GraceReturnValueOfOwnerDto>(owner.take()).unwrap_err();
+    assert!(error.to_string().contains("UUID"));
+}
+
 /// Reads one named answer as the type the generated client returns for its route.
 fn decode<T: serde::de::DeserializeOwned>(name: &str) -> T {
     let mut answers: HashMap<String, serde_json::Value> =

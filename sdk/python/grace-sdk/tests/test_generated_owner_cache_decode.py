@@ -2,6 +2,7 @@
 # Grace's F# types and JSON options produced that file, and the Rust SDK decodes the same file, so neither check depends
 # on a generated serializer. No request is sent.
 import json
+import os
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,34 @@ def decode(name, response_type):
 
 
 class GeneratedOwnerCacheDecodeTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("GRACE_SDK_RESPONSE_DIRECTORY"), "requires saved HTTP responses")
+    def test_saved_owner_and_cache_responses(self):
+        """Decode the deletion and the matching ZIP responses without logging permits or source URLs."""
+        directory = Path(os.environ["GRACE_SDK_RESPONSE_DIRECTORY"])
+        client = ApiClient()
+
+        def saved(name, response_type):
+            """Pass the original UTF-8 text to the generated decoder."""
+            body = (directory / name).read_bytes().decode("utf-8")
+            try:
+                return client.deserialize(body, response_type, "application/json").return_value
+            except Exception:
+                raise AssertionError(f"Could not decode {name}") from None
+
+        deleted = saved("owner-delete.json", "GraceReturnValueOfString")
+        prepared = saved("prepareDirectoryVersionZip.json", "GraceReturnValueOfDirectoryVersionZipPreparation")
+        source = saved("redeemDirectoryVersionZipFill.json", "GraceReturnValueOfDirectoryVersionZipFillSource")
+        self.assertIsInstance(deleted, str)
+        self.assertTrue(prepared.permit and source.source_uri)
+        self.assertEqual(prepared.artifact, source.artifact)
+
+    def test_malformed_owner_id_is_rejected(self):
+        """Check UUID validation separately because delete returns text."""
+        malformed = dict(ANSWERS["LiveOwner"])
+        malformed["ReturnValue"] = dict(malformed["ReturnValue"], OwnerId="not-a-uuid")
+        with self.assertRaisesRegex(ValidationError, "uuid_parsing"):
+            ApiClient().deserialize(json.dumps(malformed), "GraceReturnValueOfOwnerDto", "application/json")
+
     def test_owner_dates_decode_as_null_or_a_time(self):
         noon = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
 

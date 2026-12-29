@@ -13,6 +13,18 @@ type PublishedAnswerCheck(inner: HttpMessageHandler) =
     /// The checked-in description, read once.
     static let document = lazy (PublishedSchema.load "Grace.OpenAPI.yaml")
 
+    /// Save the original bytes only in a private directory supplied for this run. Never replace an earlier answer.
+    static member SaveForSdkDecoders(fileName: string, response: HttpResponseMessage) =
+        task {
+            match Environment.GetEnvironmentVariable "GRACE_SDK_RESPONSE_DIRECTORY" with
+            | null
+            | "" -> ()
+            | directory ->
+                let! bytes = response.Content.ReadAsByteArrayAsync()
+                use stream = IO.File.Open(IO.Path.Combine(directory, fileName), IO.FileMode.CreateNew, IO.FileAccess.Write)
+                stream.Write(bytes)
+        }
+
     /// Creates a client for the shared server whose answers are checked.
     static member CreateClient(baseAddress: Uri) = new HttpClient(new PublishedAnswerCheck(new SocketsHttpHandler()), BaseAddress = baseAddress)
 

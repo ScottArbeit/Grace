@@ -1802,6 +1802,10 @@ type CacheServerIntegrationTests() =
             Assert.That(redemptionResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! redemptionEnvelope = deserializeContent<GraceReturnValue<DirectoryVersionZipFillSource>> redemptionResponse
             Assert.That(Uri.IsWellFormedUriString(redemptionEnvelope.ReturnValue.SourceUri, UriKind.Absolute), Is.True)
+
+            if relativePath = "." then
+                do! PublishedAnswerCheck.SaveForSdkDecoders("prepareDirectoryVersionZip.json", preparationResponse)
+                do! PublishedAnswerCheck.SaveForSdkDecoders("redeemDirectoryVersionZipFill.json", redemptionResponse)
         }
 
     /// Proves access revoked after artifact preparation still prevents the prepared SAS from leaving Server.
