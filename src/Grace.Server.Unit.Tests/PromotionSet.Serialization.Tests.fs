@@ -1169,6 +1169,7 @@ type PromotionSetQueueRecoveryTests() =
 
         ActorTestHarness.withActorContext factory (fun () ->
             task {
+                use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 10.)
                 let metadata id = EventMetadata.New id "tester"
                 let q id event : PromotionQueueEvent = { Event = event; Metadata = metadata id }
 
@@ -1217,11 +1218,20 @@ type PromotionSetQueueRecoveryTests() =
                                          if status = "Ready" then e "old" (StepsUpdated([], terminal)) ]
                     ]
 
+                // Recompute schedules RunAdmitted through the activation's Orleans self-reference.
                 for id, document in documents do
-                    let sa = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
-                    ActorTestHarness.attachGrain sa (GrainId.Create("promotionset", string id)) factory ignore
-                    do! sa.OnActivateAsync CancellationToken.None
-                    actors.Add(id, sa)
+                    let actor = silo.GrainFactory.GetGrain<IPromotionSetActor> id
+
+                    let events =
+                        ActorTestHarness.fromCosmosGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(
+                            unbox<string> document.Document.Value
+                        )
+
+                    silo.Storage.Seed(actor.GetGrainId(), events)
+                    actors.Add(id, actor)
+
+                let writes = Collections.Concurrent.ConcurrentQueue<GrainId>()
+                silo.Storage.BeforeWrite <- writes.Enqueue
 
                 let actor = actors[a]
                 let! rejected = queue.Handle (PromotionQueueCommand.Dequeue a) (metadata "apply")
@@ -1240,7 +1250,7 @@ type PromotionSetQueueRecoveryTests() =
                     | Error error -> Assert.Fail(error.Error)
                     | Ok result ->
                         Assert.That(result.ReturnValue, Does.Contain("already applied"))
-                        Assert.That(result.Properties["Status"], Is.EqualTo("Succeeded"))
+                        Assert.That(string result.Properties["Status"], Is.EqualTo("Succeeded"))
 
                         match command with
                         | PromotionSetCommand.Apply _ -> Assert.That(string result.Properties[nameof ReferenceId], Is.EqualTo(string terminal))
@@ -1287,14 +1297,18 @@ type PromotionSetQueueRecoveryTests() =
                 let! history = queue.GetEvents "history"
                 Assert.That(history.Count, Is.EqualTo(5), "A rejected event must not leak into the next write.")
 
-                for _, document in documents do
-                    Assert.That(document.Writes, Is.Zero)
+                Assert.That(writes, Is.Empty, "Retry must not rewrite any PromotionSet history.")
 
                 let! dto = actor.Get "after"
                 Assert.That(string dto.Status, Is.EqualTo(status))
 
-                // Lose a reply after storage accepts a change. The retiring actor cannot vouch for either outcome.
+                // Keep the retiring activation available for inspection after a lost reply. Orleans would
+                // otherwise replace it before GetOutcome could observe the uncertain write.
                 let _, document = documents |> List.find (fun (id, _) -> id = b)
+                let retiring = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
+                ActorTestHarness.attachGrain retiring (actors[b].GetGrainId()) factory ignore
+                do! retiring.OnActivateAsync CancellationToken.None
+                actors[b] <- retiring
                 document.AfterCommit <- fun _ -> failwith "Lost PromotionSet acknowledgement"
                 let! failed = actors[b].Handle (PromotionSetCommand.DeleteLogical(true, "uncertain")) (metadata "uncertain")
                 Assert.That(Result.isError failed, Is.True)

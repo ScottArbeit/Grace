@@ -698,6 +698,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member _.RepositoryId = repositoryId
     member _.Earlier = earlierTerminal
     member val Overlap = false with get, set
+    /// Give each input its own Promotion and file on the original Branch tree.
+    member val InputCount = 1 with get, set
     member _.Versions = versions
     member val BeforeTerminalReply: Guid -> Task = (fun _ -> Task.CompletedTask) with get, set
     member val Publishing = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -739,6 +741,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
     /// Persist Private Reference creation in real grains before the offline publisher fails.
     member val PersistPrivateReferences = false with get, set
+
+    /// Private contributor-owned sets are hidden from callers outside the creator's audience.
+    member val SetOwnership = ResourceOwnership.RepositoryOwned with get, set
 
     /// Read back the serialized streams, excluding lookups that never wrote a Reference.
     member _.StoredReferenceEvents() =
@@ -997,6 +1002,35 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 let steps =
                     if not this.Overlap then
                         steps
+                    elif this.InputCount > 1 && setId = appliedSetId then
+                        [
+                            for index in 1 .. this.InputCount do
+                                let source = { (promotion 12L [ ReferenceLinkType.BasedOn earlierTerminal.ReferenceId ]) with BranchId = Guid.NewGuid() }
+                                inputs[source.ReferenceId] <- source
+
+                                let root =
+                                    DirectoryVersion(
+                                        DirectoryVersionId = source.DirectoryId,
+                                        RepositoryId = repositoryId,
+                                        RelativePath = Grace.Shared.Constants.RootDirectoryPath
+                                    )
+
+                                let path = $"input-{index}.txt"
+                                root.Files.Add(trees[0].DirectoryVersion.Files[0])
+                                root.Files.Add(FileVersion(RelativePath = path, Sha256Hash = $"sha-{path}", Blake3Hash = PublicationFiles.digest path))
+                                versions[source.DirectoryId] <- { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
+
+                                yield
+                                    { step with
+                                        Order = index - 1
+                                        StepId = Guid.NewGuid()
+                                        OriginalPromotion =
+                                            { BranchId = source.BranchId; ReferenceId = source.ReferenceId; DirectoryVersionId = source.DirectoryId }
+                                        OriginalBaseDirectoryVersionId = roots[0]
+                                        ComputedAgainstBaseDirectoryVersionId = roots[0]
+                                        AppliedDirectoryVersionId = source.DirectoryId
+                                    }
+                        ]
                     else
                         let root = if setId = appliedSetId then roots[1] else roots[2]
 
@@ -1033,7 +1067,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                     repositoryId,
                                     branchId,
                                     visibility,
-                                    ResourceOwnership.RepositoryOwned,
+                                    this.SetOwnership,
                                     Option.Some(UserId "original-creator")
                                 )
                             )
@@ -1142,6 +1176,13 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                            || isAppliedSet context.TargetId
                            || context.TargetId = this.OtherGrainId then
                             locations[context.TargetId] <- context.TargetContext.Address.SiloAddress
+
+                        if isAppliedSet context.TargetId && context.MethodName = "Apply" then
+                            this.ApplyCalls.Enqueue((context.Request.GetArgument(1) :?> EventMetadata).Principal)
+
+                        if (isAppliedSet context.TargetId || context.TargetId = this.OtherGrainId) && context.MethodName = "Recompute" then
+                            this.Notifications.Enqueue context.TargetId
+                            if isAppliedSet context.TargetId then do! this.OnRecompute()
 
                         if (isAppliedSet context.TargetId
                             || context.TargetId = this.OtherGrainId)
@@ -1645,6 +1686,7 @@ type BranchMarkForRecomputeSiloTests() =
                             let handler =
                                 match context.Request.Path.Value.ToLowerInvariant() with
                                 | "/promotion-set/apply" -> Grace.Server.PromotionSet.Apply
+                                | "/promotion-set/recompute" -> Grace.Server.PromotionSet.Recompute
                                 | "/branch/get" -> Grace.Server.Branch.Get
                                 | "/directory/get" -> Grace.Server.DirectoryVersion.Get
                                 | other -> failwith other
@@ -1670,6 +1712,168 @@ type BranchMarkForRecomputeSiloTests() =
                 Grace.SDK.Auth.clearTokenProvider ()
                 Environment.SetEnvironmentVariable(key, previous)
         }
+
+    /// A private set must look missing even while its creator is applying it. The offline publisher then fails.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PrivateApplyHidesOverlapAndReturnsPublicationFailure() =
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+        fixture.PersistPrivateReferences <- true
+        fixture.SetOwnership <- ResourceOwnership.ContributorOwned
+
+        fixture.Run(
+            TimeSpan.FromSeconds 30.,
+            gateLimit,
+            applyCorrelation,
+            (fun _ ->
+                serve fixture (fun () ->
+                    task {
+                        let entered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                        let release = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        fixture.Storage.HoldWrite <-
+                            fun grain ->
+                                if grain = fixture.AppliedGrainId && entered.TrySetResult() then
+                                    release.Task.WaitAsync(gateLimit)
+                                else
+                                    Task.CompletedTask
+
+                        let actor =
+                            Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId applyCorrelation
+
+                        let pending = actor.Apply Option.None (EventMetadata.New applyCorrelation "original-creator")
+
+                        try
+                            do! entered.Task.WaitAsync(gateLimit)
+
+                            let! hidden =
+                                Grace.SDK.PromotionSet.Recompute(
+                                    PromotionSet.RecomputePromotionSetParameters(
+                                        RepositoryId = string fixture.RepositoryId,
+                                        PromotionSetId = string fixture.AppliedSetId,
+                                        CorrelationId = "hidden"
+                                    )
+                                )
+
+                            match hidden with
+                            | Ok _ -> Assert.Fail "A private PromotionSet was visible."
+                            | Error error ->
+                                Assert.That(string error.Properties["StatusCode"], Is.EqualTo "BadRequest")
+                                Assert.That(error.Error, Is.EqualTo "PromotionSet does not exist.")
+                        finally
+                            release.TrySetResult() |> ignore
+
+                        let! result = pending
+
+                        match result with
+                        | Ok _ -> Assert.Fail "The offline publisher unexpectedly succeeded."
+                        | Error error -> Assert.That(error.Exception.Message, Does.Contain "Reference Created publication requires Azure Service Bus")
+
+                        Assert.That(fixture.AppliedEvents(), Is.Empty)
+                    })),
+            twoSilos = true
+        )
+
+    /// Hold the first write of each operation beyond the ordinary Orleans deadline. The Branch has
+    /// moved since these 50 inputs were selected, so Recompute has to merge every file.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SlowPromotionSetOperationsReturnTheirCommittedResults() =
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+        fixture.Overlap <- true
+        fixture.InputCount <- 50
+        let repository = string fixture.RepositoryId
+        let id = string fixture.AppliedSetId
+
+        let apply label =
+            Grace.SDK.PromotionSet.Apply(PromotionSet.ApplyPromotionSetParameters(RepositoryId = repository, PromotionSetId = id, CorrelationId = label))
+
+        let recompute label =
+            Grace.SDK.PromotionSet.Recompute(
+                PromotionSet.RecomputePromotionSetParameters(RepositoryId = repository, PromotionSetId = id, CorrelationId = label)
+            )
+
+        fixture.Run(
+            TimeSpan.FromSeconds 60.,
+            TimeSpan.FromSeconds 95.,
+            applyCorrelation,
+            (fun _ ->
+                serve fixture (fun () ->
+                    task {
+                        let branch = fixture.Branch "advance"
+                        let! before = branch.Get "before"
+                        let moved = fixture.Versions[fixture.Roots[2]].DirectoryVersion
+
+                        let! advanced =
+                            branch.Handle
+                                (BranchCommand.Promote(
+                                    Guid.NewGuid(),
+                                    moved.DirectoryVersionId,
+                                    moved.Sha256Hash,
+                                    moved.Blake3Hash,
+                                    ReferenceText "advance",
+                                    Option.None,
+                                    before.LatestPromotion.ReferenceId
+                                ))
+                                (EventMetadata.New "advance" "bob")
+
+                        value advanced |> ignore
+
+                        let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "read"
+
+                        for label, send in [ "recompute", recompute; applyCorrelation, apply ] do
+                            let entered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            fixture.Storage.HoldWrite <-
+                                fun grain ->
+                                    if grain = fixture.AppliedGrainId && entered.TrySetResult() then
+                                        Task.Delay(TimeSpan.FromSeconds 65.)
+                                    else
+                                        Task.CompletedTask
+
+                            let elapsed = Diagnostics.Stopwatch.StartNew()
+                            let pending = send label
+                            let! _ = Task.WhenAny(entered.Task, pending :> Task).WaitAsync(gateLimit)
+
+                            if pending.IsCompleted then
+                                let! early = pending
+                                Assert.Fail($"Expected a write for {label}: {serialize early}")
+
+                            let read = actor.Get "ordinary"
+
+                            for operation in [ apply; recompute ] do
+                                let watch = Diagnostics.Stopwatch.StartNew()
+                                let! overlap = (operation label).WaitAsync(gateLimit)
+
+                                match overlap with
+                                | Ok _ -> Assert.Fail "An overlapping command succeeded."
+                                | Error error ->
+                                    TestContext.Out.WriteLine($"{label} overlap {watch.Elapsed}: {serialize error}")
+                                    Assert.That(string error.Properties["StatusCode"], Is.EqualTo "Conflict")
+                                    Assert.That(error.Error, Is.EqualTo Grace.Actors.PromotionSet.OperationInProgress)
+
+                            Assert.That(read.IsCompleted, Is.False)
+
+                            try
+                                let! _ = read
+                                Assert.Fail "Get bypassed the operation or used its longer timeout."
+                            with :? TimeoutException as ex ->
+                                TestContext.Out.WriteLine($"Get timed out after {elapsed.Elapsed}: {ex.Message}")
+
+                            let! result = pending
+                            TestContext.Out.WriteLine($"{label} returned after {elapsed.Elapsed}: {serialize result}")
+                            value result |> ignore
+                            Assert.That(elapsed.Elapsed.TotalSeconds, Is.GreaterThan 60.)
+                            let! dto = actor.Get "completed"
+                            Assert.That(dto.Steps.Length, Is.EqualTo 50)
+
+                        let! retry = apply "retry"
+                        Assert.That(value retry, Does.Contain "already applied")
+                        Assert.That(fixture.AppliedEvents(), Has.Length.EqualTo 1)
+                        let! after = branch.Get "after"
+                        let finalTree = fixture.Versions[after.LatestPromotion.DirectoryId].DirectoryVersion
+                        Assert.That(finalTree.Files.Count, Is.EqualTo 52)
+                    })),
+            twoSilos = true
+        )
 
     /// A completed Branch read must name exactly the old or committed tree, even while step References exist.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

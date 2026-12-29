@@ -25,11 +25,15 @@ type PromotionSet() =
 
     /// Requests server-side step recomputation for a promotion set.
     static member public Recompute(parameters: RecomputePromotionSetParameters) =
-        postServer<RecomputePromotionSetParameters, string> (parameters |> ensureCorrelationIdIsSet, "promotion-set/recompute")
+        postServerWithExtraTime<RecomputePromotionSetParameters, string>
+            (System.TimeSpan.FromMinutes 6.)
+            (parameters |> ensureCorrelationIdIsSet, "promotion-set/recompute")
 
     /// Applies a promotion set.
     static member public Apply(parameters: ApplyPromotionSetParameters) =
-        postServer<ApplyPromotionSetParameters, string> (parameters |> ensureCorrelationIdIsSet, "promotion-set/apply")
+        postServerWithExtraTime<ApplyPromotionSetParameters, string>
+            (System.TimeSpan.FromMinutes 7.)
+            (parameters |> ensureCorrelationIdIsSet, "promotion-set/apply")
 
     /// Resolves blocked promotion set conflicts.
     static member public ResolveConflicts(parameters: ResolvePromotionSetConflictsParameters) =

@@ -40,6 +40,10 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// The server returns this conflict only after checking the caller's visibility.
+    [<Literal>]
+    let OperationInProgress = "A Recompute or Apply is already in progress for this PromotionSet."
+
     /// A delayed query can still return an earlier Assign. Compute and Apply need both values from the same visible Promotion.
     let internal selectCurrentPromotion
         (workflow: PromotionSetDto)
@@ -742,6 +746,9 @@ module PromotionSet =
         let mutable outcomeUnknown = false
         // A timeout can outlive the Branch call while the callback is still awaiting storage.
         let mutable committing = false
+        // Admission can interleave. Only the ordinary RunAdmitted turn can consume this request and write events.
+        let mutable admitted: (Guid * PromotionSetCommand * EventMetadata) option = Option.None
+        let mutable running = false
         let mutable pendingCommit: (Guid * ReferenceId * (unit -> Task<bool>)) option = Option.None
 
         /// Returns int environment setting data from the PromotionSet actor state or related storage.
@@ -3088,7 +3095,49 @@ module PromotionSet =
                                     | Error applyFailureError -> return Error applyFailureError
             }
 
+        /// Reserve the activation before yielding. Queue the mutation on this same grain, so Get and other
+        /// commands still wait for it. A lost reply must never release an operation that is still running.
+        member private this.Admit(command, metadata: EventMetadata) =
+            task {
+                if running || admitted.IsSome || committing then
+                    return Error(GraceError.Create OperationInProgress metadata.CorrelationId)
+                else
+                    let attempt = Guid.NewGuid()
+                    admitted <- Some(attempt, command, metadata)
+
+                    try
+                        return! this.AsReference<IPromotionSetActor>().RunAdmitted attempt
+                    finally
+                        match admitted with
+                        | Some(id, _, _) when id = attempt -> admitted <- Option.None
+                        | _ -> ()
+            }
+
         interface IPromotionSetActor with
+            /// Only the projection changes after a successful write. Leave the active correlation alone.
+            member _.GetForOperation() = Task.FromResult promotionSetDto
+
+            /// Admit an explicit or system-requested recomputation.
+            member this.Recompute reason metadata = this.Admit(PromotionSetCommand.RecomputeStepsIfStale reason, metadata)
+
+            /// Resolve policies through the existing Apply path.
+            member this.Apply callerUserId metadata = this.Admit(PromotionSetCommand.Apply([], callerUserId), metadata)
+
+            /// Consume the local request once. A delayed message cannot start work on another activation.
+            member this.RunAdmitted attempt =
+                task {
+                    match admitted with
+                    | Some(id, command, metadata) when id = attempt ->
+                        admitted <- Option.None
+                        running <- true
+
+                        try
+                            return! (this :> IPromotionSetActor).Handle command metadata
+                        finally
+                            running <- false
+                    | _ -> return invalidOp "The PromotionSet operation is no longer pending."
+                }
+
             /// Consume the waiting Apply callback once. A late or duplicate call cannot append Applied.
             member _.CommitApplied(attempt, terminal) =
                 match pendingCommit with

@@ -74,12 +74,9 @@ type PromotionQueueRepeatedEnqueueTests() =
                     match methodInfo.Name with
                     | "Exists" -> box (Task.FromResult true)
                     | "Get" -> box (Task.FromResult dto)
-                    | "Handle" ->
-                        match arguments[0] :?> PromotionSetCommand with
-                        | PromotionSetCommand.RecomputeStepsIfStale _ ->
-                            let result: GraceResult<string> = Ok(GraceReturnValue.Create "Recomputed." (arguments[1] :?> EventMetadata).CorrelationId)
-                            box (Task.FromResult result)
-                        | command -> failwith $"Unexpected PromotionSet command {command}."
+                    | "Recompute" ->
+                        let result: GraceResult<string> = Ok(GraceReturnValue.Create "Recomputed." (arguments[1] :?> EventMetadata).CorrelationId)
+                        box (Task.FromResult result)
                     | name -> failwith $"Unexpected PromotionSet call {name}.")
 
             let policy =

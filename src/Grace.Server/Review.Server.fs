@@ -1155,7 +1155,7 @@ module Review =
 
             let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSet.PromotionSetId graceIds.RepositoryId correlationId
 
-            match! promotionSetActorProxy.Handle (PromotionSetCommand.RecomputeStepsIfStale(Option.Some "candidate retry")) metadata with
+            match! promotionSetActorProxy.Recompute (Option.Some "candidate retry") metadata with
             | Error error -> return Error error
             | Ok result when
                 result.Properties.ContainsKey("Status")
@@ -1241,7 +1241,7 @@ module Review =
 
             let gateReason = $"candidate gate rerun ({gateName.Trim()})"
 
-            match! promotionSetActorProxy.Handle (PromotionSetCommand.RecomputeStepsIfStale(Option.Some gateReason)) metadata with
+            match! promotionSetActorProxy.Recompute (Option.Some gateReason) metadata with
             | Ok _ ->
                 return
                     Ok(

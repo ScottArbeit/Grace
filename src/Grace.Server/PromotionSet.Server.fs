@@ -396,7 +396,11 @@ module PromotionSet =
                 let! canHandle =
                     if requireObservable then
                         task {
-                            let! promotionSet = actorProxy.Get correlationId
+                            let! promotionSet =
+                                match command with
+                                | PromotionSetCommand.RecomputeStepsIfStale _
+                                | PromotionSetCommand.Apply _ -> actorProxy.GetForOperation()
+                                | _ -> actorProxy.Get correlationId
 
                             if promotionSet.PromotionSetId = PromotionSetId.Empty then
                                 return false
@@ -480,6 +484,8 @@ module PromotionSet =
                                 else
                                     return Error(GraceError.Create Grace.Actors.PromotionSet.InputPromotionNotFoundMessage correlationId)
                             }
+                        | PromotionSetCommand.RecomputeStepsIfStale reason -> actorProxy.Recompute reason metadata
+                        | PromotionSetCommand.Apply([], caller) -> actorProxy.Apply caller metadata
                         | _ -> actorProxy.Handle command metadata
 
                     match commandResult with
@@ -504,7 +510,10 @@ module PromotionSet =
                             .enhance ("Path", context.Request.Path.Value)
                         |> ignore
 
-                        return! context |> result400BadRequest graceError
+                        if graceError.Error = Grace.Actors.PromotionSet.OperationInProgress then
+                            return! context |> returnResult StatusCodes.Status409Conflict graceError
+                        else
+                            return! context |> result400BadRequest graceError
             else
                 let! validationError = validationResults |> getFirstError
                 let graceError = GraceError.Create (QueueError.getErrorMessage validationError) correlationId
@@ -905,7 +914,7 @@ module PromotionSet =
                 else
                     match! queuePublisher (Scope.Repository(dto.OwnerId, dto.OrganizationId, dto.RepositoryId)) correlationId with
                     | Error error -> return Error error
-                    | Ok publisher -> return! actor.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New correlationId publisher)
+                    | Ok publisher -> return! actor.Apply Option.None (EventMetadata.New correlationId publisher)
         }
 
     /// Applies a promotion set.
