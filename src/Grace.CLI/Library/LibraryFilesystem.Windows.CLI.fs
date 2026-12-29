@@ -100,7 +100,19 @@ module internal LibraryWin32 =
 
     /// Opens a name relative to a folder handle already open, so nothing above that folder is looked up again.
     [<DllImport("ntdll.dll")>]
-    extern int NtCreateFile(nativeint& fileHandle, uint32 desiredAccess, ObjectAttributes& objectAttributes, IoStatusBlock& ioStatusBlock, nativeint allocationSize, uint32 fileAttributes, uint32 shareAccess, uint32 createDisposition, uint32 createOptions, nativeint eaBuffer, uint32 eaLength)
+    extern int NtCreateFile(
+        nativeint& fileHandle,
+        uint32 desiredAccess,
+        ObjectAttributes& objectAttributes,
+        IoStatusBlock& ioStatusBlock,
+        nativeint allocationSize,
+        uint32 fileAttributes,
+        uint32 shareAccess,
+        uint32 createDisposition,
+        uint32 createOptions,
+        nativeint eaBuffer,
+        uint32 eaLength
+    )
 
     /// Sets file information through an open handle; with FileRenameInformation it renames the entry the handle is on.
     [<DllImport("ntdll.dll")>]
@@ -111,12 +123,20 @@ module internal LibraryWin32 =
 
     /// Opens a file with the given access and sharing.
     [<DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)>]
-    extern SafeFileHandle CreateFileW(string fileName, uint32 desiredAccess, uint32 shareMode, nativeint securityAttributes, uint32 creationDisposition, uint32 flagsAndAttributes, nativeint templateFile)
+    extern SafeFileHandle CreateFileW(
+        string fileName,
+        uint32 desiredAccess,
+        uint32 shareMode,
+        nativeint securityAttributes,
+        uint32 creationDisposition,
+        uint32 flagsAndAttributes,
+        nativeint templateFile
+    )
 
     /// Sets file information through an open handle; with FileDispositionInfo it marks the file for deletion when the
     /// handle closes.
     [<DllImport("kernel32.dll", SetLastError = true)>]
-    extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass, byte [] information, uint32 size)
+    extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass, byte[] information, uint32 size)
 
     /// Returns the extended-length form of a path, which Win32 file functions need for paths over 260 characters when
     /// Windows long paths are off. .NET adds it for its own file calls, but a direct Win32 call has to add it itself.
@@ -171,9 +191,11 @@ module internal LibraryFilesystem =
         afterRead ()
         let after = FileInfo(path)
 
-        if stamp <> after.LastWriteTimeUtc
-           || length <> after.Length
-           || bytes <> File.ReadAllBytes(path) then
+        if
+            stamp <> after.LastWriteTimeUtc
+            || length <> after.Length
+            || bytes <> File.ReadAllBytes(path)
+        then
             invalidOp "Library source changed during its stable read."
 
         content bytes
@@ -218,8 +240,8 @@ module internal LibraryFilesystem =
     let private readCaptureSource read source =
         try
             read source
-        with
-        | :? IOException as ex when ex.HResult = 0x80070020 || ex.HResult = 0x80070021 -> raise CaptureSourceLocked
+        with :? IOException as ex when ex.HResult = 0x80070020 || ex.HResult = 0x80070021 ->
+            raise CaptureSourceLocked
 
     /// Checks the working file before deciding whether it needs a saved object.
     let captureIdentity path = readCaptureSource stableIdentity path
@@ -227,9 +249,7 @@ module internal LibraryFilesystem =
     /// Resolves a frozen locator under the configured object directory, independent of working-file placement.
     let objectPath (configuration: GraceConfiguration) (reference: SavedObject) =
         let root =
-            Path
-                .GetFullPath(configuration.ObjectDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar)
+            Path.GetFullPath(configuration.ObjectDirectory).TrimEnd(Path.DirectorySeparatorChar)
             + string Path.DirectorySeparatorChar
 
         let path = Path.GetFullPath(Path.Combine(root, reference.ObjectPath))
@@ -239,8 +259,7 @@ module internal LibraryFilesystem =
 
         let mutable parent = Path.GetDirectoryName path
 
-        while parent.Length
-              >= root.TrimEnd(Path.DirectorySeparatorChar).Length do
+        while parent.Length >= root.TrimEnd(Path.DirectorySeparatorChar).Length do
             if
                 (Directory.Exists(parent) || File.Exists(parent))
                 && File.GetAttributes(parent).HasFlag(FileAttributes.ReparsePoint)
@@ -256,20 +275,18 @@ module internal LibraryFilesystem =
         let stream = openStableSource (objectPath configuration reference)
 
         try
-            if streamIdentity stream <> reference.Content
-               || reference.Content.Size <= 0L then
+            if streamIdentity stream <> reference.Content || reference.Content.Size <= 0L then
                 invalidOp "Library saved object is missing, incomplete or corrupt; working-file bytes cannot replace it."
 
             stream.Position <- 0L
             stream
-        with
-        | _ ->
+        with _ ->
             stream.Dispose()
             reraise ()
 
     /// A range lock can interrupt a read after the source opened. Keep writes outside the source lock handler.
     let copyCaptureSource (source: Stream) (staged: Stream) =
-        let buffer = Buffers.ArrayPool<byte>.Shared.Rent (65536)
+        let buffer = Buffers.ArrayPool<byte>.Shared.Rent(65536)
 
         try
             /// Only the working file's read can defer capture.
@@ -280,20 +297,21 @@ module internal LibraryFilesystem =
                 staged.Write(buffer, 0, count)
                 count <- read source
         finally
-            Buffers.ArrayPool<byte>.Shared.Return (buffer)
+            Buffers.ArrayPool<byte>.Shared.Return(buffer)
 
     /// Publishes a complete verified snapshot before its caller can commit a saved operation.
     let captureObjectWith afterPublication (configuration: GraceConfiguration) relative expected =
         let sourcePath = Path.Combine(configuration.RootDirectory, relative)
 
-        Directory.CreateDirectory(configuration.ObjectDirectory)
-        |> ignore
+        Directory.CreateDirectory(configuration.ObjectDirectory) |> ignore
 
         let temporary = Path.Combine(configuration.ObjectDirectory, $"library-capture-{Guid.NewGuid():N}.tmp")
 
         try
             use source = readCaptureSource openStableSource sourcePath
-            if source.Length <= 0L then invalidOp "Library capture excludes empty files."
+
+            if source.Length <= 0L then
+                invalidOp "Library capture excludes empty files."
 
             do
                 use staged = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough)
@@ -302,9 +320,7 @@ module internal LibraryFilesystem =
 
             let captured = stableIdentity temporary
 
-            if captured <> expected
-               || readCaptureSource streamIdentity source
-                  <> captured then
+            if captured <> expected || readCaptureSource streamIdentity source <> captured then
                 invalidOp "Library source changed before object capture."
 
             let name = Grace.CLI.Services.getLocalObjectCacheFileName relative captured.Sha256Hash captured.Blake3Hash
@@ -312,8 +328,7 @@ module internal LibraryFilesystem =
 
             let target = objectPath configuration reference
 
-            Directory.CreateDirectory(Path.GetDirectoryName(target))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(target)) |> ignore
 
             objectPath configuration reference |> ignore
 
@@ -323,8 +338,7 @@ module internal LibraryFilesystem =
             else
                 try
                     File.Move(temporary, target, false)
-                with
-                | :? IOException when File.Exists target ->
+                with :? IOException when File.Exists target ->
                     use verified = openObject configuration reference
                     ()
 
@@ -332,7 +346,8 @@ module internal LibraryFilesystem =
             afterPublication reference
             reference
         finally
-            if File.Exists temporary then File.Delete temporary
+            if File.Exists temporary then
+                File.Delete temporary
 
     /// Captures or reuses immutable content under the existing configured object layout.
     let captureObject configuration relative expected = captureObjectWith ignore configuration relative expected
@@ -368,10 +383,12 @@ module internal LibraryFilesystem =
         fun (path: string) ->
             let name = Environment.GetEnvironmentVariable(SaveBeforeDisplaceNameVariable)
 
-            if not used.Value
-               && Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
-               && (String.IsNullOrEmpty name
-                   || String.Equals(Path.GetFileName path, name, StringComparison.OrdinalIgnoreCase)) then
+            if
+                not used.Value
+                && Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
+                && (String.IsNullOrEmpty name
+                    || String.Equals(Path.GetFileName path, name, StringComparison.OrdinalIgnoreCase))
+            then
                 match Environment.GetEnvironmentVariable(SaveBeforeDisplaceVariable) with
                 | null
                 | "" -> ()
@@ -393,10 +410,7 @@ module internal LibraryFilesystem =
         let folder = Path.GetDirectoryName path
         let name = Path.GetFileName path
 
-        let parentPath =
-            Path
-                .GetRelativePath(rootDirectory, folder)
-                .Replace('\\', '/')
+        let parentPath = Path.GetRelativePath(rootDirectory, folder).Replace('\\', '/')
 
         seq { 0 .. MaximumConflictAttempts - 1 }
         |> Seq.map (fun attempt -> Path.Combine(folder, Grace.Shared.Validation.Library.conflictName parentPath name operationId attempt))
@@ -404,11 +418,7 @@ module internal LibraryFilesystem =
     /// Returns the first conflict-copy path next to a Library file that nothing occupies.
     let private vacantConflictPath rootDirectory path operationId =
         conflictPaths rootDirectory path operationId
-        |> Seq.tryFind (fun candidate ->
-            not (
-                File.Exists candidate
-                || Directory.Exists candidate
-            ))
+        |> Seq.tryFind (fun candidate -> not (File.Exists candidate || Directory.Exists candidate))
         |> Option.defaultWith (fun () -> invalidOp $"Every conflict-copy name next to '{path}' is taken.")
 
     /// Runs after sync has hashed a displaced file and before it deletes it. Tests replace it to try to swap the file
@@ -424,22 +434,18 @@ module internal LibraryFilesystem =
         let handle =
             LibraryWin32.CreateFileW(
                 LibraryWin32.extendedPath path,
-                LibraryWin32.GenericRead
-                ||| LibraryWin32.DeleteAccess,
+                LibraryWin32.GenericRead ||| LibraryWin32.DeleteAccess,
                 0u,
                 0n,
                 LibraryWin32.OpenExisting,
-                LibraryWin32.SequentialScan
-                ||| LibraryWin32.OpenReparsePoint,
+                LibraryWin32.SequentialScan ||| LibraryWin32.OpenReparsePoint,
                 0n
             )
 
         if handle.IsInvalid then
             handle.Dispose()
             false
-        elif File
-                 .GetAttributes(handle)
-                 .HasFlag(FileAttributes.ReparsePoint) then
+        elif File.GetAttributes(handle).HasFlag(FileAttributes.ReparsePoint) then
             // Like every other Library path, sync doesn't follow or remove a link; it keeps it.
             handle.Dispose()
             false
@@ -456,22 +462,14 @@ module internal LibraryFilesystem =
     /// None when the file is already gone.
     let private moveAside rootDirectory (path: string) operationId =
         conflictPaths rootDirectory path operationId
-        |> Seq.filter (fun candidate ->
-            not (
-                File.Exists candidate
-                || Directory.Exists candidate
-            ))
+        |> Seq.filter (fun candidate -> not (File.Exists candidate || Directory.Exists candidate))
         |> Seq.tryPick (fun candidate ->
             try
                 File.Move(path, candidate, false)
                 Some(Some candidate)
             with
             | :? FileNotFoundException -> Some None
-            | :? IOException when
-                File.Exists candidate
-                || Directory.Exists candidate
-                ->
-                None)
+            | :? IOException when File.Exists candidate || Directory.Exists candidate -> None)
         |> Option.defaultWith (fun () ->
             if File.Exists path then
                 invalidOp $"Every conflict-copy name next to '{path}' is taken."
@@ -494,8 +492,8 @@ module internal LibraryFilesystem =
             else
                 try
                     File.Move(aside, path, false)
-                with
-                | :? IOException -> ()
+                with :? IOException ->
+                    ()
 
                 true
 
@@ -526,25 +524,20 @@ module internal LibraryFilesystem =
             | None ->
                 try
                     File.Move(staged, targetPath, false)
-                with
-                | :? IOException when
-                    File.Exists targetPath
-                    || Directory.Exists targetPath
-                    ->
+                with :? IOException when File.Exists targetPath || Directory.Exists targetPath ->
                     invalidOp "A file appeared at the Library target before publication; it was kept."
             | Some _ ->
                 let aside = vacantConflictPath rootDirectory targetPath operationId
 
                 try
                     File.Replace(staged, targetPath, aside, true)
-                with
-                | _ ->
+                with _ ->
                     // If the swap renamed the old file but couldn't move the new one in, put the old one back.
                     if not (File.Exists targetPath) && File.Exists aside then
                         try
                             File.Move(aside, targetPath, false)
-                        with
-                        | :? IOException -> ()
+                        with :? IOException ->
+                            ()
 
                     reraise ()
 
@@ -553,7 +546,8 @@ module internal LibraryFilesystem =
             if (stableRead targetPath).Bytes <> bytes then
                 invalidOp "Library final target verification failed."
         finally
-            if File.Exists(staged) then File.Delete(staged)
+            if File.Exists(staged) then
+                File.Delete(staged)
 
     /// #1148: runs after the conflict-copy checks, while the folders they checked are held, and just before the probe or
     /// rename. Tests replace it to try to swap a checked folder for a junction.
@@ -569,8 +563,7 @@ module internal LibraryFilesystem =
                 share,
                 0n,
                 LibraryWin32.OpenExisting,
-                LibraryWin32.BackupSemantics
-                ||| LibraryWin32.OpenReparsePoint,
+                LibraryWin32.BackupSemantics ||| LibraryWin32.OpenReparsePoint,
                 0n
             )
 
@@ -635,8 +628,10 @@ module internal LibraryFilesystem =
 
             if result >= 0 then
                 Some(new SafeFileHandle(handle, true))
-            elif uint32 result = LibraryWin32.StatusObjectNameNotFound
-                 || uint32 result = LibraryWin32.StatusObjectPathNotFound then
+            elif
+                uint32 result = LibraryWin32.StatusObjectNameNotFound
+                || uint32 result = LibraryWin32.StatusObjectPathNotFound
+            then
                 None
             else
                 raise (ntFailure result name)
@@ -669,28 +664,17 @@ module internal LibraryFilesystem =
     /// #1148: opens and checks the working root for one pass of conflict-copy decisions and moves. Raises when it's
     /// gone, isn't a folder or is a reparse point.
     let holdConflictCopyRoot (root: string) =
-        let path =
-            Path
-                .GetFullPath(root)
-                .TrimEnd(Path.DirectorySeparatorChar)
+        let path = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar)
 
-        match
-            openEntry
-                path
-                (LibraryWin32.ListDirectory
-                 ||| LibraryWin32.ReadAttributes)
-                LibraryWin32.ShareReadWrite
-            with
+        match openEntry path (LibraryWin32.ListDirectory ||| LibraryWin32.ReadAttributes) LibraryWin32.ShareReadWrite with
         | None -> invalidOp "The Library working root is gone."
         | Some handle ->
             try
-                if kindOf handle
-                   <> Grace.Types.Common.ItemKind.Directory then
+                if kindOf handle <> Grace.Types.Common.ItemKind.Directory then
                     invalidOp "The Library working root isn't a folder."
 
                 new ConflictCopyRoot(path, handle)
-            with
-            | _ ->
+            with _ ->
                 handle.Dispose()
                 reraise ()
 
@@ -707,10 +691,7 @@ module internal LibraryFilesystem =
         if not (path.StartsWith(rootPath + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) then
             invalidOp "A Library path left the working root."
 
-        let below =
-            path
-                .Substring(rootPath.Length + 1)
-                .Split(Path.DirectorySeparatorChar)
+        let below = path.Substring(rootPath.Length + 1).Split(Path.DirectorySeparatorChar)
 
         let held = ResizeArray<SafeFileHandle>()
 
@@ -719,15 +700,12 @@ module internal LibraryFilesystem =
                 member _.Dispose() = held |> Seq.iter (fun handle -> handle.Dispose())
             }
 
-        let access =
-            LibraryWin32.ListDirectory
-            ||| LibraryWin32.ReadAttributes
+        let access = LibraryWin32.ListDirectory ||| LibraryWin32.ReadAttributes
 
         let checkedFolder (handle: SafeFileHandle) =
             held.Add handle
 
-            if kindOf handle
-               <> Grace.Types.Common.ItemKind.Directory then
+            if kindOf handle <> Grace.Types.Common.ItemKind.Directory then
                 invalidOp "Library filesystem ancestry changed before the conflict-copy move."
 
             handle
@@ -742,8 +720,7 @@ module internal LibraryFilesystem =
                     |> Option.map checkedFolder
 
             release, folder
-        with
-        | _ ->
+        with _ ->
             release.Dispose()
             reraise ()
 
@@ -808,19 +785,13 @@ module internal LibraryFilesystem =
         if not (present ()) then
             false
         else
-            if kind = Grace.Types.Common.ItemKind.File then beforeDisplace source
+            if kind = Grace.Types.Common.ItemKind.File then
+                beforeDisplace source
 
             // The final check reads the entry through the handle the rename uses, opened with delete access but without
             // delete sharing, so nobody can rename the checked entry aside or replace it before the rename. An editor
             // holding the file open without delete sharing still makes this a sharing violation, as it does for File.Move.
-            match
-                openRelative
-                    folder
-                    name
-                    (LibraryWin32.DeleteAccess
-                     ||| LibraryWin32.ReadAttributes)
-                    LibraryWin32.ShareReadWrite
-                with
+            match openRelative folder name (LibraryWin32.DeleteAccess ||| LibraryWin32.ReadAttributes) LibraryWin32.ShareReadWrite with
             | None -> invalidOp "The Library entry changed just before its conflict-copy move."
             | Some entry ->
                 use entry = entry
@@ -836,11 +807,15 @@ module internal LibraryFilesystem =
                     else
                         let destinationHeld, destinationParent = holdAncestry root destination
                         use _ = destinationHeld
-                        let parent = destinationParent |> Option.defaultWith (fun () -> invalidOp "The Library destination parent is gone.")
+
+                        let parent =
+                            destinationParent
+                            |> Option.defaultWith (fun () -> invalidOp "The Library destination parent is gone.")
+
                         renameIn entry parent (Path.GetFileName destination)
 
                 match result with
-                | Ok () -> true
+                | Ok() -> true
                 | Error status when uint32 status = LibraryWin32.StatusObjectNameCollision ->
                     invalidOp $"The conflict-copy name '{Path.GetFileName destination}' is taken; Library sync kept both entries as they are."
                 | Error status -> raise (ntFailure status name)
@@ -848,14 +823,13 @@ module internal LibraryFilesystem =
     /// Ordinary conflict copies must remain siblings.
     let moveToConflictCopy (root: ConflictCopyRoot) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
         if
-            not
-                (
-                    String.Equals(
-                        Path.GetDirectoryName(Path.GetFullPath source),
-                        Path.GetDirectoryName(Path.GetFullPath destination),
-                        StringComparison.OrdinalIgnoreCase
-                    )
+            not (
+                String.Equals(
+                    Path.GetDirectoryName(Path.GetFullPath source),
+                    Path.GetDirectoryName(Path.GetFullPath destination),
+                    StringComparison.OrdinalIgnoreCase
                 )
+            )
         then
             invalidOp "A conflict-copy move stays beside its entry inside the working root."
 
@@ -879,4 +853,5 @@ module internal LibraryFilesystem =
                 if not (LibraryWin32.SetFileInformationByHandle(entry, LibraryWin32.FileDispositionInfo, [| 1uy |], 1u)) then
                     let error = Marshal.GetLastWin32Error()
                     // ERROR_DIR_NOT_EMPTY leaves unrelated work for the next capture.
-                    if error <> 145 then raise (System.ComponentModel.Win32Exception(error)))
+                    if error <> 145 then
+                        raise (System.ComponentModel.Win32Exception(error)))

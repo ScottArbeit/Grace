@@ -964,33 +964,45 @@ module internal LibrarySynchronization =
 
     /// A saved edit follows its item, while a create follows its placement.
     let private retainedParent (pending: PendingOperation) =
-        if pending.Direction <> "local" || pending.Terminal || pending.Rename then None
+        if pending.Direction <> "local" || pending.Terminal || pending.Rename then
+            None
         else
             creationParent pending
             |> Option.orElseWith (fun () ->
-                pending.MaterializedBase |> Option.bind (fun item -> item.Namespace |> Option.map (fun ns -> ns.Parent)))
+                pending.MaterializedBase
+                |> Option.bind (fun item -> item.Namespace |> Option.map (fun ns -> ns.Parent)))
 
     /// Pair each still-deleted ancestor with its actual prefix, including a provisional name.
     let private retainedAncestors find (pending: PendingOperation) =
         let rec walk (parent: LibraryParentDto) (path: string) =
             match parent.ItemId |> Option.bind find with
-            | Some (item: LibraryItemDto) when item.Tombstone.IsSome && path.Contains('/') ->
+            | Some(item: LibraryItemDto) when item.Tombstone.IsSome && path.Contains('/') ->
                 let last = item.Tombstone.Value.LastNamespace
                 let prefix = path.Substring(0, path.LastIndexOf('/'))
                 (item.ItemId, last, prefix) :: walk last.Parent prefix
             | _ -> []
 
-        retainedParent pending |> Option.map (fun parent -> walk parent pending.SourcePath) |> Option.defaultValue []
+        retainedParent pending
+        |> Option.map (fun parent -> walk parent pending.SourcePath)
+        |> Option.defaultValue []
 
     /// Keep the entire suffix for each operation, even when children span several levels.
     let private retainedPathRows (operations: PendingOperation array) (source: string) (destination: string) =
         operations
         |> Array.choose (fun op ->
-            if retainedParent op |> Option.isSome
-               && (pathsEqual op.SourcePath source || op.SourcePath.StartsWith(source + "/", StringComparison.OrdinalIgnoreCase)) then
+            if
+                retainedParent op |> Option.isSome
+                && (pathsEqual op.SourcePath source
+                    || op.SourcePath.StartsWith(source + "/", StringComparison.OrdinalIgnoreCase))
+            then
                 let path = destination + op.SourcePath.Substring(source.Length)
-                if path = op.SourcePath then None else Some(op, LibraryConflictCopyMove.withSourcePath path op)
-            else None)
+
+                if path = op.SourcePath then
+                    None
+                else
+                    Some(op, LibraryConflictCopyMove.withSourcePath path op)
+            else
+                None)
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
@@ -1382,7 +1394,13 @@ module internal LibrarySynchronization =
         let rows = retainedPathRows operations source destination
         let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
 
-        if rows |> Array.exists (fun (op, _) -> not (List.isEmpty (retainedAncestors find op))) then rows else [||]
+        if
+            rows
+            |> Array.exists (fun (op, _) -> not (List.isEmpty (retainedAncestors find op)))
+        then
+            rows
+        else
+            [||]
 
     /// The incoming row survives a crash before the SourcePath transaction. Recompute
     /// the move from the first submitted child and the accepted parent identities.
@@ -1395,6 +1413,7 @@ module internal LibrarySynchronization =
             | OperationWork.Incoming(change, _, previous, _) when not incoming.Terminal && change.Item.Namespace.IsSome ->
                 let item = change.Item
                 let ns = item.Namespace.Value
+
                 tryParentPath items ns.Parent
                 |> Option.bind (fun parent ->
                     let destination = parent + "/" + ns.Name
@@ -1402,6 +1421,7 @@ module internal LibrarySynchronization =
                     operations
                     |> Array.tryPick (fun pending ->
                         let ancestors = retainedAncestors find pending
+
                         let acceptedParent =
                             pending.Accepted
                             |> Option.bind (fun accepted -> accepted.Item.Namespace)
@@ -1412,13 +1432,12 @@ module internal LibrarySynchronization =
                         let rename = previous |> Option.exists (fun old -> old.Namespace.IsSome)
                         // Recreating a parent changes its ID without moving the retained tree.
                         // Match the prefix actually on disk, even below another deleted ancestor.
-                        let obstruction =
-                            ancestors
-                            |> List.tryFind (fun (_, _, source) -> pathsEqual source destination)
+                        let obstruction = ancestors |> List.tryFind (fun (_, _, source) -> pathsEqual source destination)
 
                         let displace =
                             item.ItemKind = ItemKind.File
-                            || (rename && obstruction.IsSome
+                            || (rename
+                                && obstruction.IsSome
                                 && not (pathsEqual incoming.SourcePath destination)
                                 && (not incoming.Prepared || priorStillThere incoming.SourcePath))
 
@@ -1426,16 +1445,30 @@ module internal LibrarySynchronization =
                             obstruction
                             |> Option.map (fun (_, last, source) ->
                                 let rec vacant attempt =
-                                    if attempt >= 100000 then invalidOp "No vacant Library conflict name."
+                                    if attempt >= 100000 then
+                                        invalidOp "No vacant Library conflict name."
+
                                     let name = conflictName parent last.Name pending.OperationId attempt
-                                    if sameNameIdentity name ns.Name
-                                       || (items |> Array.exists (fun other ->
-                                           other.Namespace |> Option.exists (fun live -> live.Parent = ns.Parent && sameNameIdentity live.Name name))) then
+
+                                    if
+                                        sameNameIdentity name ns.Name
+                                        || (items
+                                            |> Array.exists (fun other ->
+                                                other.Namespace
+                                                |> Option.exists (fun live -> live.Parent = ns.Parent && sameNameIdentity live.Name name)))
+                                    then
                                         vacant (attempt + 1)
-                                    else parent + "/" + name
+                                    else
+                                        parent + "/" + name
 
                                 source, vacant 0, None)
-                        elif rename && (not incoming.Prepared || (acceptedParent = Some item.ItemId && not ancestors.IsEmpty && priorStillThere incoming.SourcePath)) then
+                        elif
+                            rename
+                            && (not incoming.Prepared
+                                || (acceptedParent = Some item.ItemId
+                                    && not ancestors.IsEmpty
+                                    && priorStillThere incoming.SourcePath))
+                        then
                             // The receipt identifies the live parent, even when the retained tree
                             // moved for a file on a previous page. Never merge whole directories.
                             let live = itemPath items previous.Value
@@ -1445,43 +1478,66 @@ module internal LibrarySynchronization =
                                 accepted.Parent.ItemId = Some item.ItemId
                                 && not (pathsEqual live provisional)
                                 && not (pathsEqual live destination)
-                                && not (items |> Array.exists (fun other ->
-                                    other.Namespace.IsSome && pathsEqual (itemPath items other) provisional)) ->
+                                && not (
+                                    items
+                                    |> Array.exists (fun other -> other.Namespace.IsSome && pathsEqual (itemPath items other) provisional)
+                                )
+                                ->
                                 let cleanup =
-                                    if operations |> Array.exists (fun op ->
-                                        op.Direction = "local"
-                                        && LibraryConflictCopyMove.carriesOperationId op.OperationId (Path.GetFileName provisional)) then
+                                    if
+                                        operations
+                                        |> Array.exists (fun op ->
+                                            op.Direction = "local"
+                                            && LibraryConflictCopyMove.carriesOperationId op.OperationId (Path.GetFileName provisional))
+                                    then
                                         Some provisional
-                                    else None
+                                    else
+                                        None
 
                                 Some(pending.SourcePath, live + "/" + accepted.Name, cleanup)
                             | _ -> None
                         elif rename then
                             // A prepared rename may have reached disk before local completion.
                             let source = itemPath items previous.Value
-                            if incoming.Prepared
-                               && not (pathsEqual source destination)
-                               && not (Array.isEmpty (retainedRenameRows items operations source destination))
-                               && not (priorStillThere source) then
+
+                            if
+                                incoming.Prepared
+                                && not (pathsEqual source destination)
+                                && not (Array.isEmpty (retainedRenameRows items operations source destination))
+                                && not (priorStillThere source)
+                            then
                                 Some(source, destination, None)
-                            else None
+                            else
+                                None
                         else
                             ancestors
-                            |> List.tryFind (fun (id, _, _) -> id = item.ItemId || (Some id = (retainedParent pending |> Option.bind (fun p -> p.ItemId)) && acceptedParent = Some item.ItemId))
+                            |> List.tryFind (fun (id, _, _) ->
+                                id = item.ItemId
+                                || (Some id = (retainedParent pending |> Option.bind (fun p -> p.ItemId))
+                                    && acceptedParent = Some item.ItemId))
                             |> Option.bind (fun (_, _, source) ->
-                                if pathsEqual source destination then None
+                                if pathsEqual source destination then
+                                    None
                                 else
                                     let cleanup =
                                         ancestors
                                         |> List.tryPick (fun (_, _, ancestor) ->
-                                            if source.StartsWith(ancestor + "/", StringComparison.OrdinalIgnoreCase)
-                                               && not (destination.StartsWith(ancestor + "/", StringComparison.OrdinalIgnoreCase))
-                                               && (operations |> Array.exists (fun op ->
-                                                   op.Direction = "local"
-                                                   && LibraryConflictCopyMove.carriesOperationId op.OperationId (Path.GetFileName ancestor)))
-                                               && not (items |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) ancestor)) then
+                                            if
+                                                source.StartsWith(ancestor + "/", StringComparison.OrdinalIgnoreCase)
+                                                && not (destination.StartsWith(ancestor + "/", StringComparison.OrdinalIgnoreCase))
+                                                && (operations
+                                                    |> Array.exists (fun op ->
+                                                        op.Direction = "local"
+                                                        && LibraryConflictCopyMove.carriesOperationId op.OperationId (Path.GetFileName ancestor)))
+                                                && not (
+                                                    items
+                                                    |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) ancestor)
+                                                )
+                                            then
                                                 Some ancestor
-                                            else None)
+                                            else
+                                                None)
+
                                     Some(source, destination, cleanup))))
             | _ -> None)
 
@@ -1515,7 +1571,10 @@ module internal LibrarySynchronization =
             | _ -> invalidOp "The retained Library directory or its destination is occupied."
 
             afterMove ()
-            cleanup |> Option.iter (fun old -> LibraryFilesystem.removeEmptyRetainedDirectory held (path old))
+
+            cleanup
+            |> Option.iter (fun old -> LibraryFilesystem.removeEmptyRetainedDirectory held (path old))
+
             record configuration.GraceStatusFile configuration.RepositoryId rows
             true
 
@@ -1542,7 +1601,9 @@ module internal LibrarySynchronization =
                 match LibraryConflictCopyMove.conflictCopyProbes parentPath operations with
                 | _ when finishRetainedMove afterMove record configuration items operations ->
                     steps <- steps + 1
-                    if steps > operations.Length then invalidOp "Retained Library moves did not settle."
+
+                    if steps > operations.Length then
+                        invalidOp "Retained Library moves did not settle."
                 | [] -> finished <- true
                 | paths ->
                     steps <- steps + 1
@@ -2025,7 +2086,8 @@ module internal LibrarySynchronization =
 
             let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
 
-            if needsSubmission items operations change targetRelative then raise SubmitRetainedChild
+            if needsSubmission items operations change targetRelative then
+                raise SubmitRetainedChild
 
             let existing =
                 operations
@@ -2386,7 +2448,9 @@ module internal LibrarySynchronization =
                     // Watch must compare a retained child at its new path before the next capture.
                     if differentPath then
                         let rows = retainedRenameRows items operations priorPath targetRelative
-                        if rows.Length > 0 then recordConflictCopyMove configuration.GraceStatusFile configuration.RepositoryId rows
+
+                        if rows.Length > 0 then
+                            recordConflictCopyMove configuration.GraceStatusFile configuration.RepositoryId rows
                 else
                     if LibraryFilesystem.fingerprint target <> expectedContent then
                         let content = change.Item.Content.Value
@@ -2627,8 +2691,7 @@ module internal LibrarySynchronization =
                     | SubmitRetainedChild ->
                         caughtUp <- false
                         again <- pagesLeft.Value > 0
-                    | :? LibraryCatalogAddedException when catalogSwitches < MaximumCatalogSwitchesPerRun ->
-                        catalogAdded <- true
+                    | :? LibraryCatalogAddedException when catalogSwitches < MaximumCatalogSwitchesPerRun -> catalogAdded <- true
 
                     // A Library was added while this run was working. Everything done so far is durable and idempotent,
                     // so switch to the new catalog and go around again.
