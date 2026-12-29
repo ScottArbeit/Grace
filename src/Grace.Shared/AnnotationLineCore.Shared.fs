@@ -4,6 +4,7 @@ open Grace.Shared.Utilities
 open Grace.Types.Annotation
 open Grace.Types.Common
 open System
+open System.Collections.Generic
 open System.Text
 
 /// Contains annotation line core helpers.
@@ -576,6 +577,53 @@ module AnnotationLineCore =
 
         segments.ToArray()
 
+    /// Decode each shared array once. Only the text is shared, so every Reference keeps its position.
+    let private decodeHistory (history: AnnotationHistoryDocument array) =
+        let firstOccurrences = Dictionary<byte array, int>(HashIdentity.Reference)
+        let documentIds = Array.zeroCreate<int> history.Length
+        let documents = Array.zeroCreate<AnnotationHistoryDocument * VisibleTextDocument> history.Length
+        let errors = ResizeArray<string>()
+
+        for i = 0 to history.Length - 1 do
+            let document = history[i]
+
+            match firstOccurrences.TryGetValue document.Content with
+            | true, first ->
+                documentIds[i] <- first
+                documents[i] <- document, snd documents[first]
+            | false, _ ->
+                match decodeVisibleText document.Content with
+                | Ok visible ->
+                    firstOccurrences.Add(document.Content, i)
+                    documentIds[i] <- i
+                    documents[i] <- document, visible
+                | Error(InvalidUtf8 message) -> errors.Add $"SourceReference '{document.SourceReference.SourceReferenceId}' contains invalid UTF-8: {message}"
+
+        if errors.Count > 0 then
+            Error(List.ofSeq errors)
+        else
+            Ok(documents, documentIds, firstOccurrences.Count)
+
+    /// The range is fixed for this request. Reversing a pair changes the direction of its line mapping.
+    let private alignHistory requestedLineRange (documents: (AnnotationHistoryDocument * VisibleTextDocument) array) (documentIds: int array) distinctCount =
+        /// Align the original adjacent occurrences, including equal texts that may exceed the alignment limit.
+        let align i = buildLineAlignmentForRequest requestedLineRange (snd documents[i]) (snd documents[i + 1])
+
+        if distinctCount = documents.Length then
+            Array.init (documents.Length - 1) align
+        else
+            let alignments = Dictionary<struct (int * int), LineAlignment>()
+
+            Array.init (documents.Length - 1) (fun i ->
+                let pair = struct (documentIds[i], documentIds[i + 1])
+
+                match alignments.TryGetValue pair with
+                | true, alignment -> alignment
+                | false, _ ->
+                    let alignment = align i
+                    alignments.Add(pair, alignment)
+                    alignment)
+
     /// Builds annotation with traversal boundary.
     let private buildAnnotationWithTraversalBoundary
         (
@@ -636,38 +684,11 @@ module AnnotationLineCore =
                 else
                     traversalBoundaryKind
 
-            let decoded =
-                traceHistory
-                |> Array.map (fun document ->
-                    match decodeVisibleText document.Content with
-                    | Ok visible -> Ok(document, visible)
-                    | Error(InvalidUtf8 message) -> Error $"SourceReference '{document.SourceReference.SourceReferenceId}' contains invalid UTF-8: {message}")
-
-            let errors =
-                decoded
-                |> Array.choose (function
-                    | Ok _ -> None
-                    | Error error -> Some error)
-                |> Array.toList
-
-            match errors with
-            | _ :: _ -> Error errors
-            | [] ->
-                let documents =
-                    decoded
-                    |> Array.choose (function
-                        | Ok document -> Some document
-                        | Error _ -> None)
-
-                let traceDocuments = documents
-
-                let targetDocument = documents[documents.Length - 1] |> snd
-
-                let lineAlignments =
-                    traceDocuments
-                    |> Array.pairwise
-                    |> Array.map (fun ((_, previousDocument), (_, currentDocument)) ->
-                        buildLineAlignmentForRequest requestedLineRange previousDocument currentDocument)
+            match decodeHistory traceHistory with
+            | Error errors -> Error errors
+            | Ok(traceDocuments, documentIds, distinctCount) ->
+                let targetDocument = traceDocuments[traceDocuments.Length - 1] |> snd
+                let lineAlignments = alignHistory requestedLineRange traceDocuments documentIds distinctCount
 
                 let lines =
                     if includeLineText then
