@@ -94,7 +94,9 @@ module LocalStateDb =
              true)
 
     /// Coordinates local SQLite state for log verbose, including Grace status, object cache, or watch metadata.
-    let private logVerbose message = if verboseEnabled then Log.LogVerbose message
+    let private logVerbose message =
+        if verboseEnabled then
+            Log.LogVerbose message
 
     /// Coordinates local SQLite state for log trace, including Grace status, object cache, or watch metadata.
     let private logTrace message =
@@ -103,8 +105,8 @@ module LocalStateDb =
         if not (String.IsNullOrWhiteSpace(traceFilePath)) then
             try
                 File.AppendAllText(traceFilePath, $"{DateTime.UtcNow:O} {message}{Environment.NewLine}")
-            with
-            | _ -> ()
+            with _ ->
+                ()
 
     /// Coordinates local SQLite state for log trace statement, including Grace status, object cache, or watch metadata.
     let private logTraceStatement label (statement: string) =
@@ -172,8 +174,8 @@ module LocalStateDb =
     let private rollbackAfterFailure (connection: SqliteConnection) =
         try
             executeNonQuery connection "ROLLBACK;"
-        with
-        | _ -> ()
+        with _ ->
+            ()
 
     /// Executes a reusable command workflow.
     let private executePragma (connection: SqliteConnection) (sql: string) =
@@ -234,12 +236,11 @@ module LocalStateDb =
                 logTrace $"openConnection opened connection in {stopwatch.ElapsedMilliseconds}ms"
 
             connection
-        with
-        | ex ->
+        with ex ->
             try
                 connection.Dispose()
-            with
-            | _ -> ()
+            with _ ->
+                ()
 
             raise ex
 
@@ -258,8 +259,7 @@ module LocalStateDb =
             applyConnectionPragmas connection
             executePragma connection "PRAGMA busy_timeout = 1;"
             connection
-        with
-        | ex ->
+        with ex ->
             connection.Dispose()
             raise ex
 
@@ -374,8 +374,8 @@ module LocalStateDb =
                 && header[0..15] = sqliteHeaderMagic
                 && header[18] = 2uy
                 && header[19] = 2uy
-        with
-        | _ -> false
+        with _ ->
+            false
 
     /// Resolves the local-state database wal sidecar paths value used to open .grace/grace-local.db.
     let private walSidecarPaths (dbPath: string) = dbPath + "-wal", dbPath + "-shm"
@@ -390,9 +390,11 @@ module LocalStateDb =
             Array.empty
         else
             [|
-                if not walExists then Path.GetFileName(walPath)
+                if not walExists then
+                    Path.GetFileName(walPath)
 
-                if not shmExists then Path.GetFileName(shmPath)
+                if not shmExists then
+                    Path.GetFileName(shmPath)
             |]
 
     /// Reports whether a partial sidecar set is `-wal` without `-shm`. SQLite leaves that state for a moment while it closes
@@ -438,12 +440,11 @@ module LocalStateDb =
                 logTrace $"openReadOnlyConnection opened connection. dbPath={dbPath} immutableSnapshot={immutableSnapshot}"
 
             connection
-        with
-        | ex ->
+        with ex ->
             try
                 connection.Dispose()
-            with
-            | _ -> ()
+            with _ ->
+                ()
 
             raise ex
 
@@ -464,8 +465,7 @@ module LocalStateDb =
         use cmd = connection.CreateCommand()
         cmd.CommandText <- "SELECT name FROM sqlite_master WHERE type = $type;"
 
-        cmd.Parameters.AddWithValue("$type", objectType)
-        |> ignore
+        cmd.Parameters.AddWithValue("$type", objectType) |> ignore
 
         use reader = cmd.ExecuteReader()
         let names = HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -520,8 +520,7 @@ module LocalStateDb =
         use command = connection.CreateCommand()
         command.CommandText <- "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $table_name LIMIT 1;"
 
-        command.Parameters.AddWithValue("$table_name", tableName)
-        |> ignore
+        command.Parameters.AddWithValue("$table_name", tableName) |> ignore
 
         use reader = command.ExecuteReader()
         reader.Read()
@@ -588,7 +587,8 @@ module LocalStateDb =
 
             if quote <> '\000' then
                 if quote = ']' then
-                    if ch = ']' then quote <- '\000'
+                    if ch = ']' then
+                        quote <- '\000'
                 elif ch = quote then
                     if index + 1 < sql.Length && sql[index + 1] = quote then
                         index <- index + 1
@@ -601,13 +601,16 @@ module LocalStateDb =
                 | '`' -> quote <- ch
                 | '[' -> quote <- ']'
                 | '(' ->
-                    if depth = 0 then startIndex <- index + 1
+                    if depth = 0 then
+                        startIndex <- index + 1
+
                     depth <- depth + 1
                 | ')' ->
                     if depth > 0 then
                         depth <- depth - 1
 
-                        if depth = 0 then endIndex <- index
+                        if depth = 0 then
+                            endIndex <- index
                 | _ -> ()
 
             index <- index + 1
@@ -630,10 +633,10 @@ module LocalStateDb =
 
             if quote <> '\000' then
                 if quote = ']' then
-                    if ch = ']' then quote <- '\000'
+                    if ch = ']' then
+                        quote <- '\000'
                 elif ch = quote then
-                    if index + 1 < declarations.Length
-                       && declarations[index + 1] = quote then
+                    if index + 1 < declarations.Length && declarations[index + 1] = quote then
                         index <- index + 1
                     else
                         quote <- '\000'
@@ -646,11 +649,7 @@ module LocalStateDb =
                 | '(' -> depth <- depth + 1
                 | ')' when depth > 0 -> depth <- depth - 1
                 | ',' when depth = 0 ->
-                    parts.Add(
-                        declarations
-                            .Substring(startIndex, index - startIndex)
-                            .Trim()
-                    )
+                    parts.Add(declarations.Substring(startIndex, index - startIndex).Trim())
 
                     startIndex <- index + 1
                 | _ -> ()
@@ -659,7 +658,8 @@ module LocalStateDb =
 
         let last = declarations.Substring(startIndex).Trim()
 
-        if not (String.IsNullOrWhiteSpace(last)) then parts.Add(last)
+        if not (String.IsNullOrWhiteSpace(last)) then
+            parts.Add(last)
 
         parts |> Seq.toArray
 
@@ -667,8 +667,7 @@ module LocalStateDb =
     let private tryReadLeadingSqlIdentifier (declaration: string) =
         let mutable index = 0
 
-        while index < declaration.Length
-              && Char.IsWhiteSpace(declaration[index]) do
+        while index < declaration.Length && Char.IsWhiteSpace(declaration[index]) do
             index <- index + 1
 
         if index >= declaration.Length then
@@ -685,9 +684,11 @@ module LocalStateDb =
 
                 while index < declaration.Length && not closed do
                     if declaration[index] = terminator then
-                        if terminator <> ']'
-                           && index + 1 < declaration.Length
-                           && declaration[index + 1] = terminator then
+                        if
+                            terminator <> ']'
+                            && index + 1 < declaration.Length
+                            && declaration[index + 1] = terminator
+                        then
                             identifier.Append(terminator) |> ignore
                             index <- index + 2
                         else
@@ -716,11 +717,7 @@ module LocalStateDb =
 
     /// Matches the actual Watch journal sequence column declaration that prevents rowid reuse after pruning.
     let private watchJournalSequenceAutoincrementDeclarationPattern =
-        Regex(
-            @"^\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b",
-            RegexOptions.IgnoreCase
-            ||| RegexOptions.CultureInvariant
-        )
+        Regex(@"^\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", RegexOptions.IgnoreCase ||| RegexOptions.CultureInvariant)
 
     /// Reports whether SQLite's stored CREATE TABLE statement gives the sequence column AUTOINCREMENT semantics.
     let private createSqlDeclaresSequenceAutoincrement (sql: string) =
@@ -729,7 +726,7 @@ module LocalStateDb =
             splitTopLevelSqlDeclarations columnList
             |> Array.exists (fun declaration ->
                 match tryReadLeadingSqlIdentifier declaration with
-                | Some (identifier, remainder) when StringComparer.OrdinalIgnoreCase.Equals(identifier, "sequence") ->
+                | Some(identifier, remainder) when StringComparer.OrdinalIgnoreCase.Equals(identifier, "sequence") ->
                     watchJournalSequenceAutoincrementDeclarationPattern.IsMatch(remainder)
                 | _ -> false)
         | None -> false
@@ -739,8 +736,7 @@ module LocalStateDb =
         use command = connection.CreateCommand()
         command.CommandText <- "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = $table_name LIMIT 1;"
 
-        command.Parameters.AddWithValue("$table_name", tableName)
-        |> ignore
+        command.Parameters.AddWithValue("$table_name", tableName) |> ignore
 
         let value = command.ExecuteScalar()
 
@@ -752,12 +748,7 @@ module LocalStateDb =
     let private watchJournalUsesAutoincrement (connection: SqliteConnection) = tableUsesAutoincrementSequence connection "watch_journal"
 
     /// Matches the lifecycle diagnostics invariant that no row can become replayable Watch work.
-    let private lifecycleReplayableCheckPattern =
-        Regex(
-            @"\bCHECK\s*\(\s*replayable\s*=\s*0\s*\)",
-            RegexOptions.IgnoreCase
-            ||| RegexOptions.CultureInvariant
-        )
+    let private lifecycleReplayableCheckPattern = Regex(@"\bCHECK\s*\(\s*replayable\s*=\s*0\s*\)", RegexOptions.IgnoreCase ||| RegexOptions.CultureInvariant)
 
     /// Reports whether SQLite stored the lifecycle replayability constraint that keeps diagnostics terminal.
     let private watchLifecycleReplayableColumnRejectsReplayableRows (connection: SqliteConnection) =
@@ -771,7 +762,7 @@ module LocalStateDb =
                 splitTopLevelSqlDeclarations columnList
                 |> Array.exists (fun declaration ->
                     match tryReadLeadingSqlIdentifier declaration with
-                    | Some (identifier, _) when StringComparer.OrdinalIgnoreCase.Equals(identifier, "replayable") ->
+                    | Some(identifier, _) when StringComparer.OrdinalIgnoreCase.Equals(identifier, "replayable") ->
                         lifecycleReplayableCheckPattern.IsMatch(declaration)
                     | _ -> false)
             | None -> false
@@ -1029,7 +1020,7 @@ module LocalStateDb =
     /// Accepts SQLite's Watch journal allocation only when it covers every currently persisted journal row.
     let private tryReadConsistentAllocatedWatchJournalSequence (connection: SqliteConnection) =
         match tryReadAllocatedWatchJournalSequence connection, tryReadWatchJournalSequenceBounds connection with
-        | Some allocatedSequence, Some (_, maxJournalSequence) when allocatedSequence >= maxJournalSequence -> Some allocatedSequence
+        | Some allocatedSequence, Some(_, maxJournalSequence) when allocatedSequence >= maxJournalSequence -> Some allocatedSequence
         | _ -> None
 
     /// Reads SQLite's allocated Watch journal sequence so recovery metadata cannot outrun future row ids.
@@ -1055,8 +1046,7 @@ module LocalStateDb =
         use command = connection.CreateCommand()
         command.CommandText <- "SELECT EXISTS(SELECT 1 FROM watch_journal WHERE sequence = $sequence AND quarantined_at_unix_ticks IS NOT NULL);"
 
-        command.Parameters.AddWithValue("$sequence", sequence)
-        |> ignore
+        command.Parameters.AddWithValue("$sequence", sequence) |> ignore
 
         Convert.ToInt32(command.ExecuteScalar()) <> 0
 
@@ -1099,8 +1089,8 @@ module LocalStateDb =
                 cmd.ExecuteScalar() |> ignore
 
             Some true, None
-        with
-        | ex -> Some false, Some ex.Message
+        with ex ->
+            Some false, Some ex.Message
 
     /// Reads Watch journal schema and recovery metadata health without mutating local state.
     let private inspectWatchJournalReadOnly (connection: SqliteConnection) =
@@ -1110,12 +1100,11 @@ module LocalStateDb =
             let shapeValid =
                 try
                     hasRequiredWatchJournalShape connection
-                with
-                | _ -> false
+                with _ ->
+                    false
 
             let metadataValid =
-                if shapeValid
-                   && hasRequiredMetaKeyValueShape connection then
+                if shapeValid && hasRequiredMetaKeyValueShape connection then
                     try
                         match countMetaValues connection WatchJournalAppliedThroughSequenceMetaKey with
                         | 1 ->
@@ -1131,10 +1120,9 @@ module LocalStateDb =
                         | count when count > 1 -> false
                         | _ ->
                             not (hasWatchJournalRows connection)
-                            && tryReadConsistentAllocatedWatchJournalSequence connection
-                               |> Option.isSome
-                    with
-                    | _ -> false
+                            && tryReadConsistentAllocatedWatchJournalSequence connection |> Option.isSome
+                    with _ ->
+                        false
                 else
                     false
 
@@ -1146,16 +1134,16 @@ module LocalStateDb =
         let normalizedPath = Path.GetFullPath(dbPath)
         let directoryPath = Path.GetDirectoryName(normalizedPath)
 
-        let parentDirectoryExists =
-            String.IsNullOrWhiteSpace(directoryPath)
-            || Directory.Exists(directoryPath)
+        let parentDirectoryExists = String.IsNullOrWhiteSpace(directoryPath) || Directory.Exists(directoryPath)
 
         let dbFileExists = File.Exists(normalizedPath)
         let dbPathIsDirectory = Directory.Exists(normalizedPath)
 
-        if not parentDirectoryExists
-           || (not dbFileExists && not dbPathIsDirectory)
-           || dbPathIsDirectory then
+        if
+            not parentDirectoryExists
+            || (not dbFileExists && not dbPathIsDirectory)
+            || dbPathIsDirectory
+        then
             emptyReadOnlyInspection normalizedPath parentDirectoryExists dbFileExists dbPathIsDirectory false None, false
         else
             let missingPartialWalSidecars = missingPartialWalSidecars normalizedPath
@@ -1191,20 +1179,20 @@ module LocalStateDb =
                         let schemaVersion =
                             try
                                 readSchemaVersionReadOnly connection
-                            with
-                            | _ -> None
+                            with _ ->
+                                None
 
                         let integrityRows =
                             try
                                 readTextRows connection "PRAGMA integrity_check;"
-                            with
-                            | ex -> [| ex.Message |]
+                            with ex ->
+                                [| ex.Message |]
 
                         let foreignKeyViolations =
                             try
                                 readForeignKeyViolations connection
-                            with
-                            | ex -> [| ex.Message |]
+                            with ex ->
+                                [| ex.Message |]
 
                         let objectCacheReadable, objectCacheError = inspectObjectCacheReadOnly connection
                         let watchJournalShapeValid, watchJournalAppliedThroughMetadataValid = inspectWatchJournalReadOnly connection
@@ -1226,8 +1214,8 @@ module LocalStateDb =
                             ObjectCacheReadable = objectCacheReadable
                             ObjectCacheError = objectCacheError
                         }
-                    with
-                    | ex -> emptyReadOnlyInspection normalizedPath parentDirectoryExists dbFileExists dbPathIsDirectory false (Some ex.Message)
+                    with ex ->
+                        emptyReadOnlyInspection normalizedPath parentDirectoryExists dbFileExists dbPathIsDirectory false (Some ex.Message)
 
                 inspection, false
 
@@ -1261,8 +1249,7 @@ module LocalStateDb =
     /// Persists the initial local-status revision without treating schema initialization as a status mutation.
     let private insertLocalStatusRevisionIfMissing (connection: SqliteConnection) =
         executeNonQueryWithParams connection "INSERT OR IGNORE INTO meta (key, value) VALUES ($key, '0');" (fun parameters ->
-            parameters.AddWithValue("$key", LocalStatusRevisionMetaKey)
-            |> ignore)
+            parameters.AddWithValue("$key", LocalStatusRevisionMetaKey) |> ignore)
 
     /// Parses a persisted local-status revision only when it preserves the monotonic nonnegative counter invariant.
     let private tryParseLocalStatusRevision (value: string) =
@@ -1272,8 +1259,7 @@ module LocalStateDb =
 
     /// Reads the committed local-status revision and rejects missing, duplicate, or malformed metadata.
     let private readLocalStatusRevisionInternal (connection: SqliteConnection) =
-        if countMetaValues connection LocalStatusRevisionMetaKey
-           <> 1 then
+        if countMetaValues connection LocalStatusRevisionMetaKey <> 1 then
             raise (InvalidDataException($"{LocalStatusRevisionMetaKey} must have exactly one metadata row."))
 
         match tryGetMetaValue connection LocalStatusRevisionMetaKey with
@@ -1322,8 +1308,7 @@ module LocalStateDb =
         | count when count > 1 -> false
         | _ ->
             not (hasWatchJournalRows connection)
-            && tryReadConsistentAllocatedWatchJournalSequence connection
-               |> Option.isSome
+            && tryReadConsistentAllocatedWatchJournalSequence connection |> Option.isSome
 
     /// Reads the applied-through journal sequence used by future Watch recovery work.
     let private readWatchJournalAppliedThroughSequenceInternal (connection: SqliteConnection) =
@@ -1405,12 +1390,7 @@ module LocalStateDb =
 
     /// Models startup recovery's durable quarantine and replay classification result.
     type WatchJournalStartupRecovery =
-        {
-            DbPath: string
-            AppliedThroughSequence: int64
-            CompatibleReplayRows: WatchJournalPendingReplay array
-            QuarantinedRows: WatchJournalRow array
-        }
+        { DbPath: string; AppliedThroughSequence: int64; CompatibleReplayRows: WatchJournalPendingReplay array; QuarantinedRows: WatchJournalRow array }
 
     /// Models a non-replayable Watch lifecycle diagnostic event.
     type WatchLifecycleEvent = { Scope: WatchJournalScope; EventType: string; Message: string }
@@ -1500,8 +1480,7 @@ module LocalStateDb =
                 parameters.AddWithValue("$root_sha256_hash", defaultStatus.RootDirectorySha256Hash)
                 |> ignore
 
-                parameters.AddWithValue("$root_blake3_hash", Blake3Hash String.Empty)
-                |> ignore
+                parameters.AddWithValue("$root_blake3_hash", Blake3Hash String.Empty) |> ignore
 
                 parameters.AddWithValue("$last_file", defaultStatus.LastSuccessfulFileUpload.ToUnixTimeTicks())
                 |> ignore
@@ -1527,8 +1506,10 @@ module LocalStateDb =
 
     /// Evaluates has empty writable status blake3 rows against parsed options and command state.
     let private hasEmptyWritableStatusBlake3Rows (connection: SqliteConnection) =
-        if columnExists connection "status_directories" "blake3_hash"
-           && columnExists connection "status_files" "blake3_hash" then
+        if
+            columnExists connection "status_directories" "blake3_hash"
+            && columnExists connection "status_files" "blake3_hash"
+        then
             use command = connection.CreateCommand()
 
             command.CommandText <-
@@ -1542,8 +1523,8 @@ module LocalStateDb =
     let private recreateDatabase (dbPath: string) =
         try
             SqliteConnection.ClearAllPools()
-        with
-        | _ -> ()
+        with _ ->
+            ()
 
         if File.Exists(dbPath) then
             let timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff")
@@ -1557,15 +1538,16 @@ module LocalStateDb =
         sidecars
         |> Array.iter (fun suffix ->
             let sidecarPath = dbPath + suffix
-            if File.Exists(sidecarPath) then File.Delete(sidecarPath))
+
+            if File.Exists(sidecarPath) then
+                File.Delete(sidecarPath))
 
     /// Waits for exclusive use of the lock file beside the local database. Windows cannot move a database that another process has open, so a process must take this lock before it opens SQLite to check the schema, and keep it until any recreation is complete.
     /// The operating system releases the lock when its holder exits. The empty file stays behind because deleting it could let two processes lock different files.
     let private acquireInitLock (dbPath: string) =
         let lockPath = dbPath + ".init.lock"
 
-        Directory.CreateDirectory(Path.GetDirectoryName(dbPath))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath)) |> ignore
 
         let stopwatch = Stopwatch.StartNew()
 
@@ -1574,10 +1556,8 @@ module LocalStateDb =
             task {
                 try
                     return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
-                with
-                | :? IOException as ex ->
-                    if stopwatch.ElapsedMilliseconds
-                       >= int64 InitLockTimeoutMs then
+                with :? IOException as ex ->
+                    if stopwatch.ElapsedMilliseconds >= int64 InitLockTimeoutMs then
                         return
                             raise (
                                 IOException(
@@ -1638,8 +1618,8 @@ module LocalStateDb =
                                             if not committed then
                                                 try
                                                     executeNonQuery connection "ROLLBACK;"
-                                                with
-                                                | _ -> ()
+                                                with _ ->
+                                                    ()
 
                                     /// Coordinates local SQLite state for schema exists, including Grace status, object cache, or watch metadata.
                                     let schemaExists (connection: SqliteConnection) =
@@ -1654,9 +1634,11 @@ module LocalStateDb =
                                         do
                                             try
                                                 use schemaConnection = openConnection normalizedPath
-                                                if not (schemaExists schemaConnection) then runSchema schemaConnection
-                                            with
-                                            | :? SqliteException as ex when ex.SqliteErrorCode = 26 -> recreate <- true
+
+                                                if not (schemaExists schemaConnection) then
+                                                    runSchema schemaConnection
+                                            with :? SqliteException as ex when ex.SqliteErrorCode = 26 ->
+                                                recreate <- true
 
                                         loopCount <- loopCount + 1
                                         logTrace $"Local state DB schema check attempt {loopCount} for {normalizedPath}"
@@ -1676,23 +1658,15 @@ module LocalStateDb =
                                                     setMetaValue connection "schema_version" SchemaVersion
                                                     setMetaValue connection "created_at_unix_ticks" $"{createdAtTicks}"
 
-                                                if
-                                                    not recreate
-                                                    && not (hasRequiredWritableSchema connection)
-                                                then
+                                                if not recreate && not (hasRequiredWritableSchema connection) then
                                                     recreate <- true
 
-                                                if not recreate
-                                                   && hasEmptyWritableStatusBlake3Rows connection then
+                                                if not recreate && hasEmptyWritableStatusBlake3Rows connection then
                                                     recreate <- true
 
                                                 if not recreate then
                                                     // Older databases have the same status rows without the optional reference.
-                                                    for table in
-                                                        [
-                                                            "status_files"
-                                                            "object_cache_directory_files"
-                                                        ] do
+                                                    for table in [ "status_files"; "object_cache_directory_files" ] do
                                                         if not (columnExists connection table "saved_content_reference") then
                                                             executeNonQuery connection "BEGIN IMMEDIATE;"
 
@@ -1701,8 +1675,7 @@ module LocalStateDb =
                                                                     executeNonQuery connection $"ALTER TABLE {table} ADD COLUMN saved_content_reference TEXT;"
 
                                                                 executeNonQuery connection "COMMIT;"
-                                                            with
-                                                            | ex ->
+                                                            with ex ->
                                                                 executeNonQuery connection "ROLLBACK;"
                                                                 raise ex
 
@@ -1713,10 +1686,10 @@ module LocalStateDb =
 
                                                     if not (hasPersistedValidWatchJournalAppliedThroughSequenceMeta connection) then
                                                         recreate <- true
-                                            with
-                                            | :? SqliteException as ex when ex.SqliteErrorCode = 26 -> recreate <- true
-                                        with
-                                        | :? SqliteException as ex when ex.SqliteErrorCode = 26 -> recreate <- true
+                                            with :? SqliteException as ex when ex.SqliteErrorCode = 26 ->
+                                                recreate <- true
+                                        with :? SqliteException as ex when ex.SqliteErrorCode = 26 ->
+                                            recreate <- true
 
                                     if recreate then
                                         logVerbose $"Local state DB schema mismatch or corruption detected. Recreating {normalizedPath}."
@@ -1769,10 +1742,7 @@ module LocalStateDb =
         task {
             let normalizedPath = Path.GetFullPath(dbPath)
 
-            if
-                not (File.Exists(normalizedPath))
-                && not (Directory.Exists(normalizedPath))
-            then
+            if not (File.Exists(normalizedPath)) && not (Directory.Exists(normalizedPath)) then
                 return { DbPath = normalizedPath; AppliedThroughSequence = 0L; PendingRowCount = 0L }
             else
                 let missingPartialWalSidecars = missingPartialWalSidecars normalizedPath
@@ -1788,8 +1758,8 @@ module LocalStateDb =
                 let schemaVersion =
                     try
                         readSchemaVersionReadOnly connection
-                    with
-                    | _ -> None
+                    with _ ->
+                        None
 
                 if
                     schemaVersion <> Some SchemaVersion
@@ -1814,10 +1784,7 @@ module LocalStateDb =
         task {
             let normalizedPath = Path.GetFullPath(dbPath)
 
-            if
-                not (File.Exists(normalizedPath))
-                && not (Directory.Exists(normalizedPath))
-            then
+            if not (File.Exists(normalizedPath)) && not (Directory.Exists(normalizedPath)) then
                 return
                     raise (
                         InvalidDataException(
@@ -1844,12 +1811,13 @@ module LocalStateDb =
 
                 raise (InvalidDataException($"Watch journal diagnostics require a readable local state database: {detail}"))
 
-            if inspection.SchemaVersion <> Some SchemaVersion
-               || inspection.MissingRequiredTables.Length > 0
-               || inspection.MissingRequiredIndexes.Length > 0
-               || inspection.WatchJournalShapeValid <> Some true
-               || inspection.WatchJournalAppliedThroughMetadataValid
-                  <> Some true then
+            if
+                inspection.SchemaVersion <> Some SchemaVersion
+                || inspection.MissingRequiredTables.Length > 0
+                || inspection.MissingRequiredIndexes.Length > 0
+                || inspection.WatchJournalShapeValid <> Some true
+                || inspection.WatchJournalAppliedThroughMetadataValid <> Some true
+            then
                 raise (
                     InvalidDataException(
                         "Watch journal diagnostics require a healthy local state database; run grace doctor or a writable command to repair local state."
@@ -1905,8 +1873,7 @@ module LocalStateDb =
             command.CommandText <-
                 $"SELECT sequence, created_at_unix_ticks, difference_type, entry_type, relative_path, quarantined_at_unix_ticks, quarantine_reason FROM watch_journal{whereSql} ORDER BY sequence DESC LIMIT $limit;"
 
-            command.Parameters.AddWithValue("$limit", limit)
-            |> ignore
+            command.Parameters.AddWithValue("$limit", limit) |> ignore
 
             use reader = command.ExecuteReader()
             let rows = ResizeArray<WatchJournalRow>()
@@ -1970,10 +1937,7 @@ module LocalStateDb =
         task {
             let normalizedPath = Path.GetFullPath(dbPath)
 
-            if
-                not (File.Exists(normalizedPath))
-                && not (Directory.Exists(normalizedPath))
-            then
+            if not (File.Exists(normalizedPath)) && not (Directory.Exists(normalizedPath)) then
                 return
                     {
                         DbPath = normalizedPath
@@ -2024,8 +1988,8 @@ module LocalStateDb =
                                 if not committed then
                                     try
                                         executeNonQuery connection "ROLLBACK;"
-                                    with
-                                    | _ -> ()
+                                    with _ ->
+                                        ()
                         })
 
                 match result with
@@ -2057,41 +2021,29 @@ module LocalStateDb =
                                 command.CommandText <-
                                     "INSERT INTO watch_journal (created_at_unix_ticks, repository_id, branch_id, workspace_root, watch_root, root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash, watch_mode, difference_type, entry_type, relative_path) VALUES ($created_at, $repository_id, $branch_id, $workspace_root, $watch_root, $root_directory_version_id, $root_directory_sha256_hash, $root_directory_blake3_hash, $watch_mode, $difference_type, $entry_type, $relative_path) RETURNING sequence;"
 
-                                command.Parameters.Add("$created_at", SqliteType.Integer)
-                                |> ignore
+                                command.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
 
-                                command.Parameters.Add("$repository_id", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$repository_id", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$branch_id", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$branch_id", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$workspace_root", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$workspace_root", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$watch_root", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$watch_root", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$root_directory_version_id", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$root_directory_version_id", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$root_directory_sha256_hash", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$root_directory_sha256_hash", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$root_directory_blake3_hash", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$root_directory_blake3_hash", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$watch_mode", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$watch_mode", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$difference_type", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$difference_type", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$entry_type", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$entry_type", SqliteType.Text) |> ignore
 
-                                command.Parameters.Add("$relative_path", SqliteType.Text)
-                                |> ignore
+                                command.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
                                 let appendedSequences = ResizeArray<int64>()
 
@@ -2117,8 +2069,8 @@ module LocalStateDb =
                                 if not committed then
                                     try
                                         executeNonQuery connection "ROLLBACK;"
-                                    with
-                                    | _ -> ()
+                                    with _ ->
+                                        ()
                         })
 
                 return sequences
@@ -2145,13 +2097,9 @@ module LocalStateDb =
             if String.IsNullOrWhiteSpace(value) then
                 Ok String.Empty
             else
-                Ok(
-                    Path
-                        .GetFullPath(value)
-                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                )
-        with
-        | ex -> Error ex.Message
+                Ok(Path.GetFullPath(value).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+        with ex ->
+            Error ex.Message
 
     /// Uses repository path rules when comparing workspace and watch roots from durable journal rows.
     let private tryWatchJournalRootEquals comparison expected actual =
@@ -2172,13 +2120,9 @@ module LocalStateDb =
                 | Error _ -> Some "invalid watch root"
                 | Ok normalizedWatchRoot ->
                     let candidatePath =
-                        Path
-                            .GetFullPath(Path.Combine(normalizedWatchRoot, relativePath))
-                            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        Path.GetFullPath(Path.Combine(normalizedWatchRoot, relativePath)).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
 
-                    let rootWithSeparator =
-                        normalizedWatchRoot
-                        + string Path.DirectorySeparatorChar
+                    let rootWithSeparator = normalizedWatchRoot + string Path.DirectorySeparatorChar
 
                     if String.Equals(candidatePath, normalizedWatchRoot, comparison) then
                         Some "watch root path cannot be replayed as a status difference"
@@ -2189,10 +2133,7 @@ module LocalStateDb =
                                 .Replace(Path.DirectorySeparatorChar, '/')
                                 .Replace(Path.AltDirectorySeparatorChar, '/')
 
-                        let normalizedRelativePath =
-                            relativePath
-                                .Replace(Path.DirectorySeparatorChar, '/')
-                                .Replace(Path.AltDirectorySeparatorChar, '/')
+                        let normalizedRelativePath = relativePath.Replace(Path.DirectorySeparatorChar, '/').Replace(Path.AltDirectorySeparatorChar, '/')
 
                         if String.Equals(normalizedRelativePath, canonicalRelativePath, StringComparison.Ordinal) then
                             None
@@ -2200,8 +2141,8 @@ module LocalStateDb =
                             Some "relative path is not canonical"
                     else
                         Some "relative path escapes watch root"
-        with
-        | _ -> Some "invalid relative path"
+        with _ ->
+            Some "invalid relative path"
 
     /// Checks whether a durable Watch replay path names the repository root instead of a child path.
     let private isWatchJournalRootRelativePath (relativePath: string) =
@@ -2225,13 +2166,8 @@ module LocalStateDb =
                 | FileSystemEntryType.Directory, DifferenceType.Change -> Some "directory change rows are not emitted by Watch startup scan"
                 | FileSystemEntryType.File, _ when isWatchJournalDirectoryShapedRelativePath relativePath ->
                     Some "file replay row targets a directory-shaped path"
-                | FileSystemEntryType.File,
-                  (DifferenceType.Add
-                  | DifferenceType.Change
-                  | DifferenceType.Delete)
-                | FileSystemEntryType.Directory,
-                  (DifferenceType.Add
-                  | DifferenceType.Delete) -> None
+                | FileSystemEntryType.File, (DifferenceType.Add | DifferenceType.Change | DifferenceType.Delete)
+                | FileSystemEntryType.Directory, (DifferenceType.Add | DifferenceType.Delete) -> None
         | _ -> None
 
     /// Reads a nullable journal text field without trusting SQLite's dynamic type coercion.
@@ -2280,18 +2216,19 @@ module LocalStateDb =
 
     /// Reads the identity and payload fields needed to classify one startup replay row.
     let private tryReadWatchJournalReplayFields (reader: SqliteDataReader) =
-        match tryReadNullableJournalText reader 2 "repository_id",
-              tryReadNullableJournalText reader 3 "branch_id",
-              tryReadNullableJournalText reader 4 "workspace_root",
-              tryReadNullableJournalText reader 5 "watch_root",
-              tryReadNullableJournalText reader 6 "root_directory_version_id",
-              tryReadNullableJournalText reader 7 "root_directory_sha256_hash",
-              tryReadNullableJournalText reader 8 "root_directory_blake3_hash",
-              tryReadNullableJournalText reader 9 "watch_mode",
-              tryReadRequiredJournalText reader 10 "difference_type",
-              tryReadRequiredJournalText reader 11 "entry_type",
-              tryReadRequiredJournalText reader 12 "relative_path"
-            with
+        match
+            tryReadNullableJournalText reader 2 "repository_id",
+            tryReadNullableJournalText reader 3 "branch_id",
+            tryReadNullableJournalText reader 4 "workspace_root",
+            tryReadNullableJournalText reader 5 "watch_root",
+            tryReadNullableJournalText reader 6 "root_directory_version_id",
+            tryReadNullableJournalText reader 7 "root_directory_sha256_hash",
+            tryReadNullableJournalText reader 8 "root_directory_blake3_hash",
+            tryReadNullableJournalText reader 9 "watch_mode",
+            tryReadRequiredJournalText reader 10 "difference_type",
+            tryReadRequiredJournalText reader 11 "entry_type",
+            tryReadRequiredJournalText reader 12 "relative_path"
+        with
         | Ok repositoryId,
           Ok branchId,
           Ok workspaceRoot,
@@ -2391,14 +2328,12 @@ module LocalStateDb =
                 | Some _ -> Some "wrong watch mode"
                 | None -> Some "missing watch mode"
 
-                if tryParseWatchJournalDifferenceType differenceType
-                   |> Option.isSome then
+                if tryParseWatchJournalDifferenceType differenceType |> Option.isSome then
                     None
                 else
                     Some "invalid difference type"
 
-                if tryParseWatchJournalEntryType entryType
-                   |> Option.isSome then
+                if tryParseWatchJournalEntryType entryType |> Option.isSome then
                     None
                 else
                     Some "invalid entry type"
@@ -2427,14 +2362,11 @@ module LocalStateDb =
                             parameters.AddWithValue("$repository_id", event.Scope.RepositoryId.ToString())
                             |> ignore
 
-                            parameters.AddWithValue("$branch_id", event.Scope.BranchId.ToString())
-                            |> ignore
+                            parameters.AddWithValue("$branch_id", event.Scope.BranchId.ToString()) |> ignore
 
-                            parameters.AddWithValue("$workspace_root", event.Scope.WorkspaceRoot)
-                            |> ignore
+                            parameters.AddWithValue("$workspace_root", event.Scope.WorkspaceRoot) |> ignore
 
-                            parameters.AddWithValue("$watch_root", event.Scope.WatchRoot)
-                            |> ignore
+                            parameters.AddWithValue("$watch_root", event.Scope.WatchRoot) |> ignore
 
                             parameters.AddWithValue("$root_directory_version_id", event.Scope.RootDirectoryId.ToString())
                             |> ignore
@@ -2445,14 +2377,11 @@ module LocalStateDb =
                             parameters.AddWithValue("$root_directory_blake3_hash", string event.Scope.RootDirectoryBlake3Hash)
                             |> ignore
 
-                            parameters.AddWithValue("$watch_mode", event.Scope.WatchMode)
-                            |> ignore
+                            parameters.AddWithValue("$watch_mode", event.Scope.WatchMode) |> ignore
 
-                            parameters.AddWithValue("$event_type", event.EventType)
-                            |> ignore
+                            parameters.AddWithValue("$event_type", event.EventType) |> ignore
 
-                            parameters.AddWithValue("$message", event.Message)
-                            |> ignore)
+                            parameters.AddWithValue("$message", event.Message) |> ignore)
                     })
         }
 
@@ -2500,17 +2429,13 @@ module LocalStateDb =
                                             compatibleRows.Add(
                                                 {
                                                     Sequence = sequence
-                                                    DifferenceType =
-                                                        tryParseWatchJournalDifferenceType differenceTypeValue
-                                                        |> Option.get
-                                                    EntryType =
-                                                        tryParseWatchJournalEntryType entryTypeValue
-                                                        |> Option.get
+                                                    DifferenceType = tryParseWatchJournalDifferenceType differenceTypeValue |> Option.get
+                                                    EntryType = tryParseWatchJournalEntryType entryTypeValue |> Option.get
                                                     RelativePath = RelativePath relativePath
                                                 }
                                             )
-                                    with
-                                    | :? InvalidOperationException as ex -> rowsToQuarantine.Add(sequence, ex.Message)
+                                    with :? InvalidOperationException as ex ->
+                                        rowsToQuarantine.Add(sequence, ex.Message)
 
                             reader.Close()
 
@@ -2523,11 +2448,9 @@ module LocalStateDb =
                                 quarantineCommand.Parameters.Add("$quarantined_at", SqliteType.Integer)
                                 |> ignore
 
-                                quarantineCommand.Parameters.Add("$reason", SqliteType.Text)
-                                |> ignore
+                                quarantineCommand.Parameters.Add("$reason", SqliteType.Text) |> ignore
 
-                                quarantineCommand.Parameters.Add("$sequence", SqliteType.Integer)
-                                |> ignore
+                                quarantineCommand.Parameters.Add("$sequence", SqliteType.Integer) |> ignore
 
                                 for sequence, reason in rowsToQuarantine do
                                     quarantineCommand.Parameters["$quarantined_at"].Value <- getCurrentInstant().ToUnixTimeTicks()
@@ -2552,14 +2475,11 @@ module LocalStateDb =
                                     parameters.AddWithValue("$repository_id", scope.RepositoryId.ToString())
                                     |> ignore
 
-                                    parameters.AddWithValue("$branch_id", scope.BranchId.ToString())
-                                    |> ignore
+                                    parameters.AddWithValue("$branch_id", scope.BranchId.ToString()) |> ignore
 
-                                    parameters.AddWithValue("$workspace_root", scope.WorkspaceRoot)
-                                    |> ignore
+                                    parameters.AddWithValue("$workspace_root", scope.WorkspaceRoot) |> ignore
 
-                                    parameters.AddWithValue("$watch_root", scope.WatchRoot)
-                                    |> ignore
+                                    parameters.AddWithValue("$watch_root", scope.WatchRoot) |> ignore
 
                                     parameters.AddWithValue("$root_directory_version_id", scope.RootDirectoryId.ToString())
                                     |> ignore
@@ -2570,13 +2490,14 @@ module LocalStateDb =
                                     parameters.AddWithValue("$root_directory_blake3_hash", string scope.RootDirectoryBlake3Hash)
                                     |> ignore
 
-                                    parameters.AddWithValue("$watch_mode", scope.WatchMode)
-                                    |> ignore
+                                    parameters.AddWithValue("$watch_mode", scope.WatchMode) |> ignore
 
-                                    parameters.AddWithValue("$event_type", "startup-quarantine")
-                                    |> ignore
+                                    parameters.AddWithValue("$event_type", "startup-quarantine") |> ignore
 
-                                    parameters.AddWithValue("$message", $"Quarantined {rowsToQuarantine.Count} incompatible Watch journal rows before replay.")
+                                    parameters.AddWithValue(
+                                        "$message",
+                                        $"Quarantined {rowsToQuarantine.Count} incompatible Watch journal rows before replay."
+                                    )
                                     |> ignore)
 
                             use quarantinedCommand = connection.CreateCommand()
@@ -2608,8 +2529,8 @@ module LocalStateDb =
                             if not committed then
                                 try
                                     executeNonQuery connection "ROLLBACK;"
-                                with
-                                | _ -> ()
+                                with _ ->
+                                    ()
                     })
 
             return
@@ -2621,10 +2542,7 @@ module LocalStateDb =
     /// Quarantines known-stale Watch journal rows and advances the startup replay boundary through contiguous terminal rows.
     let quarantineWatchJournalSequences (dbPath: string) (sequences: IEnumerable<int64>) reason =
         task {
-            let sequenceSet =
-                sequences
-                |> Seq.filter (fun sequence -> sequence > 0L)
-                |> HashSet<int64>
+            let sequenceSet = sequences |> Seq.filter (fun sequence -> sequence > 0L) |> HashSet<int64>
 
             if sequenceSet.Count = 0 then
                 return 0L
@@ -2652,11 +2570,9 @@ module LocalStateDb =
                                 quarantineCommand.Parameters.Add("$quarantined_at", SqliteType.Integer)
                                 |> ignore
 
-                                quarantineCommand.Parameters.Add("$reason", SqliteType.Text)
-                                |> ignore
+                                quarantineCommand.Parameters.Add("$reason", SqliteType.Text) |> ignore
 
-                                quarantineCommand.Parameters.Add("$sequence", SqliteType.Integer)
-                                |> ignore
+                                quarantineCommand.Parameters.Add("$sequence", SqliteType.Integer) |> ignore
 
                                 quarantineCommand.Parameters.Add("$applied_through", SqliteType.Integer)
                                 |> ignore
@@ -2685,8 +2601,8 @@ module LocalStateDb =
                                 if not committed then
                                     try
                                         executeNonQuery connection "ROLLBACK;"
-                                    with
-                                    | _ -> ()
+                                    with _ ->
+                                        ()
                         })
 
                 return advancedThrough
@@ -2695,10 +2611,7 @@ module LocalStateDb =
     /// Advances the Watch journal watermark only across applied sequences that are contiguous from the current boundary.
     let advanceWatchJournalAppliedThroughContiguousSequences (dbPath: string) (appliedSequences: IEnumerable<int64>) =
         task {
-            let appliedSequenceSet =
-                appliedSequences
-                |> Seq.filter (fun sequence -> sequence > 0L)
-                |> HashSet<int64>
+            let appliedSequenceSet = appliedSequences |> Seq.filter (fun sequence -> sequence > 0L) |> HashSet<int64>
 
             if appliedSequenceSet.Count = 0 then
                 return 0L
@@ -2739,8 +2652,8 @@ module LocalStateDb =
                                 if not committed then
                                     try
                                         executeNonQuery connection "ROLLBACK;"
-                                    with
-                                    | _ -> ()
+                                    with _ ->
+                                        ()
                         })
 
                 return advancedThrough
@@ -2780,8 +2693,8 @@ module LocalStateDb =
                             if not committed then
                                 try
                                     executeNonQuery connection "ROLLBACK;"
-                                with
-                                | _ -> ()
+                                with _ ->
+                                    ()
                     })
         }
 
@@ -2796,16 +2709,11 @@ module LocalStateDb =
                         use connection = openConnection dbPath
                         let appliedThroughSequence = readWatchJournalAppliedThroughSequenceInternal connection
 
-                        let pruneThroughSequence =
-                            max
-                                0L
-                                (appliedThroughSequence
-                                 - WatchJournalRetainedAppliedRows)
+                        let pruneThroughSequence = max 0L (appliedThroughSequence - WatchJournalRetainedAppliedRows)
 
                         if pruneThroughSequence > 0L then
                             executeNonQueryWithParams connection "DELETE FROM watch_journal WHERE sequence <= $sequence;" (fun parameters ->
-                                parameters.AddWithValue("$sequence", pruneThroughSequence)
-                                |> ignore)
+                                parameters.AddWithValue("$sequence", pruneThroughSequence) |> ignore)
                     })
         }
 
@@ -2908,8 +2816,7 @@ module LocalStateDb =
         let incomingRootDirectoryBlake3Hash = getRootDirectoryBlake3Hash graceStatus
 
         let statusHasRootIdentity =
-            graceStatus.RootDirectoryId
-            <> DirectoryVersionId.Empty
+            graceStatus.RootDirectoryId <> DirectoryVersionId.Empty
             || not (String.IsNullOrWhiteSpace(string graceStatus.RootDirectorySha256Hash))
 
         let rootDirectoryBlake3Hash =
@@ -2937,8 +2844,7 @@ module LocalStateDb =
                 parameters.AddWithValue("$root_sha256_hash", graceStatus.RootDirectorySha256Hash)
                 |> ignore
 
-                parameters.AddWithValue("$root_blake3_hash", rootDirectoryBlake3Hash)
-                |> ignore
+                parameters.AddWithValue("$root_blake3_hash", rootDirectoryBlake3Hash) |> ignore
 
                 parameters.AddWithValue("$last_file", graceStatus.LastSuccessfulFileUpload.ToUnixTimeTicks())
                 |> ignore
@@ -2989,8 +2895,7 @@ module LocalStateDb =
         use knownDirectoryIdsReader = knownDirectoryIdsCommand.ExecuteReader()
 
         while knownDirectoryIdsReader.Read() do
-            knownDirectoryIds.Add(knownDirectoryIdsReader.GetString(0))
-            |> ignore
+            knownDirectoryIds.Add(knownDirectoryIdsReader.GetString(0)) |> ignore
 
         knownDirectoryIdsReader.Close()
 
@@ -3002,20 +2907,15 @@ module LocalStateDb =
                 connection
                 "INSERT INTO object_cache_directories (directory_version_id, relative_path, sha256_hash, blake3_hash, size_bytes, created_at_unix_ticks, last_write_time_utc_ticks) VALUES ($directory_version_id, $relative_path, $sha256_hash, $blake3_hash, $size_bytes, $created_at, $last_write) ON CONFLICT(directory_version_id) DO UPDATE SET relative_path = excluded.relative_path, sha256_hash = excluded.sha256_hash, blake3_hash = excluded.blake3_hash, size_bytes = excluded.size_bytes, created_at_unix_ticks = excluded.created_at_unix_ticks, last_write_time_utc_ticks = excluded.last_write_time_utc_ticks;"
                 (fun parameters ->
-                    parameters.AddWithValue("$directory_version_id", directoryVersionId)
-                    |> ignore
+                    parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore
 
-                    parameters.AddWithValue("$relative_path", directory.RelativePath)
-                    |> ignore
+                    parameters.AddWithValue("$relative_path", directory.RelativePath) |> ignore
 
-                    parameters.AddWithValue("$sha256_hash", directory.Sha256Hash)
-                    |> ignore
+                    parameters.AddWithValue("$sha256_hash", directory.Sha256Hash) |> ignore
 
-                    parameters.AddWithValue("$blake3_hash", directory.Blake3Hash)
-                    |> ignore
+                    parameters.AddWithValue("$blake3_hash", directory.Blake3Hash) |> ignore
 
-                    parameters.AddWithValue("$size_bytes", directory.Size)
-                    |> ignore
+                    parameters.AddWithValue("$size_bytes", directory.Size) |> ignore
 
                     parameters.AddWithValue("$created_at", directory.CreatedAt.ToUnixTimeTicks())
                     |> ignore
@@ -3023,8 +2923,7 @@ module LocalStateDb =
                     parameters.AddWithValue("$last_write", directory.LastWriteTimeUtc.Ticks)
                     |> ignore)
 
-            knownDirectoryIds.Add(directoryVersionId)
-            |> ignore)
+            knownDirectoryIds.Add(directoryVersionId) |> ignore)
 
         directoriesToUpsert
         |> Array.iter (fun directory ->
@@ -3033,16 +2932,12 @@ module LocalStateDb =
             executeNonQueryWithParams
                 connection
                 "DELETE FROM object_cache_directory_children WHERE parent_directory_version_id = $directory_version_id;"
-                (fun parameters ->
-                    parameters.AddWithValue("$directory_version_id", directoryVersionId)
-                    |> ignore)
+                (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
 
             executeNonQueryWithParams
                 connection
                 "DELETE FROM object_cache_directory_files WHERE directory_version_id = $directory_version_id;"
-                (fun parameters ->
-                    parameters.AddWithValue("$directory_version_id", directoryVersionId)
-                    |> ignore)
+                (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
 
             directory.Directories
             |> Seq.iteri (fun ordinal childDirectoryVersionId ->
@@ -3059,11 +2954,9 @@ module LocalStateDb =
                         parameters.AddWithValue("$parent_directory_version_id", directoryVersionId)
                         |> ignore
 
-                        parameters.AddWithValue("$child_directory_version_id", childId)
-                        |> ignore
+                        parameters.AddWithValue("$child_directory_version_id", childId) |> ignore
 
-                        parameters.AddWithValue("$ordinal", ordinal)
-                        |> ignore))
+                        parameters.AddWithValue("$ordinal", ordinal) |> ignore))
 
             directory.Files
             |> Seq.iter (fun file ->
@@ -3071,23 +2964,18 @@ module LocalStateDb =
                     connection
                     "INSERT INTO object_cache_directory_files (directory_version_id, relative_path, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($directory_version_id, $relative_path, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference) ON CONFLICT(directory_version_id, relative_path) DO UPDATE SET sha256_hash = excluded.sha256_hash, blake3_hash = excluded.blake3_hash, is_binary = excluded.is_binary, size_bytes = excluded.size_bytes, created_at_unix_ticks = excluded.created_at_unix_ticks, uploaded_to_object_storage = excluded.uploaded_to_object_storage, last_write_time_utc_ticks = excluded.last_write_time_utc_ticks, saved_content_reference = excluded.saved_content_reference;"
                     (fun parameters ->
-                        parameters.AddWithValue("$directory_version_id", directoryVersionId)
-                        |> ignore
+                        parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore
 
-                        parameters.AddWithValue("$relative_path", file.RelativePath)
-                        |> ignore
+                        parameters.AddWithValue("$relative_path", file.RelativePath) |> ignore
 
-                        parameters.AddWithValue("$sha256_hash", file.Sha256Hash)
-                        |> ignore
+                        parameters.AddWithValue("$sha256_hash", file.Sha256Hash) |> ignore
 
-                        parameters.AddWithValue("$blake3_hash", file.Blake3Hash)
-                        |> ignore
+                        parameters.AddWithValue("$blake3_hash", file.Blake3Hash) |> ignore
 
                         parameters.AddWithValue("$is_binary", (if file.IsBinary then 1 else 0))
                         |> ignore
 
-                        parameters.AddWithValue("$size_bytes", file.Size)
-                        |> ignore
+                        parameters.AddWithValue("$size_bytes", file.Size) |> ignore
 
                         parameters.AddWithValue("$created_at", file.CreatedAt.ToUnixTimeTicks())
                         |> ignore
@@ -3103,8 +2991,7 @@ module LocalStateDb =
                         parameters.AddWithValue("$uploaded", (if file.UploadedToObjectStorage then 1 else 0))
                         |> ignore
 
-                        parameters.AddWithValue("$last_write", file.LastWriteTimeUtc.Ticks)
-                        |> ignore)))
+                        parameters.AddWithValue("$last_write", file.LastWriteTimeUtc.Ticks) |> ignore)))
 
     /// Converts one Working Directory Update caller kind into its bounded completion retention key.
     let private workingDirectoryUpdateCallerKindValue callerKind =
@@ -3138,8 +3025,10 @@ module LocalStateDb =
 
         let targetRepositoryId = WorkingDirectoryUpdate.Target.repositoryId target
 
-        if objectCacheDirectories
-           |> Array.exists (fun directory -> directory.RepositoryId <> targetRepositoryId) then
+        if
+            objectCacheDirectories
+            |> Array.exists (fun directory -> directory.RepositoryId <> targetRepositoryId)
+        then
             invalidArg (nameof objectCacheDirectories) "Working Directory Update object metadata must belong to the target repository."
 
         let rootMetadata =
@@ -3160,17 +3049,17 @@ module LocalStateDb =
 
         match WorkingDirectoryUpdate.Operation.callerKind operation, completionDetails with
         | WorkingDirectoryUpdate.CallerKind.Branch, BranchDirectoryVersionFinalization previousBranchId when
-            WorkingDirectoryUpdate.Target.branchId target
-            <> previousBranchId
+            WorkingDirectoryUpdate.Target.branchId target <> previousBranchId
             ->
             invalidArg (nameof completionDetails) "DirectoryVersion Branch completion must retain the current Branch."
-        | WorkingDirectoryUpdate.CallerKind.Branch, BranchFinalization (previousBranchId, selectedReferenceId) ->
+        | WorkingDirectoryUpdate.CallerKind.Branch, BranchFinalization(previousBranchId, selectedReferenceId) ->
             match WorkingDirectoryUpdate.Operation.branchSwitch previousBranchId selectedReferenceId target with
             | Ok expectedOperation when operationMatches expectedOperation -> ()
             | _ -> invalidArg (nameof completionDetails) "Branch completion details must exactly match its target, previous branch, and typed selector."
         | WorkingDirectoryUpdate.CallerKind.Branch, BranchDirectoryVersionFinalization previousBranchId ->
-            match WorkingDirectoryUpdate.Operation.branchSwitchWithSelection previousBranchId WorkingDirectoryUpdate.BranchSelection.DirectoryVersion target
-                with
+            match
+                WorkingDirectoryUpdate.Operation.branchSwitchWithSelection previousBranchId WorkingDirectoryUpdate.BranchSelection.DirectoryVersion target
+            with
             | Ok expectedOperation when operationMatches expectedOperation -> ()
             | _ -> invalidArg (nameof completionDetails) "Branch completion details must exactly match its target, previous branch, and typed selector."
         | WorkingDirectoryUpdate.CallerKind.Watch, WatchFinalization eventCursor ->
@@ -3179,10 +3068,10 @@ module LocalStateDb =
                     (WorkingDirectoryUpdate.Target.repositoryId target)
                     (WorkingDirectoryUpdate.Target.branchId target)
                     eventCursor
-                with
+            with
             | Ok expectedOperation when operationMatches expectedOperation -> ()
             | _ -> invalidArg (nameof completionDetails) "Watch completion details must exactly match its target repository, branch, and event cursor."
-        | WorkingDirectoryUpdate.CallerKind.Connect, ConnectCompletion (cursor, localRootScope) ->
+        | WorkingDirectoryUpdate.CallerKind.Connect, ConnectCompletion(cursor, localRootScope) ->
             match WorkingDirectoryUpdate.Operation.connectBootstrap target cursor localRootScope with
             | Ok expectedOperation when operationMatches expectedOperation -> ()
             | _ -> invalidArg (nameof completionDetails) "Connect completion details must exactly match its target, initial cursor, and local-root scope."
@@ -3203,12 +3092,9 @@ module LocalStateDb =
         task {
             match boundary with
             | Some boundary when
-                boundary.DirectoryId
-                <> graceStatus.RootDirectoryId
-                || boundary.Sha256Hash
-                   <> graceStatus.RootDirectorySha256Hash
-                || boundary.Blake3Hash
-                   <> getRootDirectoryBlake3Hash graceStatus
+                boundary.DirectoryId <> graceStatus.RootDirectoryId
+                || boundary.Sha256Hash <> graceStatus.RootDirectorySha256Hash
+                || boundary.Blake3Hash <> getRootDirectoryBlake3Hash graceStatus
                 || boundary.RepositoryId = RepositoryId.Empty
                 || boundary.BranchId = BranchId.Empty
                 || String.IsNullOrWhiteSpace boundary.EventCursor
@@ -3217,7 +3103,7 @@ module LocalStateDb =
             | _ -> ()
 
             match completion with
-            | Some (target, operation, completionDetails) ->
+            | Some(target, operation, completionDetails) ->
                 validateWorkingDirectoryUpdateCompletionInput graceStatus objectCacheDirectories target operation completionDetails
             | None -> ()
 
@@ -3225,20 +3111,21 @@ module LocalStateDb =
 
             match repairBaseline with
             | Some MissingLocalStateDatabase when File.Exists(dbPath) -> invalidOp "Local state was created after Grace Doctor captured its repair baseline."
-            | Some (ExistingLocalStateDatabase _) when not (File.Exists(dbPath)) ->
+            | Some(ExistingLocalStateDatabase _) when not (File.Exists(dbPath)) ->
                 invalidOp "Local state was removed after Grace Doctor captured its repair baseline."
-            | Some (UnreadableLocalStateDatabase (expectedLength, expectedLastWriteTimeUtc)) ->
+            | Some(UnreadableLocalStateDatabase(expectedLength, expectedLastWriteTimeUtc)) ->
                 let current = FileInfo(dbPath)
 
-                if not current.Exists
-                   || current.Length <> expectedLength
-                   || current.LastWriteTimeUtc
-                      <> expectedLastWriteTimeUtc then
+                if
+                    not current.Exists
+                    || current.Length <> expectedLength
+                    || current.LastWriteTimeUtc <> expectedLastWriteTimeUtc
+                then
                     invalidOp "Unreadable local state changed after Grace Doctor captured its repair baseline."
             | _ -> ()
 
             match repairBaseline with
-            | Some (ExistingLocalStateDatabase _) -> ()
+            | Some(ExistingLocalStateDatabase _) -> ()
             | _ -> do! ensureDbInitialized dbPath
 
             cancellationToken.ThrowIfCancellationRequested()
@@ -3265,8 +3152,7 @@ module LocalStateDb =
                                     | MissingLocalStateDatabase
                                     | UnreadableLocalStateDatabase _ -> 0L
 
-                                if readLocalStatusRevisionInternal connection
-                                   <> expectedRevision then
+                                if readLocalStatusRevisionInternal connection <> expectedRevision then
                                     invalidOp "Local status changed after Grace Doctor captured its repair baseline."
                             | None -> ()
 
@@ -3279,67 +3165,49 @@ module LocalStateDb =
                             directoryCommand.CommandText <-
                                 "INSERT OR REPLACE INTO status_directories (relative_path, parent_path, directory_version_id, sha256_hash, blake3_hash, size_bytes, created_at_unix_ticks, last_write_time_utc_ticks) VALUES ($relative_path, $parent_path, $directory_version_id, $sha256_hash, $blake3_hash, $size_bytes, $created_at, $last_write);"
 
-                            directoryCommand.Parameters.Add("$relative_path", SqliteType.Text)
-                            |> ignore
+                            directoryCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
-                            directoryCommand.Parameters.Add("$parent_path", SqliteType.Text)
-                            |> ignore
+                            directoryCommand.Parameters.Add("$parent_path", SqliteType.Text) |> ignore
 
                             directoryCommand.Parameters.Add("$directory_version_id", SqliteType.Text)
                             |> ignore
 
-                            directoryCommand.Parameters.Add("$sha256_hash", SqliteType.Text)
-                            |> ignore
+                            directoryCommand.Parameters.Add("$sha256_hash", SqliteType.Text) |> ignore
 
-                            directoryCommand.Parameters.Add("$blake3_hash", SqliteType.Text)
-                            |> ignore
+                            directoryCommand.Parameters.Add("$blake3_hash", SqliteType.Text) |> ignore
 
-                            directoryCommand.Parameters.Add("$size_bytes", SqliteType.Integer)
-                            |> ignore
+                            directoryCommand.Parameters.Add("$size_bytes", SqliteType.Integer) |> ignore
 
-                            directoryCommand.Parameters.Add("$created_at", SqliteType.Integer)
-                            |> ignore
+                            directoryCommand.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
 
-                            directoryCommand.Parameters.Add("$last_write", SqliteType.Integer)
-                            |> ignore
+                            directoryCommand.Parameters.Add("$last_write", SqliteType.Integer) |> ignore
 
                             use fileCommand = connection.CreateCommand()
 
                             fileCommand.CommandText <-
                                 "INSERT OR REPLACE INTO status_files (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference);"
 
-                            fileCommand.Parameters.Add("$relative_path", SqliteType.Text)
-                            |> ignore
+                            fileCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$directory_path", SqliteType.Text)
-                            |> ignore
+                            fileCommand.Parameters.Add("$directory_path", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$directory_version_id", SqliteType.Text)
-                            |> ignore
+                            fileCommand.Parameters.Add("$directory_version_id", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$sha256_hash", SqliteType.Text)
-                            |> ignore
+                            fileCommand.Parameters.Add("$sha256_hash", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$blake3_hash", SqliteType.Text)
-                            |> ignore
+                            fileCommand.Parameters.Add("$blake3_hash", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$is_binary", SqliteType.Integer)
-                            |> ignore
+                            fileCommand.Parameters.Add("$is_binary", SqliteType.Integer) |> ignore
 
-                            fileCommand.Parameters.Add("$size_bytes", SqliteType.Integer)
-                            |> ignore
+                            fileCommand.Parameters.Add("$size_bytes", SqliteType.Integer) |> ignore
 
-                            fileCommand.Parameters.Add("$created_at", SqliteType.Integer)
-                            |> ignore
+                            fileCommand.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
 
-                            fileCommand.Parameters.Add("$reference", SqliteType.Text)
-                            |> ignore
+                            fileCommand.Parameters.Add("$reference", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$uploaded", SqliteType.Integer)
-                            |> ignore
+                            fileCommand.Parameters.Add("$uploaded", SqliteType.Integer) |> ignore
 
-                            fileCommand.Parameters.Add("$last_write", SqliteType.Integer)
-                            |> ignore
+                            fileCommand.Parameters.Add("$last_write", SqliteType.Integer) |> ignore
 
                             graceStatus.Index.Values
                             |> Seq.iter (fun directory ->
@@ -3369,9 +3237,10 @@ module LocalStateDb =
                                     fileCommand.Parameters["$size_bytes"].Value <- file.Size
                                     fileCommand.Parameters["$created_at"].Value <- file.CreatedAt.ToUnixTimeTicks()
 
-                                    fileCommand.Parameters["$reference"].Value <- file.SavedContentReference
-                                                                                  |> Option.map box
-                                                                                  |> Option.defaultValue (box DBNull.Value)
+                                    fileCommand.Parameters["$reference"].Value <-
+                                        file.SavedContentReference
+                                        |> Option.map box
+                                        |> Option.defaultValue (box DBNull.Value)
 
                                     fileCommand.Parameters["$uploaded"].Value <- if file.UploadedToObjectStorage then 1 else 0
                                     fileCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
@@ -3388,24 +3257,19 @@ module LocalStateDb =
                                         parameters.AddWithValue("$repository_id", boundary.RepositoryId.ToString())
                                         |> ignore
 
-                                        parameters.AddWithValue("$branch_id", boundary.BranchId.ToString())
-                                        |> ignore
+                                        parameters.AddWithValue("$branch_id", boundary.BranchId.ToString()) |> ignore
 
-                                        parameters.AddWithValue("$root_id", boundary.DirectoryId.ToString())
-                                        |> ignore
+                                        parameters.AddWithValue("$root_id", boundary.DirectoryId.ToString()) |> ignore
 
-                                        parameters.AddWithValue("$root_sha256_hash", boundary.Sha256Hash)
-                                        |> ignore
+                                        parameters.AddWithValue("$root_sha256_hash", boundary.Sha256Hash) |> ignore
 
-                                        parameters.AddWithValue("$root_blake3_hash", boundary.Blake3Hash)
-                                        |> ignore
+                                        parameters.AddWithValue("$root_blake3_hash", boundary.Blake3Hash) |> ignore
 
-                                        parameters.AddWithValue("$event_cursor", boundary.EventCursor)
-                                        |> ignore)
+                                        parameters.AddWithValue("$event_cursor", boundary.EventCursor) |> ignore)
                             | None -> ()
 
                             match completion with
-                            | Some (target, operation, completionDetails) ->
+                            | Some(target, operation, completionDetails) ->
                                 let operationValue = WorkingDirectoryUpdate.Operation.value operation
 
                                 let operationCallerKind = WorkingDirectoryUpdate.Operation.callerKind operation
@@ -3423,17 +3287,14 @@ module LocalStateDb =
 
                                 let branchPreviousBranchId, branchSelectionKind, branchSelectedReferenceId, watchEventCursor =
                                     match completionDetails with
-                                    | BranchFinalization (previousBranchId, selectedReferenceId) ->
+                                    | BranchFinalization(previousBranchId, selectedReferenceId) ->
                                         Some(previousBranchId.ToString()), Some "Reference", Some(selectedReferenceId.ToString()), None
                                     | BranchDirectoryVersionFinalization previousBranchId ->
                                         Some(previousBranchId.ToString()), Some "DirectoryVersion", None, None
                                     | WatchFinalization eventCursor -> None, None, None, Some eventCursor
                                     | ConnectCompletion _ -> None, None, None, None
 
-                                let nullableText value =
-                                    value
-                                    |> Option.map box
-                                    |> Option.defaultValue (box DBNull.Value)
+                                let nullableText value = value |> Option.map box |> Option.defaultValue (box DBNull.Value)
 
                                 use pendingCommand = connection.CreateCommand()
 
@@ -3447,23 +3308,15 @@ module LocalStateDb =
                                     invalidOp "A different Working Directory Update finalization is already pending."
 
                                 match completionDetails with
-                                | ConnectCompletion (cursor, _) ->
+                                | ConnectCompletion(cursor, _) ->
                                     executeNonQueryWithParams
                                         connection
                                         "INSERT OR REPLACE INTO remote_reference_boundaries (repository_id, branch_id, root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash, event_cursor) VALUES ($repository_id, $branch_id, $root_id, $root_sha256_hash, $root_blake3_hash, $event_cursor);"
                                         (fun parameters ->
-                                            parameters.AddWithValue(
-                                                "$repository_id",
-                                                WorkingDirectoryUpdate.Target.repositoryId target
-                                                |> string
-                                            )
+                                            parameters.AddWithValue("$repository_id", WorkingDirectoryUpdate.Target.repositoryId target |> string)
                                             |> ignore
 
-                                            parameters.AddWithValue(
-                                                "$branch_id",
-                                                WorkingDirectoryUpdate.Target.branchId target
-                                                |> string
-                                            )
+                                            parameters.AddWithValue("$branch_id", WorkingDirectoryUpdate.Target.branchId target |> string)
                                             |> ignore
 
                                             parameters.AddWithValue("$root_id", graceStatus.RootDirectoryId.ToString())
@@ -3475,8 +3328,7 @@ module LocalStateDb =
                                             parameters.AddWithValue("$root_blake3_hash", getRootDirectoryBlake3Hash graceStatus)
                                             |> ignore
 
-                                            parameters.AddWithValue("$event_cursor", cursor)
-                                            |> ignore)
+                                            parameters.AddWithValue("$event_cursor", cursor) |> ignore)
                                 | BranchFinalization _
                                 | BranchDirectoryVersionFinalization _
                                 | WatchFinalization _ -> ()
@@ -3485,9 +3337,7 @@ module LocalStateDb =
                                     executeNonQueryWithParams
                                         connection
                                         "DELETE FROM working_directory_update_completions WHERE caller_kind = $caller_kind AND finalization_state = 'Terminal';"
-                                        (fun parameters ->
-                                            parameters.AddWithValue("$caller_kind", callerKind)
-                                            |> ignore)
+                                        (fun parameters -> parameters.AddWithValue("$caller_kind", callerKind) |> ignore)
 
                                 use completionCommand = connection.CreateCommand()
 
@@ -3497,24 +3347,15 @@ module LocalStateDb =
                                 completionCommand.Parameters.AddWithValue("$operation_value", operationValue)
                                 |> ignore
 
-                                completionCommand.Parameters.AddWithValue("$caller_kind", callerKind)
-                                |> ignore
+                                completionCommand.Parameters.AddWithValue("$caller_kind", callerKind) |> ignore
 
                                 completionCommand.Parameters.AddWithValue("$target_canonical", targetCanonical)
                                 |> ignore
 
-                                completionCommand.Parameters.AddWithValue(
-                                    "$target_repository_id",
-                                    WorkingDirectoryUpdate.Target.repositoryId target
-                                    |> string
-                                )
+                                completionCommand.Parameters.AddWithValue("$target_repository_id", WorkingDirectoryUpdate.Target.repositoryId target |> string)
                                 |> ignore
 
-                                completionCommand.Parameters.AddWithValue(
-                                    "$target_branch_id",
-                                    WorkingDirectoryUpdate.Target.branchId target
-                                    |> string
-                                )
+                                completionCommand.Parameters.AddWithValue("$target_branch_id", WorkingDirectoryUpdate.Target.branchId target |> string)
                                 |> ignore
 
                                 completionCommand.Parameters.AddWithValue("$target_root_directory_version_id", graceStatus.RootDirectoryId.ToString())
@@ -3555,8 +3396,7 @@ module LocalStateDb =
                             let committedRevision = incrementLocalStatusRevision connection
                             executeNonQuery connection "COMMIT;"
                             return committedRevision
-                        with
-                        | ex ->
+                        with ex ->
                             rollbackAfterFailure connection
                             return raise ex
                     finally
@@ -3567,8 +3407,7 @@ module LocalStateDb =
             | Some _ ->
                 try
                     return! replaceOnce ()
-                with
-                | :? SqliteException as ex when isBusyOrLocked ex ->
+                with :? SqliteException as ex when isBusyOrLocked ex ->
                     return invalidOp "Grace Doctor refused local-state repair because another SQLite writer is active."
             | None -> return! executeWithRevisionRetry replaceOnce
         }
@@ -3607,9 +3446,7 @@ module LocalStateDb =
                 ()
 
     /// Forces explicit exact repair to revalidate the current database file even when this process initialized an earlier file at the same path.
-    let invalidateInitializationCacheForLocalStateRepair (dbPath: string) =
-        initializedDbs.TryRemove(Path.GetFullPath(dbPath))
-        |> ignore
+    let invalidateInitializationCacheForLocalStateRepair (dbPath: string) = initializedDbs.TryRemove(Path.GetFullPath(dbPath)) |> ignore
 
     /// Persists a matching status and boundary while exposing the final pre-commit seam for deterministic rollback proof.
     let internal replaceStatusSnapshotWithRemoteReferenceBoundaryWithBeforeCommit
@@ -3659,8 +3496,7 @@ module LocalStateDb =
             command.Parameters.AddWithValue("$repository_id", repositoryId.ToString())
             |> ignore
 
-            command.Parameters.AddWithValue("$branch_id", branchId.ToString())
-            |> ignore
+            command.Parameters.AddWithValue("$branch_id", branchId.ToString()) |> ignore
 
             use reader = command.ExecuteReader()
 
@@ -3736,8 +3572,7 @@ module LocalStateDb =
                             command.Parameters.AddWithValue("$root_blake3_hash", boundary.Blake3Hash)
                             |> ignore
 
-                            command.Parameters.AddWithValue("$event_cursor", boundary.EventCursor)
-                            |> ignore
+                            command.Parameters.AddWithValue("$event_cursor", boundary.EventCursor) |> ignore
 
                             command.Parameters.AddWithValue("$root_path", Grace.Shared.Constants.RootDirectoryPath)
                             |> ignore
@@ -3749,8 +3584,7 @@ module LocalStateDb =
                             cancellationToken.ThrowIfCancellationRequested()
                             executeNonQuery connection "COMMIT;"
                             return ()
-                        with
-                        | ex ->
+                        with ex ->
                             rollbackAfterFailure connection
                             return raise ex
                     })
@@ -3775,19 +3609,21 @@ module LocalStateDb =
         (beforeCommit: unit -> unit)
         =
         task {
-            if expectedBoundary.RepositoryId = RepositoryId.Empty
-               || expectedBoundary.BranchId = BranchId.Empty
-               || String.IsNullOrWhiteSpace expectedBoundary.EventCursor then
+            if
+                expectedBoundary.RepositoryId = RepositoryId.Empty
+                || expectedBoundary.BranchId = BranchId.Empty
+                || String.IsNullOrWhiteSpace expectedBoundary.EventCursor
+            then
                 invalidArg (nameof expectedBoundary) "The expected remote Reference boundary must contain exact scope and cursor identity."
 
-            if acceptedBoundary.RepositoryId
-               <> expectedBoundary.RepositoryId
-               || acceptedBoundary.BranchId
-                  <> expectedBoundary.BranchId
-               || acceptedBoundary.DirectoryId = DirectoryVersionId.Empty
-               || String.IsNullOrWhiteSpace(string acceptedBoundary.Sha256Hash)
-               || String.IsNullOrWhiteSpace(string acceptedBoundary.Blake3Hash)
-               || String.IsNullOrWhiteSpace acceptedBoundary.EventCursor then
+            if
+                acceptedBoundary.RepositoryId <> expectedBoundary.RepositoryId
+                || acceptedBoundary.BranchId <> expectedBoundary.BranchId
+                || acceptedBoundary.DirectoryId = DirectoryVersionId.Empty
+                || String.IsNullOrWhiteSpace(string acceptedBoundary.Sha256Hash)
+                || String.IsNullOrWhiteSpace(string acceptedBoundary.Blake3Hash)
+                || String.IsNullOrWhiteSpace acceptedBoundary.EventCursor
+            then
                 invalidArg (nameof acceptedBoundary) "The accepted remote Reference boundary must preserve scope and contain complete root and cursor identity."
 
             cancellationToken.ThrowIfCancellationRequested()
@@ -3846,8 +3682,7 @@ module LocalStateDb =
                             cancellationToken.ThrowIfCancellationRequested()
                             executeNonQuery connection "COMMIT;"
                             return ()
-                        with
-                        | ex ->
+                        with ex ->
                             rollbackAfterFailure connection
                             return raise ex
                     })
@@ -3990,14 +3825,13 @@ module LocalStateDb =
                                 (WorkingDirectoryUpdate.Target.repositoryId target)
                                 (WorkingDirectoryUpdate.Target.branchId target)
                                 eventCursor
-                            with
+                        with
                         | Ok operation -> operation, PendingWatchFinalization(target, operation, eventCursor)
                         | Error error -> invalidOp $"Pending Watch finalization is invalid: {error}"
                     | "Connect" -> invalidOp "Connect completion must be terminal and cannot be a pending finalization."
                     | value -> invalidOp $"Pending Working Directory Update finalization has invalid caller kind '{value}'."
 
-                if WorkingDirectoryUpdate.Operation.value operation
-                   <> operationValue then
+                if WorkingDirectoryUpdate.Operation.value operation <> operationValue then
                     return raise (InvalidOperationException("Pending Working Directory Update finalization facts do not match their operation identity."))
                 else
                     return Some pendingFinalization
@@ -4046,11 +3880,9 @@ module LocalStateDb =
             command.CommandText <-
                 "SELECT 1 FROM working_directory_update_completions AS completion JOIN status_meta AS status ON status.id = 1 WHERE completion.operation_value = $operation_value AND completion.target_canonical = $target_canonical AND completion.finalization_state = 'Terminal' AND completion.target_root_directory_version_id = status.root_directory_version_id AND completion.target_root_directory_sha256_hash = status.root_directory_sha256_hash AND completion.target_root_directory_blake3_hash = status.root_directory_blake3_hash LIMIT 1;"
 
-            command.Parameters.AddWithValue("$operation_value", operationValue)
-            |> ignore
+            command.Parameters.AddWithValue("$operation_value", operationValue) |> ignore
 
-            command.Parameters.AddWithValue("$target_canonical", targetCanonical)
-            |> ignore
+            command.Parameters.AddWithValue("$target_canonical", targetCanonical) |> ignore
 
             return not (isNull (command.ExecuteScalar()))
         }
@@ -4091,8 +3923,7 @@ module LocalStateDb =
                             currentCommand.Parameters.AddWithValue("$operation_value", operationValue)
                             |> ignore
 
-                            currentCommand.Parameters.AddWithValue("$caller_kind", callerKind)
-                            |> ignore
+                            currentCommand.Parameters.AddWithValue("$caller_kind", callerKind) |> ignore
 
                             currentCommand.Parameters.AddWithValue("$target_canonical", targetCanonical)
                             |> ignore
@@ -4107,9 +3938,7 @@ module LocalStateDb =
                                 executeNonQueryWithParams
                                     connection
                                     "DELETE FROM working_directory_update_completions WHERE caller_kind = $caller_kind AND finalization_state = 'Terminal';"
-                                    (fun parameters ->
-                                        parameters.AddWithValue("$caller_kind", callerKind)
-                                        |> ignore)
+                                    (fun parameters -> parameters.AddWithValue("$caller_kind", callerKind) |> ignore)
 
                                 use updateCommand = connection.CreateCommand()
 
@@ -4119,8 +3948,7 @@ module LocalStateDb =
                                 updateCommand.Parameters.AddWithValue("$operation_value", operationValue)
                                 |> ignore
 
-                                updateCommand.Parameters.AddWithValue("$caller_kind", callerKind)
-                                |> ignore
+                                updateCommand.Parameters.AddWithValue("$caller_kind", callerKind) |> ignore
 
                                 updateCommand.Parameters.AddWithValue("$target_canonical", targetCanonical)
                                 |> ignore
@@ -4134,8 +3962,7 @@ module LocalStateDb =
                                 return ()
                             | null -> invalidOp "The Working Directory Update completion is missing."
                             | value -> invalidOp $"Invalid Working Directory Update completion state '{value}'."
-                        with
-                        | ex ->
+                        with ex ->
                             rollbackAfterFailure connection
                             return raise ex
                     })
@@ -4178,8 +4005,7 @@ module LocalStateDb =
                         try
                             upsertObjectCacheRows connection directoriesToUpsert
                             executeNonQuery connection "COMMIT;"
-                        with
-                        | ex ->
+                        with ex ->
                             rollbackAfterFailure connection
                             return raise ex
                     })
@@ -4195,8 +4021,7 @@ module LocalStateDb =
                 use cmd = connection.CreateCommand()
                 cmd.CommandText <- "SELECT 1 FROM object_cache_directories WHERE directory_version_id = $id LIMIT 1;"
 
-                cmd.Parameters.AddWithValue("$id", directoryVersionId.ToString())
-                |> ignore
+                cmd.Parameters.AddWithValue("$id", directoryVersionId.ToString()) |> ignore
 
                 use reader = cmd.ExecuteReader()
                 return reader.Read()
@@ -4221,13 +4046,11 @@ module LocalStateDb =
                                 use cmd = connection.CreateCommand()
                                 cmd.CommandText <- "DELETE FROM object_cache_directories WHERE directory_version_id = $id;"
 
-                                cmd.Parameters.AddWithValue("$id", directoryVersionId.ToString())
-                                |> ignore
+                                cmd.Parameters.AddWithValue("$id", directoryVersionId.ToString()) |> ignore
 
                                 cmd.ExecuteNonQuery() |> ignore
                                 executeNonQuery connection "COMMIT;"
-                            with
-                            | ex ->
+                            with ex ->
                                 rollbackAfterFailure connection
                                 return raise ex
                         finally
@@ -4273,29 +4096,22 @@ module LocalStateDb =
                                 directoryCommand.CommandText <-
                                     "INSERT OR REPLACE INTO status_directories (relative_path, parent_path, directory_version_id, sha256_hash, blake3_hash, size_bytes, created_at_unix_ticks, last_write_time_utc_ticks) VALUES ($relative_path, $parent_path, $directory_version_id, $sha256_hash, $blake3_hash, $size_bytes, $created_at, $last_write);"
 
-                                directoryCommand.Parameters.Add("$relative_path", SqliteType.Text)
-                                |> ignore
+                                directoryCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
-                                directoryCommand.Parameters.Add("$parent_path", SqliteType.Text)
-                                |> ignore
+                                directoryCommand.Parameters.Add("$parent_path", SqliteType.Text) |> ignore
 
                                 directoryCommand.Parameters.Add("$directory_version_id", SqliteType.Text)
                                 |> ignore
 
-                                directoryCommand.Parameters.Add("$sha256_hash", SqliteType.Text)
-                                |> ignore
+                                directoryCommand.Parameters.Add("$sha256_hash", SqliteType.Text) |> ignore
 
-                                directoryCommand.Parameters.Add("$blake3_hash", SqliteType.Text)
-                                |> ignore
+                                directoryCommand.Parameters.Add("$blake3_hash", SqliteType.Text) |> ignore
 
-                                directoryCommand.Parameters.Add("$size_bytes", SqliteType.Integer)
-                                |> ignore
+                                directoryCommand.Parameters.Add("$size_bytes", SqliteType.Integer) |> ignore
 
-                                directoryCommand.Parameters.Add("$created_at", SqliteType.Integer)
-                                |> ignore
+                                directoryCommand.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
 
-                                directoryCommand.Parameters.Add("$last_write", SqliteType.Integer)
-                                |> ignore
+                                directoryCommand.Parameters.Add("$last_write", SqliteType.Integer) |> ignore
 
                                 newDirectoryVersions
                                 |> Seq.iter (fun directory ->
@@ -4319,44 +4135,33 @@ module LocalStateDb =
                                 fileUpsertCommand.CommandText <-
                                     "INSERT OR REPLACE INTO status_files (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference);"
 
-                                fileUpsertCommand.Parameters.Add("$relative_path", SqliteType.Text)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$directory_path", SqliteType.Text)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$directory_path", SqliteType.Text) |> ignore
 
                                 fileUpsertCommand.Parameters.Add("$directory_version_id", SqliteType.Text)
                                 |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$sha256_hash", SqliteType.Text)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$sha256_hash", SqliteType.Text) |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$blake3_hash", SqliteType.Text)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$blake3_hash", SqliteType.Text) |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$is_binary", SqliteType.Integer)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$is_binary", SqliteType.Integer) |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$size_bytes", SqliteType.Integer)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$size_bytes", SqliteType.Integer) |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$created_at", SqliteType.Integer)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$reference", SqliteType.Text)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$reference", SqliteType.Text) |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$uploaded", SqliteType.Integer)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$uploaded", SqliteType.Integer) |> ignore
 
-                                fileUpsertCommand.Parameters.Add("$last_write", SqliteType.Integer)
-                                |> ignore
+                                fileUpsertCommand.Parameters.Add("$last_write", SqliteType.Integer) |> ignore
 
                                 use fileDeleteCommand = connection.CreateCommand()
                                 fileDeleteCommand.CommandText <- "DELETE FROM status_files WHERE relative_path = $relative_path;"
 
-                                fileDeleteCommand.Parameters.Add("$relative_path", SqliteType.Text)
-                                |> ignore
+                                fileDeleteCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
                                 use directoryDeleteCommand = connection.CreateCommand()
                                 directoryDeleteCommand.CommandText <- "DELETE FROM status_directories WHERE relative_path = $relative_path;"
@@ -4367,9 +4172,7 @@ module LocalStateDb =
                                 // Upsert every file in each changed/new directory version. This keeps unchanged sibling files
                                 // attached to the new directory_version_id when a directory row is replaced.
                                 newDirectoryVersions
-                                |> Seq.collect (fun directory ->
-                                    directory.Files
-                                    |> Seq.map (fun file -> (file, directory)))
+                                |> Seq.collect (fun directory -> directory.Files |> Seq.map (fun file -> (file, directory)))
                                 |> Seq.iter (fun (file, directory) ->
                                     fileUpsertCommand.Parameters["$relative_path"].Value <- file.RelativePath
                                     fileUpsertCommand.Parameters["$directory_path"].Value <- directory.RelativePath
@@ -4380,9 +4183,10 @@ module LocalStateDb =
                                     fileUpsertCommand.Parameters["$size_bytes"].Value <- file.Size
                                     fileUpsertCommand.Parameters["$created_at"].Value <- file.CreatedAt.ToUnixTimeTicks()
 
-                                    fileUpsertCommand.Parameters["$reference"].Value <- file.SavedContentReference
-                                                                                        |> Option.map box
-                                                                                        |> Option.defaultValue (box DBNull.Value)
+                                    fileUpsertCommand.Parameters["$reference"].Value <-
+                                        file.SavedContentReference
+                                        |> Option.map box
+                                        |> Option.defaultValue (box DBNull.Value)
 
                                     fileUpsertCommand.Parameters["$uploaded"].Value <- if file.UploadedToObjectStorage then 1 else 0
                                     fileUpsertCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
@@ -4401,8 +4205,7 @@ module LocalStateDb =
                                 let committedRevision = incrementLocalStatusRevision connection
                                 executeNonQuery connection "COMMIT;"
                                 return committedRevision
-                            with
-                            | ex ->
+                            with ex ->
                                 rollbackAfterFailure connection
                                 return raise ex
                         finally
@@ -4432,8 +4235,8 @@ module LocalStateDb =
             try
                 let! committed = applyStatusIncrementalCore dbPath (Some expectedRevision) newGraceStatus newDirectoryVersions differences
                 return Ok committed
-            with
-            | LocalStatusRevisionMovedException (_, actual) -> return Error actual
+            with LocalStatusRevisionMovedException(_, actual) ->
+                return Error actual
         }
 
     /// Applies an incremental local status mutation while preserving the existing unit-returning caller contract.
@@ -4635,8 +4438,7 @@ module LocalStateDb =
                             directory.SizeBytes
                             directory.LastWriteTimeUtc
 
-                    index.TryAdd(directory.DirectoryVersionId, localDirectory)
-                    |> ignore)
+                    index.TryAdd(directory.DirectoryVersionId, localDirectory) |> ignore)
 
                 return
                     {
@@ -4778,12 +4580,7 @@ module LocalStateDb =
                                         }
                                     )
 
-                                let directoryPaths =
-                                    HashSet<string>(
-                                        directories
-                                        |> Seq.map (fun directory -> directory.RelativePath),
-                                        StringComparer.Ordinal
-                                    )
+                                let directoryPaths = HashSet<string>(directories |> Seq.map (fun directory -> directory.RelativePath), StringComparer.Ordinal)
 
                                 let directoryIds = HashSet<DirectoryVersionId>()
 
@@ -4794,21 +4591,16 @@ module LocalStateDb =
                                             |> Seq.filter (fun directory -> directory.RelativePath = Grace.Shared.Constants.RootDirectoryPath)
                                             |> Seq.toArray
 
-                                        if roots.Length <> 1
-                                           || roots[0].ParentPath <> String.Empty then
+                                        if roots.Length <> 1 || roots[0].ParentPath <> String.Empty then
                                             yield "root"
 
                                         for directory in directories do
                                             if not (directoryIds.Add(directory.DirectoryVersionId)) then
                                                 yield $"duplicate-directory-id:{directory.DirectoryVersionId}"
 
-                                            if directory.RelativePath
-                                               <> Grace.Shared.Constants.RootDirectoryPath then
+                                            if directory.RelativePath <> Grace.Shared.Constants.RootDirectoryPath then
                                                 match getParentPath directory.RelativePath with
-                                                | Some expectedParent when
-                                                    expectedParent = directory.ParentPath
-                                                    && directoryPaths.Contains(expectedParent)
-                                                    ->
+                                                | Some expectedParent when expectedParent = directory.ParentPath && directoryPaths.Contains(expectedParent) ->
                                                     ()
                                                 | _ -> yield $"directory:{directory.RelativePath}"
 
@@ -4924,8 +4716,7 @@ module LocalStateDb =
                                                 directory.SizeBytes
                                                 directory.LastWriteTimeUtc
 
-                                        index.TryAdd(directory.DirectoryVersionId, localDirectory)
-                                        |> ignore)
+                                        index.TryAdd(directory.DirectoryVersionId, localDirectory) |> ignore)
 
                                     return
                                         Ok
@@ -4938,8 +4729,8 @@ module LocalStateDb =
                                                 LastSuccessfulDirectoryVersionUpload = meta.LastSuccessfulDirectoryVersionUpload
                                             },
                                         false
-                    with
-                    | ex -> return Error ex.Message, false
+                    with ex ->
+                        return Error ex.Message, false
         }
 
     /// Reads status snapshot read only data needed by the CLI workflow.
@@ -4968,15 +4759,9 @@ module LocalStateDb =
                         invalidOp $"The status tree references missing directory {directoryId}."
 
                     match expectedParentPath with
-                    | None when
-                        directory.RelativePath
-                        <> Grace.Shared.Constants.RootDirectoryPath
-                        ->
+                    | None when directory.RelativePath <> Grace.Shared.Constants.RootDirectoryPath ->
                         invalidOp "The claimed status root does not use the repository root path."
-                    | Some parentPath when
-                        getParentPath directory.RelativePath
-                        <> Some parentPath
-                        ->
+                    | Some parentPath when getParentPath directory.RelativePath <> Some parentPath ->
                         invalidOp $"Directory {directory.RelativePath} is not a direct child of {parentPath}."
                     | _ -> ()
 
@@ -5003,8 +4788,7 @@ module LocalStateDb =
                             yield!
                                 directory.Files
                                 |> Seq.map (fun file ->
-                                    if getParentPath file.RelativePath
-                                       <> Some directory.RelativePath then
+                                    if getParentPath file.RelativePath <> Some directory.RelativePath then
                                         invalidOp $"File {file.RelativePath} is not a direct child of {directory.RelativePath}."
 
                                     Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
@@ -5014,8 +4798,7 @@ module LocalStateDb =
                     let expectedSha256 = Grace.Shared.Services.computeSha256ForDirectoryEntries directory.RelativePath entries
                     let expectedBlake3 = Grace.Shared.Services.computeBlake3ForDirectory directory.RelativePath entries
 
-                    if directory.Sha256Hash <> expectedSha256
-                       || directory.Blake3Hash <> expectedBlake3 then
+                    if directory.Sha256Hash <> expectedSha256 || directory.Blake3Hash <> expectedBlake3 then
                         invalidOp $"Directory {directory.RelativePath} does not match its complete child graph."
 
                     visiting.Remove(directoryId) |> ignore
@@ -5024,15 +4807,17 @@ module LocalStateDb =
                 validateDirectory None status.RootDirectoryId
                 let mutable root = LocalDirectoryVersion.Default
 
-                if visited.Count <> status.Index.Count
-                   || not (status.Index.TryGetValue(status.RootDirectoryId, &root))
-                   || root.Sha256Hash <> status.RootDirectorySha256Hash
-                   || root.Blake3Hash <> status.RootDirectoryBlake3Hash then
+                if
+                    visited.Count <> status.Index.Count
+                    || not (status.Index.TryGetValue(status.RootDirectoryId, &root))
+                    || root.Sha256Hash <> status.RootDirectorySha256Hash
+                    || root.Blake3Hash <> status.RootDirectoryBlake3Hash
+                then
                     Error "The status tree is disconnected or does not match its claimed root identity."
                 else
                     Ok()
-        with
-        | ex -> Error ex.Message
+        with ex ->
+            Error ex.Message
 
     /// Like readCompleteStatusSnapshotReadOnly, and also reports whether the read refused because its own sidecar check
     /// found `-wal` without `-shm`.
@@ -5042,7 +4827,7 @@ module LocalStateDb =
             | Error error, walWithoutShm -> return Error error, walWithoutShm
             | Ok status, _ ->
                 match validateCompleteStatusTree status with
-                | Ok () -> return Ok status, false
+                | Ok() -> return Ok status, false
                 | Error error -> return Error $"Local state database contains an incomplete status tree: {error}", false
         }
 
