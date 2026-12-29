@@ -956,6 +956,13 @@ module Branch =
             task {
                 let! listing = getReferenceContents repositoryDto.RepositoryId correlationId referenceDto
                 let file = tryFindFileVersion path listing
+
+                // A missing sibling cannot change a match. Only a complete listing can establish absence.
+                if file.IsNone then
+                    match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete referenceDto.DirectoryId listing correlationId with
+                    | Ok _ -> ()
+                    | Error error -> invalidOp error.Error
+
                 lastListingHadFile <- file.IsSome
                 relativePaths.Clear()
 
