@@ -6,6 +6,7 @@ open NUnit.Framework
 open System.CommandLine
 
 /// Parses synthetic arguments without invoking the command action.
+[<Parallelizable(ParallelScope.All)>]
 module RepositoryVisibilityTests =
     /// Checks the typed value and the spelling sent by SetVisibility.
     [<TestCase("--visibility Private", "Private")>]
