@@ -46,7 +46,7 @@ module BranchServerTestHelpers =
             let settings = AnsiConsoleSettings()
             settings.Out <- AnsiConsoleOutput(writer)
             AnsiConsole.Console <- AnsiConsole.Create(settings)
-            let exitCode = Grace.CLI.GraceCommand.main args
+            let exitCode = Grace.CLI.Tests.TestUserDirectory.runMain args
             exitCode, writer.ToString()
         finally
             Console.SetOut(originalOut)
@@ -490,9 +490,7 @@ module BranchServerTestHelpers =
         }
 
     /// Defines sHA256 hex behavior for the surrounding tests used by the server integration branch scenario.
-    let sha256Hex (bytes: byte array) =
-        SHA256.HashData(bytes)
-        |> fun hash -> byteArrayToString (hash.AsSpan())
+    let sha256Hex (bytes: byte array) = SHA256.HashData(bytes) |> fun hash -> byteArrayToString (hash.AsSpan())
 
     /// Defines bLAKE3 hex behavior for the surrounding tests used by the server integration branch scenario.
     let blake3Hex (bytes: byte array) = ContentAddress.computeBlake3Hex bytes
@@ -616,11 +614,7 @@ module BranchServerTestHelpers =
             let! uploadClient = getFileObjectBlockBlobClientAsync repositoryId fileVersion
             let uploadUri = uploadClient.Uri
 
-            let pathSegments =
-                uploadUri
-                    .AbsolutePath
-                    .Trim('/')
-                    .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
+            let pathSegments = uploadUri.AbsolutePath.Trim('/').Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
 
             let isPathStyleAzurite =
                 uploadUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
@@ -1272,17 +1266,17 @@ module BranchServerTestHelpers =
         let child, root = createDotRootWithChildDirectoryVersions repositoryId childRelativePath
         let rootPrefix = (hashOf root).Substring(0, prefixLength)
 
-        let childMatchesRootPrefix =
-            (hashOf child)
-                .StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
+        let childMatchesRootPrefix = (hashOf child).StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
 
         if not childMatchesRootPrefix then
             Assert.Fail(
                 $"Child path {childRelativePath} no longer gives a root/child {algorithmName} prefix collision; the DirectoryVersion preimage changed, so choose a new fixed path."
             )
 
-        if excludedRootHashes
-           |> Seq.exists (fun excludedHash -> excludedHash.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) then
+        if
+            excludedRootHashes
+            |> Seq.exists (fun excludedHash -> excludedHash.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+        then
             Assert.Fail($"The fixed {algorithmName} root prefix {rootPrefix} also matches an existing root, so the assign lookup would be ambiguous.")
 
         child.CreatedAt <- getCurrentInstant ()
@@ -1338,7 +1332,14 @@ module BranchServerTestHelpers =
             | Some pair -> pair
             | None ->
                 Assert.Fail("Could not generate same-prefix BLAKE3 root DirectoryVersions for branch route tests.")
-                Unchecked.defaultof<Grace.Types.Common.DirectoryVersion * Grace.Types.Common.DirectoryVersion * Grace.Types.Common.DirectoryVersion * Grace.Types.Common.DirectoryVersion * string>
+
+                Unchecked.defaultof<
+                    Grace.Types.Common.DirectoryVersion *
+                    Grace.Types.Common.DirectoryVersion *
+                    Grace.Types.Common.DirectoryVersion *
+                    Grace.Types.Common.DirectoryVersion *
+                    string
+                 >
 
     /// Defines shortest unique prefix behavior for the surrounding tests used by the server integration branch scenario.
     let shortestUniquePrefix (selected: Sha256Hash) (others: Sha256Hash seq) =
@@ -1500,8 +1501,7 @@ module BranchServerTestHelpers =
             let! first = getReferenceAsync repositoryId branchId referenceId
             let mutable reference = first
 
-            while reference.DeletedAt.IsNone
-                  && DateTime.UtcNow < deadline do
+            while reference.DeletedAt.IsNone && DateTime.UtcNow < deadline do
                 do! Task.Delay(TimeSpan.FromSeconds(1.0))
                 let! next = getReferenceAsync repositoryId branchId referenceId
                 reference <- next
@@ -1550,8 +1550,7 @@ module BranchServerTestHelpers =
             let previousGraceToken = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken)
 
             try
-                Directory.CreateDirectory(configurationDirectory)
-                |> ignore
+                Directory.CreateDirectory(configurationDirectory) |> ignore
 
                 let configuration = GraceConfiguration()
                 configuration.ServerUri <- graceServerBaseAddress
@@ -1572,8 +1571,8 @@ module BranchServerTestHelpers =
                 if Directory.Exists(root) then
                     try
                         Directory.Delete(root, true)
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
         }
 
     /// Defines configure SDK for server behavior for the surrounding tests used by the server integration branch scenario.
@@ -1602,12 +1601,7 @@ module BranchServerTestHelpers =
         parameters.StartLine <- 1
         parameters.EndLine <- 1
 
-        parameters.ReferenceTypes <-
-            [|
-                ReferenceType.Commit
-                ReferenceType.Save
-                ReferenceType.Promotion
-            |]
+        parameters.ReferenceTypes <- [| ReferenceType.Commit; ReferenceType.Save; ReferenceType.Promotion |]
 
         parameters.MaxReferences <- 10
         parameters.IncludeLineText <- true
@@ -1650,7 +1644,7 @@ module BranchServerTestHelpers =
     /// Whether a manifest entry guards a command with BranchWrite or BranchAdmin on the Branch the request names.
     let rec namesBranchCommand security =
         match security with
-        | Grace.Server.Security.EndpointAuthorizationManifest.Authorized (operation, Grace.Server.Security.EndpointAuthorizationManifest.ResourceKind.Branch) ->
+        | Grace.Server.Security.EndpointAuthorizationManifest.Authorized(operation, Grace.Server.Security.EndpointAuthorizationManifest.ResourceKind.Branch) ->
             operation = Grace.Types.Authorization.Operation.BranchWrite
             || operation = Grace.Types.Authorization.Operation.BranchAdmin
         | Grace.Server.Security.EndpointAuthorizationManifest.AnyOf securities
@@ -1672,10 +1666,7 @@ type BranchServer() =
             Assert.That(branches, Has.Length.EqualTo(1))
             Assert.That(branches[0].BranchId, Is.EqualTo(branchId))
 
-            [|
-                branches[0].BasedOn
-                branches[0].LatestReference
-            |]
+            [| branches[0].BasedOn; branches[0].LatestReference |]
             |> Array.iter (fun reference ->
                 Assert.That(reference.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
                 Assert.That(string reference.Sha256Hash, Is.Not.Empty)
@@ -1734,10 +1725,7 @@ type BranchServer() =
             let parentBranchId = repositoryDefaultBranchIds[0]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
 
-            [|
-                parentBranch.BasedOn
-                parentBranch.LatestReference
-            |]
+            [| parentBranch.BasedOn; parentBranch.LatestReference |]
             |> Array.iter (fun reference ->
                 Assert.That(reference.ReferenceId, Is.Not.EqualTo(Guid.Empty))
                 Assert.That(string reference.Sha256Hash, Is.Not.Empty)
@@ -1750,10 +1738,7 @@ type BranchServer() =
             Assert.That(createdBranch.ParentBranchId, Is.EqualTo(parentBranch.BranchId))
             Assert.That(createdBranch.BasedOn.ReferenceId, Is.EqualTo(parentBranch.BasedOn.ReferenceId))
 
-            [|
-                createdBranch.BasedOn
-                createdBranch.LatestReference
-            |]
+            [| createdBranch.BasedOn; createdBranch.LatestReference |]
             |> Array.iter (fun reference ->
                 Assert.That(reference.ReferenceId, Is.Not.EqualTo(Guid.Empty))
                 Assert.That(string reference.Sha256Hash, Is.Not.Empty)
@@ -2019,9 +2004,7 @@ type BranchServer() =
             let! observerDirectHiddenBody = observerDirectHidden.Content.ReadAsStringAsync()
             Assert.That(observerDirectHidden.StatusCode, Is.EqualTo(HttpStatusCode.OK), observerDirectHiddenBody)
 
-            let observerHiddenReference =
-                (deserialize<GraceReturnValue<Reference.ReferenceDto>> observerDirectHiddenBody)
-                    .ReturnValue
+            let observerHiddenReference = (deserialize<GraceReturnValue<Reference.ReferenceDto>> observerDirectHiddenBody).ReturnValue
 
             Assert.That(observerHiddenReference.ReferenceId, Is.EqualTo(ReferenceId.Empty))
 
@@ -2031,9 +2014,7 @@ type BranchServer() =
             let! observerDirectMissingBody = observerDirectMissing.Content.ReadAsStringAsync()
             Assert.That(observerDirectMissing.StatusCode, Is.EqualTo(HttpStatusCode.OK), observerDirectMissingBody)
 
-            let observerMissingReference =
-                (deserialize<GraceReturnValue<Reference.ReferenceDto>> observerDirectMissingBody)
-                    .ReturnValue
+            let observerMissingReference = (deserialize<GraceReturnValue<Reference.ReferenceDto>> observerDirectMissingBody).ReturnValue
 
             Assert.That(observerMissingReference.ReferenceId, Is.EqualTo(observerHiddenReference.ReferenceId))
             Assert.That(observerMissingReference.DirectoryId, Is.EqualTo(observerHiddenReference.DirectoryId))
@@ -2044,9 +2025,7 @@ type BranchServer() =
             let! branchAdminReferencesBody = branchAdminReferences.Content.ReadAsStringAsync()
             Assert.That(branchAdminReferences.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchAdminReferencesBody)
 
-            let branchAdminReferenceWindow =
-                (deserialize<GraceReturnValue<Reference.ReferenceDto array>> branchAdminReferencesBody)
-                    .ReturnValue
+            let branchAdminReferenceWindow = (deserialize<GraceReturnValue<Reference.ReferenceDto array>> branchAdminReferencesBody).ReturnValue
 
             Assert.That(branchAdminReferenceWindow, Has.Length.EqualTo(1))
             Assert.That(branchAdminReferenceWindow[0].ReferenceId, Is.EqualTo(privateReferenceId))
@@ -2057,9 +2036,7 @@ type BranchServer() =
             let! branchAdminDirectBody = branchAdminDirect.Content.ReadAsStringAsync()
             Assert.That(branchAdminDirect.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchAdminDirectBody)
 
-            let branchAdminReference =
-                (deserialize<GraceReturnValue<Reference.ReferenceDto>> branchAdminDirectBody)
-                    .ReturnValue
+            let branchAdminReference = (deserialize<GraceReturnValue<Reference.ReferenceDto>> branchAdminDirectBody).ReturnValue
 
             Assert.That(branchAdminReference.ReferenceId, Is.EqualTo(privateReferenceId))
 
@@ -2168,16 +2145,7 @@ type BranchServer() =
             do! BranchServerTestHelpers.assertOk receivingResponse
             let! receiving = deserializeContent<GraceReturnValue<Branch.BranchDto>> receivingResponse
 
-            let! sourceId =
-                createPrivateBranchAsync
-                    receiving.ReturnValue
-                    "Source"
-                    [
-                        "Commit"
-                        "Checkpoint"
-                        "External"
-                        "Tag"
-                    ]
+            let! sourceId = createPrivateBranchAsync receiving.ReturnValue "Source" [ "Commit"; "Checkpoint"; "External"; "Tag" ]
 
             let! updatedBaseFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "updated-base.txt" "updated base"
             let! updatedBaseRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile; updatedBaseFile ]
@@ -2372,29 +2340,30 @@ type BranchServer() =
             let commandSucceeded = Some "Branch command succeeded."
 
             let expectedAnswers =
-                Map.ofList [ "/branch/assign", Error(BranchError.getErrorMessage BranchError.EitherDirectoryVersionIdOrSha256HashRequired)
-                             "/branch/checkpoint", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/commit", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/createExternal", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/enableAssign", Ok commandSucceeded
-                             "/branch/enableAutoRebase", Ok commandSucceeded
-                             "/branch/enableCheckpoint", Ok commandSucceeded
-                             "/branch/enableCommit", Ok commandSucceeded
-                             "/branch/enableExternal", Ok commandSucceeded
-                             "/branch/enablePromotion", Ok commandSucceeded
-                             "/branch/enableSave", Ok commandSucceeded
-                             "/branch/enableTag", Ok commandSucceeded
-                             "/branch/promote", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/rebase", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/revealReference", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/save", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/setPromotionMode", Error(BranchError.getErrorMessage BranchError.InvalidPromotionMode)
-                             "/branch/tag", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/updateParentBranch", Error(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired) ]
+                Map.ofList
+                    [
+                        "/branch/assign", Error(BranchError.getErrorMessage BranchError.EitherDirectoryVersionIdOrSha256HashRequired)
+                        "/branch/checkpoint", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                        "/branch/commit", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                        "/branch/createExternal", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                        "/branch/enableAssign", Ok commandSucceeded
+                        "/branch/enableAutoRebase", Ok commandSucceeded
+                        "/branch/enableCheckpoint", Ok commandSucceeded
+                        "/branch/enableCommit", Ok commandSucceeded
+                        "/branch/enableExternal", Ok commandSucceeded
+                        "/branch/enablePromotion", Ok commandSucceeded
+                        "/branch/enableSave", Ok commandSucceeded
+                        "/branch/enableTag", Ok commandSucceeded
+                        "/branch/promote", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                        "/branch/rebase", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                        "/branch/revealReference", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                        "/branch/save", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                        "/branch/setPromotionMode", Error(BranchError.getErrorMessage BranchError.InvalidPromotionMode)
+                        "/branch/tag", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                        "/branch/updateParentBranch", Error(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired)
+                    ]
 
-            let controlRoutes =
-                commandRoutes
-                |> List.filter (fun route -> route <> "/branch/delete")
+            let controlRoutes = commandRoutes |> List.filter (fun route -> route <> "/branch/delete")
 
             Assert.That(controlRoutes, Is.EquivalentTo(expectedAnswers.Keys), "Every Branch command route needs an expected answer.")
 
@@ -2888,9 +2857,7 @@ type BranchServer() =
             let! observerListContentsBody = observerListContents.Content.ReadAsStringAsync()
             Assert.That(observerListContents.StatusCode, Is.EqualTo(HttpStatusCode.OK), observerListContentsBody)
 
-            let observerContents =
-                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> observerListContentsBody)
-                    .ReturnValue
+            let observerContents = (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> observerListContentsBody).ReturnValue
 
             Assert.That(observerContents, Is.Empty)
 
@@ -2900,9 +2867,7 @@ type BranchServer() =
             let! observerRecursiveSizeBody = observerRecursiveSize.Content.ReadAsStringAsync()
             Assert.That(observerRecursiveSize.StatusCode, Is.EqualTo(HttpStatusCode.OK), observerRecursiveSizeBody)
 
-            let observerSize =
-                (deserialize<GraceReturnValue<int64>> observerRecursiveSizeBody)
-                    .ReturnValue
+            let observerSize = (deserialize<GraceReturnValue<int64>> observerRecursiveSizeBody).ReturnValue
 
             Assert.That(observerSize, Is.EqualTo(Constants.InitialDirectorySize))
 
@@ -2912,9 +2877,7 @@ type BranchServer() =
             let! observerVersionBody = observerVersion.Content.ReadAsStringAsync()
             Assert.That(observerVersion.StatusCode, Is.EqualTo(HttpStatusCode.OK), observerVersionBody)
 
-            let observerDirectoryIds =
-                (deserialize<GraceReturnValue<Guid array>> observerVersionBody)
-                    .ReturnValue
+            let observerDirectoryIds = (deserialize<GraceReturnValue<Guid array>> observerVersionBody).ReturnValue
 
             Assert.That(observerDirectoryIds, Is.Empty)
 
@@ -2926,9 +2889,7 @@ type BranchServer() =
             let! branchAdminListContentsBody = branchAdminListContents.Content.ReadAsStringAsync()
             Assert.That(branchAdminListContents.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchAdminListContentsBody)
 
-            let branchAdminContents =
-                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> branchAdminListContentsBody)
-                    .ReturnValue
+            let branchAdminContents = (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> branchAdminListContentsBody).ReturnValue
 
             Assert.That(
                 branchAdminContents
@@ -2942,9 +2903,7 @@ type BranchServer() =
             let! branchAdminRecursiveSizeBody = branchAdminRecursiveSize.Content.ReadAsStringAsync()
             Assert.That(branchAdminRecursiveSize.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchAdminRecursiveSizeBody)
 
-            let branchAdminSize =
-                (deserialize<GraceReturnValue<int64>> branchAdminRecursiveSizeBody)
-                    .ReturnValue
+            let branchAdminSize = (deserialize<GraceReturnValue<int64>> branchAdminRecursiveSizeBody).ReturnValue
 
             Assert.That(branchAdminSize, Is.EqualTo(fileVersion.Size))
 
@@ -2954,9 +2913,7 @@ type BranchServer() =
             let! branchAdminVersionBody = branchAdminVersion.Content.ReadAsStringAsync()
             Assert.That(branchAdminVersion.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchAdminVersionBody)
 
-            let branchAdminDirectoryIds =
-                (deserialize<GraceReturnValue<Guid array>> branchAdminVersionBody)
-                    .ReturnValue
+            let branchAdminDirectoryIds = (deserialize<GraceReturnValue<Guid array>> branchAdminVersionBody).ReturnValue
 
             Assert.That(branchAdminDirectoryIds, Does.Contain(privateRoot.DirectoryVersionId))
         }
@@ -3009,9 +2966,7 @@ type BranchServer() =
             let! observerVersionBody = observerVersion.Content.ReadAsStringAsync()
             Assert.That(observerVersion.StatusCode, Is.EqualTo(HttpStatusCode.OK), observerVersionBody)
 
-            let observerDirectoryIds =
-                (deserialize<GraceReturnValue<Guid array>> observerVersionBody)
-                    .ReturnValue
+            let observerDirectoryIds = (deserialize<GraceReturnValue<Guid array>> observerVersionBody).ReturnValue
 
             Assert.That(observerDirectoryIds, Is.Empty)
             Assert.That(observerVersionBody, Does.Not.Contain(privateBranchId))
@@ -3095,15 +3050,7 @@ type BranchServer() =
             let visibleChild, visibleRoot, hiddenChild, hiddenRoot, sharedPrefix =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"visibility-filtered-prefix/{Guid.NewGuid():N}"
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        visibleChild
-                        visibleRoot
-                        hiddenChild
-                        hiddenRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ visibleChild; visibleRoot; hiddenChild; hiddenRoot ]
 
             let! visibleSaveResponse =
                 BranchServerTestHelpers.saveReferenceWithClientResponseAsync
@@ -3131,9 +3078,7 @@ type BranchServer() =
             let! listContentsBody = listContentsResponse.Content.ReadAsStringAsync()
             Assert.That(listContentsResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listContentsBody)
 
-            let listContents =
-                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> listContentsBody)
-                    .ReturnValue
+            let listContents = (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> listContentsBody).ReturnValue
 
             Assert.That(
                 listContents
@@ -3327,13 +3272,7 @@ type BranchServer() =
             let! fullHashBody = fullHashResponse.Content.ReadAsStringAsync()
             Assert.That(fullHashResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), fullHashBody)
 
-            let rootBlake3Prefix =
-                BranchServerTestHelpers.shortestUniqueBlake3Prefix
-                    root.Blake3Hash
-                    [
-                        child.Blake3Hash
-                        parentBranch.BasedOn.Blake3Hash
-                    ]
+            let rootBlake3Prefix = BranchServerTestHelpers.shortestUniqueBlake3Prefix root.Blake3Hash [ child.Blake3Hash; parentBranch.BasedOn.Blake3Hash ]
 
             let stableRootBlake3Prefix =
                 if rootBlake3Prefix.Length < 16 then
@@ -3375,15 +3314,7 @@ type BranchServer() =
             let firstChild, firstRoot, secondChild, secondRoot, _sharedPrefix =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"mixed-hash-mismatch/{Guid.NewGuid():N}"
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        firstChild
-                        firstRoot
-                        secondChild
-                        secondRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ firstChild; firstRoot; secondChild; secondRoot ]
 
             let! response = BranchServerTestHelpers.saveReferenceByShaAndBlake3ResponseAsync repositoryId branch firstRoot.Sha256Hash secondRoot.Blake3Hash
 
@@ -3511,8 +3442,7 @@ type BranchServer() =
             let beforeBranch = branch
 
             let mismatchedBlake3 =
-                if (string root.Blake3Hash)
-                    .StartsWith("0", StringComparison.Ordinal) then
+                if (string root.Blake3Hash).StartsWith("0", StringComparison.Ordinal) then
                     Blake3Hash "1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
                 else
                     Blake3Hash "0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
@@ -3590,15 +3520,7 @@ type BranchServer() =
             let firstChild, firstRoot, secondChild, secondRoot, sharedPrefix =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"ambiguous-branch-blake3/{Guid.NewGuid():N}"
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        firstChild
-                        firstRoot
-                        secondChild
-                        secondRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ firstChild; firstRoot; secondChild; secondRoot ]
 
             /// Asserts latest save unchanged for integration responses.
             let assertLatestSaveUnchanged repositoryId (beforeBranch: Branch.BranchDto) =
@@ -3652,15 +3574,7 @@ type BranchServer() =
             let firstChild, firstRoot, secondChild, secondRoot, sharedPrefix =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"ambiguous-reference-create/{Guid.NewGuid():N}"
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        firstChild
-                        firstRoot
-                        secondChild
-                        secondRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ firstChild; firstRoot; secondChild; secondRoot ]
 
             do! BranchServerTestHelpers.enableCommitAsync repositoryId commitBranch
             do! BranchServerTestHelpers.enablePromotionAsync repositoryId promoteBranch
@@ -3737,15 +3651,7 @@ type BranchServer() =
             let firstChild, firstRoot, secondChild, secondRoot, sharedPrefix =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"paired-hash-save/{Guid.NewGuid():N}"
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        firstChild
-                        firstRoot
-                        secondChild
-                        secondRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ firstChild; firstRoot; secondChild; secondRoot ]
 
             let! response = BranchServerTestHelpers.saveReferenceByShaAndBlake3ResponseAsync repositoryId branch firstRoot.Sha256Hash (Blake3Hash sharedPrefix)
 
@@ -3771,15 +3677,7 @@ type BranchServer() =
             let firstChild, firstRoot, secondChild, secondRoot, sharedPrefix =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"ambiguous-branch-query/{Guid.NewGuid():N}"
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        firstChild
-                        firstRoot
-                        secondChild
-                        secondRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ firstChild; firstRoot; secondChild; secondRoot ]
 
             let! firstSaveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch firstRoot.DirectoryVersionId firstRoot.Sha256Hash
             do! BranchServerTestHelpers.assertOk firstSaveResponse
@@ -3824,16 +3722,9 @@ type BranchServer() =
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; root ]
 
             let childOnlyPrefix =
-                let shortestPrefix =
-                    BranchServerTestHelpers.shortestUniquePrefix
-                        child.Sha256Hash
-                        [
-                            root.Sha256Hash
-                            parentBranch.BasedOn.Sha256Hash
-                        ]
+                let shortestPrefix = BranchServerTestHelpers.shortestUniquePrefix child.Sha256Hash [ root.Sha256Hash; parentBranch.BasedOn.Sha256Hash ]
 
-                (string child.Sha256Hash)
-                    .Substring(0, Math.Max(16, shortestPrefix.Length))
+                (string child.Sha256Hash).Substring(0, Math.Max(16, shortestPrefix.Length))
 
             let! response = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch DirectoryVersionId.Empty (Sha256Hash childOnlyPrefix)
             let! responseBody = response.Content.ReadAsStringAsync()
@@ -3854,13 +3745,7 @@ type BranchServer() =
 
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; root ]
 
-            let childOnlyPrefix =
-                BranchServerTestHelpers.shortestUniqueBlake3Prefix
-                    child.Blake3Hash
-                    [
-                        root.Blake3Hash
-                        parentBranch.BasedOn.Blake3Hash
-                    ]
+            let childOnlyPrefix = BranchServerTestHelpers.shortestUniqueBlake3Prefix child.Blake3Hash [ root.Blake3Hash; parentBranch.BasedOn.Blake3Hash ]
 
             let stableChildOnlyPrefix =
                 if childOnlyPrefix.Length < 16 then
@@ -3909,17 +3794,13 @@ type BranchServer() =
             let! shaBody = shaResponse.Content.ReadAsStringAsync()
             Assert.That(shaResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), shaBody)
 
-            let shaSize =
-                (deserialize<GraceReturnValue<int64>> shaBody)
-                    .ReturnValue
+            let shaSize = (deserialize<GraceReturnValue<int64>> shaBody).ReturnValue
 
             let! blake3Response = BranchServerTestHelpers.getRecursiveSizeByBlake3HashResponseAsync repositoryId branch child.Blake3Hash
             let! blake3Body = blake3Response.Content.ReadAsStringAsync()
             Assert.That(blake3Response.StatusCode, Is.EqualTo(HttpStatusCode.OK), blake3Body)
 
-            let blake3Size =
-                (deserialize<GraceReturnValue<int64>> blake3Body)
-                    .ReturnValue
+            let blake3Size = (deserialize<GraceReturnValue<int64>> blake3Body).ReturnValue
 
             Assert.That(shaSize, Is.EqualTo(fileVersion.Size))
             Assert.That(blake3Size, Is.EqualTo(shaSize))
@@ -3945,16 +3826,12 @@ type BranchServer() =
             let blockUnder (lines: string array) (header: string) =
                 let indent = header.Length - header.TrimStart().Length
 
-                match lines
-                      |> Array.tryFindIndex (fun line -> line = header)
-                    with
+                match lines |> Array.tryFindIndex (fun line -> line = header) with
                 | None -> Array.empty
                 | Some index ->
                     lines
                     |> Array.skip (index + 1)
-                    |> Array.takeWhile (fun line ->
-                        String.IsNullOrWhiteSpace line
-                        || line.Length - line.TrimStart().Length > indent)
+                    |> Array.takeWhile (fun line -> String.IsNullOrWhiteSpace line || line.Length - line.TrimStart().Length > indent)
 
             /// Follows exact header lines from the document root down to one structural position.
             let blockAt (lines: string array) (headers: string list) = headers |> List.fold blockUnder lines
@@ -3962,11 +3839,7 @@ type BranchServer() =
             /// Checks whether a block holds a line exactly equal to the expected text, indentation included.
             let hasLine (block: string array) (text: string) = block |> Array.contains text
 
-            for exportName in
-                [
-                    "Grace.OpenAPI.yaml"
-                    "Grace.OpenAPI.3.1.2.yaml"
-                ] do
+            for exportName in [ "Grace.OpenAPI.yaml"; "Grace.OpenAPI.3.1.2.yaml" ] do
                 let lines = File.ReadAllLines(Path.Combine(openApiRoot, exportName))
                 let schemas = blockAt lines [ "components:"; "  schemas:" ]
 
@@ -3990,13 +3863,7 @@ type BranchServer() =
                         $"{exportName} POST {path} request body must be {requestSchema}."
                     )
 
-                    let requestAllOf =
-                        blockAt
-                            schemas
-                            [
-                                $"    {requestSchema}:"
-                                "      allOf:"
-                            ]
+                    let requestAllOf = blockAt schemas [ $"    {requestSchema}:"; "      allOf:" ]
 
                     Assert.That(
                         hasLine requestAllOf "        - $ref: '#/components/schemas/BranchHashQueryParameters'",
@@ -4004,13 +3871,7 @@ type BranchServer() =
                         $"{exportName} {requestSchema} allOf must include the paired hash locators."
                     )
 
-                let hashAllOf =
-                    blockAt
-                        schemas
-                        [
-                            "    BranchHashQueryParameters:"
-                            "      allOf:"
-                        ]
+                let hashAllOf = blockAt schemas [ "    BranchHashQueryParameters:"; "      allOf:" ]
 
                 Assert.That(
                     hasLine hashAllOf "        - $ref: '#/components/schemas/BranchQueryParameters'",
@@ -4024,13 +3885,7 @@ type BranchServer() =
                     $"{exportName} BranchHashQueryParameters must declare Blake3Hash."
                 )
 
-                let queryAllOf =
-                    blockAt
-                        schemas
-                        [
-                            "    BranchQueryParameters:"
-                            "      allOf:"
-                        ]
+                let queryAllOf = blockAt schemas [ "    BranchQueryParameters:"; "      allOf:" ]
 
                 Assert.That(
                     hasLine (blockUnder queryAllOf "          properties:") "            Sha256Hash:",
@@ -4041,10 +3896,7 @@ type BranchServer() =
             use routeClassification = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(openApiRoot, "RouteClassification.json")))
 
             let classifiedRoutes =
-                routeClassification
-                    .RootElement
-                    .GetProperty("classifications")
-                    .EnumerateArray()
+                routeClassification.RootElement.GetProperty("classifications").EnumerateArray()
                 |> Seq.collect (fun entry ->
                     entry.GetProperty("routes").EnumerateArray()
                     |> Seq.map (fun route ->
@@ -4206,15 +4058,7 @@ type BranchServer() =
             let firstChild, firstRoot, secondChild, secondRoot, _sharedPrefix =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"read-mixed-hash-mismatch/{Guid.NewGuid():N}"
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        firstChild
-                        firstRoot
-                        secondChild
-                        secondRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ firstChild; firstRoot; secondChild; secondRoot ]
 
             let! listContentsResponse =
                 BranchServerTestHelpers.listContentsByShaAndBlake3HashResponseAsync repositoryId parentBranch firstRoot.Sha256Hash secondRoot.Blake3Hash
@@ -4222,9 +4066,7 @@ type BranchServer() =
             let! listContentsBody = listContentsResponse.Content.ReadAsStringAsync()
             Assert.That(listContentsResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listContentsBody)
 
-            let listContents =
-                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> listContentsBody)
-                    .ReturnValue
+            let listContents = (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> listContentsBody).ReturnValue
 
             Assert.That(listContents, Is.Empty)
 
@@ -4234,9 +4076,7 @@ type BranchServer() =
             let! recursiveSizeBody = recursiveSizeResponse.Content.ReadAsStringAsync()
             Assert.That(recursiveSizeResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), recursiveSizeBody)
 
-            let recursiveSize =
-                (deserialize<GraceReturnValue<int64>> recursiveSizeBody)
-                    .ReturnValue
+            let recursiveSize = (deserialize<GraceReturnValue<int64>> recursiveSizeBody).ReturnValue
 
             Assert.That(recursiveSize, Is.EqualTo(Constants.InitialDirectorySize))
 
@@ -4246,9 +4086,7 @@ type BranchServer() =
             let! getVersionBody = getVersionResponse.Content.ReadAsStringAsync()
             Assert.That(getVersionResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), getVersionBody)
 
-            let directoryIds =
-                (deserialize<GraceReturnValue<Guid array>> getVersionBody)
-                    .ReturnValue
+            let directoryIds = (deserialize<GraceReturnValue<Guid array>> getVersionBody).ReturnValue
 
             Assert.That(directoryIds, Is.Empty)
         }
@@ -4266,15 +4104,7 @@ type BranchServer() =
             let firstChild, firstRoot, secondChild, secondRoot, sharedPrefix =
                 BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"read-paired-hash/{Guid.NewGuid():N}"
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        firstChild
-                        firstRoot
-                        secondChild
-                        secondRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ firstChild; firstRoot; secondChild; secondRoot ]
 
             Assert.That(firstRoot.Sha256Hash, Is.Not.EqualTo(secondRoot.Sha256Hash))
 
@@ -4295,8 +4125,7 @@ type BranchServer() =
                     Assert.That(listContentsResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listContentsBody)
 
                     let listedIds =
-                        (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> listContentsBody)
-                            .ReturnValue
+                        (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> listContentsBody).ReturnValue
                         |> Array.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.DirectoryVersionId)
 
                     Assert.That(listedIds, Does.Contain(selected.DirectoryVersionId), listContentsBody)
@@ -4308,9 +4137,7 @@ type BranchServer() =
                     let! getVersionBody = getVersionResponse.Content.ReadAsStringAsync()
                     Assert.That(getVersionResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), getVersionBody)
 
-                    let directoryIds =
-                        (deserialize<GraceReturnValue<Guid array>> getVersionBody)
-                            .ReturnValue
+                    let directoryIds = (deserialize<GraceReturnValue<Guid array>> getVersionBody).ReturnValue
 
                     Assert.That(directoryIds, Does.Contain(selected.DirectoryVersionId), getVersionBody)
                     Assert.That(directoryIds, Does.Not.Contain(other.DirectoryVersionId), getVersionBody)
@@ -4360,7 +4187,7 @@ type BranchServer() =
             Assert.That(returnValue.ReturnValue.Path, Is.EqualTo(fileVersion.RelativePath))
             Assert.That(returnValue.ReturnValue.IncludeLineText, Is.True)
             Assert.That(returnValue.ReturnValue.Lines, Is.Not.Empty)
-            Assert.That(returnValue.Properties[ "Path" ].ToString(), Is.EqualTo("/branch/annotate"))
+            Assert.That(returnValue.Properties["Path"].ToString(), Is.EqualTo("/branch/annotate"))
 
             do!
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
@@ -4495,12 +4322,7 @@ type BranchServer() =
                         | Ok returnValue ->
                             Assert.That(returnValue.ReturnValue.Events, Has.Length.EqualTo(1))
 
-                            Assert.That(
-                                returnValue.ReturnValue.Events[0]
-                                    .Reference
-                                    .DirectoryId,
-                                Is.EqualTo(futureRoot.DirectoryVersionId)
-                            )
+                            Assert.That(returnValue.ReturnValue.Events[0].Reference.DirectoryId, Is.EqualTo(futureRoot.DirectoryVersionId))
 
                             Assert.That(returnValue.ReturnValue.Events[0].EventCursor, Is.Not.EqualTo(saveCursor))
                             Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo(returnValue.ReturnValue.Events[0].EventCursor))
@@ -4541,26 +4363,28 @@ type BranchServer() =
                             let nestedDirectoryPath = RelativePath $"{nestedParentPath}/deeper"
                             let nestedFilePath = Path.Combine(initialConfiguration.RootDirectory, string nestedDirectoryPath, "existing.txt")
 
-                            Directory.CreateDirectory(Path.GetDirectoryName(nestedFilePath))
-                            |> ignore
+                            Directory.CreateDirectory(Path.GetDirectoryName(nestedFilePath)) |> ignore
 
                             File.WriteAllText(nestedFilePath, "nested repository initialization")
                             let newRepositoryId = Guid.NewGuid()
                             let newRepositoryName = $"ExistingCode{Guid.NewGuid():N}"
 
                             let createExitCode =
-                                Grace.CLI.GraceCommand.main [| "repository"
-                                                               "create"
-                                                               "--repository-name"
-                                                               newRepositoryName
-                                                               "--repository-id"
-                                                               string newRepositoryId
-                                                               "--owner-id"
-                                                               ownerId
-                                                               "--organization-id"
-                                                               organizationId
-                                                               "--output"
-                                                               "Json" |]
+                                Grace.CLI.Tests.TestUserDirectory.runMain
+                                    [|
+                                        "repository"
+                                        "create"
+                                        "--repository-name"
+                                        newRepositoryName
+                                        "--repository-id"
+                                        string newRepositoryId
+                                        "--owner-id"
+                                        ownerId
+                                        "--organization-id"
+                                        organizationId
+                                        "--output"
+                                        "Json"
+                                    |]
 
                             Assert.That(createExitCode, Is.EqualTo(0))
                             resetConfiguration ()
@@ -4576,45 +4400,33 @@ type BranchServer() =
                                     invalidOp "forced repository initialization publication failure")
 
                             let initExitCode, initOutput =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "repository"
-                                                                                             "init"
-                                                                                             "--directory"
-                                                                                             repositoryConfiguration.RootDirectory
-                                                                                             "--output"
-                                                                                             outputMode |]
+                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout
+                                    [|
+                                        "repository"
+                                        "init"
+                                        "--directory"
+                                        repositoryConfiguration.RootDirectory
+                                        "--output"
+                                        outputMode
+                                    |]
 
                             Grace.CLI.Command.Repository.resetBeforeRepositoryInitializationSaveForTests ()
 
                             if outputMode = "Json" then
                                 use initJson = System.Text.Json.JsonDocument.Parse(initOutput)
 
-                                Assert.That(
-                                    initJson
-                                        .RootElement
-                                        .GetProperty("CorrelationId")
-                                        .GetString(),
-                                    Is.Not.Empty,
-                                    initOutput
-                                )
+                                Assert.That(initJson.RootElement.GetProperty("CorrelationId").GetString(), Is.Not.Empty, initOutput)
 
                                 if shouldFailBeforeSave then
                                     Assert.That(
-                                        initJson
-                                            .RootElement
-                                            .GetProperty("Error")
-                                            .GetString(),
+                                        initJson.RootElement.GetProperty("Error").GetString(),
                                         Does.Contain("forced repository initialization publication failure")
                                     )
                                 else
                                     let initReturnValue = initJson.RootElement.GetProperty("ReturnValue")
                                     Assert.That(initReturnValue.GetProperty("Message").GetString(), Is.EqualTo("Initialized repository."))
 
-                                    Assert.That(
-                                        initReturnValue
-                                            .GetProperty("DirectoryCount")
-                                            .GetInt32(),
-                                        Is.EqualTo(3)
-                                    )
+                                    Assert.That(initReturnValue.GetProperty("DirectoryCount").GetInt32(), Is.EqualTo(3))
                             elif outputMode <> "Normal" then
                                 Assert.That(initOutput, Is.Empty, $"{outputMode} output must not leak human progress or result text.")
 
@@ -4674,14 +4486,9 @@ type BranchServer() =
                                 let! closureBody = closureResponse.Content.ReadAsStringAsync()
                                 Assert.That(closureResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), closureBody)
 
-                                let closure =
-                                    (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> closureBody)
-                                        .ReturnValue
+                                let closure = (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> closureBody).ReturnValue
 
-                                let localIds =
-                                    initializedStatus.Index.Keys
-                                    |> Seq.map string
-                                    |> Set.ofSeq
+                                let localIds = initializedStatus.Index.Keys |> Seq.map string |> Set.ofSeq
 
                                 let serverIds =
                                     closure
@@ -4697,12 +4504,7 @@ type BranchServer() =
                                 Assert.That(rootSha256Hash.Length, Is.EqualTo(64))
 
                                 let rootHashLine (output: string) =
-                                    System
-                                        .Text
-                                        .RegularExpressions
-                                        .Regex
-                                        .Replace(output, @"\x1b\[[0-9;?]*[A-Za-z]", String.Empty)
-                                        .Split('\n')
+                                    System.Text.RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;?]*[A-Za-z]", String.Empty).Split('\n')
                                     |> Array.map (fun line -> line.Trim())
                                     |> Array.filter (fun line -> line.Contains("Root BLAKE3 version hash:", StringComparison.Ordinal))
 
@@ -4710,47 +4512,26 @@ type BranchServer() =
                                     use initJson = System.Text.Json.JsonDocument.Parse(initOutput)
                                     let initReturnValue = initJson.RootElement.GetProperty("ReturnValue")
 
-                                    Assert.That(
-                                        initReturnValue
-                                            .GetProperty("RootBlake3Hash")
-                                            .GetString(),
-                                        Is.EqualTo(rootBlake3Hash),
-                                        initOutput
-                                    )
+                                    Assert.That(initReturnValue.GetProperty("RootBlake3Hash").GetString(), Is.EqualTo(rootBlake3Hash), initOutput)
 
-                                    Assert.That(
-                                        initReturnValue
-                                            .GetProperty("RootSha256Hash")
-                                            .GetString(),
-                                        Is.EqualTo(rootSha256Hash),
-                                        initOutput
-                                    )
+                                    Assert.That(initReturnValue.GetProperty("RootSha256Hash").GetString(), Is.EqualTo(rootSha256Hash), initOutput)
                                 elif outputMode = "Normal" then
                                     Assert.That(
                                         rootHashLine initOutput,
-                                        Is.EqualTo(
-                                            [|
-                                                $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
-                                            |]
-                                        ),
+                                        Is.EqualTo([| $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}" |]),
                                         initOutput
                                     )
 
                                     Assert.That(initOutput, Does.Not.Contain("SHA-256"), initOutput)
 
                                     let updateIndexExitCode, updateIndexOutput =
-                                        BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "maintenance"
-                                                                                                     "update-index" |]
+                                        BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "maintenance"; "update-index" |]
 
                                     Assert.That(updateIndexExitCode, Is.EqualTo(0), updateIndexOutput)
 
                                     Assert.That(
                                         rootHashLine updateIndexOutput,
-                                        Is.EqualTo(
-                                            [|
-                                                $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
-                                            |]
-                                        ),
+                                        Is.EqualTo([| $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}" |]),
                                         updateIndexOutput
                                     )
 
@@ -4791,18 +4572,21 @@ type BranchServer() =
                             let newRepositoryId = Guid.NewGuid()
 
                             let createExitCode =
-                                Grace.CLI.GraceCommand.main [| "repository"
-                                                               "create"
-                                                               "--repository-name"
-                                                               $"FirstSave{Guid.NewGuid():N}"
-                                                               "--repository-id"
-                                                               string newRepositoryId
-                                                               "--owner-id"
-                                                               ownerId
-                                                               "--organization-id"
-                                                               organizationId
-                                                               "--output"
-                                                               "Json" |]
+                                Grace.CLI.Tests.TestUserDirectory.runMain
+                                    [|
+                                        "repository"
+                                        "create"
+                                        "--repository-name"
+                                        $"FirstSave{Guid.NewGuid():N}"
+                                        "--repository-id"
+                                        string newRepositoryId
+                                        "--owner-id"
+                                        ownerId
+                                        "--organization-id"
+                                        organizationId
+                                        "--output"
+                                        "Json"
+                                    |]
 
                             Assert.That(createExitCode, Is.EqualTo(0))
                             resetConfiguration ()
@@ -4811,12 +4595,8 @@ type BranchServer() =
                             Assert.That(File.Exists(repositoryConfiguration.GraceStatusFile), Is.False, "A new repository has no local status yet.")
 
                             let enableSaveExitCode, enableSaveOutput =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                                             "enable-save"
-                                                                                             "--enabled"
-                                                                                             "true"
-                                                                                             "--output"
-                                                                                             "Json" |]
+                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout
+                                    [| "branch"; "enable-save"; "--enabled"; "true"; "--output"; "Json" |]
 
                             Assert.That(enableSaveExitCode, Is.EqualTo(0), enableSaveOutput)
 
@@ -4824,19 +4604,14 @@ type BranchServer() =
                             let nestedRelativePath = RelativePath "docs/nested/second.txt"
                             let nestedFilePath = Path.Combine(repositoryConfiguration.RootDirectory, "docs", "nested", "second.txt")
 
-                            Directory.CreateDirectory(Path.GetDirectoryName(nestedFilePath))
-                            |> ignore
+                            Directory.CreateDirectory(Path.GetDirectoryName(nestedFilePath)) |> ignore
 
                             File.WriteAllText(rootFilePath, "first save")
                             File.WriteAllText(nestedFilePath, "nested first save")
 
                             let saveExitCode, saveOutput =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                                             "save"
-                                                                                             "--message"
-                                                                                             "first save"
-                                                                                             "--output"
-                                                                                             outputMode |]
+                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout
+                                    [| "branch"; "save"; "--message"; "first save"; "--output"; outputMode |]
 
                             Assert.That(saveExitCode, Is.EqualTo(0), saveOutput)
                             Assert.That(saveOutput, Does.Not.Contain(DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidRepositoryId))
@@ -4859,9 +4634,7 @@ type BranchServer() =
                             let! contentsBody = contentsResponse.Content.ReadAsStringAsync()
                             Assert.That(contentsResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), contentsBody)
 
-                            let contents =
-                                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> contentsBody)
-                                    .ReturnValue
+                            let contents = (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> contentsBody).ReturnValue
 
                             for directoryVersionDto in contents do
                                 let directoryVersion = directoryVersionDto.DirectoryVersion
@@ -4891,7 +4664,7 @@ type BranchServer() =
             do! runFirstSave "Normal"
         }
 
-    /// Explicit Doctor repair restores exact nested identities, then ordinary Save and one-time remote replay remain healthy.
+    /// Doctor restores exact nested identities. After a local Save, Watch downloads a file absent from this cache and applies the remote Save once.
     [<Test; NonParallelizable>]
     member _.ProductionDoctorRepairRestoresExactStateThenSaveAndReplaySucceed() =
         task {
@@ -4929,14 +4702,7 @@ type BranchServer() =
 
             do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId nestedPayload nestedFileVersion
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        nestedDirectory
-                        nestedParent
-                        exactRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ nestedDirectory; nestedParent; exactRoot ]
 
             let! firstExactSave = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch exactRoot.DirectoryVersionId exactRoot.Sha256Hash
             let! firstExactSaveBody = firstExactSave.Content.ReadAsStringAsync()
@@ -4971,8 +4737,7 @@ type BranchServer() =
                         saveConfigFile configPath configuration
                         let nestedPath = Path.Combine(configuration.RootDirectory, string nestedRelativePath)
 
-                        Directory.CreateDirectory(Path.GetDirectoryName(nestedPath))
-                        |> ignore
+                        Directory.CreateDirectory(Path.GetDirectoryName(nestedPath)) |> ignore
 
                         File.WriteAllBytes(nestedPath, nestedPayload)
                         let originalBytes = File.ReadAllBytes(nestedPath)
@@ -5042,20 +4807,14 @@ type BranchServer() =
                             if separator < 0 then nestedBlob.Name else nestedBlob.Name[..separator]
 
                         let blobNamesBeforeRepair =
-                            nestedBlob
-                                .GetParentBlobContainerClient()
-                                .GetBlobs()
+                            nestedBlob.GetParentBlobContainerClient().GetBlobs()
                             |> Seq.filter (fun blob -> blob.Name.StartsWith(nestedBlobNamespace, StringComparison.Ordinal))
                             |> Seq.map (fun blob -> blob.Name)
                             |> Set.ofSeq
 
                         Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () -> File.AppendAllText(nestedPath, "stale"))
 
-                        let changedBytesExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                        let changedBytesExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedBytesExitCode, Is.EqualTo(-1))
@@ -5068,11 +4827,7 @@ type BranchServer() =
                         Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () ->
                             File.WriteAllText(configPath, originalConfig.Replace(branch.BranchId.ToString(), changedBranchId)))
 
-                        let changedConfigExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                        let changedConfigExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedConfigExitCode, Is.EqualTo(-1))
@@ -5085,11 +4840,7 @@ type BranchServer() =
                         Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () ->
                             File.WriteAllText(configPath, originalConfig.Replace(configuration.ServerUri, changedServerUri)))
 
-                        let changedServerExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                        let changedServerExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedServerExitCode, Is.EqualTo(-1))
@@ -5101,8 +4852,7 @@ type BranchServer() =
                         let alternateRoot = Path.Combine(Path.GetTempPath(), $"grace-doctor-config-race-{Guid.NewGuid():N}")
                         let alternateGraceDirectory = Path.Combine(alternateRoot, Constants.GraceConfigDirectory)
 
-                        Directory.CreateDirectory(alternateGraceDirectory)
-                        |> ignore
+                        Directory.CreateDirectory(alternateGraceDirectory) |> ignore
 
                         File.WriteAllText(Path.Combine(alternateGraceDirectory, Constants.GraceConfigFileName), originalConfig)
 
@@ -5110,10 +4860,7 @@ type BranchServer() =
                             Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () -> Environment.CurrentDirectory <- alternateRoot)
 
                             let changedRootAndStatusPathExitCode =
-                                Grace.CLI.GraceCommand.main [| "doctor"
-                                                               "--repair-local-state"
-                                                               "--output"
-                                                               "Json" |]
+                                Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                             Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                             Assert.That(changedRootAndStatusPathExitCode, Is.EqualTo(-1))
@@ -5137,11 +4884,7 @@ type BranchServer() =
 
                             command.ExecuteNonQuery() |> ignore
 
-                        let sqliteFailureExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                        let sqliteFailureExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Assert.That(sqliteFailureExitCode, Is.EqualTo(-1))
                         let! statusAfterSqliteFailure = Grace.CLI.LocalStateDb.readStatusMeta configuration.GraceStatusFile
@@ -5159,11 +4902,7 @@ type BranchServer() =
                             beginWriter.CommandText <- "BEGIN IMMEDIATE;"
                             beginWriter.ExecuteNonQuery() |> ignore
 
-                            let activeWriterExitCode =
-                                Grace.CLI.GraceCommand.main [| "doctor"
-                                                               "--repair-local-state"
-                                                               "--output"
-                                                               "Json" |]
+                            let activeWriterExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                             Assert.That(activeWriterExitCode, Is.EqualTo(-1))
                             use rollbackWriter = activeWriter.CreateCommand()
@@ -5185,26 +4924,20 @@ type BranchServer() =
                             configuration.GraceStatusFile + "-shm"
                             configuration.GraceStatusFile + "-journal"
                         |]
-                        |> Array.iter (fun path -> if File.Exists(path) then File.Delete(path))
+                        |> Array.iter (fun path ->
+                            if File.Exists(path) then
+                                File.Delete(path))
 
                         Assert.That(File.Exists(configuration.GraceStatusFile), Is.False)
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, "not-a-valid-pat")
 
-                        let serverFailureExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                        let serverFailureExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, publicCliToken)
                         Assert.That(serverFailureExitCode, Is.EqualTo(-1))
                         Assert.That(File.Exists(configuration.GraceStatusFile), Is.False)
 
-                        let repairExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                        let repairExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Assert.That(repairExitCode, Is.EqualTo(0))
                         resetConfiguration ()
@@ -5252,9 +4985,7 @@ type BranchServer() =
                         Assert.That(nestedBlobAfterRepair.Value, Is.True)
 
                         let blobNamesAfterRepair =
-                            nestedBlob
-                                .GetParentBlobContainerClient()
-                                .GetBlobs()
+                            nestedBlob.GetParentBlobContainerClient().GetBlobs()
                             |> Seq.filter (fun blob -> blob.Name.StartsWith(nestedBlobNamespace, StringComparison.Ordinal))
                             |> Seq.map (fun blob -> blob.Name)
                             |> Set.ofSeq
@@ -5267,9 +4998,7 @@ type BranchServer() =
                         let! closureAfterRepairBody = closureAfterRepairResponse.Content.ReadAsStringAsync()
                         Assert.That(closureAfterRepairResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), closureAfterRepairBody)
 
-                        let closureAfterRepair =
-                            (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> closureAfterRepairBody)
-                                .ReturnValue
+                        let closureAfterRepair = (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> closureAfterRepairBody).ReturnValue
 
                         let closureIdsAfterRepair =
                             closureAfterRepair
@@ -5292,7 +5021,7 @@ type BranchServer() =
 
                         try
                             match Grace.CLI.Command.Watch.tryActivateWatchIgnoreSnapshotForWatchTests () with
-                            | Ok () -> ()
+                            | Ok() -> ()
                             | Error error -> Assert.Fail($"Expected production Watch ignore snapshot activation, got {error}.")
 
                             let localEditPath = Path.Combine(configuration.RootDirectory, string nestedDirectoryPath, "local-edit.txt")
@@ -5354,11 +5083,7 @@ type BranchServer() =
 
                             do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId remotePayload remoteFileVersion
                             let remoteObjectCachePath = Grace.CLI.Services.getLocalObjectCachePathForFileVersion remoteFileVersion
-
-                            Directory.CreateDirectory(Path.GetDirectoryName(remoteObjectCachePath))
-                            |> ignore
-
-                            File.WriteAllBytes(remoteObjectCachePath, remotePayload)
+                            let remotePath = Path.Combine(configuration.RootDirectory, string remoteRelativePath)
                             let remoteRoot = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId Constants.RootDirectoryPath remoteFileVersion
                             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ remoteRoot ]
 
@@ -5368,8 +5093,11 @@ type BranchServer() =
                             let! remoteSaveBody = remoteSave.Content.ReadAsStringAsync()
                             Assert.That(remoteSave.StatusCode, Is.EqualTo(HttpStatusCode.OK), remoteSaveBody)
 
+                            // Only the remote writer has supplied these bytes. Replay must fetch them before applying the Save.
+                            Assert.That(File.Exists(remoteObjectCachePath), Is.False)
+                            Assert.That(File.Exists(remotePath), Is.False)
                             do! Grace.CLI.Command.Watch.replayCurrentBranchReferenceEventsForHostedTests System.Threading.CancellationToken.None
-                            let remotePath = Path.Combine(configuration.RootDirectory, string remoteRelativePath)
+                            Assert.That(Convert.ToHexString(File.ReadAllBytes(remoteObjectCachePath)), Is.EqualTo(Convert.ToHexString(remotePayload)))
                             Assert.That(Convert.ToHexString(File.ReadAllBytes(remotePath)), Is.EqualTo(Convert.ToHexString(remotePayload)))
 
                             let! replayedBoundary =
@@ -5395,7 +5123,8 @@ type BranchServer() =
 
                             let ipcFilePath = Grace.CLI.Services.IpcFileName()
 
-                            if File.Exists(ipcFilePath) then File.Delete(ipcFilePath)
+                            if File.Exists(ipcFilePath) then
+                                File.Delete(ipcFilePath)
 
                             // Watch stops here. It deletes its status before it releases the lock.
                             Grace.CLI.Services.releaseGraceWatchLock ()
@@ -5408,36 +5137,24 @@ type BranchServer() =
                                 configuration.GraceStatusFile + "-shm"
                                 configuration.GraceStatusFile + "-journal"
                             |]
-                            |> Array.iter (fun path -> if File.Exists(path) then File.Delete(path))
+                            |> Array.iter (fun path ->
+                                if File.Exists(path) then
+                                    File.Delete(path))
 
                             let stateDirectory = Path.GetDirectoryName(configuration.GraceStatusFile)
 
-                            let corruptBackupsBefore =
-                                Directory
-                                    .GetFiles(
-                                        stateDirectory,
-                                        "grace-local.corrupt.*.db"
-                                    )
-                                    .Length
+                            let corruptBackupsBefore = Directory.GetFiles(stateDirectory, "grace-local.corrupt.*.db").Length
 
                             File.WriteAllBytes(configuration.GraceStatusFile, Encoding.UTF8.GetBytes("corrupt local state"))
                             let! referencesBeforeCorruptRepair = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{branch.BranchId}"
+                            // The remote Save is the only new Reference across both replay passes.
+                            Assert.That(referencesBeforeCorruptRepair, Has.Length.EqualTo(referencesAfterLocalSave.Length + 1))
 
-                            let corruptRepairExitCode =
-                                Grace.CLI.GraceCommand.main [| "doctor"
-                                                               "--repair-local-state"
-                                                               "--output"
-                                                               "Json" |]
+                            let corruptRepairExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                             Assert.That(corruptRepairExitCode, Is.EqualTo(0))
 
-                            let corruptBackupsAfter =
-                                Directory
-                                    .GetFiles(
-                                        stateDirectory,
-                                        "grace-local.corrupt.*.db"
-                                    )
-                                    .Length
+                            let corruptBackupsAfter = Directory.GetFiles(stateDirectory, "grace-local.corrupt.*.db").Length
 
                             Assert.That(corruptBackupsAfter, Is.EqualTo(corruptBackupsBefore + 1))
                             let! repairedAfterCorruption = Grace.CLI.Services.readGraceStatusFile ()
@@ -5486,9 +5203,7 @@ type BranchServer() =
                     let! body = response.Content.ReadAsStringAsync()
                     Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-                    return
-                        (deserialize<GraceReturnValue<string array>> body)
-                            .ReturnValue
+                    return (deserialize<GraceReturnValue<string array>> body).ReturnValue
                 }
 
             /// Creates one Reference of the given kind through its public route and returns its ReferenceId.
@@ -5560,13 +5275,7 @@ type BranchServer() =
                             Assert.That(
                                 replay.Events
                                 |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
-                                Is.EqualTo(
-                                    [|
-                                        saveReferenceId
-                                        commitReferenceId
-                                        checkpointReferenceId
-                                    |]
-                                )
+                                Is.EqualTo([| saveReferenceId; commitReferenceId; checkpointReferenceId |])
                             )
 
                             Assert.That(replay.ScannedThroughCursor, Is.EqualTo(replay.Events[2].EventCursor))
@@ -5957,10 +5666,7 @@ type BranchServer() =
   "EndLine": {parameters.EndLine},
   "ReferenceTypes": null,
   "MaxReferences": {parameters.MaxReferences},
-  "IncludeLineText": {parameters
-                          .IncludeLineText
-                          .ToString()
-                          .ToLowerInvariant()},
+  "IncludeLineText": {parameters.IncludeLineText.ToString().ToLowerInvariant()},
   "CorrelationId": "{parameters.CorrelationId}"
 }}
 """
@@ -6048,12 +5754,7 @@ type BranchServer() =
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId childBranch fileVersion
             parameters.TargetReferenceId <- childRebaseReference.ReferenceId
 
-            parameters.ReferenceTypes <-
-                [|
-                    ReferenceType.Save
-                    ReferenceType.Promotion
-                    ReferenceType.Rebase
-                |]
+            parameters.ReferenceTypes <- [| ReferenceType.Save; ReferenceType.Promotion; ReferenceType.Rebase |]
 
             parameters.MaxReferences <- 10
 
@@ -6206,9 +5907,7 @@ type BranchServer() =
             let! getBody = getResponse.Content.ReadAsStringAsync()
             Assert.That(getResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), getBody)
 
-            let deleted =
-                (deserialize<GraceReturnValue<Branch.BranchDto>> getBody)
-                    .ReturnValue
+            let deleted = (deserialize<GraceReturnValue<Branch.BranchDto>> getBody).ReturnValue
 
             Assert.That(deleted.BranchId, Is.EqualTo(branch.BranchId))
             Assert.That(deleted.DeletedAt.IsSome, Is.True)
@@ -6285,12 +5984,8 @@ type BranchServer() =
             let! childReferencesAfter = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{child.BranchId}"
 
             Assert.That(
-                childReferencesAfter
-                |> Array.map (fun reference -> reference.ReferenceId),
-                Is.EquivalentTo(
-                    childReferencesBefore
-                    |> Array.map (fun reference -> reference.ReferenceId)
-                ),
+                childReferencesAfter |> Array.map (fun reference -> reference.ReferenceId),
+                Is.EquivalentTo(childReferencesBefore |> Array.map (fun reference -> reference.ReferenceId)),
                 "The child keeps its References."
             )
         }
@@ -6345,10 +6040,7 @@ type BranchServer() =
             Assert.That(
                 parentReferencesAfterFailure
                 |> Array.map (fun reference -> reference.ReferenceId),
-                Is.EquivalentTo(
-                    parentReferencesBefore
-                    |> Array.map (fun reference -> reference.ReferenceId)
-                ),
+                Is.EquivalentTo(parentReferencesBefore |> Array.map (fun reference -> reference.ReferenceId)),
                 "The Branch keeps its References."
             )
 

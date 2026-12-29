@@ -97,8 +97,7 @@ type ManifestDownloadSdkTests() =
     static member private ConfigureForRoot root =
         let graceDirectory = System.IO.Path.Combine(root, Constants.GraceConfigDirectory)
 
-        System.IO.Directory.CreateDirectory(graceDirectory)
-        |> ignore
+        System.IO.Directory.CreateDirectory(graceDirectory) |> ignore
 
         let graceConfigPath = System.IO.Path.Combine(graceDirectory, Constants.GraceConfigFileName)
 
@@ -128,13 +127,11 @@ type ManifestDownloadSdkTests() =
             let previousDirectory = Environment.CurrentDirectory
 
             try
-                System.IO.Directory.CreateDirectory(root)
-                |> ignore
+                System.IO.Directory.CreateDirectory(root) |> ignore
 
                 Environment.CurrentDirectory <- root
 
-                ManifestDownloadSdkTests.ConfigureForRoot root
-                |> ignore
+                ManifestDownloadSdkTests.ConfigureForRoot root |> ignore
 
                 return! action root
             finally
@@ -145,8 +142,8 @@ type ManifestDownloadSdkTests() =
                 if System.IO.Directory.Exists(root) then
                     try
                         System.IO.Directory.Delete(root, true)
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
         }
 
     /// Verifies that manifest download resolves blocks and reconstructs original bytes.
@@ -197,10 +194,7 @@ type ManifestDownloadSdkTests() =
                 Assert.That(downloadedBytes.Length, Is.EqualTo(payload.Length))
                 Assert.That(Array.forall2 (=) downloadedBytes payload, Is.True)
 
-                let expectedBlocks =
-                    manifest.Blocks
-                    |> Seq.map (fun block -> block.Address)
-                    |> Seq.toArray
+                let expectedBlocks = manifest.Blocks |> Seq.map (fun block -> block.Address) |> Seq.toArray
 
                 Assert.That(requestedBlocks.ToArray() = expectedBlocks, Is.True)
                 Assert.That(downloadedBlocks.ToArray() = expectedBlocks, Is.True)
@@ -295,7 +289,7 @@ type ManifestDownloadSdkTests() =
     /// Verifies that cli object download preserves manifest reference before choosing download path.
     [<Test>]
     member _.CliObjectDownloadPreservesManifestReferenceBeforeChoosingDownloadPath() =
-        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
             task {
                 let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 6uy
@@ -311,9 +305,7 @@ type ManifestDownloadSdkTests() =
                 Assert.That(localFileVersion.ToFileVersion.ContentReference.ReferenceType, Is.EqualTo(FileContentReferenceType.WholeFileContent))
 
                 Assert.That(
-                    (Services.fileVersionForObjectStorageDownload downloadFile)
-                        .ContentReference
-                        .ReferenceType,
+                    (Services.fileVersionForObjectStorageDownload downloadFile).ContentReference.ReferenceType,
                     Is.EqualTo(FileContentReferenceType.FileManifest)
                 )
 
@@ -370,7 +362,7 @@ type ManifestDownloadSdkTests() =
 
                 match result with
                 | Error error -> Assert.Fail(error)
-                | Ok () ->
+                | Ok() ->
                     Assert.That(manifestPathTaken, Is.True)
                     Assert.That(System.IO.File.Exists(localFileVersion.FullObjectPath), Is.True)
                     let downloadedBytes = System.IO.File.ReadAllBytes(localFileVersion.FullObjectPath)
@@ -378,10 +370,172 @@ type ManifestDownloadSdkTests() =
                     Assert.That(Array.forall2 (=) downloadedBytes payload, Is.True)
             })
 
+    /// A same-length edit must trigger one repair, even when two entries request the same object. The next read stays local.
+    [<Test>]
+    member _.CliRepairsCorruptWholeFileOnce() =
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
+            task {
+                let payload = [| 65uy; 66uy; 67uy |]
+                let hash = Blake3Hash(ContentAddress.computeBlake3Hex payload)
+                let version = FileVersion.CreateWithHashes "abc" (ManifestDownloadSdkTests.ComputeSha256Hash payload) hash String.Empty false 3L
+
+                let file = Services.objectStorageDownloadFileFromLocal (version.ToLocalFileVersion DateTime.UtcNow)
+                let path = file.LocalFileVersion.FullObjectPath
+
+                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+
+                File.WriteAllText(path, "XYZ")
+                let calls = ref 0
+
+                /// Stand in for the SDK publishing a completed file.
+                let download _ _ correlationId =
+                    System.Threading.Interlocked.Increment calls |> ignore
+
+                    File.WriteAllBytes(path, payload)
+                    Task.FromResult(Ok(GraceReturnValue.Create "downloaded" correlationId))
+
+                /// Exercise the same request before and after the repair.
+                let fetch () =
+                    Services.downloadFilesFromObjectStorageWithClients
+                        (fun _ -> failwith "Unexpected manifest request.")
+                        download
+                        (GetDownloadUriParameters())
+                        [| file; file |]
+                        "repair"
+
+                let! first = fetch ()
+                Assert.That(Result.isOk first, Is.True)
+                Assert.That(File.ReadAllBytes path, Is.EqualTo payload)
+                let! second = fetch ()
+                Assert.That(Result.isOk second, Is.True)
+                Assert.That(calls.Value, Is.EqualTo 1)
+            })
+
+    /// A failed repair leaves the old bytes in place. A retry must still use the supplied manifest.
+    [<Test>]
+    member _.CliRetriesCorruptManifestAfterFailedRepair() =
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
+            task {
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+
+                let plan =
+                    LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+
+                let manifest = ManifestDownloadSdkTests.ManifestFor plan
+                let version = ManifestDownloadSdkTests.CreateManifestFileVersion "retry.bin" payload manifest
+                let file = Services.objectStorageDownloadFileFromFileVersion version
+                let path = file.LocalFileVersion.FullObjectPath
+
+                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+
+                File.WriteAllText(path, "partial")
+                let mutable attempts = 0
+
+                /// Fail after writing one byte on the first request.
+                let download (request: ManifestDownload.ManifestDownloadRequest) =
+                    attempts <- attempts + 1
+                    let output = request.OutputStream.Value
+
+                    if attempts = 1 then
+                        output.WriteByte payload[0]
+                        Task.FromResult(Error(GraceError.Create "interrupted" request.CorrelationId))
+                    else
+                        output.Write(payload, 0, payload.Length)
+
+                        let result: ManifestDownload.ManifestDownloadResult =
+                            {
+                                FileVersion = request.FileVersion
+                                Manifest = Some manifest
+                                BytesWritten = payload.LongLength
+                                DownloadedBlockCount = manifest.Blocks.Count
+                                UsedManifestDownload = true
+                            }
+
+                        Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+                /// Request this manifest without allowing whole-file fallback.
+                let fetch () =
+                    Services.downloadFilesFromObjectStorageWithClients
+                        download
+                        (fun _ _ _ -> failwith "Unexpected fallback.")
+                        (GetDownloadUriParameters())
+                        [| file |]
+                        "retry"
+
+                let! failed = fetch ()
+                Assert.That(Result.isError failed, Is.True)
+                Assert.That(File.ReadAllText path, Is.EqualTo "partial")
+                Assert.That(Directory.GetFiles(Path.GetDirectoryName path), Is.EqualTo [| path |])
+                let! repaired = fetch ()
+                Assert.That(Result.isOk repaired, Is.True)
+                Assert.That(File.ReadAllBytes path, Is.EqualTo payload)
+                let! cached = fetch ()
+                Assert.That(Result.isOk cached, Is.True)
+                Assert.That(attempts, Is.EqualTo 2)
+            })
+
+    /// Unsupported providers allow complete cache hits and refuse both missing and corrupt objects without modifying them.
+    [<TestCase("Unknown")>]
+    [<TestCase("AWSS3")>]
+    [<TestCase("GoogleCloudStorage")>]
+    member _.CliNeedsProviderOnlyForTransfers(name: string) =
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
+            task {
+                Current().ObjectStorageProvider <-
+                    match name with
+                    | "AWSS3" -> ObjectStorageProvider.AWSS3
+                    | "GoogleCloudStorage" -> ObjectStorageProvider.GoogleCloudStorage
+                    | _ -> ObjectStorageProvider.Unknown
+
+                let payload = [| 42uy |]
+                let hash = Blake3Hash(ContentAddress.computeBlake3Hex payload)
+                let version = FileVersion.CreateWithHashes "answer" (ManifestDownloadSdkTests.ComputeSha256Hash payload) hash String.Empty true 1L
+                let file = Services.objectStorageDownloadFileFromFileVersion version
+                let path = file.LocalFileVersion.FullObjectPath
+                let calls = ref 0
+
+                /// No transfer should start, even for a cache miss.
+                let unexpected () =
+                    System.Threading.Interlocked.Increment calls |> ignore
+
+                    failwith "Unexpected storage call."
+
+                /// Repeat the same request with missing, damaged and complete cache content.
+                let fetch () =
+                    Services.downloadFilesFromObjectStorageWithClients
+                        (fun _ -> unexpected ())
+                        (fun _ _ _ -> unexpected ())
+                        (GetDownloadUriParameters())
+                        [| file |]
+                        "provider"
+
+                /// Require the provider name in the error shown to the caller.
+                let checkFailure result =
+                    match result with
+                    | Ok() -> Assert.Fail "A required transfer succeeded."
+                    | Error(error: string) -> Assert.That(error, Does.Contain name)
+
+                let! missing = fetch ()
+                checkFailure missing
+                Assert.That(File.Exists path, Is.False)
+
+                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+
+                File.WriteAllBytes(path, [| 43uy |])
+                let! corrupt = fetch ()
+                checkFailure corrupt
+                Assert.That(File.ReadAllBytes path, Is.EqualTo [| 43uy |])
+                File.WriteAllBytes(path, payload)
+                let! complete = fetch ()
+                Assert.That(Result.isOk complete, Is.True)
+                Assert.That(File.ReadAllBytes path, Is.EqualTo payload)
+                Assert.That(calls.Value, Is.Zero)
+            })
+
     /// Verifies that cli manifest download reports object cache write failures as grace errors.
     [<Test>]
     member _.CliManifestDownloadReportsObjectCacheWriteFailuresAsGraceErrors() =
-        ManifestDownloadSdkTests.WithTempConfiguration (fun root ->
+        ManifestDownloadSdkTests.WithTempConfiguration(fun root ->
             task {
                 let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 7uy
@@ -438,7 +592,7 @@ type ManifestDownloadSdkTests() =
                         getDownloadUriParameters.CorrelationId
 
                 match result with
-                | Ok () -> Assert.Fail("Expected object-cache write failure to be returned as GraceError.")
+                | Ok() -> Assert.Fail("Expected object-cache write failure to be returned as GraceError.")
                 | Error error ->
                     Assert.That(error, Does.Contain("Some files could not be downloaded from object storage."))
                     Assert.That(error, Does.Contain("Failed writing manifest-backed file to object cache"))
@@ -447,7 +601,7 @@ type ManifestDownloadSdkTests() =
     /// Verifies that cli manifest download deletes partial object cache file on failure.
     [<Test>]
     member _.CliManifestDownloadDeletesPartialObjectCacheFileOnFailure() =
-        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
             task {
                 let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 8uy
@@ -493,7 +647,7 @@ type ManifestDownloadSdkTests() =
                         getDownloadUriParameters.CorrelationId
 
                 match result with
-                | Ok () -> Assert.Fail("Expected manifest reconstruction failure to be returned as GraceError.")
+                | Ok() -> Assert.Fail("Expected manifest reconstruction failure to be returned as GraceError.")
                 | Error error ->
                     Assert.That(error, Does.Contain("simulated manifest reconstruction failure"))
                     Assert.That(File.Exists localFileVersion.FullObjectPath, Is.False)
@@ -503,7 +657,7 @@ type ManifestDownloadSdkTests() =
     /// the name that the next command looks for and trusts.
     [<Test>]
     member _.CliManifestDownloadPublishesOnlyCompleteFiles() =
-        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
             task {
                 let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
 
@@ -547,7 +701,7 @@ type ManifestDownloadSdkTests() =
 
                 match result with
                 | Error error -> Assert.Fail error
-                | Ok () ->
+                | Ok() ->
                     Assert.That(visibleHalfWay.Value, Is.False, "A half-written file was in the object cache under its final name.")
                     Assert.That((File.ReadAllBytes cachedPath = payload), Is.True)
                     Assert.That(Directory.GetFiles(Path.GetDirectoryName cachedPath), Is.EqualTo [| cachedPath |])
@@ -557,7 +711,7 @@ type ManifestDownloadSdkTests() =
     /// succeeds then, so Grace must compare the two hashes before the file enters the object cache.
     [<Test>]
     member _.CliManifestDownloadRejectsManifestForOtherContent() =
-        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
             task {
                 let expected = ManifestDownloadSdkTests.PseudoRandomBytes 220000
                 let other = Array.copy expected
@@ -589,22 +743,20 @@ type ManifestDownloadSdkTests() =
                         (ManifestDownload.downloadFileWithClient client)
                         wholeFileDownload
                         (GetDownloadUriParameters(CorrelationId = correlationId))
-                        [|
-                            Services.objectStorageDownloadFileFromFileVersion fileVersion
-                        |]
+                        [| Services.objectStorageDownloadFileFromFileVersion fileVersion |]
                         correlationId
 
                 /// Lists everything in the object cache, including temporary files.
                 let cachedFiles () = Directory.GetFiles(Current().ObjectDirectory, "*", SearchOption.AllDirectories)
 
                 match! download other with
-                | Ok () -> Assert.Fail "Grace accepted a manifest for other content."
+                | Ok() -> Assert.Fail "Grace accepted a manifest for other content."
                 | Error error -> Assert.That(error, Does.Contain "The downloaded content of cli-other-content.bin does not match its hash.")
 
                 Assert.That(cachedFiles (), Is.Empty)
 
                 match! download expected with
-                | Ok () -> ()
+                | Ok() -> ()
                 | Error error -> Assert.Fail error
 
                 let cached = cachedFiles ()
@@ -617,7 +769,7 @@ type ManifestDownloadSdkTests() =
     [<Test>]
     member _.ManifestDownloadRejectsOutOfOrderManifestRanges() =
         task {
-            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 24)
+            let payload = Array.zeroCreate<byte>(RabinChunking.MaximumChunkSize * 24)
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
 

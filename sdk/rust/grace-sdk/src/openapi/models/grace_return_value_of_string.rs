@@ -11,24 +11,21 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// OwnerCommandReturnValue : Grace response envelope returned by owner command endpoints.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OwnerCommandReturnValue {
+pub struct GraceReturnValueOfString {
     #[serde(rename = "ReturnValue")]
     pub return_value: String,
     #[serde(rename = "EventTime")]
     pub event_time: chrono::DateTime<chrono::FixedOffset>,
-    /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.
     #[serde(rename = "CorrelationId")]
     pub correlation_id: String,
     #[serde(rename = "Properties")]
-    pub properties: std::collections::HashMap<String, String>,
+    pub properties: std::collections::HashMap<String, serde_json::Value>,
 }
 
-impl OwnerCommandReturnValue {
-    /// Grace response envelope returned by owner command endpoints.
-    pub fn new(return_value: String, event_time: chrono::DateTime<chrono::FixedOffset>, correlation_id: String, properties: std::collections::HashMap<String, String>) -> OwnerCommandReturnValue {
-        OwnerCommandReturnValue {
+impl GraceReturnValueOfString {
+    pub fn new(return_value: String, event_time: chrono::DateTime<chrono::FixedOffset>, correlation_id: String, properties: std::collections::HashMap<String, serde_json::Value>) -> GraceReturnValueOfString {
+        GraceReturnValueOfString {
             return_value,
             event_time,
             correlation_id,

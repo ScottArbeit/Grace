@@ -13,12 +13,26 @@
  */
 
 import { mapValues } from '../runtime.js';
+import type { ExceptionObject } from './ExceptionObject.js';
+import {
+    ExceptionObjectFromJSON,
+    ExceptionObjectFromJSONTyped,
+    ExceptionObjectToJSON,
+    ExceptionObjectToJSONTyped,
+} from './ExceptionObject.js';
+
 /**
- * Grace domain error envelope returned by command handlers. Authentication challenges and framework authorization failures use their HTTP-specific response shapes instead of this domain error envelope.
+ *
  * @export
  * @interface GraceError
  */
 export interface GraceError {
+    /**
+     *
+     * @type {ExceptionObject}
+     * @memberof GraceError
+     */
+    Exception: ExceptionObject;
     /**
      *
      * @type {string}
@@ -39,16 +53,17 @@ export interface GraceError {
     CorrelationId: string;
     /**
      *
-     * @type {{ [key: string]: string; }}
+     * @type {{ [key: string]: any; }}
      * @memberof GraceError
      */
-    Properties: { [key: string]: string; };
+    Properties: { [key: string]: any; };
 }
 
 /**
  * Check if a given object implements the GraceError interface.
  */
 export function instanceOfGraceError(value: object): value is GraceError {
+    if (!('Exception' in value) || value['Exception'] === undefined) return false;
     if (!('Error' in value) || value['Error'] === undefined) return false;
     if (!('EventTime' in value) || value['EventTime'] === undefined) return false;
     if (!('CorrelationId' in value) || value['CorrelationId'] === undefined) return false;
@@ -66,6 +81,7 @@ export function GraceErrorFromJSONTyped(json: any, ignoreDiscriminator: boolean)
     }
     return {
 
+        'Exception': ExceptionObjectFromJSON(json['Exception']),
         'Error': json['Error'],
         'EventTime': (new Date(json['EventTime'])),
         'CorrelationId': json['CorrelationId'],
@@ -84,6 +100,7 @@ export function GraceErrorToJSONTyped(value?: GraceError | null, ignoreDiscrimin
 
     return {
 
+        'Exception': ExceptionObjectToJSON(value['Exception']),
         'Error': value['Error'],
         'EventTime': value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],

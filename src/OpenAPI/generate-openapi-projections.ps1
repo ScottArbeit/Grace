@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-    [string] $RedoclyVersion = '2.31.6'
+    [string] $RedoclyVersion = '2.31.6',
+    # The built server whose routes are described. Build src/Grace.Server in Release first.
+    [string] $ServerAssembly = (Join-Path $PSScriptRoot '../Grace.Server/bin/Release/net11.0/Grace.Server.dll')
 )
 
 Set-StrictMode -Version Latest
@@ -94,11 +96,38 @@ $lossReportPath = Join-Path $openApiRoot 'Grace.OpenAPI.3.1.2.loss-report.json'
 $manifestPath = Join-Path $openApiRoot 'OpenAPI.ProofManifest.json'
 
 Assert-OpenApiVersion $mainPath '3.2.0'
+if (-not (Test-Path -LiteralPath $ServerAssembly)) {
+    throw "$ServerAssembly doesn't exist. Run: dotnet build ./src/Grace.Server/Grace.Server.fsproj -c Release"
+}
 
-Write-Host "Bundling canonical OpenAPI 3.2 source with @redocly/cli@$RedoclyVersion..."
-npx --yes "@redocly/cli@$RedoclyVersion" bundle $mainPath --output $bundlePath
-if ($LASTEXITCODE -ne 0) {
-    throw "Redocly bundle failed with exit code $LASTEXITCODE."
+# Runs a Redocly bundle, which also converts between YAML and JSON.
+function Invoke-RedoclyBundle {
+    param([string] $InputPath, [string] $OutputPath)
+    npx --yes "@redocly/cli@$RedoclyVersion" bundle $InputPath --output $OutputPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "Redocly bundle failed with exit code $LASTEXITCODE."
+    }
+}
+
+$workPath = Join-Path ([System.IO.Path]::GetTempPath()) "grace-openapi-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Path $workPath | Out-Null
+try {
+    $prosePath = Join-Path $workPath 'prose.json'
+    $describedPath = Join-Path $workPath 'described.json'
+
+    Write-Host "Bundling canonical OpenAPI 3.2 source with @redocly/cli@$RedoclyVersion..."
+    Invoke-RedoclyBundle $mainPath $prosePath
+
+    Write-Host 'Adding the request and response bodies from the routes Grace Server maps...'
+    dotnet $ServerAssembly --describe-api $prosePath $describedPath
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Grace Server refused the OpenAPI description.'
+    }
+
+    Invoke-RedoclyBundle $describedPath $bundlePath
+}
+finally {
+    Remove-Item -LiteralPath $workPath -Recurse
 }
 
 Assert-OpenApiVersion $bundlePath '3.2.0'
