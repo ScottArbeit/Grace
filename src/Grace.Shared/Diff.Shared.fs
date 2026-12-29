@@ -1,20 +1,9 @@
 namespace Grace.Shared
 
 open DiffPlex
-open DiffPlex.Chunkers
 open DiffPlex.DiffBuilder.Model
-open Grace.Shared
-open Grace.Types
-open Grace.Types.Common
-open Grace.Shared.Utilities
-open NodaTime
-open System
 open System.Collections.Generic
 open System.IO
-open System.Linq
-open System.Text
-open System.Threading.Tasks
-open System.IO.Compression
 
 /// Contains diff helpers.
 module Diff =
@@ -26,7 +15,7 @@ module Diff =
     let processDiffModel (diffLines: List<DiffPiece>) (includeImaginary: bool) =
         let mutable unchangedCount = 0
         let diffList = List<DiffPiece>()
-        let diffSections = List<DiffPiece []>()
+        let diffSections = List<DiffPiece[]>()
 
         for i = 0 to diffLines.Count - 1 do
             let diffLine = diffLines[i]
@@ -40,11 +29,12 @@ module Diff =
                     if unchangedCount = 2 then
                         diffSections.Add(diffList.ToArray())
                         diffList.Clear()
-            elif diffLine.Type = ChangeType.Deleted
-                 || diffLine.Type = ChangeType.Inserted
-                 || diffLine.Type = ChangeType.Modified
-                 || (diffLine.Type = ChangeType.Imaginary
-                     && includeImaginary) then
+            elif
+                diffLine.Type = ChangeType.Deleted
+                || diffLine.Type = ChangeType.Inserted
+                || diffLine.Type = ChangeType.Modified
+                || (diffLine.Type = ChangeType.Imaginary && includeImaginary)
+            then
                 if diffList.Count = 0 then
                     // The previous section's trailing lines can also introduce this section.
                     for j = i - min 2 unchangedCount to i - 1 do
@@ -55,7 +45,8 @@ module Diff =
             else
                 unchangedCount <- 0
 
-        if diffList.Count > 0 then diffSections.Add(diffList.ToArray())
+        if diffList.Count > 0 then
+            diffSections.Add(diffList.ToArray())
 
         diffSections
 
@@ -86,21 +77,21 @@ module Diff =
                     let diffLines = inlineDiffPaneModel.Lines
                     processDiffModel diffLines false
                 else
-                    List<DiffPiece []>()
+                    List<DiffPiece[]>()
 
             let sideBySideOldSections =
                 if sideBySideDiffModel.OldText.HasDifferences then
                     let diffLines = sideBySideDiffModel.OldText.Lines
                     processDiffModel diffLines true
                 else
-                    List<DiffPiece []>()
+                    List<DiffPiece[]>()
 
             let sideBySideNewSections =
                 if sideBySideDiffModel.NewText.HasDifferences then
                     let diffLines = sideBySideDiffModel.NewText.Lines
                     processDiffModel diffLines true
                 else
-                    List<DiffPiece []>()
+                    List<DiffPiece[]>()
 
             return {| InlineDiff = inlineDiffSections; SideBySideOld = sideBySideOldSections; SideBySideNew = sideBySideNewSections |}
         }
