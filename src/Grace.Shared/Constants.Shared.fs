@@ -451,29 +451,9 @@ module Constants =
         [<Literal>]
         let AzureServiceBusSubscription = "grace__azure_service_bus__subscription"
 
-        /// AWS SQS queue URL placeholder for future support.
-        [<Literal>]
-        let AwsSqsQueueUrl = "grace__aws_sqs__queue_url"
-
-        /// AWS region for SQS (future use).
-        [<Literal>]
-        let AwsRegion = "grace__aws_sqs__region"
-
         /// The environment variable that contains the debug environment flag.
         [<Literal>]
         let DebugEnvironment = "grace__debug_environment"
-
-        /// Google Cloud Pub/Sub project identifier (future use).
-        [<Literal>]
-        let GooglePubSubProjectId = "grace__gcp__projectid"
-
-        /// Google Cloud Pub/Sub topic name (future use).
-        [<Literal>]
-        let GooglePubSubTopic = "grace__gcp__topic"
-
-        /// Google Cloud Pub/Sub subscription name (future use).
-        [<Literal>]
-        let GooglePubSubSubscription = "grace__gcp__subscription"
 
         /// The environment variable that contains the directory for Grace Server log files.
         [<Literal>]

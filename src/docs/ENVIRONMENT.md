@@ -499,11 +499,3 @@ export grace__text_content__max_characters="65536"
 
 - `grace__debug_environment`: debug environment marker (for example, `Local`, `Azure`).
 - `grace__log_directory`: Grace server log directory.
-
-### Future / Placeholders
-
-- `grace__aws_sqs__queue_url`
-- `grace__aws_sqs__region`
-- `grace__gcp__projectid`
-- `grace__gcp__topic`
-- `grace__gcp__subscription`
