@@ -120,7 +120,9 @@ type FileTexts = Map<string, string>
 
 /// One Repository whose real PromotionSet and DirectoryVersion grains run over JSON documents and in-memory blobs. The
 /// Repository, References and receiving Branch are stand-ins, because recomputing only reads them.
-type RecomputeRepository(blobServer: InMemoryBlobServer) =
+type RecomputeRepository(blobServer: InMemoryBlobServer, ?seedBytes: string -> byte array, ?suggest: ConflictResolutionModelRequest -> string option) =
+    /// Hash and store the same bytes, including malformed text supplied by a test.
+    let bytesFor: string -> byte array = defaultArg seedBytes Encoding.UTF8.GetBytes
     let promotionSetId, branchId = Guid.NewGuid(), Guid.NewGuid()
 
     let mutable repository =
@@ -158,7 +160,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
 
     /// The SHA-256 and BLAKE3 hashes of a file's text.
     let hashes (text: string) =
-        use stream = new MemoryStream(Encoding.UTF8.GetBytes text)
+        use stream = new MemoryStream(bytesFor text)
 
         (computeHashesForFile stream "file")
             .GetAwaiter()
@@ -205,7 +207,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
         | true, (true, file) -> file
         | _ ->
             let sha256, blake3 = hashes text
-            let bytes = Encoding.UTF8.GetBytes text
+            let bytes = bytesFor text
             let isBinary = text.StartsWith "binary"
             let file = FileVersion.CreateWithHashes path sha256 blake3 "" isBinary bytes.LongLength
             file.CreatedAt <- nextSeedTime ()
@@ -443,15 +445,16 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 else
                     standIn key kind)
 
-        /// Resolves a text conflict from the two texts alone, and deletes a file that one side deleted.
+        /// Use the scripted answer when supplied. Otherwise merge two texts or honor a deletion.
         let model =
             { new IConflictResolutionModelProvider with
                 member _.ProviderName = "test"
 
                 member _.SuggestResolution request =
                     let resolution =
-                        match request.OursContent, request.TheirsContent with
-                        | Some ours, Some theirs -> Some $"resolved {ours} {theirs}"
+                        match suggest, request.OursContent, request.TheirsContent with
+                        | Some answer, _, _ -> answer request
+                        | _, Some ours, Some theirs -> Some $"resolved {ours} {theirs}"
                         | _ -> Option.None
 
                     Task.FromResult(Ok { ProposedContent = resolution; ShouldDelete = resolution.IsNone; Confidence = 0.9; Explanation = Option.None })
@@ -673,6 +676,113 @@ module RecomputeCases =
 /// Computes PromotionSets whose steps start from many different Promotions, through real PromotionSet and
 /// DirectoryVersion grains.
 type PromotionSetRecomputeTreesTests() =
+
+    /// Drive the actor through recompute and inspect both the request and the bytes named by the saved FileVersion.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ModelResolutionReadsStrictUtf8AndPreservesBomChanges() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let path = "merge.txt"
+
+            /// Seed a text FileVersion with a valid gzip payload even when its UTF-8 is malformed.
+            let seedBytes (text: string) =
+                if text = "invalid" then
+                    [| 0xEFuy; 0xBBuy; 0xBFuy; 0xC3uy |]
+                else
+                    Encoding.UTF8.GetBytes text
+
+            /// Each case starts with a separate Repository and a single conflict.
+            let check original ours theirs proposal (expected: Result<string, PromotionSetStepId -> PromotionSetBlockedReason>) =
+                let requests = ResizeArray<ConflictResolutionModelRequest>()
+
+                /// Record the exact input before returning the scripted answer.
+                let suggest request =
+                    requests.Add request
+                    Some proposal
+
+                let repository = RecomputeRepository(blobs, seedBytes, suggest)
+
+                /// Keep the base nonempty even when both Branches add the conflicted file.
+                let promote basedOn text =
+                    let tree = Map.ofList [ "unchanged.txt", "same" ]
+
+                    let files =
+                        match text with
+                        | Some value -> tree.Add(path, value)
+                        | _ -> tree
+
+                    repository.Promote(repository.SaveTree(files, false), basedOn)
+
+                let ancestor = promote Option.None original
+                repository.Main <- promote (Some ancestor) (Some ours)
+                let incoming = promote (Some ancestor) (Some theirs)
+                repository.AllowConflicts true
+
+                /// Count only file content because the actor can also upload a conflict report.
+                let fileCount () =
+                    blobs.Blobs.Keys
+                    |> Seq.filter (fun key -> key.StartsWith($"/blobs/{incoming.RepositoryId}/{path}/", StringComparison.Ordinal))
+                    |> Seq.length
+
+                let seeded = fileCount ()
+
+                let pointer: PromotionPointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+
+                let command = PromotionSetCommand.UpdateInputPromotions [ pointer ]
+
+                repository.Run (fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! result = actor.Handle command (EventMetadata.New "encoding" "alice")
+                        let! state = actor.Get "read"
+                        let step = List.exactlyOne state.Steps
+
+                        match expected with
+                        | Error blocked ->
+                            Assert.That(Result.isError result, Is.True)
+                            Assert.That(state.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                            let reason = blocked step.StepId
+                            Assert.That(requests.Count, Is.EqualTo(if reason = UnsupportedConflictEncoding then 0 else 1))
+                            Assert.That(fileCount (), Is.EqualTo seeded)
+
+                            let saved =
+                                repository.PromotionSetDocument.Activate().State
+                                |> Seq.last
+
+                            match saved.Event with
+                            | PromotionSetEventType.Blocked (actual, _) -> Assert.That(actual, Is.EqualTo reason)
+                            | other -> Assert.Fail $"Expected Blocked, got %A{other}"
+                        | Ok text ->
+                            Assert.That(Result.isOk result, Is.True, $"%A{result}")
+                            let request = Seq.exactlyOne requests
+                            Assert.That((request.BaseContent = (original |> Option.map (fun _ -> "base"))), Is.True)
+                            Assert.That(request.OursContent, Is.EqualTo(Some "ours"))
+                            Assert.That(request.TheirsContent, Is.EqualTo(Some "theirs"))
+
+                            let file =
+                                (repository.Saved step.AppliedDirectoryVersionId)
+                                    .Files
+                                |> Seq.find (fun item -> item.RelativePath = path)
+
+                            let key = $"/blobs/{incoming.RepositoryId}/{StorageKeys.wholeFileContentObjectKey file}"
+                            use stored = new MemoryStream(blobs.Blobs[key])
+                            use gzip = new GZipStream(stored, CompressionMode.Decompress)
+                            use content = new MemoryStream()
+                            gzip.CopyTo content
+                            Assert.That(content.ToArray(), Is.EqualTo(Encoding.UTF8.GetBytes text))
+                    }
+                    :> Task)
+
+            let invalid = Error(fun _ -> UnsupportedConflictEncoding)
+            do! check (Some "invalid") "ours" "theirs" "merged" invalid
+            do! check (Some "base") "invalid" "theirs" "merged" invalid
+            do! check (Some "base") "ours" "invalid" "merged" invalid
+            do! check (Some "base") "ours" "theirs" (String(char 0xD800, 1)) (Error ModelResolutionFailed)
+            do! check (Some "base") "\uFEFFours" "theirs" "merged" (Ok "\uFEFFmerged")
+            do! check (Some "\uFEFFbase") "\uFEFFours" "theirs" "\uFEFFmerged" (Ok "merged")
+            do! check Option.None "ours" "\uFEFFtheirs" "merged" (Ok "\uFEFFmerged")
+        }
 
     /// Each step must apply exactly its own Promotion's change to the result of the step before it, whatever Promotion it
     /// was based on. That holds after a step conflicts, after storage rejects a save part way and the PromotionSet is

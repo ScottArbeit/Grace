@@ -89,3 +89,67 @@ type PromotionSetOverrideContentTests() =
             | DirectoryVersion.Valid _ -> ()
             | other -> Assert.Fail($"The stored payload does not read back as the supplied bytes: %A{other}")
         }
+
+/// Invalid bytes can reach the model as replacement characters or be silently decoded as UTF-16.
+/// A reader can discard the BOM before comparing Branches, or a proposal can undo its removal.
+[<Parallelizable(ParallelScope.All)>]
+type PromotionSetModelEncodingTests() =
+
+    /// Reject invalid input even after a UTF-8 BOM or when a reader could recognize another encoding.
+    [<TestCase("636166E9")>]
+    [<TestCase("EFBBBF61C3")>]
+    [<TestCase("FFFE6100")>]
+    [<TestCase("0000FEFF00000061")>]
+    member _.UnsupportedInputRequiresOverride(hex: string) =
+        task {
+            use stream = new MemoryStream(Convert.FromHexString hex)
+            let! result = PromotionSet.readModelText stream
+
+            match result with
+            | Error reason -> Assert.That(reason.Message, Does.Contain("override content"))
+            | Ok _ -> Assert.Fail("The model would receive unsupported text.")
+        }
+
+    /// A missing version has no vote. For two additions keep either BOM, otherwise follow the change from base.
+    [<TestCase(-1, 0, 1, true)>]
+    [<TestCase(-1, 1, 0, true)>]
+    [<TestCase(-1, 0, 0, false)>]
+    [<TestCase(0, 0, 1, true)>]
+    [<TestCase(0, 1, 0, true)>]
+    [<TestCase(1, 1, 0, false)>]
+    [<TestCase(1, 0, 1, false)>]
+    [<TestCase(1, 0, 0, false)>]
+    [<TestCase(1, 1, 1, true)>]
+    [<TestCase(1, -1, 1, true)>]
+    [<TestCase(0, 1, -1, true)>]
+    member _.ProposalFollowsBomChange(original: int, ours: int, theirs: int, expected: bool) =
+        task {
+            let text = "café\r\n"
+            let bytes = Encoding.UTF8.GetBytes text
+            let marked = Array.append [| 0xEFuy; 0xBBuy; 0xBFuy |] bytes
+
+            /// Check the exact text passed to the model before encoding its answer.
+            let read flag =
+                task {
+                    if flag < 0 then
+                        return Option.None
+                    else
+                        use stream = new MemoryStream(if flag = 1 then marked else bytes)
+                        let! result = PromotionSet.readModelText stream
+
+                        match result with
+                        | Ok (content, bom) ->
+                            Assert.That(content, Is.EqualTo text)
+                            return Some bom
+                        | Error reason -> return failwith reason.Message
+                }
+
+            let! baseBom = read original
+            let! oursBom = read ours
+            let! theirsBom = read theirs
+            let expectedBytes = if expected then marked else bytes
+
+            for proposal in [ text; "\uFEFF" + text ] do
+                let actual = PromotionSet.encodeModelText baseBom oursBom theirsBom proposal
+                Assert.That(actual, Is.EqualTo<byte> expectedBytes)
+        }

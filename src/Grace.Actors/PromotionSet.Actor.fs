@@ -257,6 +257,45 @@ module PromotionSet =
         else
             DirectoryVersionId.Empty
 
+    /// Leave the BOM in the decoded string so the reader never switches to a permissive decoder.
+    let private strictUtf8 = UTF8Encoding(false, true)
+
+    /// Keep the BOM out of the model's input and remember it separately from the text.
+    let internal readModelText (stream: Stream) =
+        task {
+            use reader = new StreamReader(stream, strictUtf8, false, 16 * 1024, leaveOpen = true)
+
+            try
+                let! text = reader.ReadToEndAsync()
+
+                if text.StartsWith('\uFEFF') then
+                    return Ok(text.Substring(1), true)
+                else
+                    return Ok(text, false)
+            with
+            | :? DecoderFallbackException -> return Error UnsupportedConflictEncoding
+        }
+
+    /// A surviving file keeps its BOM. When both exist, either Branch can change the base's BOM.
+    let internal encodeModelText baseBom oursBom theirsBom (proposal: string) =
+        let keepBom =
+            match oursBom, theirsBom with
+            | Some ours, Some theirs when ours <> theirs -> baseBom <> Some true
+            | Some bom, _
+            | _, Some bom -> bom
+            | _ -> Option.defaultValue false baseBom
+
+        let text = proposal.TrimStart('\uFEFF')
+        strictUtf8.GetBytes(if keepBom then "\uFEFF" + text else text)
+
+    /// Reports retain their existing BOM detection and replacement of unreadable bytes.
+    let private readReportText (stream: Stream) =
+        task {
+            use reader = new StreamReader(stream, Encoding.UTF8, true, 16 * 1024, leaveOpen = true)
+            let! text = reader.ReadToEndAsync()
+            return Ok text
+        }
+
     /// Builds the FileVersion for override content and the payload to store for it. Both describe exactly the bytes supplied.
     /// The bytes decide IsBinary by the same check the CLI uses, because Watch refuses a file whose flag disagrees with its bytes.
     /// Text is stored as gzip and binary content is stored as is, which is what every reader expects.
@@ -1269,8 +1308,15 @@ module PromotionSet =
                             )
             }
 
-        /// Reads read text file version content required by the PromotionSet actor workflow.
-        member private this.ReadTextFileVersion(repositoryDto, fileVersion: FileVersion option, correlationId: CorrelationId) =
+        /// Read each compressed FileVersion once with the caller's decoder and error handling.
+        member private this.ReadTextFileVersion
+            (
+                repositoryDto,
+                fileVersion: FileVersion option,
+                correlationId: CorrelationId,
+                decode: Stream -> Task<Result<'T, 'Error>>,
+                onError: FileVersion -> exn -> 'Error
+            ) =
             task {
                 match fileVersion with
                 | Option.None -> return Ok Option.None
@@ -1283,17 +1329,10 @@ module PromotionSet =
 
                         use contentStream = new GZipStream(stream = blobStream, mode = CompressionMode.Decompress, leaveOpen = false) :> Stream
 
-                        use streamReader = new StreamReader(contentStream, Encoding.UTF8, true, 16 * 1024, leaveOpen = false)
-                        let! textContents = streamReader.ReadToEndAsync()
-                        return Ok(Option.Some textContents)
+                        let! result = decode contentStream
+                        return Result.map Some result
                     with
-                    | ex ->
-                        return
-                            Error(
-                                (GraceError.CreateWithException ex "Failed while reading conflicted text file for PromotionSet recompute." correlationId)
-                                    .enhance(nameof PromotionSetId, promotionSetDto.PromotionSetId)
-                                    .enhance ("FilePath", currentFileVersion.RelativePath)
-                            )
+                    | ex -> return Error(onError currentFileVersion ex)
             }
 
         /// Uploads override content exactly as supplied and returns its FileVersion.
@@ -1317,15 +1356,24 @@ module PromotionSet =
                         )
             }
 
-        /// Reads read conflict text pair content required by the PromotionSet actor workflow.
+        /// Read both sides for the conflict report, including files the model couldn't decode.
         member private this.ReadConflictTextPair(repositoryDto, conflictFile: StepConflictFile) =
             task {
-                let! oursTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.OursFile, this.correlationId)
+                /// Preserve the report's diagnostics for storage failures.
+                let read file =
+                    let onError (version: FileVersion) ex =
+                        (GraceError.CreateWithException ex "Failed while reading conflicted text file for PromotionSet recompute." this.correlationId)
+                            .enhance(nameof PromotionSetId, promotionSetDto.PromotionSetId)
+                            .enhance ("FilePath", version.RelativePath)
+
+                    this.ReadTextFileVersion(repositoryDto, file, this.correlationId, readReportText, onError)
+
+                let! oursTextResult = read conflictFile.OursFile
 
                 match oursTextResult with
                 | Error graceError -> return Error graceError
                 | Ok oursTextOption ->
-                    let! theirsTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.TheirsFile, this.correlationId)
+                    let! theirsTextResult = read conflictFile.TheirsFile
 
                     match theirsTextResult with
                     | Error graceError -> return Error graceError
@@ -1352,36 +1400,43 @@ module PromotionSet =
             }
 
         /// Keep file and provider diagnostics out of the Blocked reason returned to the caller.
-        member private this.ResolveConflictWithModel(repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
+        member private this.ResolveConflictWithModel(repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata, stepId) =
             task {
-                let modelProvider = this.GetConflictResolutionModelProvider()
-                let! baseTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.BaseFile, metadata.CorrelationId)
+                let failed = ModelResolutionFailed stepId
+
+                /// Keep the existing treatment of binary versions. Only text goes through the strict decoder.
+                let read file = this.ReadTextFileVersion(repositoryDto, file, metadata.CorrelationId, readModelText, (fun _ _ -> failed))
+
+                let! baseTextResult = read conflictFile.BaseFile
 
                 match baseTextResult with
-                | Error _ -> return Error()
+                | Error reason -> return Error reason
                 | Ok baseTextOption ->
-                    let! oursTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.OursFile, metadata.CorrelationId)
+                    let! oursTextResult = read conflictFile.OursFile
 
                     match oursTextResult with
-                    | Error _ -> return Error()
+                    | Error reason -> return Error reason
                     | Ok oursTextOption ->
-                        let! theirsTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.TheirsFile, metadata.CorrelationId)
+                        let! theirsTextResult = read conflictFile.TheirsFile
 
                         match theirsTextResult with
-                        | Error _ -> return Error()
+                        | Error reason -> return Error reason
                         | Ok theirsTextOption ->
                             let request: ConflictResolutionModelRequest =
                                 {
                                     FilePath = conflictFile.FilePath
-                                    BaseContent = baseTextOption
-                                    OursContent = oursTextOption
-                                    TheirsContent = theirsTextOption
+                                    BaseContent = Option.map fst baseTextOption
+                                    OursContent = Option.map fst oursTextOption
+                                    TheirsContent = Option.map fst theirsTextOption
                                 }
 
-                            let! modelResponseResult = modelProvider.SuggestResolution request
+                            let! modelResponseResult =
+                                this
+                                    .GetConflictResolutionModelProvider()
+                                    .SuggestResolution request
 
                             match modelResponseResult with
-                            | Error _ -> return Error()
+                            | Error _ -> return Error failed
                             | Ok modelResponse ->
                                 let modelResolutionSummary =
                                     match modelResponse.Explanation with
@@ -1400,24 +1455,35 @@ module PromotionSet =
                                         )
                                 else
                                     match modelResponse.ProposedContent with
-                                    | Option.None -> return Error()
+                                    | Option.None -> return Error failed
                                     | Some proposedContent ->
-                                        let! overrideFileVersionResult =
-                                            this.CreateOverrideFileVersion(
-                                                conflictFile.FilePath,
-                                                Encoding.UTF8.GetBytes proposedContent,
-                                                repositoryDto,
-                                                metadata
-                                            )
-
-                                        match overrideFileVersionResult with
-                                        | Error _ -> return Error()
-                                        | Ok overrideFileVersion ->
-                                            return
-                                                Ok(
-                                                    { ModelResolution = modelResolutionSummary; Confidence = modelResponse.Confidence; Accepted = Option.None },
-                                                    Option.Some overrideFileVersion
+                                        try
+                                            let! overrideFileVersionResult =
+                                                this.CreateOverrideFileVersion(
+                                                    conflictFile.FilePath,
+                                                    encodeModelText
+                                                        (Option.map snd baseTextOption)
+                                                        (Option.map snd oursTextOption)
+                                                        (Option.map snd theirsTextOption)
+                                                        proposedContent,
+                                                    repositoryDto,
+                                                    metadata
                                                 )
+
+                                            match overrideFileVersionResult with
+                                            | Error _ -> return Error failed
+                                            | Ok overrideFileVersion ->
+                                                return
+                                                    Ok(
+                                                        {
+                                                            ModelResolution = modelResolutionSummary
+                                                            Confidence = modelResponse.Confidence
+                                                            Accepted = Option.None
+                                                        },
+                                                        Option.Some overrideFileVersion
+                                                    )
+                                        with
+                                        | :? EncoderFallbackException -> return Error failed
             }
 
         /// Builds build conflict analyses data returned by the PromotionSet actor workflow.
@@ -1955,10 +2021,10 @@ module PromotionSet =
                                               && blockedReason.IsNone do
                                             let conflictFile = conflictsNeedingModel[modelIndex]
 
-                                            let! modelResolutionResult = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
+                                            let! modelResolutionResult = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata, step.StepId)
 
                                             match modelResolutionResult with
-                                            | Error () -> blockedReason <- Option.Some(ModelResolutionFailed step.StepId)
+                                            | Error reason -> blockedReason <- Option.Some reason
                                             | Ok (modelOutcome, resolvedFileVersion) ->
                                                 outcomesByPath[conflictFile.FilePath] <- modelOutcome
                                                 modelResolvedFilesByPath[conflictFile.FilePath] <- resolvedFileVersion

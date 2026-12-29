@@ -285,6 +285,7 @@ type PromotionSetSerializationTests() =
                     [
                         BinaryConflictRequiresOverrideContent
                         BinaryConflictRequiresManualOverride
+                        UnsupportedConflictEncoding
                         ConflictsNotAllowedByPolicy step.StepId
                         ModelResolutionFailed step.StepId
                         ModelResolutionReturnedNoContent step.StepId
