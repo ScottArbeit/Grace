@@ -954,6 +954,13 @@ module internal LibrarySynchronization =
         else
             []
 
+    /// A new item has no materialized base. Its placement identifies the parent even after a rename.
+    let private creationParent (operation: PendingOperation) =
+        match operation.Work with
+        | OperationWork.DirectoryCreate(intent, _) -> Some intent.Placement.Parent
+        | OperationWork.SavedFile({ Base = SavedBase.NewFile placement | SavedBase.PendingCreate(_, placement) }, _) -> Some placement.Parent
+        | _ -> None
+
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
     /// and protected; already-captured positive sources and exact submitted requests are retained. A save of a deleted
@@ -1030,26 +1037,27 @@ module internal LibrarySynchronization =
         let directoryAt = indexPaths (fun item -> item.ItemKind = ItemKind.Directory)
         let itemAt = indexPaths (fun _ -> true)
 
-        // #1144: where each deleted folder kept for a save inside it sits now, so it isn't captured as a new folder.
+        // Don't capture a deleted ancestor kept for a pending edit or creation as a new folder.
         let keptFolders = Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
 
         // #1164: each deleted item's latest pending save, by where its kept file sits now (#1143). Built once per scan,
         // with items looked up by ID, so each scanned file costs one lookup in a map that's usually empty.
         let keptSaves =
             let latest = Collections.Generic.Dictionary<Guid, PendingOperation>()
+            let parents = ResizeArray<LibraryParentDto>()
 
             for operation in operations do
-                if
-                    operation.Direction = "local"
-                    && not operation.Terminal
-                    && operation.SourceObject.IsSome
-                then
-                    operation.MaterializedBase
-                    |> Option.iter (fun materialized -> latest[materialized.ItemId] <- operation)
+                if operation.Direction = "local" && not operation.Terminal then
+                    match creationParent operation with
+                    | Some parent -> parents.Add(parent)
+                    | None when operation.SourceObject.IsSome ->
+                        operation.MaterializedBase
+                        |> Option.iter (fun materialized -> latest[materialized.ItemId] <- operation)
+                    | None -> ()
 
             let byPath = Collections.Generic.Dictionary<string, ResizeArray<PendingOperation>>(StringComparer.OrdinalIgnoreCase)
 
-            if latest.Count > 0 then
+            if latest.Count > 0 || parents.Count > 0 then
                 let byId = Collections.Generic.Dictionary<Guid, LibraryItemDto>()
 
                 for item in pathItems do
@@ -1067,7 +1075,7 @@ module internal LibrarySynchronization =
                         | _ -> None
                     | _ -> None
 
-                /// Records each deleted folder above a kept save; only the topmost one still has a live path.
+                /// Only the topmost deleted ancestor has a live parent where capture could queue it again.
                 let rec keepFolders (parent: LibraryParentDto) =
                     let folder =
                         parent.ItemId
@@ -1085,6 +1093,9 @@ module internal LibrarySynchronization =
 
                         keepFolders last.Parent
                     | _ -> ()
+
+                for parent in parents do
+                    keepFolders parent
 
                 for KeyValue(itemId, save) in latest do
                     match byId.TryGetValue(itemId) with
@@ -1905,9 +1916,8 @@ module internal LibrarySynchronization =
                     change.Item.Tombstone.IsSome
                     && previous |> Option.exists (LibraryConflictCopyMove.entryMovedAway operations)
 
-                // #1144: a folder an incoming delete would remove, but that holds a captured save that hasn't applied yet,
-                // stays where it is, as the save's file does (#1143). The save's own submit brings the folder back. The
-                // save is found where its item sits on disk now, through renamed and deleted folders above it.
+                // Keep ancestors for pending creations (including empty directories) and existing file edits.
+                // Their own submissions restore the deleted ancestors.
                 let keptFolder =
                     change.Item.Tombstone.IsSome
                     && change.Item.ItemKind = ItemKind.Directory
@@ -1917,12 +1927,20 @@ module internal LibrarySynchronization =
 
                            pending.Direction = "local"
                            && not pending.Terminal
-                           && pending.SourceObject.IsSome
-                           && (inside pending.SourcePath
-                               || pending.MaterializedBase
-                                  |> Option.exists (fun materialized ->
-                                      items
-                                      |> Array.exists (fun item -> item.ItemId = materialized.ItemId && diskPath items item |> Option.exists inside))))
+                           && (match creationParent pending with
+                               | Some parent ->
+                                   parent.ItemId
+                                   |> Option.exists (fun id ->
+                                       id = change.Item.ItemId
+                                       || items
+                                          |> Array.exists (fun item -> item.ItemId = id && diskPath items item |> Option.exists inside))
+                               | None ->
+                                   pending.SourceObject.IsSome
+                                   && (inside pending.SourcePath
+                                       || pending.MaterializedBase
+                                          |> Option.exists (fun materialized ->
+                                              items
+                                              |> Array.exists (fun item -> item.ItemId = materialized.ItemId && diskPath items item |> Option.exists inside)))))
 
                 if not operation.Prepared then
                     if operation.Rename && actual.IsSome then

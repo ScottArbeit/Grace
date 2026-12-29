@@ -1020,13 +1020,12 @@ module LibraryBaselineTests =
                     None)
             action
 
-    /// #1144: this copy saves a file, then pulls the file's delete and its folder's delete before the save reaches the
-    /// server. The file's delete keeps the save (#1143). The folder's delete now keeps the folder that holds it, completes,
-    /// and leaves no removal for Watch to echo, so the save's own submit can bring the folder and the file back. Capture
-    /// still finds the kept save by its path and doesn't capture it again. On main, Directory.Delete throws because the
-    /// folder isn't empty.
-    [<Test>]
-    let ``an incoming folder delete keeps a folder that holds a kept save`` () =
+    /// Pulls the same deletes after each kind of local change, including an uncaptured obstruction.
+    [<TestCase("edit")>]
+    [<TestCase("file")>]
+    [<TestCase("directory")>]
+    [<TestCase("obstruction")>]
+    let ``an incoming folder delete preserves local work and retries after an obstruction clears`` (kind: string) =
         task {
             let! fixture = fixture ()
             let configuration = fixture.Configuration
@@ -1037,8 +1036,21 @@ module LibraryBaselineTests =
             let file = fixture.Pages[0].Items[0]
             let folder = fixture.Pages[1].Items[0]
             let folderPath = Path.GetDirectoryName(target fixture)
-            File.WriteAllText(target fixture, "saved before the deletes arrived")
-            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            let child = if kind = "edit" then target fixture else Path.Combine(folderPath, "new-child")
+            let blocked = kind = "obstruction"
+
+            if blocked then File.WriteAllText(child, "")
+            elif kind = "directory" then Directory.CreateDirectory(child) |> ignore
+            else File.WriteAllText(child, "saved before the deletes arrived")
+
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.EqualTo(not blocked))
+
+            let original =
+                operations fixture
+                |> Array.filter (fun op -> op.Direction = "local" && not op.Terminal)
+                |> Array.map (fun op -> op.OperationId)
+
+            Assert.That(original.Length, Is.EqualTo(if blocked then 0 else 1))
 
             /// Builds the change another copy's delete of an item journals.
             let deleted (item: LibraryItemDto) cursor =
@@ -1073,6 +1085,23 @@ module LibraryBaselineTests =
                 withCatalogServer (fun () -> fixture.Catalog.Value) (fun () ->
                     task {
                         do! LibrarySynchronization.applyChangeWith ignore configuration "file-delete" (state fixture) (deleted file "file-delete-cursor")
+
+                        if blocked then
+                            try
+                                do! LibrarySynchronization.applyChangeWith ignore configuration "folder-delete" (state fixture) folderDelete
+                                Assert.Fail("An uncaptured file must prevent removal.")
+                            with :? IOException ->
+                                ()
+
+                            Assert.That(File.Exists(child), Is.True)
+
+                            let pending =
+                                operations fixture
+                                |> Array.find (fun op -> op.OperationId = folderDelete.OperationId)
+
+                            Assert.That(pending.Terminal, Is.False)
+                            File.Delete(child)
+
                         do! LibrarySynchronization.applyChangeWith ignore configuration "folder-delete" (state fixture) folderDelete
                     })
 
@@ -1084,23 +1113,43 @@ module LibraryBaselineTests =
                 readItems configuration.GraceStatusFile configuration.RepositoryId
                 |> Array.find (fun item -> item.ItemId = folder.ItemId)
 
+            let captured = LibrarySynchronization.captureSaved configuration
+            let submissions = ResizeArray<Guid>()
+
+            let! _ =
+                LibrarySynchronization.submitReady
+                    CancellationToken.None
+                    (fun op ->
+                        submissions.Add(op.OperationId)
+                        Task.FromResult(op))
+                    (operations fixture)
+
             Assert.Multiple(
                 Action(fun () ->
                     Assert.That(applied.Terminal, Is.True, "The folder delete completes.")
-                    Assert.That(applied.EchoPending, Is.False, "A kept folder isn't a removal for Watch to echo.")
+                    Assert.That(applied.EchoPending, Is.EqualTo(blocked), "Only an actual removal leaves a Watch echo.")
                     Assert.That(localFolder.Tombstone.IsSome, Is.True, "The folder is deleted on this copy.")
-                    Assert.That(Directory.Exists(folderPath), Is.True, "The folder holding the kept save stays.")
-                    Assert.That(File.ReadAllText(target fixture), Is.EqualTo("saved before the deletes arrived"))
+                    Assert.That(Directory.Exists(folderPath), Is.EqualTo(not blocked))
+
+                    if kind = "directory" then
+                        Assert.That(Directory.EnumerateFileSystemEntries(child), Is.Empty)
+                    elif not blocked then
+                        Assert.That(File.ReadAllText(child), Is.EqualTo("saved before the deletes arrived"))
+
+                    if kind <> "edit" then
+                        Assert.That(File.Exists(target fixture), Is.False)
+
+                    Assert.That(submissions.ToArray(), Is.EqualTo(original))
 
                     Assert.That(
                         operations fixture
                         |> Array.filter (fun operation -> operation.Direction = "local" && not operation.Terminal)
                         |> Array.length,
-                        Is.EqualTo(1),
-                        "The save is still pending, captured once."
+                        Is.EqualTo(original.Length),
+                        "Only the original local work remains."
                     )
 
-                    Assert.That(LibrarySynchronization.captureSaved configuration, Is.False, "Capture finds the kept save by its path."))
+                    Assert.That(captured, Is.False, "Rescanning must not queue the deleted ancestor."))
             )
         }
 
