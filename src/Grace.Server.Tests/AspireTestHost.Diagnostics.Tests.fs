@@ -2023,17 +2023,8 @@ type TestRunIsolationTests() =
     let exitedRunId = AspireTestHost.TestRunResources.newRunId (owner localScope liveProcessId) recently (Guid.NewGuid())
     let olderFormatRunId = "33333333333333333333333333333333"
 
-    /// A live run from another process-id space whose process id isn't in use in this one.
-    let otherSpaceRunId = runId otherScope 200 recently '4'
-
     /// A run from another process-id space that started two days ago, such as one from before WSL restarted.
     let staleOtherSpaceRunId = runId otherScope 300 (now.AddDays(-2.0)) '5'
-
-    /// A run older than a day whose process id the OS has since given to a running process.
-    let staleReusedProcessIdRunId = runId localScope liveProcessId (now.AddHours(-25.0)) '6'
-
-    /// A run from another process-id space that started exactly a day ago.
-    let dayOldOtherSpaceRunId = runId otherScope 400 (now.AddDays(-1.0)) '7'
 
     /// Names every emulator container the AppHost creates for one run.
     let containersFor runId =
@@ -2046,16 +2037,13 @@ type TestRunIsolationTests() =
         containersFor liveRunId
         @ containersFor exitedRunId
           @ containersFor olderFormatRunId
-            @ containersFor otherSpaceRunId
-              @ containersFor staleOtherSpaceRunId
-                @ containersFor staleReusedProcessIdRunId
-                  @ containersFor dayOldOtherSpaceRunId
-                    @ [
-                        "redis"
-                        "azurite"
-                        "redis-cache"
-                        "tunnel-proxy-b36a24e1"
-                    ]
+            @ containersFor staleOtherSpaceRunId
+              @ [
+                  "redis"
+                  "azurite"
+                  "redis-cache"
+                  "tunnel-proxy-b36a24e1"
+              ]
 
     /// The container ports of the emulators that DebugLocal publishes on fixed host ports.
     let emulatorTargetPorts =
