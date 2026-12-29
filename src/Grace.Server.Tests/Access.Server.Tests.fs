@@ -1671,8 +1671,10 @@ type EndpointAuthorizationTests() =
 
             use noRole = createClientWithUserId $"{Guid.NewGuid()}"
             use! ownerReader = clientWithRoleAsync "owner" "" "OwnerReader"
+            use! ownerContributor = clientWithRoleAsync "owner" "" "OwnerContributor"
             use! ownerAdmin = clientWithRoleAsync "owner" "" "OwnerAdmin"
             use! organizationReader = clientWithRoleAsync "org" newOrganizationId "OrganizationReader"
+            use! organizationContributor = clientWithRoleAsync "org" newOrganizationId "OrganizationContributor"
             use! organizationAdmin = clientWithRoleAsync "org" newOrganizationId "OrganizationAdmin"
 
             /// Reads the six settings that the routes below can change.
@@ -1737,8 +1739,10 @@ type EndpointAuthorizationTests() =
                         "no role", noRole, request, HttpStatusCode.NotFound
                     for request in ownerSettings do
                         "OwnerReader", ownerReader, request, HttpStatusCode.Forbidden
+                        "OwnerContributor", ownerContributor, request, HttpStatusCode.Forbidden
                     for request in organizationSettings do
                         "OrganizationReader", organizationReader, request, HttpStatusCode.Forbidden
+                        "OrganizationContributor", organizationContributor, request, HttpStatusCode.Forbidden
                 ]
 
             for caller, client, (route, parameters), expected in refused do
