@@ -70,7 +70,17 @@ type BranchAnnotateHistoryTests() =
     /// responses and permission decisions.
     [<TestCase(true); TestCase(false)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ALongHistoryIsAttributedCorrectlyWithoutReadingStorageForEachReference(foldersAreReadable: bool) =
+    member this.ALongHistoryIsAttributedCorrectlyWithoutReadingStorageForEachReference(foldersAreReadable: bool) = this.Annotate(foldersAreReadable, None)
+
+    /// A missing sibling leaves the selected file readable. A missing file in a partial listing or a timeout in an
+    /// ancestor must not make the next Reference appear to have written every line.
+    [<TestCase(1, "missing child"); TestCase(2, "missing child"); TestCase(2, "timeout")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.AnnotationSurvivesAMissingSiblingAndRecoversAfterAListingFailure(listingNumber: int, failure: string) =
+        this.Annotate(false, Some(listingNumber, failure))
+
+    /// Runs Annotate and retries failed requests with in-memory responses for all storage and permission checks.
+    member private _.Annotate(foldersAreReadable: bool, failure: (int * string) option) =
         let ownerId, organizationId, repositoryId, branchId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
         let annotatedPath = "src/app/file.txt"
 
@@ -190,7 +200,20 @@ type BranchAnnotateHistoryTests() =
                 | "Get" -> box (Task.FromException<DirectoryVersionDto>(TimeoutException "The folder's state could not be read."))
                 | "GetRecursiveDirectoryVersions" ->
                     listingsRead <- listingsRead + 1
-                    box (Task.FromResult(Orleans.Concurrency.Immutable(listing id |> List.toArray)))
+                    let entries = listing id |> List.toArray
+
+                    match failure with
+                    | Some(number, "timeout") when number = listingsRead ->
+                        box (Task.FromException<Orleans.Concurrency.Immutable<DirectoryVersionDto array>>(TimeoutException "Listing read failed."))
+                    | Some(number, "missing child") when number = listingsRead ->
+                        let missingPath = if listingsRead = 1 then "src/app2" else "src/app"
+
+                        let partial =
+                            entries
+                            |> Array.filter (fun dto -> dto.DirectoryVersion.RelativePath <> missingPath)
+
+                        box (Task.FromResult(Orleans.Concurrency.Immutable partial))
+                    | _ -> box (Task.FromResult(Orleans.Concurrency.Immutable entries))
                 | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
         let factory =
@@ -254,34 +277,56 @@ type BranchAnnotateHistoryTests() =
                             EndLine = 3
                         )
 
-                    let context = DefaultHttpContext()
-                    context.RequestServices <- services
-                    context.Request.Method <- "POST"
-                    context.Request.Path <- PathString "/branch/annotate"
-                    context.Request.ContentType <- "application/json"
-                    context.Request.Body <- new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
-                    context.Response.Body <- new MemoryStream()
-                    context.Items[Constants.CorrelationId] <- "annotate-history"
+                    /// Repeat the same request with a fresh response stream after the one failed listing read.
+                    let request () =
+                        task {
+                            let context = DefaultHttpContext()
+                            context.RequestServices <- services
+                            context.Request.Method <- "POST"
+                            context.Request.Path <- PathString "/branch/annotate"
+                            context.Request.ContentType <- "application/json"
+                            context.Request.Body <- new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+                            context.Response.Body <- new MemoryStream()
+                            context.Items[Constants.CorrelationId] <- "annotate-history"
 
-                    context.Items[nameof GraceIds] <-
-                        { GraceIds.Default with
-                            OwnerId = ownerId
-                            OwnerIdString = $"{ownerId}"
-                            OrganizationId = organizationId
-                            OrganizationIdString = $"{organizationId}"
-                            RepositoryId = repositoryId
-                            RepositoryIdString = $"{repositoryId}"
-                            BranchId = branchId
-                            BranchIdString = $"{branchId}"
-                            CorrelationId = "annotate-history"
+                            context.Items[nameof GraceIds] <-
+                                { GraceIds.Default with
+                                    OwnerId = ownerId
+                                    OwnerIdString = $"{ownerId}"
+                                    OrganizationId = organizationId
+                                    OrganizationIdString = $"{organizationId}"
+                                    RepositoryId = repositoryId
+                                    RepositoryIdString = $"{repositoryId}"
+                                    BranchId = branchId
+                                    BranchIdString = $"{branchId}"
+                                    CorrelationId = "annotate-history"
+                                }
+
+                            context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "reader") ], "test"))
+
+                            let! _ = Branch.Annotate (fun context -> Task.FromResult(Some context)) context
+
+                            let body = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
+                            return context.Response.StatusCode, body
                         }
 
-                    context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "reader") ], "test"))
+                    match failure with
+                    | Some(2, reason) ->
+                        let! status, body = request ()
+                        Assert.That(status, Is.EqualTo 500, body)
+                        Assert.That(listingsRead, Is.EqualTo 2)
 
-                    let! _ = Branch.Annotate (fun context -> Task.FromResult(Some context)) context
+                        let message =
+                            if reason = "timeout" then
+                                "Listing read failed."
+                            else
+                                "declared child DirectoryVersion"
 
-                    let body = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
-                    Assert.That(context.Response.StatusCode, Is.EqualTo 200, body)
+                        Assert.That(body, Does.Contain message)
+                    | _ -> ()
+
+                    let! status, body = request ()
+                    Assert.That(status, Is.EqualTo 200, body)
 
                     let annotation =
                         JsonSerializer.Deserialize<GraceReturnValue<Annotation.BranchAnnotationDto>>(body, Constants.JsonSerializerOptions).ReturnValue
