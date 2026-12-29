@@ -29,7 +29,7 @@ pub enum GetCacheArtifactGrantValidationKeyError {
 #[serde(untagged)]
 pub enum PrepareDirectoryVersionZipError {
     Status400(models::GraceError),
-    Status403(String),
+    Status403(models::PrepareDirectoryVersionZip403Response),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -40,13 +40,13 @@ pub enum PrepareDirectoryVersionZipError {
 #[serde(untagged)]
 pub enum RedeemDirectoryVersionZipFillError {
     Status400(models::GraceError),
-    Status403(String),
+    Status403(models::PrepareDirectoryVersionZip403Response),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
 
 
-pub async fn get_cache_artifact_grant_validation_key(configuration: &configuration::Configuration, ) -> Result<models::CacheArtifactGrantValidationKeyReturnValue, Error<GetCacheArtifactGrantValidationKeyError>> {
+pub async fn get_cache_artifact_grant_validation_key(configuration: &configuration::Configuration, ) -> Result<models::GraceReturnValueOfCacheArtifactGrantValidationKey, Error<GetCacheArtifactGrantValidationKeyError>> {
 
     let uri_str = format!("{}/cache/artifact-grant-validation-key", configuration.base_path);
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
@@ -70,8 +70,8 @@ pub async fn get_cache_artifact_grant_validation_key(configuration: &configurati
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::CacheArtifactGrantValidationKeyReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::CacheArtifactGrantValidationKeyReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfCacheArtifactGrantValidationKey`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfCacheArtifactGrantValidationKey`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -80,7 +80,7 @@ pub async fn get_cache_artifact_grant_validation_key(configuration: &configurati
     }
 }
 
-pub async fn prepare_directory_version_zip(configuration: &configuration::Configuration, prepare_directory_version_zip_parameters: models::PrepareDirectoryVersionZipParameters) -> Result<models::DirectoryVersionZipPreparation, Error<PrepareDirectoryVersionZipError>> {
+pub async fn prepare_directory_version_zip(configuration: &configuration::Configuration, prepare_directory_version_zip_parameters: models::PrepareDirectoryVersionZipParameters) -> Result<models::GraceReturnValueOfDirectoryVersionZipPreparation, Error<PrepareDirectoryVersionZipError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_prepare_directory_version_zip_parameters = prepare_directory_version_zip_parameters;
 
@@ -110,8 +110,8 @@ pub async fn prepare_directory_version_zip(configuration: &configuration::Config
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::DirectoryVersionZipPreparation`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::DirectoryVersionZipPreparation`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfDirectoryVersionZipPreparation`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfDirectoryVersionZipPreparation`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -120,7 +120,7 @@ pub async fn prepare_directory_version_zip(configuration: &configuration::Config
     }
 }
 
-pub async fn redeem_directory_version_zip_fill(configuration: &configuration::Configuration, redeem_directory_version_zip_fill_parameters: models::RedeemDirectoryVersionZipFillParameters) -> Result<models::DirectoryVersionZipFillSource, Error<RedeemDirectoryVersionZipFillError>> {
+pub async fn redeem_directory_version_zip_fill(configuration: &configuration::Configuration, redeem_directory_version_zip_fill_parameters: models::RedeemDirectoryVersionZipFillParameters) -> Result<models::GraceReturnValueOfDirectoryVersionZipFillSource, Error<RedeemDirectoryVersionZipFillError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_redeem_directory_version_zip_fill_parameters = redeem_directory_version_zip_fill_parameters;
 
@@ -147,8 +147,8 @@ pub async fn redeem_directory_version_zip_fill(configuration: &configuration::Co
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::DirectoryVersionZipFillSource`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::DirectoryVersionZipFillSource`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfDirectoryVersionZipFillSource`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfDirectoryVersionZipFillSource`")))),
         }
     } else {
         let content = resp.text().await?;

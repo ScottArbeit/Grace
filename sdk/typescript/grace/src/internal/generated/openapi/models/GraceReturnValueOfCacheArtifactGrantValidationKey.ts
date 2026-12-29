@@ -13,50 +13,50 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { OwnerDto } from './OwnerDto.js';
+import type { CacheArtifactGrantValidationKey } from './CacheArtifactGrantValidationKey.js';
 import {
-    OwnerDtoFromJSON,
-    OwnerDtoFromJSONTyped,
-    OwnerDtoToJSON,
-    OwnerDtoToJSONTyped,
-} from './OwnerDto.js';
+    CacheArtifactGrantValidationKeyFromJSON,
+    CacheArtifactGrantValidationKeyFromJSONTyped,
+    CacheArtifactGrantValidationKeyToJSON,
+    CacheArtifactGrantValidationKeyToJSONTyped,
+} from './CacheArtifactGrantValidationKey.js';
 
 /**
- * Grace response envelope whose ReturnValue contains an owner DTO.
+ *
  * @export
- * @interface OwnerReturnValue
+ * @interface GraceReturnValueOfCacheArtifactGrantValidationKey
  */
-export interface OwnerReturnValue {
+export interface GraceReturnValueOfCacheArtifactGrantValidationKey {
     /**
      *
-     * @type {OwnerDto}
-     * @memberof OwnerReturnValue
+     * @type {CacheArtifactGrantValidationKey}
+     * @memberof GraceReturnValueOfCacheArtifactGrantValidationKey
      */
-    ReturnValue: OwnerDto;
+    ReturnValue: CacheArtifactGrantValidationKey;
     /**
      *
      * @type {Date}
-     * @memberof OwnerReturnValue
+     * @memberof GraceReturnValueOfCacheArtifactGrantValidationKey
      */
     EventTime: Date;
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.
+     *
      * @type {string}
-     * @memberof OwnerReturnValue
+     * @memberof GraceReturnValueOfCacheArtifactGrantValidationKey
      */
     CorrelationId: string;
     /**
      *
-     * @type {{ [key: string]: string; }}
-     * @memberof OwnerReturnValue
+     * @type {{ [key: string]: any; }}
+     * @memberof GraceReturnValueOfCacheArtifactGrantValidationKey
      */
-    Properties: { [key: string]: string; };
+    Properties: { [key: string]: any; };
 }
 
 /**
- * Check if a given object implements the OwnerReturnValue interface.
+ * Check if a given object implements the GraceReturnValueOfCacheArtifactGrantValidationKey interface.
  */
-export function instanceOfOwnerReturnValue(value: object): value is OwnerReturnValue {
+export function instanceOfGraceReturnValueOfCacheArtifactGrantValidationKey(value: object): value is GraceReturnValueOfCacheArtifactGrantValidationKey {
     if (!('ReturnValue' in value) || value['ReturnValue'] === undefined) return false;
     if (!('EventTime' in value) || value['EventTime'] === undefined) return false;
     if (!('CorrelationId' in value) || value['CorrelationId'] === undefined) return false;
@@ -64,35 +64,35 @@ export function instanceOfOwnerReturnValue(value: object): value is OwnerReturnV
     return true;
 }
 
-export function OwnerReturnValueFromJSON(json: any): OwnerReturnValue {
-    return OwnerReturnValueFromJSONTyped(json, false);
+export function GraceReturnValueOfCacheArtifactGrantValidationKeyFromJSON(json: any): GraceReturnValueOfCacheArtifactGrantValidationKey {
+    return GraceReturnValueOfCacheArtifactGrantValidationKeyFromJSONTyped(json, false);
 }
 
-export function OwnerReturnValueFromJSONTyped(json: any, ignoreDiscriminator: boolean): OwnerReturnValue {
+export function GraceReturnValueOfCacheArtifactGrantValidationKeyFromJSONTyped(json: any, ignoreDiscriminator: boolean): GraceReturnValueOfCacheArtifactGrantValidationKey {
     if (json == null) {
         return json;
     }
     return {
 
-        'ReturnValue': OwnerDtoFromJSON(json['ReturnValue']),
+        'ReturnValue': CacheArtifactGrantValidationKeyFromJSON(json['ReturnValue']),
         'EventTime': (new Date(json['EventTime'])),
         'CorrelationId': json['CorrelationId'],
         'Properties': json['Properties'],
     };
 }
 
-export function OwnerReturnValueToJSON(json: any): OwnerReturnValue {
-    return OwnerReturnValueToJSONTyped(json, false);
+export function GraceReturnValueOfCacheArtifactGrantValidationKeyToJSON(json: any): GraceReturnValueOfCacheArtifactGrantValidationKey {
+    return GraceReturnValueOfCacheArtifactGrantValidationKeyToJSONTyped(json, false);
 }
 
-export function OwnerReturnValueToJSONTyped(value?: OwnerReturnValue | null, ignoreDiscriminator: boolean = false): any {
+export function GraceReturnValueOfCacheArtifactGrantValidationKeyToJSONTyped(value?: GraceReturnValueOfCacheArtifactGrantValidationKey | null, ignoreDiscriminator: boolean = false): any {
     if (value == null) {
         return value;
     }
 
     return {
 
-        'ReturnValue': OwnerDtoToJSON(value['ReturnValue']),
+        'ReturnValue': CacheArtifactGrantValidationKeyToJSON(value['ReturnValue']),
         'EventTime': value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],
         'Properties': value['Properties'],
