@@ -821,9 +821,12 @@ module BranchCommandTests =
                                     Array.append (selectedDirectories |> Array.map (fun directory -> directory.DirectoryVersionId)) unreadableIds
                                     |> Array.distinct
 
-                                 (GraceReturnValue.Create ids correlationId).enhance(nameof ReferenceId, selectedReference.ReferenceId)
-                                 |> serialize
-                                 |> Encoding.UTF8.GetBytes)
+                                 let version = GraceReturnValue.Create ids correlationId
+
+                                 if not (Array.isEmpty ids) then
+                                     version.enhance (nameof ReferenceId, selectedReference.ReferenceId) |> ignore
+
+                                 version |> serialize |> Encoding.UTF8.GetBytes)
                             elif line.Contains("/branch/GetReferences ") then
                                 200, "application/json", envelope Array.empty<ReferenceDto>
                             elif line.Contains("/storage/getDownloadUri ") then
@@ -1667,6 +1670,85 @@ module BranchCommandTests =
                         |> should equal false)
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
+
+    /// A missing hash must stop before a recursive read or any local or remote change.
+    [<TestCase("--sha256-hash", "Normal")>]
+    [<TestCase("--sha256-hash", "Json")>]
+    [<TestCase("--blake3-hash", "Normal")>]
+    [<TestCase("--blake3-hash", "Json")>]
+    let ``Hash switch reports a missing version without changing the working tree`` (selector: string, format: string) =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            let bytes = [| 1uy; 2uy; 3uy |]
+            let status, root = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "tracked.bin" bytes
+            let path = Path.Combine(configuration.RootDirectory, "tracked.bin")
+            File.WriteAllBytes(path, bytes)
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile status
+            |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+            let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile).GetAwaiter().GetResult()
+            let before = revision ()
+
+            let branch =
+                { BranchDto.Default with
+                    BranchId = configuration.BranchId
+                    BranchName = BranchName configuration.BranchName
+                    RepositoryId = configuration.RepositoryId
+                }
+
+            withSaveSwitchLoopback branch branch ReferenceDto.Default Array.empty Array.empty Array.empty Array.empty ignore (fun uri requests _ _ ->
+                configuration.ServerUri <- uri
+                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+
+                let start =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        WorkingDirectory = configuration.RootDirectory,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                TestUserDirectory.addTo start
+                start.Environment[Constants.EnvironmentVariables.GraceServerUri] <- uri
+                start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "grace.dll"))
+
+                for arg in withIds [| "branch"; "switch"; selector; String.replicate 64 "a"; "--output"; format |] do
+                    start.ArgumentList.Add(arg)
+
+                use child = Diagnostics.Process.Start(start)
+                let stdout = child.StandardOutput.ReadToEndAsync()
+                let stderr = child.StandardError.ReadToEndAsync()
+
+                if not (child.WaitForExit(30000)) then
+                    child.Kill(true)
+                    Assert.Fail("Branch switch timed out.")
+
+                let output = stdout.Result
+                Assert.That(child.ExitCode, Is.EqualTo(if OperatingSystem.IsWindows() then -1 else 255), output + stderr.Result)
+
+                requests
+                |> Seq.filter ((<>) oidcDiscoveryRequest)
+                |> Seq.toList
+                |> should equal [ "POST /branch/Get HTTP/1.1"; "POST /branch/GetVersion HTTP/1.1" ]
+
+                File.ReadAllBytes(path) |> should equal bytes
+                revision () |> should equal before
+                let after = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
+                after.RootDirectoryId |> should equal root.DirectoryVersionId
+
+                let expected = "Branch switch could not resolve a visible reference for file downloads from the selected directory version."
+
+                if format = "Json" then
+                    use json = JsonDocument.Parse(output)
+                    Assert.That(json.RootElement.GetProperty("Error").GetString(), Is.EqualTo expected)
+                    Assert.That(json.RootElement.GetProperty("CorrelationId").GetString(), Is.EqualTo correlationId)
+                else
+                    Assert.That(System.Text.RegularExpressions.Regex.Replace(output, @"\s+", " "), Does.Contain expected)
+
+                Assert.That(output + stderr.Result, Does.Not.Contain("Stack trace"))))
 
     /// Proves a hash switch replaces changed directories, keeps unchanged ones, adds new ones, and removes the rest,
     /// and that normal output does not list each directory it processed.
