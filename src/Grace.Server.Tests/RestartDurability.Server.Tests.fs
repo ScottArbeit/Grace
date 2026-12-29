@@ -3005,12 +3005,23 @@ module internal BranchSaveRestartScenario =
             return (deserialize<GraceReturnValue<'T>> body).ReturnValue
         }
 
-    /// Retains the ordered history before changing SaveEnabled on a new child Branch.
-    let prepareAsync () =
+    /// Sends each Save setting change with its own CorrelationId.
+    let private setSaveAsync (repositoryId: string) (branchId: string) enabled =
         task {
-            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-save-setting"
-            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
-            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId (Seq.head branches) "save-setting"
+            let change = Parameters.Branch.EnableFeatureParameters()
+            change.OwnerId <- ownerId
+            change.OrganizationId <- organizationId
+            change.RepositoryId <- repositoryId
+            change.BranchId <- branchId
+            change.Enabled <- enabled
+            change.CorrelationId <- generateCorrelationId ()
+            let! _ = postAsync<string> "/branch/enableSave" change.CorrelationId change
+            return change
+        }
+
+    /// Retains the ordered history before changing SaveEnabled on a child Branch.
+    let private prepareBranchAsync repositoryId (branch: Branch.BranchDto) =
+        task {
             let branchId = string branch.BranchId
 
             /// Reads the serialized events in the order returned by the Branch actor.
@@ -3020,14 +3031,7 @@ module internal BranchSaveRestartScenario =
 
             let! prior = historyAsync ()
             Assert.That(prior, Is.Not.Empty)
-            let change = Parameters.Branch.EnableFeatureParameters()
-            change.OwnerId <- ownerId
-            change.OrganizationId <- organizationId
-            change.RepositoryId <- repositoryId
-            change.BranchId <- branchId
-            change.Enabled <- not branch.SaveEnabled
-            change.CorrelationId <- generateCorrelationId ()
-            let! _ = postAsync<string> "/branch/enableSave" change.CorrelationId change
+            let! change = setSaveAsync repositoryId branchId (not branch.SaveEnabled)
 
             /// Resolve each key independently and check the prior events and the one appended by this command.
             let verifyAsync () =
@@ -3050,6 +3054,35 @@ module internal BranchSaveRestartScenario =
                 }
 
             return verifyAsync
+        }
+
+    /// Changes Save in both directions so a reset to either constant fails after the shared restart.
+    let prepareAsync () =
+        task {
+            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-save-setting"
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+            let parent = Seq.head branches
+            let! first = BranchServerTestHelpers.createBranchAsync repositoryId parent "save-setting"
+            Assert.That(first.SaveEnabled, Is.True)
+            let! verifyDisabled = prepareBranchAsync repositoryId first
+
+            let! second = BranchServerTestHelpers.createBranchAsync repositoryId parent "save-setting-enable"
+            let branchId = string second.BranchId
+            let! _ = setSaveAsync repositoryId branchId false
+            let query = BranchServerTestHelpers.getBranchParameters repositoryId branchId
+            let! disabled = postAsync<Branch.BranchDto> "/branch/get" query.CorrelationId query
+            Assert.That(disabled.BranchId, Is.EqualTo(second.BranchId))
+            Assert.That(disabled.SaveEnabled, Is.False)
+            let! verifyEnabled = prepareBranchAsync repositoryId disabled
+
+            /// Checks each Branch against its own history and final command.
+            let verifyBothAsync () =
+                task {
+                    do! verifyDisabled ()
+                    do! verifyEnabled ()
+                }
+
+            return verifyBothAsync
         }
 
 /// Exercises ordinary restart expectations around one deliberate Grace.Server stop/start window.
