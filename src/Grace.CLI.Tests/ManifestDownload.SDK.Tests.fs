@@ -370,6 +370,121 @@ type ManifestDownloadSdkTests() =
                     Assert.That(Array.forall2 (=) downloadedBytes payload, Is.True)
             })
 
+    /// Simulate an interrupted transfer's leftover sibling and check refusal, repair and reuse without network access.
+    [<TestCase("text")>]
+    [<TestCase("binary")>]
+    [<TestCase("manifest")>]
+    member _.CliIgnoresInterruptedSibling(kind: string) =
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
+            task {
+                let payload =
+                    if kind = "text" then
+                        System.Text.Encoding.UTF8.GetBytes("Grace text sample")
+                    else
+                        ManifestDownloadSdkTests.PseudoRandomBytes 220000
+
+                let plan =
+                    LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+
+                let version =
+                    if kind = "manifest" then
+                        ManifestDownloadSdkTests.CreateManifestFileVersion "retry.bin" payload (ManifestDownloadSdkTests.ManifestFor plan)
+                    else
+                        let hash = Blake3Hash(ContentAddress.computeBlake3Hex payload)
+
+                        FileVersion.CreateWithHashes
+                            "retry"
+                            (ManifestDownloadSdkTests.ComputeSha256Hash payload)
+                            hash
+                            String.Empty
+                            (kind = "binary")
+                            payload.LongLength
+
+                let file = Services.objectStorageDownloadFileFromFileVersion version
+                let path = file.LocalFileVersion.FullObjectPath
+                let parent = Path.GetDirectoryName path
+                Directory.CreateDirectory parent |> ignore
+                let orphan = Path.Combine(parent, $"{Guid.NewGuid():N}.tmp")
+                let partial = payload[0 .. payload.Length / 2]
+                File.WriteAllBytes(orphan, partial)
+                let mutable calls = 0
+
+                /// Stand in for whole-file storage after decompression.
+                let whole _ _ correlationId =
+                    calls <- calls + 1
+
+                    if kind = "manifest" then
+                        failwith "Unexpected whole-file fallback."
+
+                    File.WriteAllBytes(path, payload)
+                    Task.FromResult(Ok(GraceReturnValue.Create "downloaded" correlationId))
+
+                /// Reconstruct blocks through the SDK with in-memory responses.
+                let manifest (request: ManifestDownload.ManifestDownloadRequest) =
+                    calls <- calls + 1
+
+                    if kind <> "manifest" then
+                        failwith "Unexpected manifest."
+
+                    let blocks = ManifestDownloadSdkTests.EncodeBlocks plan
+
+                    let client: ManifestDownload.ManifestDownloadClient =
+                        {
+                            GetContentBlockDownloadUri =
+                                fun p -> Task.FromResult(Ok(GraceReturnValue.Create $"https://example.test/{p.ContentBlockAddress}" request.CorrelationId))
+                            DownloadContentBlock = fun address _ -> Task.FromResult(Ok(GraceReturnValue.Create blocks[address] request.CorrelationId))
+                        }
+
+                    ManifestDownload.downloadFileWithClient client request
+
+                /// Ask for the same FileVersion on every attempt.
+                let fetch () = Services.downloadFilesFromObjectStorageWithClients manifest whole (GetDownloadUriParameters()) [| file |] "retry"
+
+                let providers =
+                    [
+                        ObjectStorageProvider.Unknown
+                        ObjectStorageProvider.AWSS3
+                        ObjectStorageProvider.GoogleCloudStorage
+                    ]
+
+                let damaged = Array.copy payload
+                damaged[0] <- damaged[0] ^^^ 1uy
+
+                for provider in providers do
+                    Current().ObjectStorageProvider <- provider
+
+                    for corrupt in [ false; true ] do
+                        if corrupt then File.WriteAllBytes(path, damaged) else File.Delete path
+
+                        match! fetch () with
+                        | Ok() -> Assert.Fail "A required download succeeded."
+                        | Error error -> Assert.That(error, Does.Contain(string provider))
+
+                        Assert.That(calls, Is.Zero)
+                        Assert.That(File.ReadAllBytes orphan, Is.EqualTo partial)
+
+                        if corrupt then
+                            Assert.That(File.ReadAllBytes path, Is.EqualTo damaged)
+                        else
+                            Assert.That(File.Exists path, Is.False)
+
+                Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                let! repaired = fetch ()
+                Assert.That(Result.isOk repaired, Is.True)
+                Assert.That(File.ReadAllBytes path, Is.EqualTo payload)
+                Assert.That(calls, Is.EqualTo 1)
+
+                for provider in providers do
+                    Current().ObjectStorageProvider <- provider
+                    let! hit = fetch ()
+                    Assert.That(Result.isOk hit, Is.True)
+                    Assert.That(File.ReadAllBytes path, Is.EqualTo payload)
+                    Assert.That(calls, Is.EqualTo 1)
+
+                Assert.That(File.ReadAllBytes orphan, Is.EqualTo partial)
+                Assert.That(Directory.GetFiles parent, Is.EquivalentTo [| path; orphan |])
+            })
+
     /// A same-length edit must trigger one repair, even when two entries request the same object. The next read stays local.
     [<Test>]
     member _.CliRepairsCorruptWholeFileOnce() =
