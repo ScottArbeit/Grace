@@ -771,7 +771,8 @@ module internal LibraryFilesystem =
     /// new name is looked up from that folder, not from a path.
     let private renameIn (entry: SafeFileHandle) (folder: SafeFileHandle) (name: string) =
         let nameOffset = 2 * IntPtr.Size + 4
-        let length = nameOffset + 2 * name.Length
+        // A single UTF-16 character still needs the full aligned FILE_RENAME_INFORMATION header.
+        let length = max (3 * IntPtr.Size) (nameOffset + 2 * name.Length)
         let information = Marshal.AllocHGlobal(length + 2)
 
         try
@@ -860,9 +861,8 @@ module internal LibraryFilesystem =
 
         moveEntry root kind source destination
 
-    /// Move only a retained directory, never a file that has since taken its place.
-    let moveRetainedDirectory root source destination =
-        moveEntry root Grace.Types.Common.ItemKind.Directory source destination
+    /// Move a retained ancestor or a direct pending child by its expected kind.
+    let moveRetainedEntry root kind source destination = moveEntry root kind source destination
 
     /// Windows refuses disposition of a nonempty directory. Never enumerate and recursively delete a residual tree.
     let removeEmptyRetainedDirectory root path =
