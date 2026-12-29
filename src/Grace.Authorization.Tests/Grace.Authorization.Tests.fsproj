@@ -23,6 +23,8 @@
     <Compile Include="BranchReferenceDestination.Tests.fs" />
     <Compile Include="DirectoryVersionWriterRole.Tests.fs" />
     <Compile Include="OpenApiRouteCoverage.Tests.fs" />
+    <Compile Include="PublishedSchema.fs" />
+    <Compile Include="PublishedContract.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -36,6 +38,7 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <ItemGroup>
