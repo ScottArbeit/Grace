@@ -27,7 +27,7 @@ module internal NormalFileMaterialization =
     /// Use the Orleans exception codec so the missing-source distinction survives a remote actor call.
     let missingZipSource () =
         let error = FileNotFoundException("Cannot build the directory ZIP because a source file is missing from storage.")
-        error.Data[ missingSourceKey ] <- true
+        error.Data[missingSourceKey] <- true
         error
 
     /// Do not suppress other filesystem or provider failures during Commit warmup.
@@ -132,10 +132,7 @@ module internal NormalFileMaterialization =
         let addresses = ResizeArray<ContentBlockAddress>()
         let seen = HashSet<ContentBlockAddress>()
 
-        if
-            not (isNull (box manifest))
-            && not (isNull manifest.Blocks)
-        then
+        if not (isNull (box manifest)) && not (isNull manifest.Blocks) then
             let mutable index = 0
 
             while index < manifest.Blocks.Count do
@@ -152,10 +149,7 @@ module internal NormalFileMaterialization =
     let private manifestBlocksByAddress (manifest: FileManifest) =
         let blocks = Dictionary<ContentBlockAddress, ResizeArray<ContentBlock>>()
 
-        if
-            not (isNull (box manifest))
-            && not (isNull manifest.Blocks)
-        then
+        if not (isNull (box manifest)) && not (isNull manifest.Blocks) then
             let mutable index = 0
 
             while index < manifest.Blocks.Count do
@@ -194,9 +188,7 @@ module internal NormalFileMaterialization =
             let mutable error = false
             let mutable index = 0
 
-            while index < ranges.Length
-                  && not error
-                  && coveredLength < expectedLength do
+            while index < ranges.Length && not error && coveredLength < expectedLength do
                 let range = ranges[index]
 
                 if range.OrdinalStart <> expectedOrdinal then
@@ -205,7 +197,8 @@ module internal NormalFileMaterialization =
                     coveredLength <- coveredLength + range.PhysicalLength
                     expectedOrdinal <- expectedOrdinal + range.OrdinalCount
 
-                    if coveredLength > expectedLength then error <- true
+                    if coveredLength > expectedLength then
+                        error <- true
 
                 index <- index + 1
 
@@ -297,8 +290,7 @@ module internal NormalFileMaterialization =
                 let mutable metadataError = None
                 let mutable metadataIndex = 0
 
-                while metadataIndex < metadataRecords.Length
-                      && Option.isNone metadataError do
+                while metadataIndex < metadataRecords.Length && Option.isNone metadataError do
                     let metadata = metadataRecords[metadataIndex]
 
                     if isNull (box metadata) then
@@ -318,8 +310,7 @@ module internal NormalFileMaterialization =
                     let mutable readError = None
                     let mutable blockIndex = 0
 
-                    while blockIndex < blockAddresses.Length
-                          && Option.isNone readError do
+                    while blockIndex < blockAddresses.Length && Option.isNone readError do
                         let address = blockAddresses[blockIndex]
 
                         match metadataByAddress.TryGetValue address with
@@ -370,7 +361,7 @@ module internal NormalFileMaterialization =
             else
                 match validateManifestStoragePool fileVersion manifest correlationId with
                 | Error validationError -> return Error validationError
-                | Ok () ->
+                | Ok() ->
                     match! manifestPayloads fileVersion manifest resolveContentBlockMetadata readContentBlockPayload correlationId cancellationToken with
                     | Error readError -> return Error readError
                     | Ok payloads ->
@@ -398,7 +389,7 @@ module internal NormalFileMaterialization =
         task {
             match validateFileVersionShape fileVersion correlationId with
             | Error validationError -> return Error validationError
-            | Ok () ->
+            | Ok() ->
                 match fileVersion.ContentReference.ReferenceType with
                 | FileContentReferenceType.WholeFileContent ->
                     return! materializeWholeFileBytes fileVersion objectKey readWholeFileObjectPayload correlationId cancellationToken
@@ -444,7 +435,7 @@ module internal NormalFileMaterialization =
                     objectKey
                     correlationId
                     cancellationToken
-                with
+            with
             | Error materializationError -> return Error materializationError
             | Ok bytes ->
                 match fileVersion.ContentReference.ReferenceType with
@@ -469,8 +460,7 @@ module internal NormalFileMaterialization =
                     let! blobClient = getAzureBlobClient repositoryDto objectKey correlationId
                     let! download = blobClient.DownloadContentAsync(cancellationToken)
                     return Ok(download.Value.Content.ToArray())
-                with
-                | :? RequestFailedException as ex ->
+                with :? RequestFailedException as ex ->
                     return Error(error correlationId $"Normal file content object '{objectKey}' could not be read from object storage: {ex.Message}")
             | AWSS3 -> return Error(error correlationId "Normal file content materialization is not implemented for AWS S3 object storage.")
             | GoogleCloudStorage -> return Error(error correlationId "Normal file content materialization is not implemented for Google Cloud Storage.")
@@ -489,8 +479,7 @@ module internal NormalFileMaterialization =
                     let uploadOptions = BlobUploadOptions()
                     let! _ = blobClient.UploadAsync(payloadStream, uploadOptions, cancellationToken)
                     return Ok()
-                with
-                | :? RequestFailedException as ex ->
+                with :? RequestFailedException as ex ->
                     return Error(error correlationId $"Normal file content object '{objectKey}' could not be written to object storage: {ex.Message}")
             | AWSS3 -> return Error(error correlationId "Normal file content materialization is not implemented for AWS S3 object storage.")
             | GoogleCloudStorage -> return Error(error correlationId "Normal file content materialization is not implemented for Google Cloud Storage.")
@@ -518,8 +507,7 @@ module internal NormalFileMaterialization =
         task {
             try
                 return! readPlacedBlock placement contentBlockAddress correlationId cancellationToken
-            with
-            | :? RequestFailedException as ex ->
+            with :? RequestFailedException as ex ->
                 return
                     Error(
                         error
@@ -580,14 +568,14 @@ module internal NormalFileMaterialization =
                     task {
                         try
                             return! read placement address correlation token
-                        with
-                        | :? RequestFailedException as ex when ex.Status = 404 && ex.ErrorCode = "BlobNotFound" -> return raise (missingZipSource ())
+                        with :? RequestFailedException as ex when ex.Status = 404 && ex.ErrorCode = "BlobNotFound" ->
+                            return raise (missingZipSource ())
                     }
 
                 let unverifiable () = IOException("Cannot build the directory ZIP because source content could not be verified.")
 
                 match validateFileVersionShape file correlationId, file.ContentReference.ReferenceType, file.ContentReference.Manifest with
-                | Ok (), FileContentReferenceType.FileManifest, Some manifest ->
+                | Ok(), FileContentReferenceType.FileManifest, Some manifest ->
                     match! materializeManifestBytes file manifest resolve readBlock correlationId CancellationToken.None with
                     | Ok bytes -> return Some(new MemoryStream(storagePayload file bytes, writable = false) :> Stream)
                     | Error _ -> return raise (unverifiable ())

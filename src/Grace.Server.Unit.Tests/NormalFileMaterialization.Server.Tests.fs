@@ -35,10 +35,7 @@ type NormalFileMaterializationServerTests() =
         output.ToArray()
 
     /// Builds looks Like Gzip test data for the server unit normal File Materialization scenarios in this file.
-    let looksLikeGzip (payload: byte array) =
-        payload.Length >= 2
-        && payload[0] = 0x1fuy
-        && payload[1] = 0x8buy
+    let looksLikeGzip (payload: byte array) = payload.Length >= 2 && payload[0] = 0x1fuy && payload[1] = 0x8buy
 
     /// Builds sha256 Hex test data for the server unit normal File Materialization scenarios in this file.
     let sha256Hex (payload: byte array) =
@@ -217,7 +214,7 @@ type NormalFileMaterializationServerTests() =
     /// Builds expect Unit Ok test data for the server unit normal File Materialization scenarios in this file.
     let expectUnitOk result =
         match result with
-        | Ok () -> ()
+        | Ok() -> ()
         | Error error -> Assert.Fail($"Expected normal file materialization to succeed, got {error.Error}.")
 
     /// Builds expect Error Contains test data for the server unit normal File Materialization scenarios in this file.
@@ -313,8 +310,8 @@ type NormalFileMaterializationServerTests() =
 
             try
                 do! build ()
-            with
-            | :? FileNotFoundException as ex when NormalFileMaterialization.isMissingZipSource ex -> failed <- true
+            with :? FileNotFoundException as ex when NormalFileMaterialization.isMissingZipSource ex ->
+                failed <- true
 
             Assert.That(failed && published.IsNone, Is.True)
             objects[placement.ObjectKey] <- blocks[0].Payload
@@ -338,7 +335,7 @@ type NormalFileMaterializationServerTests() =
         task {
             let services = ServiceCollection()
 
-            services.AddSerializer (fun builder ->
+            services.AddSerializer(fun builder ->
                 builder.AddJsonSerializer(
                     isSupported =
                         (fun t ->
@@ -363,8 +360,8 @@ type NormalFileMaterializationServerTests() =
                         (fun _ -> failwith "unexpected child")
                         (fun _ -> Task.FromResult None)
                         (fun _ _ -> failwith "unexpected publish")
-            with
-            | ex -> failure <- Some ex
+            with ex ->
+                failure <- Some ex
 
             let remote = serializer.Deserialize<exn>(serializer.SerializeToArray<exn>(failure.Value))
             let warm = Notification.warmCommitZip (Guid.NewGuid())
@@ -379,8 +376,8 @@ type NormalFileMaterializationServerTests() =
 
                 try
                     do! warm (Task.FromException<Uri>(ex))
-                with
-                | error -> caught <- Some error
+                with error ->
+                    caught <- Some error
 
                 Assert.That(caught.Value, Is.SameAs(ex))
 
@@ -569,21 +566,13 @@ type NormalFileMaterializationServerTests() =
         Assert.That((result = payload), Is.True)
         Assert.That(metadataRequests, Has.Count.EqualTo(1))
 
-        let expectedMetadataRequest =
-            [|
-                firstBlock.Address
-                secondBlock.Address
-            |]
+        let expectedMetadataRequest = [| firstBlock.Address; secondBlock.Address |]
 
         Assert.That((metadataRequests[0] = expectedMetadataRequest), Is.True)
 
         Assert.That(readPlacements, Has.Count.EqualTo(2))
 
-        let expectedReadAddresses =
-            [|
-                firstBlock.Address
-                secondBlock.Address
-            |]
+        let expectedReadAddresses = [| firstBlock.Address; secondBlock.Address |]
 
         Assert.That(((readPlacements |> Seq.map fst |> Seq.toArray) = expectedReadAddresses), Is.True)
 
@@ -658,14 +647,7 @@ type NormalFileMaterializationServerTests() =
         let secondBlock = encodeBlock second
         let storagePoolId = StoragePoolId "pool-range-order"
 
-        let manifest =
-            manifestForBlocks
-                storagePoolId
-                payload
-                [|
-                    firstBlock, 0L, int64 first.Length
-                    secondBlock, 99L, int64 second.Length
-                |]
+        let manifest = manifestForBlocks storagePoolId payload [| firstBlock, 0L, int64 first.Length; secondBlock, 99L, int64 second.Length |]
 
         let target = fileVersion "/invalid-range.bin" payload
         target.ContentReference <- FileContentReference.FileManifest manifest
