@@ -2978,6 +2978,70 @@ type BranchServer() =
     /// needs BranchRead there too.
     [<Test>]
     member _.BranchReadsRequireBranchReadOnTheBranchTheDataComesFrom() =
+        /// Fills in the Branch a request names.
+        let onBranch repositoryId (branchId: BranchId) (parameters: #Parameters.Branch.BranchParameters) =
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- $"{branchId}"
+            parameters.CorrelationId <- generateCorrelationId ()
+            box parameters
+
+        /// The four routes that can name a Reference, for one Branch and Reference.
+        let referenceRoutes repositoryId (branchId: BranchId) (referenceId: ReferenceId) =
+            [
+                "/branch/getReference", onBranch repositoryId branchId (Parameters.Branch.GetReferenceParameters(ReferenceId = $"{referenceId}"))
+                "/branch/getVersion", onBranch repositoryId branchId (Parameters.Branch.GetBranchVersionParameters(ReferenceId = $"{referenceId}"))
+                "/branch/listContents", onBranch repositoryId branchId (Parameters.Branch.ListContentsParameters(ReferenceId = $"{referenceId}"))
+                "/branch/getRecursiveSize", onBranch repositoryId branchId (Parameters.Branch.ListContentsParameters(ReferenceId = $"{referenceId}"))
+            ]
+
+        let getParentBranch repositoryId (branchId: BranchId) =
+            "/branch/getParentBranch", onBranch repositoryId branchId (Parameters.Branch.GetBranchParameters())
+
+        /// The routes that return only the named Branch's own data.
+        let ownRoutes repositoryId (branchId: BranchId) =
+            [
+                "/branch/getEvents", onBranch repositoryId branchId (Parameters.Branch.GetBranchParameters())
+
+                "/branch/getDiffsForReferenceType",
+                onBranch repositoryId branchId (Parameters.Branch.GetDiffsForReferenceTypeParameters(ReferenceType = nameof ReferenceType.Save))
+
+                for name in
+                    [
+                        "getReferences"
+                        "getCheckpoints"
+                        "getCommits"
+                        "getExternals"
+                        "getPromotions"
+                        "getSaves"
+                        "getTags"
+                    ] do
+                    $"/branch/{name}", onBranch repositoryId branchId (Parameters.Branch.GetReferencesParameters(MaxCount = 5))
+            ]
+
+        let allRoutes repositoryId branchId referenceId =
+            getParentBranch repositoryId branchId
+            :: referenceRoutes repositoryId branchId referenceId
+            @ ownRoutes repositoryId branchId
+
+        /// Sends one request, and returns its status and body.
+        let postAsync (client: HttpClient) (route: string, parameters: obj) =
+            task {
+                use! response = client.PostAsync(route, createJsonContent parameters)
+                let! body = response.Content.ReadAsStringAsync()
+                return response.StatusCode, body
+            }
+
+        /// The ReturnValue of a successful answer, as text.
+        let returnValueAsync (client: HttpClient) (route: string, parameters: obj) =
+            task {
+                let! status, body = postAsync client (route, parameters)
+                Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{route}: {body}")
+                use json = System.Text.Json.JsonDocument.Parse body
+                return json.RootElement.GetProperty("ReturnValue").GetRawText()
+            }
+
         task {
             let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "BranchReadGrant"
             let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
@@ -3005,83 +3069,23 @@ type BranchServer() =
             use repositoryReader = BranchServerTestHelpers.createClientWithUserId repositoryReaderId
             use branchReader = BranchServerTestHelpers.createClientWithUserId branchReaderId
 
-            /// Fills in the Branch a request names.
-            let onBranch (branchId: BranchId) (parameters: #Parameters.Branch.BranchParameters) =
-                parameters.OwnerId <- ownerId
-                parameters.OrganizationId <- organizationId
-                parameters.RepositoryId <- repositoryId
-                parameters.BranchId <- $"{branchId}"
-                parameters.CorrelationId <- generateCorrelationId ()
-                box parameters
-
-            /// The four routes that can name a Reference, for one Branch and Reference.
-            let referenceRoutes (branchId: BranchId) (referenceId: ReferenceId) =
-                [
-                    "/branch/getReference", onBranch branchId (Parameters.Branch.GetReferenceParameters(ReferenceId = $"{referenceId}"))
-                    "/branch/getVersion", onBranch branchId (Parameters.Branch.GetBranchVersionParameters(ReferenceId = $"{referenceId}"))
-                    "/branch/listContents", onBranch branchId (Parameters.Branch.ListContentsParameters(ReferenceId = $"{referenceId}"))
-                    "/branch/getRecursiveSize", onBranch branchId (Parameters.Branch.ListContentsParameters(ReferenceId = $"{referenceId}"))
-                ]
-
-            let getParentBranch (branchId: BranchId) = "/branch/getParentBranch", onBranch branchId (Parameters.Branch.GetBranchParameters())
-
-            /// The routes that return only the named Branch's own data.
-            let ownRoutes (branchId: BranchId) =
-                [
-                    "/branch/getEvents", onBranch branchId (Parameters.Branch.GetBranchParameters())
-
-                    "/branch/getDiffsForReferenceType",
-                    onBranch branchId (Parameters.Branch.GetDiffsForReferenceTypeParameters(ReferenceType = nameof ReferenceType.Save))
-
-                    for name in
-                        [
-                            "getReferences"
-                            "getCheckpoints"
-                            "getCommits"
-                            "getExternals"
-                            "getPromotions"
-                            "getSaves"
-                            "getTags"
-                        ] do
-                        $"/branch/{name}", onBranch branchId (Parameters.Branch.GetReferencesParameters(MaxCount = 5))
-                ]
-
-            let allRoutes branchId referenceId =
-                getParentBranch branchId :: referenceRoutes branchId referenceId
-                @ ownRoutes branchId
-
-            /// Sends one request, and returns its status and body.
-            let postAsync (client: HttpClient) (route: string, parameters: obj) =
-                task {
-                    use! response = client.PostAsync(route, createJsonContent parameters)
-                    let! body = response.Content.ReadAsStringAsync()
-                    return response.StatusCode, body
-                }
-
-            /// The ReturnValue of a successful answer, as text.
-            let returnValueAsync (client: HttpClient) (route: string, parameters: obj) =
-                task {
-                    let! status, body = postAsync client (route, parameters)
-                    Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{route}: {body}")
-                    use json = System.Text.Json.JsonDocument.Parse body
-                    return json.RootElement.GetProperty("ReturnValue").GetRawText()
-                }
-
-            let routes = allRoutes granted.BranchId grantedReferenceId
+            let routes = allRoutes repositoryId granted.BranchId grantedReferenceId
             Assert.That(List.length routes, Is.EqualTo 14)
 
-            for request, missingRequest in List.zip routes (allRoutes (Guid.NewGuid()) grantedReferenceId) do
+            for request, missingRequest in List.zip routes (allRoutes repositoryId (Guid.NewGuid()) grantedReferenceId) do
                 let! status, body = postAsync noRole request
                 let! missingStatus, missingBody = postAsync noRole missingRequest
                 Assert.That(status, Is.EqualTo HttpStatusCode.NotFound, $"{fst request} with no role: {body}")
                 Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{fst request} for a missing Branch: {missingBody}")
                 Assert.That((deserialize<GraceError> body).Error, Is.EqualTo((deserialize<GraceError> missingBody).Error), fst request)
 
-            let! parentForReader = returnValueAsync repositoryReader (getParentBranch granted.BranchId)
+            let! parentForReader = returnValueAsync repositoryReader (getParentBranch repositoryId granted.BranchId)
             Assert.That(parentForReader, Does.Contain $"{main.BranchId}")
 
             // Both readers get the same data, and it is the Save's own.
-            for request in referenceRoutes granted.BranchId grantedReferenceId @ ownRoutes granted.BranchId do
+            for request in
+                referenceRoutes repositoryId granted.BranchId grantedReferenceId
+                @ ownRoutes repositoryId granted.BranchId do
                 let! forReader = returnValueAsync repositoryReader request
                 let! forBranchReader = returnValueAsync branchReader request
                 Assert.That(forBranchReader, Is.EqualTo forReader, fst request)
@@ -3093,13 +3097,15 @@ type BranchServer() =
                 | "/branch/getEvents" -> Assert.That(forBranchReader, Does.Contain $"{granted.BranchId}", fst request)
                 | _ -> ()
 
-            for request, missingRequest in List.zip (referenceRoutes granted.BranchId grantedReferenceId) (referenceRoutes granted.BranchId (Guid.NewGuid())) do
+            for request, missingRequest in
+                List.zip (referenceRoutes repositoryId granted.BranchId grantedReferenceId) (referenceRoutes repositoryId granted.BranchId (Guid.NewGuid())) do
                 let! found = returnValueAsync branchReader request
                 let! missing = returnValueAsync branchReader missingRequest
                 Assert.That(found, Is.Not.EqualTo missing, $"{fst request}: the Branch's own Reference is found.")
 
             // A Reference on a Branch the caller can't read answers as one that doesn't exist.
-            for request, missingRequest in List.zip (referenceRoutes granted.BranchId otherReferenceId) (referenceRoutes granted.BranchId (Guid.NewGuid())) do
+            for request, missingRequest in
+                List.zip (referenceRoutes repositoryId granted.BranchId otherReferenceId) (referenceRoutes repositoryId granted.BranchId (Guid.NewGuid())) do
                 let! forReader = returnValueAsync repositoryReader request
                 let! forBranchReader = returnValueAsync branchReader request
                 let! missing = returnValueAsync branchReader missingRequest
@@ -3107,12 +3113,12 @@ type BranchServer() =
                 Assert.That(forBranchReader, Is.EqualTo missing, $"{fst request}: a reader of one Branch can't read another's Reference.")
 
             // The caller already knows the parent's ID from their own Branch, so the refusal says what is missing.
-            let! parentStatus, parentBody = postAsync branchReader (getParentBranch granted.BranchId)
+            let! parentStatus, parentBody = postAsync branchReader (getParentBranch repositoryId granted.BranchId)
             Assert.That(parentStatus, Is.EqualTo HttpStatusCode.Forbidden, parentBody)
             Assert.That(parentBody, Is.EqualTo "You don't have permission to read this Branch's parent Branch.")
 
             do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId $"{main.BranchId}" branchReaderId "BranchReader"
-            let! parent = returnValueAsync branchReader (getParentBranch granted.BranchId)
+            let! parent = returnValueAsync branchReader (getParentBranch repositoryId granted.BranchId)
             Assert.That(parent, Does.Contain $"{main.BranchId}")
         }
 
