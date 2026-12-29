@@ -1475,7 +1475,7 @@ module LibraryBaselineTests =
                             if fileCollision then do! apply (change ChangeKind.CreateDirectory "conflict" drafts)
                             else do! apply rename
 
-                            Assert.That(LibrarySynchronization.captureSaved configuration, Is.EqualTo(scenario = "leftover"))
+                            Assert.That(LibrarySynchronization.captureSaved configuration, Is.EqualTo((scenario = "leftover")))
                             if hasNested then do! apply (change ChangeKind.CreateDirectory "restore" restored)
                             for event in accepted do
                                 do! apply event
@@ -1648,7 +1648,7 @@ module LibraryBaselineTests =
                 /// Stop immediately before the path transaction.
                 let interrupt () =
                     Assert.Throws<OperationCanceledException>(
-                        TestDelegate(fun () -> LibrarySynchronization.finishConflictCopyMovesWith (fun _ _ _ -> raise (OperationCanceledException())) configuration))
+                        Action(fun () -> LibrarySynchronization.finishConflictCopyMovesWith (fun _ _ _ -> raise (OperationCanceledException())) configuration))
                     |> ignore
 
                 interrupt ()
@@ -1669,7 +1669,7 @@ module LibraryBaselineTests =
                     enqueue restored "Library/restored"
                     // Stop before cleanup, then after cleanup but before SQLite commits.
                     Assert.Throws<OperationCanceledException>(
-                        TestDelegate(fun () ->
+                        Action(fun () ->
                             LibrarySynchronization.finishConflictCopyMovesObserving
                                 (fun () -> raise (OperationCanceledException()))
                                 recordConflictCopyMove
@@ -1679,7 +1679,7 @@ module LibraryBaselineTests =
                     interrupt ()
                     LibrarySynchronization.finishConflictCopyMoves configuration
                     Assert.That((pending ()).[0].SourcePath, Is.EqualTo("Library/restored/selected.bin"))
-                    Assert.That(Directory.Exists(provisional), Is.EqualTo(scenario = "residual"))
+                    Assert.That(Directory.Exists(provisional), Is.EqualTo((scenario = "residual")))
                     if scenario = "residual" then Assert.That(File.ReadAllText(Path.Combine(provisional, "extra")), Is.EqualTo("keep"))
         }
 
