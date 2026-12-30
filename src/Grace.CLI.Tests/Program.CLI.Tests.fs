@@ -11,6 +11,58 @@ open System
 [<TestFixture>]
 [<NonParallelizable>]
 module CommandParsingTests =
+    /// Parses a Repository policy without invoking the command.
+    let private parseThreshold (threshold: string) =
+        GraceCommand.fullRootCommand.Value.Parse(
+            [|
+                "repository"
+                "set-conflict-resolution-policy"
+                "--conflict-resolution-policy"
+                "ConflictsAllowed"
+                if threshold <> "" then
+                    $"--confidence-threshold={threshold}"
+            |]
+        )
+
+    /// A decimal comma must retain its fractional value.
+    [<Test; SetCulture("de-DE")>]
+    let ``repository reads localized confidence threshold`` () =
+        let result = parseThreshold "0,1"
+        result.Errors.Count |> should equal 0
+        result.GetValue<float32>("--confidence-threshold") |> should equal 0.1f
+
+    /// The German grouping separator must not change a fraction into a whole number.
+    [<Test; SetCulture("de-DE")>]
+    let ``repository rejects grouped confidence threshold`` () =
+        let result = parseThreshold "0.1"
+        result.Errors.Count |> should equal 1
+        result.Errors[0].Message |> should contain "confidence threshold"
+
+    /// Checks the parsed value at both bounds, inside the range, and when omitted.
+    [<SetCulture("en-US")>]
+    [<TestCase("0", 0.0f)>]
+    [<TestCase("0.45", 0.45f)>]
+    [<TestCase("1", 1.0f)>]
+    [<TestCase("", 0.8f)>]
+    let ``repository preserves valid confidence thresholds`` (threshold: string, expected: float32) =
+        let result = parseThreshold threshold
+        result.Errors.Count |> should equal 0
+        result.GetValue<float32>("--confidence-threshold") |> should equal expected
+
+    /// Checks that invalid thresholds produce a single parser diagnostic.
+    [<SetCulture("en-US")>]
+    [<TestCase("0,1")>]
+    [<TestCase("-0.1")>]
+    [<TestCase("1.1")>]
+    [<TestCase("NaN")>]
+    [<TestCase("Infinity")>]
+    [<TestCase("-Infinity")>]
+    let ``repository rejects invalid confidence thresholds`` (threshold: string) =
+        let result = parseThreshold threshold
+
+        result.Errors.Count |> should equal 1
+        result.Errors[0].Message |> should contain "confidence threshold"
+
     /// Parses arguments after applying the selected platform output-value policy.
     let private parseWithOutputPolicy isCaseInsensitive args =
         GraceCommand.normalizeOutputArguments args isCaseInsensitive
