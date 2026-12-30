@@ -238,8 +238,6 @@ module Branch =
                 Arity = ArgumentArity.ZeroOrOne
             )
 
-        let fullSha = HashOptions.deprecatedFullSha
-
         let fullHashes = HashOptions.fullHashes
 
         let showSha256 = HashOptions.showSha256
@@ -7087,7 +7085,6 @@ module Branch =
             |> addOption Options.blake3Hash
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
             |> addOption Options.referenceId
             |> addCommonOptions
 
@@ -7172,7 +7169,6 @@ module Branch =
             |> addOption Options.blake3Hash
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
             |> addOption Options.forceRecompute
             |> addCommonOptions
 
@@ -7186,7 +7182,6 @@ module Branch =
             |> addOption Options.blake3Hash
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
             |> addCommonOptions
 
         getRecursiveSizeCommand.Action <- new GetRecursiveSize()
@@ -7305,7 +7300,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getReferencesCommand.Action <- new GetReferences()
         branchCommand.Subcommands.Add(getReferencesCommand)
@@ -7316,7 +7310,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getPromotionsCommand.Action <- new GetPromotions()
         branchCommand.Subcommands.Add(getPromotionsCommand)
@@ -7327,7 +7320,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getCommitsCommand.Action <- new GetCommits()
         branchCommand.Subcommands.Add(getCommitsCommand)
@@ -7338,7 +7330,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getCheckpointsCommand.Action <- new GetCheckpoints()
         branchCommand.Subcommands.Add(getCheckpointsCommand)
@@ -7349,7 +7340,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getSavesCommand.Action <- new GetSaves()
         branchCommand.Subcommands.Add(getSavesCommand)
@@ -7360,7 +7350,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getTagsCommand.Action <- new GetTags()
         branchCommand.Subcommands.Add(getTagsCommand)
@@ -7371,7 +7360,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getExternalsCommand.Action <- new GetExternals()
         branchCommand.Subcommands.Add(getExternalsCommand)

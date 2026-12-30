@@ -87,9 +87,6 @@ module Text =
         let FullHashes = "--full-hashes"
 
         [<Literal>]
-        let FullSha = "--full-sha"
-
-        [<Literal>]
         let GraceConfig = "--grace-config"
 
         [<Literal>]
