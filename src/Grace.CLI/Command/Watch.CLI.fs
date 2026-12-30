@@ -416,7 +416,7 @@ module Watch =
                     )
         }
 
-    /// Reports whether a candidate path is the Grace internal directory itself or belongs to its descendant namespace.
+    /// Checks a directory and its descendants using the repository's path comparison.
     let private isPathWithinDirectoryForWatch (directoryPath: string) (candidatePath: string) =
         isPathWithinDirectoryWithComparison watchPathComparison directoryPath candidatePath
 
@@ -964,22 +964,47 @@ module Watch =
         | DeletedPathStatusUnavailable -> RepositoryPathKind.RemovalReconciliationPath
         | DeletedPathKindUnknown -> RepositoryPathKind.UnknownPath
 
-    /// Coordinates repository relative path behavior for this CLI command path.
-    let private repositoryRelativePath (fullPath: string) =
-        let rootDirectory = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
+    /// Supplies an in-memory Watch snapshot without reading configuration from a synthetic root.
+    let internal usePathRootForWatchTests root =
+        let previousSnapshot = activeWatchIgnoreSnapshot
+
+        activeWatchIgnoreSnapshot <-
+            Some
+                {
+                    RootDirectory = root
+                    GraceDirectory = Path.Combine(root, ".grace")
+                    GraceStatusFile = Path.Combine(root, ".grace", "status")
+                    FileEntries = Array.empty
+                    DirectoryEntries = Array.empty
+                    Libraries = Array.empty
+                }
+
+        { new IDisposable with
+            member _.Dispose() = activeWatchIgnoreSnapshot <- previousSnapshot
+        }
+
+    /// Converts a Watch event path to the repository spelling used by status updates.
+    let internal repositoryRelativePathFrom root (fullPath: string) =
+        let rootDirectory = root |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
 
         let normalizedFullPath = Path.GetFullPath(fullPath)
 
         if normalizedFullPath.Equals(rootDirectory, watchPathComparison) then
             Some Constants.RootDirectoryPath
-        else
-            let rootDirectoryWithSeparator = rootDirectory + string Path.DirectorySeparatorChar
+        elif isPathWithinDirectoryForWatch rootDirectory normalizedFullPath then
+            // A volume root already includes its separator. Keep the event's spelling after the root.
+            let start =
+                if Path.EndsInDirectorySeparator(rootDirectory) then
+                    rootDirectory.Length
+                else
+                    rootDirectory.Length + 1
 
-            if normalizedFullPath.StartsWith(rootDirectoryWithSeparator, watchPathComparison) then
-                normalizedFullPath.Substring(rootDirectoryWithSeparator.Length).Replace(Path.DirectorySeparatorChar, '/')
-                |> Some
-            else
-                None
+            Some(normalizedFullPath.Substring(start).Replace(Path.DirectorySeparatorChar, '/'))
+        else
+            None
+
+    /// Resolves an event against the active repository.
+    let private repositoryRelativePath fullPath = repositoryRelativePathFrom (Current().RootDirectory) fullPath
 
     /// Normalizes Grace ids for relative path by keeping explicit scope values and clearing implicit child scopes.
     let private normalizeRelativePath (relativePath: RelativePath) =
@@ -1849,18 +1874,12 @@ module Watch =
     let mutable private enumerateFilesForDirectoryUpload = fun directoryPath -> Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories)
 
     /// Checks whether a directory and each repository-relative ancestor remains eligible for watch indexing.
-    let private directoryAndAncestorsShouldNotBeIgnored (directoryPath: string) =
-        let rootDirectory = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
-
-        let rootDirectoryWithSeparator = rootDirectory + string Path.DirectorySeparatorChar
+    let internal directoryAndAncestorsShouldNotBeIgnoredFrom root (directoryPath: string) =
+        let rootDirectory = root |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
 
         let normalizedDirectoryPath = directoryPath |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
 
-        let isInsideRepository =
-            normalizedDirectoryPath.Equals(rootDirectory, watchPathComparison)
-            || normalizedDirectoryPath.StartsWith(rootDirectoryWithSeparator, watchPathComparison)
-
-        let mutable eligible = isInsideRepository
+        let mutable eligible = isPathWithinDirectoryForWatch rootDirectory normalizedDirectoryPath
         let mutable currentDirectory = DirectoryInfo(normalizedDirectoryPath)
 
         while eligible
@@ -1872,6 +1891,9 @@ module Watch =
                 eligible <- false
 
         eligible
+
+    /// Stops the ancestor check at the active repository root.
+    let private directoryAndAncestorsShouldNotBeIgnored path = directoryAndAncestorsShouldNotBeIgnoredFrom (Current().RootDirectory) path
 
     /// Enumerates directory-add candidates under an affected subtree while pruning ignored directory branches.
     let private enumerateDirectoriesForDirectoryStatusAddWithPruning directoryPath =
@@ -2671,9 +2693,9 @@ module Watch =
         classifyRepositoryPathForWatch (repositoryPathKindForDeletedPath pathKind) fullPath
         <> Eligible
 
-    /// Coordinates enqueue status update trigger behavior for this CLI command path.
-    let private enqueueStatusUpdateTrigger fullPath =
-        match repositoryRelativePath fullPath with
+    /// Queues an eligible deletion under its repository-relative spelling.
+    let internal enqueueStatusUpdateTriggerFrom root fullPath =
+        match repositoryRelativePathFrom root fullPath with
         | Some relativePath when
             not
             <| shouldIgnoreDeletedPath (readTrackedDeletedPathKind relativePath) fullPath
@@ -2685,6 +2707,9 @@ module Watch =
 
             true
         | _ -> false
+
+    /// Queues a deletion for the active repository.
+    let private enqueueStatusUpdateTrigger fullPath = enqueueStatusUpdateTriggerFrom (Current().RootDirectory) fullPath
 
     /// Compares pending file work scopes, using stored repository and branch names only when their accepted identifiers were absent.
     let private pendingFileWorkMatchesScope (acceptedPendingFile: PendingFileWorkSnapshot) (candidatePendingFile: PendingFileWorkSnapshot) =
