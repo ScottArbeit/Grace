@@ -2128,7 +2128,11 @@ paths:
       security: []
       responses:
         '200':
-          $ref: '#/components/responses/CacheArtifactGrantValidationKeyResponse'
+          description: Current Server process public key and fixed Cache grant validation contract.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfCacheArtifactGrantValidationKey'
         '400':
           $ref: '#/components/responses/400'
         '500':
@@ -2139,23 +2143,39 @@ paths:
         - Cache
       summary: Prepare one Server-approved DirectoryVersion ZIP read and fill.
       operationId: PrepareDirectoryVersionZip
+      responses:
+        '200':
+          description: Exact immutable artifact with a five-minute read grant and separate fill permit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfDirectoryVersionZipPreparation'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          description: Forbidden. The caller can't read the repository, or the permit is invalid or no longer applies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Code:
+                    type: string
+                  Detail:
+                    type: string
+                required:
+                  - Code
+                  - Detail
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
+        '500':
+          $ref: '#/components/responses/500'
       requestBody:
         required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/PrepareDirectoryVersionZipParameters'
-      responses:
-        '200':
-          $ref: '#/components/responses/DirectoryVersionZipPreparationResponse'
-        '400':
-          $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
-        '404':
-          $ref: '#/components/responses/EntityNotFound'
-        '500':
-          $ref: '#/components/responses/500'
   /cache/redeemDirectoryVersionZipFill:
     post:
       tags:
@@ -2163,21 +2183,37 @@ paths:
       summary: Redeem one permit and Cache process signature for a read-only ZIP source.
       operationId: RedeemDirectoryVersionZipFill
       security: []
+      responses:
+        '200':
+          description: Exact artifact and fresh read-only Blob source.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfDirectoryVersionZipFillSource'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          description: Forbidden. The caller can't read the repository, or the permit is invalid or no longer applies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Code:
+                    type: string
+                  Detail:
+                    type: string
+                required:
+                  - Code
+                  - Detail
+        '500':
+          $ref: '#/components/responses/500'
       requestBody:
         required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/RedeemDirectoryVersionZipFillParameters'
-      responses:
-        '200':
-          $ref: '#/components/responses/DirectoryVersionZipFillSourceResponse'
-        '400':
-          $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
-        '500':
-          $ref: '#/components/responses/500'
   /directory/create:
     post:
       tags:
@@ -2763,8 +2799,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/CreateOwnerParameters'
             examples:
               createOwner:
                 summary: Create an owner
@@ -2773,9 +2807,15 @@ paths:
                   Principal: user:alice
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
+            schema:
+              $ref: '#/components/schemas/CreateOwnerParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerCommandResponse'
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
         '403':
@@ -2793,8 +2833,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/SetOwnerNameParameters'
             examples:
               setOwnerName:
                 summary: Rename an owner
@@ -2804,9 +2842,15 @@ paths:
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
                   NewName: alice-renamed
+            schema:
+              $ref: '#/components/schemas/SetOwnerNameParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerCommandResponse'
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
         '403':
@@ -2824,8 +2868,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/SetOwnerTypeParameters'
             examples:
               setOwnerType:
                 summary: Set owner type
@@ -2835,11 +2877,19 @@ paths:
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
                   OwnerType: public
+            schema:
+              $ref: '#/components/schemas/SetOwnerTypeParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerCommandResponse'
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/setSearchVisibility:
@@ -2853,8 +2903,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/SetOwnerSearchVisibilityParameters'
             examples:
               setOwnerSearchVisibility:
                 summary: Set owner search visibility
@@ -2864,11 +2912,19 @@ paths:
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
                   SearchVisibility: visible
+            schema:
+              $ref: '#/components/schemas/SetOwnerSearchVisibilityParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerCommandResponse'
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/setDescription:
@@ -2882,8 +2938,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/SetOwnerDescriptionParameters'
             examples:
               setOwnerDescription:
                 summary: Set owner description
@@ -2893,11 +2947,19 @@ paths:
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
                   Description: Source control owner for Alice's projects.
+            schema:
+              $ref: '#/components/schemas/SetOwnerDescriptionParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerCommandResponse'
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/listOrganizations:
@@ -2911,8 +2973,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/ListOrganizationsParameters'
             examples:
               listOwnerOrganizations:
                 summary: List organizations for an owner
@@ -2921,11 +2981,26 @@ paths:
                   Principal: user:alice
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
+            schema:
+              $ref: '#/components/schemas/ListOrganizationsParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerOrganizationsResponse'
+          description: OK
+          content:
+            application/json:
+              examples:
+                organizations:
+                  summary: Owner organization id-to-name dictionary
+                  value:
+                    e35d64a9-b990-44f5-bf02-32ad7d15630c: alice-org
+              schema:
+                type: object
+                additionalProperties:
+                  type: string
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/delete:
@@ -2939,8 +3014,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/DeleteOwnerParameters'
             examples:
               deleteOwner:
                 summary: Delete an owner
@@ -2951,9 +3024,15 @@ paths:
                   OwnerName: alice
                   Force: false
                   DeleteReason: Owner retired.
+            schema:
+              $ref: '#/components/schemas/DeleteOwnerParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerCommandResponse'
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
         '403':
@@ -2971,8 +3050,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/UndeleteOwnerParameters'
             examples:
               undeleteOwner:
                 summary: Restore an owner
@@ -2981,9 +3058,15 @@ paths:
                   Principal: user:alice
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
+            schema:
+              $ref: '#/components/schemas/UndeleteOwnerParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerCommandResponse'
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
         '403':
@@ -3001,8 +3084,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/GetOwnerParameters'
             examples:
               getOwner:
                 summary: Get an owner
@@ -3012,9 +3093,15 @@ paths:
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
                   IncludeDeleted: false
+            schema:
+              $ref: '#/components/schemas/GetOwnerParameters'
       responses:
         '200':
-          $ref: '#/components/responses/OwnerResponse'
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfOwnerDto'
         '400':
           $ref: '#/components/responses/400'
         '403':
@@ -5103,140 +5190,6 @@ components:
               $ref: '#/components/schemas/Blake3HashPrefix'
             Blake3Hash2:
               $ref: '#/components/schemas/Blake3HashPrefix'
-    P256PublicJwk:
-      type: object
-      required:
-        - Kty
-        - Crv
-        - X
-        - 'Y'
-      properties:
-        Kty:
-          type: string
-          const: EC
-        Crv:
-          type: string
-          const: P-256
-        X:
-          type: string
-        'Y':
-          type: string
-    DirectoryVersionZipCacheArtifact:
-      type: object
-      required:
-        - RepositoryId
-        - DirectoryVersionId
-        - Blake3Hash
-      properties:
-        RepositoryId:
-          type: string
-          format: uuid
-        DirectoryVersionId:
-          type: string
-          format: uuid
-        Blake3Hash:
-          type: string
-          pattern: ^[0-9a-f]{64}$
-    CacheArtifactGrantValidationKey:
-      type: object
-      required:
-        - Issuer
-        - Audience
-        - Algorithm
-        - KeyId
-        - PublicJwk
-      properties:
-        Issuer:
-          type: string
-          const: Grace.Server.CacheArtifactGrant.v1
-        Audience:
-          type: string
-          const: Grace.Cache.Artifact.v1
-        Algorithm:
-          type: string
-          const: ES256
-        KeyId:
-          type: string
-        PublicJwk:
-          $ref: '#/components/schemas/P256PublicJwk'
-    CacheArtifactGrantValidationKeyReturnValue:
-      description: Grace response envelope containing the current Server process validation key.
-      allOf:
-        - $ref: '#/components/schemas/GraceReturnValue'
-        - type: object
-          required:
-            - ReturnValue
-          properties:
-            ReturnValue:
-              $ref: '#/components/schemas/CacheArtifactGrantValidationKey'
-    PrepareDirectoryVersionZipParameters:
-      allOf:
-        - $ref: '#/components/schemas/CommonParameters'
-        - type: object
-          required:
-            - RepositoryId
-            - DirectoryVersionId
-            - CachePublicKey
-          properties:
-            RepositoryId:
-              type: string
-              format: uuid
-            DirectoryVersionId:
-              type: string
-              format: uuid
-            CachePublicKey:
-              $ref: '#/components/schemas/P256PublicJwk'
-    RedeemDirectoryVersionZipFillParameters:
-      allOf:
-        - $ref: '#/components/schemas/CommonParameters'
-        - type: object
-          required:
-            - Permit
-            - Signature
-          properties:
-            Permit:
-              type: string
-            Signature:
-              type: string
-    DirectoryVersionZipPreparation:
-      type: object
-      required:
-        - Artifact
-        - ArtifactGrant
-        - ArtifactGrantExpiresAt
-        - Permit
-        - PermitExpiresAt
-        - RedemptionBytes
-      properties:
-        Artifact:
-          $ref: '#/components/schemas/DirectoryVersionZipCacheArtifact'
-        ArtifactGrant:
-          type: string
-        ArtifactGrantExpiresAt:
-          type: string
-          format: date-time
-        Permit:
-          type: string
-        PermitExpiresAt:
-          type: string
-          format: date-time
-        RedemptionBytes:
-          type: string
-    DirectoryVersionZipFillSource:
-      type: object
-      required:
-        - Artifact
-        - SourceUri
-        - SourceExpiresAt
-      properties:
-        Artifact:
-          $ref: '#/components/schemas/DirectoryVersionZipCacheArtifact'
-        SourceUri:
-          type: string
-          format: uri
-        SourceExpiresAt:
-          type: string
-          format: date-time
     DirectoryParameters:
       description: Parameters shared by public endpoints in the /directory route family.
       type: object
@@ -5424,36 +5377,6 @@ components:
               $ref: '#/components/schemas/Instant'
         DeleteReason:
           type: string
-    OwnerDto:
-      description: (automatically generated)
-      type: object
-      properties:
-        Class:
-          type: string
-        OwnerId:
-          $ref: '#/components/schemas/OwnerId'
-        OwnerName:
-          $ref: '#/components/schemas/OwnerName'
-        OwnerType:
-          $ref: '#/components/schemas/OwnerType'
-        Description:
-          type: string
-        SearchVisibility:
-          $ref: '#/components/schemas/SearchVisibility'
-        CreatedAt:
-          $ref: '#/components/schemas/Instant'
-        UpdatedAt:
-          type: object
-          properties:
-            value:
-              $ref: '#/components/schemas/Instant'
-        DeletedAt:
-          type: object
-          properties:
-            value:
-              $ref: '#/components/schemas/Instant'
-        DeleteReason:
-          type: string
     ReferenceDto:
       description: (automatically generated)
       type: object
@@ -5614,87 +5537,6 @@ components:
       description: Parameters for the /organization/listRepositories endpoint.
       allOf:
         - $ref: '#/components/schemas/OrganizationParameters'
-    OwnerParameters:
-      description: Parameters shared by public endpoints in the /owner route family.
-      type: object
-      allOf:
-        - $ref: '#/components/schemas/CommonParameters'
-      properties:
-        OwnerId:
-          $ref: '#/components/schemas/OwnerId'
-        OwnerName:
-          $ref: '#/components/schemas/OwnerName'
-      example:
-        CorrelationId: cli-20260604T181500Z-0001
-        Principal: user:alice
-        OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-    CreateOwnerParameters:
-      description: Parameters for the /owner/create endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
-    SetOwnerNameParameters:
-      description: Parameters for the /owner/setName endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
-        - type: object
-          properties:
-            NewName:
-              $ref: '#/components/schemas/OwnerName'
-    SetOwnerTypeParameters:
-      description: Parameters for the /owner/setType endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
-        - type: object
-          properties:
-            OwnerType:
-              $ref: '#/components/schemas/OwnerType'
-    SetOwnerSearchVisibilityParameters:
-      description: Parameters for the /owner/setSearchVisibility endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
-        - type: object
-          properties:
-            SearchVisibility:
-              $ref: '#/components/schemas/SearchVisibility'
-    SetOwnerDescriptionParameters:
-      description: Parameters for the /owner/setDescription endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
-        - type: object
-          properties:
-            Description:
-              type: string
-              maxLength: 2048
-              example: Source control owner for Alice's projects.
-    DeleteOwnerParameters:
-      description: Parameters for the /owner/delete endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
-        - type: object
-          properties:
-            Force:
-              type: boolean
-              example: false
-            DeleteReason:
-              type: string
-              example: Owner retired.
-    UndeleteOwnerParameters:
-      description: Parameters for the /owner/undelete endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
-    GetOwnerParameters:
-      description: Parameters for the /owner/get endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
-        - type: object
-          properties:
-            IncludeDeleted:
-              type: boolean
-              example: false
-    ListOrganizationsParameters:
-      description: Parameters for the /owner/listOrganizations endpoint.
-      allOf:
-        - $ref: '#/components/schemas/OwnerParameters'
     ReferenceParameters:
       description: Public reference identity fields used when a route accepts or returns reference selectors.
       type: object
@@ -7046,7 +6888,6 @@ components:
       enum:
         - public
         - private
-      example: public
     OrganizationType:
       type: string
       enum:
@@ -7060,7 +6901,6 @@ components:
       enum:
         - visible
         - notVisible
-      example: notVisible
     ReferenceType:
       type: string
       enum:
@@ -7226,34 +7066,26 @@ components:
           additionalProperties:
             type: string
     GraceError:
-      description: Grace domain error envelope returned by command handlers. Authentication challenges and framework authorization failures use their HTTP-specific response shapes instead of this domain error envelope.
       type: object
       properties:
+        Exception:
+          $ref: '#/components/schemas/ExceptionObject'
         Error:
           type: string
-          example: OwnerId is required.
         EventTime:
           type: string
           format: date-time
-          example: '2026-06-04T18:15:00Z'
         CorrelationId:
           type: string
-          example: cli-20260604T181500Z-0001
         Properties:
           type: object
-          additionalProperties:
-            type: string
+          additionalProperties: {}
       required:
+        - Exception
         - Error
         - EventTime
         - CorrelationId
         - Properties
-      example:
-        Error: OwnerId is required.
-        EventTime: '2026-06-04T18:15:00Z'
-        CorrelationId: cli-20260604T181500Z-0001
-        Properties:
-          Path: /owner/get
     MissingDirectoryVersionsError:
       description: Grace domain error envelope for an operation that found DirectoryVersions the server does not have, or has condemned. Properties.MissingDirectoryVersionIds lists them, so a client can rebuild them from its working copy with fresh ids and retry once. Other failures of these operations use the same envelope without that property.
       type: object
@@ -7298,6 +7130,10 @@ components:
         - CorrelationId
         - Properties
       example:
+        Exception:
+          Message: ''
+          StackTrace: ''
+          InnerException: null
         Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
@@ -8714,7 +8550,7 @@ components:
         Properties:
           Path: /branch/getReferences
     BranchLookupResponseProperties:
-      description: 'Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes every field of the route''s bound parameter type, including fields its request schema does not list, under a "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId, OrganizationId, RepositoryId, BranchId, and the request Path as strings.'
+      description: 'Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes every field of the route''s bound parameter type, including fields its request schema does not list, under a "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId, OrganizationId, RepositoryId, BranchId, and the request Path as strings. When /branch/getVersion finds a version, it adds the selected ReferenceId as a string. When no version matches, it omits ReferenceId.'
       type: object
       additionalProperties:
         type:
@@ -9323,67 +9159,6 @@ components:
           Path: /organization/get
           OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
           OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-    OwnerCommandReturnValue:
-      description: Grace response envelope returned by owner command endpoints.
-      type: object
-      properties:
-        ReturnValue:
-          type: string
-          example: Owner command succeeded.
-        EventTime:
-          $ref: '#/components/schemas/Instant'
-        CorrelationId:
-          $ref: '#/components/schemas/CorrelationId'
-        Properties:
-          type: object
-          additionalProperties:
-            type: string
-      required:
-        - ReturnValue
-        - EventTime
-        - CorrelationId
-        - Properties
-      example:
-        ReturnValue: Owner command succeeded.
-        EventTime: '2026-06-04T18:15:00Z'
-        CorrelationId: cli-20260604T181500Z-0001
-        Properties:
-          Path: /owner/create
-          OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-    OwnerReturnValue:
-      description: Grace response envelope whose ReturnValue contains an owner DTO.
-      type: object
-      properties:
-        ReturnValue:
-          $ref: '#/components/schemas/OwnerDto'
-        EventTime:
-          $ref: '#/components/schemas/Instant'
-        CorrelationId:
-          $ref: '#/components/schemas/CorrelationId'
-        Properties:
-          type: object
-          additionalProperties:
-            type: string
-      required:
-        - ReturnValue
-        - EventTime
-        - CorrelationId
-        - Properties
-      example:
-        ReturnValue:
-          Class: OwnerDto
-          OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-          OwnerName: alice
-          OwnerType: public
-          Description: Source control owner for Alice's projects.
-          SearchVisibility: visible
-          CreatedAt: '2026-06-04T18:15:00Z'
-          DeleteReason: ''
-        EventTime: '2026-06-04T18:15:00Z'
-        CorrelationId: cli-20260604T181500Z-0001
-        Properties:
-          Path: /owner/get
-          OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
     RepositoryCommandReturnValue:
       description: Grace response envelope returned by repository command endpoints.
       type: object
@@ -9678,8 +9453,9 @@ components:
         ObjectKey:
           type: string
         ETag:
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
       required:
         - StorageAccountName
         - StorageContainerName
@@ -9841,11 +9617,13 @@ components:
         StartedAt:
           $ref: '#/components/schemas/Instant'
         CompletedAt:
-          nullable: true
-          $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         FinalizedManifestAddress:
-          nullable: true
-          $ref: '#/components/schemas/ManifestAddress'
+          anyOf:
+            - $ref: '#/components/schemas/ManifestAddress'
+            - type: 'null'
         BlockUploadIntents:
           type: array
           items:
@@ -9855,21 +9633,25 @@ components:
           items:
             $ref: '#/components/schemas/ConfirmedBlockUpload'
         DedupeDiscovery:
-          nullable: true
-          $ref: '#/components/schemas/DedupeDiscoverySnapshot'
+          anyOf:
+            - $ref: '#/components/schemas/DedupeDiscoverySnapshot'
+            - type: 'null'
         ClaimedReuseRanges:
           type: array
           items:
             $ref: '#/components/schemas/ClaimedReuseRange'
         CleanupReminderScheduledAt:
-          nullable: true
-          $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         CleanupReminderOperationId:
-          nullable: true
-          $ref: '#/components/schemas/UploadSessionOperationId'
+          anyOf:
+            - $ref: '#/components/schemas/UploadSessionOperationId'
+            - type: 'null'
         LastOperationId:
-          nullable: true
-          $ref: '#/components/schemas/UploadSessionOperationId'
+          anyOf:
+            - $ref: '#/components/schemas/UploadSessionOperationId'
+            - type: 'null'
       required:
         - Class
         - UploadSessionId
@@ -10188,6 +9970,404 @@ components:
         - rejected
         - expired
         - stale
+    CacheArtifactGrantValidationKey:
+      type: object
+      properties:
+        Issuer:
+          type: string
+          const: Grace.Server.CacheArtifactGrant.v1
+        Audience:
+          type: string
+          const: Grace.Cache.Artifact.v1
+        Algorithm:
+          type: string
+          const: ES256
+        KeyId:
+          type: string
+        PublicJwk:
+          $ref: '#/components/schemas/P256PublicJwk'
+      required:
+        - Issuer
+        - Audience
+        - Algorithm
+        - KeyId
+        - PublicJwk
+    CreateOwnerParameters:
+      type: object
+      properties:
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+    DeleteOwnerParameters:
+      type: object
+      properties:
+        Force:
+          type: boolean
+        DeleteReason:
+          type: string
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+    DirectoryVersionZipCacheArtifact:
+      type: object
+      properties:
+        RepositoryId:
+          type: string
+          format: uuid
+        DirectoryVersionId:
+          type: string
+          format: uuid
+        Blake3Hash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+      required:
+        - RepositoryId
+        - DirectoryVersionId
+        - Blake3Hash
+    DirectoryVersionZipFillSource:
+      type: object
+      properties:
+        Artifact:
+          $ref: '#/components/schemas/DirectoryVersionZipCacheArtifact'
+        SourceUri:
+          type: string
+          format: uri
+        SourceExpiresAt:
+          type: string
+          format: date-time
+      required:
+        - Artifact
+        - SourceUri
+        - SourceExpiresAt
+    DirectoryVersionZipPreparation:
+      type: object
+      properties:
+        Artifact:
+          $ref: '#/components/schemas/DirectoryVersionZipCacheArtifact'
+        ArtifactGrant:
+          type: string
+        ArtifactGrantExpiresAt:
+          type: string
+          format: date-time
+        Permit:
+          type: string
+        PermitExpiresAt:
+          type: string
+          format: date-time
+        RedemptionBytes:
+          type: string
+      required:
+        - Artifact
+        - ArtifactGrant
+        - ArtifactGrantExpiresAt
+        - Permit
+        - PermitExpiresAt
+        - RedemptionBytes
+    ExceptionObject:
+      type: object
+      properties:
+        Message:
+          type: string
+        StackTrace:
+          type: string
+        InnerException:
+          anyOf:
+            - $ref: '#/components/schemas/ExceptionObject'
+            - type: 'null'
+      required:
+        - Message
+        - StackTrace
+        - InnerException
+    GetOwnerParameters:
+      type: object
+      properties:
+        IncludeDeleted:
+          type: boolean
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+    GraceReturnValueOfCacheArtifactGrantValidationKey:
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/CacheArtifactGrantValidationKey'
+        EventTime:
+          type: string
+          format: date-time
+        CorrelationId:
+          type: string
+        Properties:
+          type: object
+          additionalProperties: {}
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    GraceReturnValueOfDirectoryVersionZipFillSource:
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/DirectoryVersionZipFillSource'
+        EventTime:
+          type: string
+          format: date-time
+        CorrelationId:
+          type: string
+        Properties:
+          type: object
+          additionalProperties: {}
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    GraceReturnValueOfDirectoryVersionZipPreparation:
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/DirectoryVersionZipPreparation'
+        EventTime:
+          type: string
+          format: date-time
+        CorrelationId:
+          type: string
+        Properties:
+          type: object
+          additionalProperties: {}
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    GraceReturnValueOfOwnerDto:
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/OwnerDto'
+        EventTime:
+          type: string
+          format: date-time
+        CorrelationId:
+          type: string
+        Properties:
+          type: object
+          additionalProperties: {}
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    GraceReturnValueOfString:
+      type: object
+      properties:
+        ReturnValue:
+          type: string
+        EventTime:
+          type: string
+          format: date-time
+        CorrelationId:
+          type: string
+        Properties:
+          type: object
+          additionalProperties: {}
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    ListOrganizationsParameters:
+      type: object
+      properties:
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+    OwnerDto:
+      type: object
+      properties:
+        Class:
+          type: string
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        OwnerType:
+          $ref: '#/components/schemas/OwnerType'
+        Description:
+          type: string
+        SearchVisibility:
+          $ref: '#/components/schemas/SearchVisibility'
+        CreatedAt:
+          type: string
+          format: date-time
+        UpdatedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        DeletedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        DeleteReason:
+          type: string
+      required:
+        - Class
+        - OwnerId
+        - OwnerName
+        - OwnerType
+        - Description
+        - SearchVisibility
+        - CreatedAt
+        - UpdatedAt
+        - DeletedAt
+        - DeleteReason
+    P256PublicJwk:
+      type: object
+      properties:
+        Kty:
+          type: string
+          const: EC
+        Crv:
+          type: string
+          const: P-256
+        X:
+          type: string
+        'Y':
+          type: string
+      required:
+        - Kty
+        - Crv
+        - X
+        - 'Y'
+    PrepareDirectoryVersionZipParameters:
+      type: object
+      properties:
+        RepositoryId:
+          type: string
+          format: uuid
+        DirectoryVersionId:
+          type: string
+          format: uuid
+        CachePublicKey:
+          $ref: '#/components/schemas/P256PublicJwk'
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+      required:
+        - RepositoryId
+        - DirectoryVersionId
+        - CachePublicKey
+    RedeemDirectoryVersionZipFillParameters:
+      type: object
+      properties:
+        Permit:
+          type: string
+        Signature:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+      required:
+        - Permit
+        - Signature
+    SetOwnerDescriptionParameters:
+      type: object
+      properties:
+        Description:
+          type: string
+          maxLength: 2048
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+    SetOwnerNameParameters:
+      type: object
+      properties:
+        NewName:
+          type: string
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+    SetOwnerSearchVisibilityParameters:
+      type: object
+      properties:
+        SearchVisibility:
+          $ref: '#/components/schemas/SearchVisibility'
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+    SetOwnerTypeParameters:
+      type: object
+      properties:
+        OwnerType:
+          $ref: '#/components/schemas/OwnerType'
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
+    UndeleteOwnerParameters:
+      type: object
+      properties:
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
   parameters:
     CorrelationIdHeader:
       name: X-Correlation-Id
@@ -10318,6 +10498,10 @@ components:
             domainValidation:
               summary: Grace domain validation error
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: OwnerId is required.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -10355,6 +10539,10 @@ components:
             domainException:
               summary: Grace domain exception envelope
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: Object storage provider failed.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -10380,6 +10568,10 @@ components:
             entityNotFound:
               summary: Missing or hidden organization, repository, or branch
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
                 EventTime: '2026-12-07T18:15:00Z'
                 CorrelationId: cli-20261207T181500Z-0001
@@ -10516,6 +10708,10 @@ components:
             missingDirectoryVersions:
               summary: DirectoryVersions the server does not have
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -10752,24 +10948,6 @@ components:
                 Properties:
                   DirectoryVersionId1: 33a4e36b-828f-4fae-9343-50b6560dc842
                   DirectoryVersionId2: 66b7b8c2-8d2f-4f04-951c-6b3486c4e5d1
-    CacheArtifactGrantValidationKeyResponse:
-      description: Current Server process public key and fixed Cache grant validation contract.
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/CacheArtifactGrantValidationKeyReturnValue'
-    DirectoryVersionZipPreparationResponse:
-      description: Exact immutable artifact with a five-minute read grant and separate fill permit.
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/DirectoryVersionZipPreparation'
-    DirectoryVersionZipFillSourceResponse:
-      description: Exact artifact and fresh read-only Blob source.
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/DirectoryVersionZipFillSource'
     DirectoryCommandResponse:
       description: OK
       content:
@@ -10866,59 +11044,6 @@ components:
                   Path: /organization/get
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-    OwnerCommandResponse:
-      description: OK
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/OwnerCommandReturnValue'
-          examples:
-            ownerCommand:
-              summary: Owner command response envelope
-              value:
-                ReturnValue: Owner command succeeded.
-                EventTime: '2026-06-04T18:15:00Z'
-                CorrelationId: cli-20260604T181500Z-0001
-                Properties:
-                  Path: /owner/create
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-    OwnerOrganizationsResponse:
-      description: OK
-      content:
-        application/json:
-          schema:
-            type: object
-            additionalProperties:
-              type: string
-          examples:
-            organizations:
-              summary: Owner organization id-to-name dictionary
-              value:
-                e35d64a9-b990-44f5-bf02-32ad7d15630c: alice-org
-    OwnerResponse:
-      description: OK
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/OwnerReturnValue'
-          examples:
-            owner:
-              summary: Owner response envelope
-              value:
-                ReturnValue:
-                  Class: OwnerDto
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-                  OwnerName: alice
-                  OwnerType: public
-                  Description: Source control owner for Alice's projects.
-                  SearchVisibility: visible
-                  CreatedAt: '2026-06-04T18:15:00Z'
-                  DeleteReason: ''
-                EventTime: '2026-06-04T18:15:00Z'
-                CorrelationId: cli-20260604T181500Z-0001
-                Properties:
-                  Path: /owner/get
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
     RepositoryCommandResponse:
       description: OK
       content:
@@ -11007,6 +11132,10 @@ components:
             preparedContentExpired:
               summary: The operation's prepared content expired
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The prepared Library content expired. Prepare it again under a new operation.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -11028,6 +11157,10 @@ components:
             entityNotFound:
               summary: Missing or hidden organization or repository
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
                 EventTime: '2026-12-07T18:15:00Z'
                 CorrelationId: cli-20261207T181500Z-0001

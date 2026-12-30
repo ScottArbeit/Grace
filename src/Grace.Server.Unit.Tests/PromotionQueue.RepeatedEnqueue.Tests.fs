@@ -39,18 +39,18 @@ type PromotionQueueRepeatedEnqueueTests() =
 
     /// Runs `body` with a way to call a handler, the stored events, the published events and a way to restart the grain.
     let withQueue
-        (body: (HttpHandler -> CommonParameters -> Task<string>)
-                   -> (unit -> PromotionQueueEventType list)
-                   -> (unit -> PromotionQueueEventType list)
-                   -> (unit -> Task)
-                   -> Task)
+        (body:
+            (HttpHandler -> CommonParameters -> Task<string>)
+                -> (unit -> PromotionQueueEventType list)
+                -> (unit -> PromotionQueueEventType list)
+                -> (unit -> Task)
+                -> Task)
         =
         task {
             let document =
                 StoredGrainDocument<List<PromotionQueueEvent>>(
                     (ActorTestHarness.toCosmosGrainDocument >> box),
-                    (unbox<string>
-                     >> ActorTestHarness.fromCosmosGrainDocument),
+                    (unbox<string> >> ActorTestHarness.fromCosmosGrainDocument),
                     (fun () -> List<PromotionQueueEvent>())
                 )
 
@@ -70,20 +70,17 @@ type PromotionQueueRepeatedEnqueueTests() =
                         Ownership = ResourceOwnership.RepositoryOwned
                     }
 
-                ActorTestHarness.dispatchProxy<IPromotionSetActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<IPromotionSetActor>(fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "Exists" -> box (Task.FromResult true)
                     | "Get" -> box (Task.FromResult dto)
-                    | "Handle" ->
-                        match arguments[0] :?> PromotionSetCommand with
-                        | PromotionSetCommand.RecomputeStepsIfStale _ ->
-                            let result: GraceResult<string> = Ok(GraceReturnValue.Create "Recomputed." (arguments[1] :?> EventMetadata).CorrelationId)
-                            box (Task.FromResult result)
-                        | command -> failwith $"Unexpected PromotionSet command {command}."
+                    | "Recompute" ->
+                        let result: GraceResult<string> = Ok(GraceReturnValue.Create "Recomputed." (arguments[1] :?> EventMetadata).CorrelationId)
+                        box (Task.FromResult result)
                     | name -> failwith $"Unexpected PromotionSet call {name}.")
 
             let policy =
-                ActorTestHarness.dispatchProxy<IPolicyActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IPolicyActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "GetCurrent" -> box (Task.FromResult(Option.Some snapshot))
                     | name -> failwith $"Unexpected Policy call {name}.")
@@ -92,13 +89,11 @@ type PromotionQueueRepeatedEnqueueTests() =
                 ActorTestHarness.grainFactory (fun grain key ->
                     let key = unbox<Guid> key
 
-                    if grain = typeof<IPromotionQueueActor>
-                       && key = branchId then
+                    if grain = typeof<IPromotionQueueActor> && key = branchId then
                         box queue
                     elif grain = typeof<IPolicyActor> && key = branchId then
                         box policy
-                    elif grain = typeof<IPromotionSetActor>
-                         && (key = first || key = second) then
+                    elif grain = typeof<IPromotionSetActor> && (key = first || key = second) then
                         box (promotionSet key)
                     else
                         failwith $"Unexpected grain {grain.Name} {key}.")
@@ -119,9 +114,9 @@ type PromotionQueueRepeatedEnqueueTests() =
                     let context = EntityNotFoundAnswers.createContext [ EntityNotFoundAnswers.assignment scope "RepositoryAdmin" ]
                     let correlationId = generateCorrelationId ()
                     parameters.CorrelationId <- correlationId
-                    context.Items[ Constants.CorrelationId ] <- correlationId
+                    context.Items[Constants.CorrelationId] <- correlationId
 
-                    context.Items[ nameof GraceIds ] <-
+                    context.Items[nameof GraceIds] <-
                         { GraceIds.Default with
                             OwnerId = ownerId
                             OwnerIdString = string ownerId
@@ -147,7 +142,7 @@ type PromotionQueueRepeatedEnqueueTests() =
             let stored () =
                 match document.Document with
                 | Option.Some json ->
-                    ActorTestHarness.fromCosmosGrainDocument<List<PromotionQueueEvent>> (unbox<string> json)
+                    ActorTestHarness.fromCosmosGrainDocument<List<PromotionQueueEvent>>(unbox<string> json)
                     |> Seq.map (fun queueEvent -> queueEvent.Event)
                     |> Seq.toList
                 | Option.None -> []
@@ -185,10 +180,7 @@ type PromotionQueueRepeatedEnqueueTests() =
         task {
             let! body = send Grace.Server.Queue.Status (QueueStatusParameters(TargetBranchId = string branchId))
 
-            return
-                (deserialize<GraceReturnValue<PromotionQueue>> body)
-                    .ReturnValue
-                    .PromotionSetIds
+            return (deserialize<GraceReturnValue<PromotionQueue>> body).ReturnValue.PromotionSetIds
         }
 
     /// The operations `grace candidate retry` reports for one PromotionSet.
@@ -196,10 +188,7 @@ type PromotionQueueRepeatedEnqueueTests() =
         task {
             let! body = send Grace.Server.Review.RetryCandidate (CandidateProjectionParameters(CandidateId = string promotionSetId))
 
-            return
-                (deserialize<GraceReturnValue<CandidateActionResult>> body)
-                    .ReturnValue
-                    .AppliedOperations
+            return (deserialize<GraceReturnValue<CandidateActionResult>> body).ReturnValue.AppliedOperations
         }
 
     let initialized = Initialized(branchId, snapshot.PolicySnapshotId)
@@ -229,32 +218,18 @@ type PromotionQueueRepeatedEnqueueTests() =
                 do! restart ()
                 let! _ = send Grace.Server.Queue.Enqueue (enqueue first)
 
-                let once =
-                    [
-                        initialized
-                        PromotionSetEnqueued first
-                        PromotionSetEnqueued second
-                    ]
+                let once = [ initialized; PromotionSetEnqueued first; PromotionSetEnqueued second ]
 
                 let! queued = status send
                 check queued [ first; second ] (stored ()) (published ()) once
 
-                Assert.That(
-                    (deserialize<GraceReturnValue<string>> repeated)
-                        .ReturnValue,
-                    Is.EqualTo "The PromotionSet is already queued."
-                )
+                Assert.That((deserialize<GraceReturnValue<string>> repeated).ReturnValue, Is.EqualTo "The PromotionSet is already queued.")
 
                 let! _ = send Grace.Server.Queue.Dequeue (PromotionSetActionParameters(TargetBranchId = string branchId, PromotionSetId = string first))
 
                 let! _ = send Grace.Server.Queue.Enqueue (enqueue first)
 
-                let again =
-                    once
-                    @ [
-                        PromotionSetDequeued first
-                        PromotionSetEnqueued first
-                    ]
+                let again = once @ [ PromotionSetDequeued first; PromotionSetEnqueued first ]
 
                 let! requeued = status send
                 check requeued [ second; first ] (stored ()) (published ()) again
@@ -269,12 +244,7 @@ type PromotionQueueRepeatedEnqueueTests() =
                 let! _ = send Grace.Server.Queue.Enqueue (enqueue second)
                 let! _ = retry send first
 
-                let once =
-                    [
-                        initialized
-                        PromotionSetEnqueued first
-                        PromotionSetEnqueued second
-                    ]
+                let once = [ initialized; PromotionSetEnqueued first; PromotionSetEnqueued second ]
 
                 let! queued = status send
                 check queued [ first; second ] (stored ()) (published ()) once
@@ -287,22 +257,9 @@ type PromotionQueueRepeatedEnqueueTests() =
             task {
                 let! operations = retry send first
 
-                Assert.That(
-                    operations,
-                    Is.EqualTo [ "PromotionSet.RecomputeStepsIfStale"
-                                 "Queue.Initialize"
-                                 "Queue.Enqueue" ]
-                )
+                Assert.That(operations, Is.EqualTo [ "PromotionSet.RecomputeStepsIfStale"; "Queue.Initialize"; "Queue.Enqueue" ])
 
                 let! queued = status send
 
-                check
-                    queued
-                    [ first ]
-                    (stored ())
-                    (published ())
-                    [
-                        initialized
-                        PromotionSetEnqueued first
-                    ]
+                check queued [ first ] (stored ()) (published ()) [ initialized; PromotionSetEnqueued first ]
             })
