@@ -337,9 +337,6 @@ module AnnotationLineCore =
 
     /// Finds an anchorable common line block between old and new ranges, or reports that the scan budget was exceeded.
     let private findLongestCommonBlock oldStart oldEnd newStart newEnd (oldLines: string array) (newLines: string array) =
-        let mutable bestOldStart = 0
-        let mutable bestNewStart = 0
-        let mutable bestLength = 0
         let mutable bestAnchorOldStart = 0
         let mutable bestAnchorNewStart = 0
         let mutable bestAnchorLength = 0
@@ -358,11 +355,6 @@ module AnnotationLineCore =
                         length > 0
                         && canAnchorBlock oldStart oldEnd newStart newEnd oldIndex newIndex length
 
-                    if length > bestLength then
-                        bestOldStart <- oldIndex
-                        bestNewStart <- newIndex
-                        bestLength <- length
-
                     if canAnchor && length > bestAnchorLength then
                         bestAnchorOldStart <- oldIndex
                         bestAnchorNewStart <- newIndex
@@ -370,10 +362,8 @@ module AnnotationLineCore =
 
             if bestAnchorLength > 0 then
                 CommonBlock(bestAnchorOldStart, bestAnchorNewStart, bestAnchorLength)
-            elif bestLength = 0 then
-                NoCommonBlock
             else
-                CommonBlock(bestOldStart, bestNewStart, bestLength)
+                NoCommonBlock
         else
             SearchExceededBudget
 
@@ -409,15 +399,13 @@ module AnnotationLineCore =
                     | SearchExceededBudget ->
                         for newIndex in newFirst..newLast do
                             mapping[newIndex] <- unknownAlignment
-                    | CommonBlock(oldBlockStart, newBlockStart, blockLength) when
-                        canAnchorBlock oldFirst oldLast newFirst newLast oldBlockStart newBlockStart blockLength
-                        ->
+                    | CommonBlock(oldBlockStart, newBlockStart, blockLength) ->
                         for offset in 0 .. blockLength - 1 do
                             mapping[newBlockStart + offset] <- oldBlockStart + offset + 1
 
                         alignRange oldFirst (oldBlockStart - 1) newFirst (newBlockStart - 1)
                         alignRange (oldBlockStart + blockLength) oldLast (newBlockStart + blockLength) newLast
-                    | _ -> ()
+                    | NoCommonBlock -> ()
 
         alignRange 0 (oldDocument.Lines.Length - 1) 0 (newDocument.Lines.Length - 1)
         let startIndex = max 0 (firstLineNumber - 1)
