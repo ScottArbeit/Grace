@@ -53,7 +53,7 @@
     },
     {
       "path": "Main.OpenAPI.yaml",
-      "sha256": "a1141b5b1c0fb7d708eeb75b4b03e99aa7eb404e55257c876e585a6cdb5a9d04"
+      "sha256": "764c93fd962e013f5070b922573e76646cb3f1a4dd677a5cab18fdf5c42b73d5"
     },
     {
       "path": "Organization.Components.OpenAPI.yaml",
@@ -128,7 +128,7 @@
     {
       "path": "Grace.OpenAPI.yaml",
       "kind": "canonical-bundle",
-      "sourceDigest": "c71cfac37341f5568e07ce116118238edc51ed66d10d90da4b527115341fbb68",
+      "sourceDigest": "1c7311b46d122adb822fc93bf9a4a8146cc1f38966c252c98d47cb1025d9981f",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
@@ -137,7 +137,7 @@
     {
       "path": "Grace.OpenAPI.3.1.2.yaml",
       "kind": "generator-projection",
-      "sourceDigest": "c71cfac37341f5568e07ce116118238edc51ed66d10d90da4b527115341fbb68",
+      "sourceDigest": "1c7311b46d122adb822fc93bf9a4a8146cc1f38966c252c98d47cb1025d9981f",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
@@ -147,7 +147,7 @@
     {
       "path": "Grace.OpenAPI.3.1.2.loss-report.json",
       "kind": "projection-loss-report",
-      "sourceDigest": "c71cfac37341f5568e07ce116118238edc51ed66d10d90da4b527115341fbb68",
+      "sourceDigest": "1c7311b46d122adb822fc93bf9a4a8146cc1f38966c252c98d47cb1025d9981f",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
