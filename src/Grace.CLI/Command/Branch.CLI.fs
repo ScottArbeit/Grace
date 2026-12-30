@@ -3936,7 +3936,6 @@ module Branch =
 
                                                         let request =
                                                             WorkingDirectoryUpdateContracts.Request.create target operation preparedContent
-
                                                             |> Result.defaultWith invalidOp
 
                                                         let! outcome =
@@ -4199,9 +4198,7 @@ module Branch =
                                                             manifest
                                                         |> Result.defaultWith invalidOp
 
-
                                                     WorkingDirectoryUpdateContracts.Request.create target operation preparedContent
-
                                                     |> Result.defaultWith invalidOp
                                                     |> ignore
 
@@ -4223,7 +4220,6 @@ module Branch =
                                                             selection
                                                             resolvedTargetGraph
                                                             preparedContent
-
                                                             cancellationToken
                                                             WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
@@ -5123,7 +5119,6 @@ module Branch =
                                                                     selection
                                                                     resolvedTargetGraph
                                                                     preparedContent
-
                                                                     cancellationToken
                                                                     WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
