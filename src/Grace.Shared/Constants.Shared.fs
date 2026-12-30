@@ -6,14 +6,12 @@ open MessagePack
 open MessagePack.FSharp
 open MessagePack.NodaTime
 open MessagePack.Resolvers
-open Microsoft.Extensions.Caching.Memory
 open Microsoft.FSharp.Reflection
 open NodaTime.Serialization.SystemTextJson
 open Polly
 open Polly.Contrib.WaitAndRetry
 open System
 open System.IO
-open System.Text.Encodings.Web
 open System.Text.Json
 open System.Text.Json.Serialization
 open System.Text.Json.Serialization.Metadata
