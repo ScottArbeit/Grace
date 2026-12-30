@@ -1629,6 +1629,53 @@ module HelpDoesNotReadConfigTests =
         document.RootElement.GetProperty("Error").GetString()
         |> should equal "Limit must be positive."
 
+    /// A typo must leave the original bytes intact and produce one JSON error naming the file.
+    [<TestCase("on")>]
+    [<TestCase("off")>]
+    let ``history reports a user configuration typo without replacing settings`` (command: string) =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let path = Path.Combine(root, "userconfig.json")
+                UserConfiguration.getUserConfigurationPath () |> should equal path
+                let original = System.Text.Encoding.UTF8.GetBytes("""{"History":{"MaxEntries":37, "Enabled":flase}}""")
+                File.WriteAllBytes(path, original)
+                let correlation = "history-read-example"
+
+                let exitCode, stdout, stderr = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "history"; command; "--correlation-id"; correlation |]
+
+                File.ReadAllBytes(path) |> should equal original
+                exitCode |> should not' (equal 0)
+                assertGraceErrorEnvelopeOnCleanStreams stdout stderr |> should contain path
+                use document = parseJsonOutput stdout
+
+                document.RootElement.GetProperty("CorrelationId").GetString()
+                |> should equal correlation
+
+                document.RootElement.TryGetProperty("ReturnValue") |> fst |> should equal false))
+
+    /// Each command must create the missing file with the requested setting and return one JSON success.
+    [<TestCase("on", true)>]
+    [<TestCase("off", false)>]
+    let ``history creates missing user configuration and reports the saved setting`` (command: string, enabled: bool) =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let path = Path.Combine(root, "userconfig.json")
+                UserConfiguration.getUserConfigurationPath () |> should equal path
+                File.Exists(path) |> should equal false
+
+                let correlation = "history-first-use"
+
+                let exitCode, stdout, stderr = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "history"; command; "--correlation-id"; correlation |]
+
+                exitCode |> should equal 0
+                stderr |> should equal String.Empty
+                let response = assertGraceEnvelope stdout
+                response.GetProperty("CorrelationId").GetString() |> should equal correlation
+                use saved = JsonDocument.Parse(File.ReadAllText(path))
+
+                saved.RootElement.GetProperty("History").GetProperty("Enabled").GetBoolean()
+                |> should equal enabled))
+
     /// Turning recording on and off must preserve unlimited history and entries older than the default 90 days.
     [<Test>]
     let ``history on and off preserve zero limits and old entries through later commands`` () =
