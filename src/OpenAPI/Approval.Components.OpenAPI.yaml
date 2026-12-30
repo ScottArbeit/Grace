@@ -153,6 +153,15 @@ ApprovalDecision:
   enum:
     - approve
     - reject
+PromotionSetApprovalState:
+  type: string
+  enum:
+    - notRequired
+    - pending
+    - approved
+    - rejected
+    - expired
+    - stale
 ScopedOutboundUrl:
   type: object
   properties:

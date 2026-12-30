@@ -363,6 +363,9 @@ components:
     ApprovalRequest:
       $ref: 'Approval.Components.OpenAPI.yaml#/ApprovalRequest'
 
+    PromotionSetApprovalState:
+      $ref: 'Approval.Components.OpenAPI.yaml#/PromotionSetApprovalState'
+
     WebhookRuleParameters:
       $ref: 'Webhook.Components.OpenAPI.yaml#/WebhookRuleParameters'
     CreateWebhookRuleParameters:

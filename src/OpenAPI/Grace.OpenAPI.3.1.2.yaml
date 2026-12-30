@@ -4610,6 +4610,15 @@ components:
           type: string
           format: uuid
           nullable: true
+    PromotionSetApprovalState:
+      type: string
+      enum:
+        - notRequired
+        - pending
+        - approved
+        - rejected
+        - expired
+        - stale
     WebhookRuleParameters:
       allOf:
         - $ref: '#/components/schemas/CommonParameters'

@@ -438,6 +438,8 @@ pub mod prepare_library_content_read_parameters;
 pub use self::prepare_library_content_read_parameters::PrepareLibraryContentReadParameters;
 pub mod promote_parameters;
 pub use self::promote_parameters::PromoteParameters;
+pub mod promotion_set_approval_state;
+pub use self::promotion_set_approval_state::PromotionSetApprovalState;
 pub mod rebase_parameters;
 pub use self::rebase_parameters::RebaseParameters;
 pub mod record_saves_parameters;

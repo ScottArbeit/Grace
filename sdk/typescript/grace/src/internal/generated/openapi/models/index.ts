@@ -220,6 +220,7 @@ export * from './PrepareDirectoryVersionZipParameters.js';
 export * from './PrepareLibraryContentParameters.js';
 export * from './PrepareLibraryContentReadParameters.js';
 export * from './PromoteParameters.js';
+export * from './PromotionSetApprovalState.js';
 export * from './RebaseParameters.js';
 export * from './RecordSavesParameters.js';
 export * from './RedeemDirectoryVersionZipFillParameters.js';
