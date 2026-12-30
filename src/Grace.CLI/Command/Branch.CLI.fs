@@ -904,13 +904,18 @@ module Branch =
                     Grace.CLI.LocalStateDb.establishRemoteReferenceBoundaryIfAbsent (Current().GraceStatusFile) status boundary cancellationToken
         }
 
-    /// Keep explicit selectors intact. For an implicit parent, consider only the current Branch and its immediate parent.
-    let private resolveCreateParent (parseResult: ParseResult) (ids: GraceIds) (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>) =
+    /// Only the configured Repository can use the working copy's BranchId. Elsewhere resolve the same name first.
+    let private resolveCreateParent
+        (parseResult: ParseResult)
+        (ids: GraceIds)
+        configuredRepository
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        =
         task {
-            let currentId = Current().BranchId
+            let configured = Current()
 
-            /// Read a candidate by ID without sending the new Branch's name.
-            let readBranch (id: BranchId) =
+            /// Read each candidate in the Repository selected for Create.
+            let readBranch id name =
                 getBranch (
                     GetBranchParameters(
                         OwnerId = ids.OwnerIdString,
@@ -919,8 +924,8 @@ module Branch =
                         OrganizationName = ids.OrganizationName,
                         RepositoryId = ids.RepositoryIdString,
                         RepositoryName = ids.RepositoryName,
-                        BranchId = string id,
-                        BranchName = String.Empty,
+                        BranchId = id,
+                        BranchName = name,
                         CorrelationId = ids.CorrelationId
                     )
                 )
@@ -936,21 +941,30 @@ module Branch =
                 let name = parseResult.GetValue(Options.parentBranchName) |> valueOrEmpty
                 let idText = if implicitId then String.Empty else string id
                 return Ok(idText, name, if String.IsNullOrEmpty name then idText else name)
-            elif currentId = Guid.Empty then
+            elif
+                (configuredRepository && configured.BranchId = Guid.Empty)
+                || (not configuredRepository && String.IsNullOrWhiteSpace configured.BranchName)
+            then
                 return refuse "No current Branch is configured."
             else
-                match! readBranch currentId with
+                let candidate =
+                    if configuredRepository then
+                        readBranch (string configured.BranchId) String.Empty
+                    else
+                        readBranch String.Empty configured.BranchName
+
+                match! candidate with
                 | Error error -> return Error error
                 | Ok reply ->
                     let current = reply.ReturnValue
                     let parentId = current.ParentBranchId
 
                     if current.PromotionEnabled then
-                        return Ok(string currentId, String.Empty, current.BranchName)
+                        return Ok(string current.BranchId, String.Empty, current.BranchName)
                     elif parentId = Guid.Empty || parentId = Constants.DefaultParentBranchId then
                         return refuse $"Branch {current.BranchName} does not accept Promotions and has no parent."
                     else
-                        match! readBranch parentId with
+                        match! readBranch (string parentId) String.Empty with
                         | Error error -> return Error error
                         | Ok parent when parent.ReturnValue.PromotionEnabled -> return Ok(string parentId, String.Empty, parent.ReturnValue.BranchName)
                         | Ok parent -> return refuse $"Neither Branch {current.BranchName} nor its parent {parent.ReturnValue.BranchName} accepts Promotions."
@@ -975,9 +989,8 @@ module Branch =
 
                     let validateIncomingParameters = parseResult |> CommonValidations >>= ``BranchName must not be empty``
 
-                    let switches =
-                        not (parseResult.GetValue(Options.doNotSwitch))
-                        && matchesConfiguredRepository parseResult graceIds (Current())
+                    let configuredRepository = matchesConfiguredRepository parseResult graceIds (Current())
+                    let switches = not (parseResult.GetValue(Options.doNotSwitch)) && configuredRepository
 
                     let! lease, admission = WorkingDirectoryUpdateCoordination.Lease.admitCreate switches graceIds.CorrelationId validateIncomingParameters
                     use _selection = lease
@@ -985,7 +998,7 @@ module Branch =
                     let! parent =
                         match admission with
                         | Error error -> Task.FromResult(Error error)
-                        | Ok _ -> resolveCreateParent parseResult graceIds getBranch
+                        | Ok _ -> resolveCreateParent parseResult graceIds configuredRepository getBranch
 
                     match parent with
                     | Ok(parentBranchId, parentBranchName, label) ->

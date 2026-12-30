@@ -3509,6 +3509,77 @@ module BranchCommandTests =
                 Assert.That(code, Is.Not.Zero)
                 Assert.That(output, Does.Contain("Branch")))
 
+    /// The same Branch name identifies different Branches in the configured and selected Repositories.
+    [<TestCase(false, true)>]
+    [<TestCase(true, true)>]
+    [<TestCase(false, false)>]
+    [<TestCase(true, false)>]
+    let ``branch create resolves the default name in the selected Repository`` (byId: bool, acceptsPromotions: bool) =
+        withTempBranchSwitchRepo (fun () ->
+            let configured = Current()
+            let otherId = Guid.NewGuid()
+            let parent = { BranchDto.Default with RepositoryId = otherId; BranchId = Guid.NewGuid(); BranchName = "main"; PromotionEnabled = true }
+
+            let named =
+                { BranchDto.Default with
+                    RepositoryId = otherId
+                    BranchId = Guid.NewGuid()
+                    BranchName = configured.BranchName
+                    PromotionEnabled = acceptsPromotions
+                    ParentBranchId = parent.BranchId
+                }
+
+            let selector =
+                if byId then
+                    [| "--repository-id"; string otherId |]
+                else
+                    [| "--repository-name"; "other" |]
+
+            let parsed = GraceCommand.fullRootCommand.Value.Parse(Array.append [| "branch"; "create"; "-b"; "dev"; "--output"; "Normal" |] selector)
+            Assert.That(parsed.Errors, Is.Empty)
+            let reads = ResizeArray<GetBranchParameters>()
+            let creates = ResizeArray<CreateBranchParameters>()
+
+            /// Supply the selected Repository's same-named Branch and its immediate parent.
+            let getBranch (request: GetBranchParameters) =
+                reads.Add request
+                let reply = if request.BranchId = string parent.BranchId then parent else named
+                Task.FromResult(Ok(GraceReturnValue.Create reply correlationId))
+
+            /// Capture the selected Repository and parent without switching the working copy.
+            let createBranch request =
+                creates.Add request
+                Task.FromResult(Ok(GraceReturnValue.Create "created" correlationId))
+
+            let action = Branch.Create(getBranch, createBranch)
+            let code, output = captureOutput (fun () -> action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+            Assert.That(code, Is.Zero, output)
+            let request = Seq.exactlyOne creates
+            let expected = if acceptsPromotions then named else parent
+            Assert.That(reads.Count, Is.EqualTo(if acceptsPromotions then 1 else 2))
+            Assert.That(reads[0].BranchId, Is.Empty)
+            Assert.That(reads[0].BranchName, Is.EqualTo named.BranchName)
+
+            if not acceptsPromotions then
+                Assert.That(reads[1].BranchId, Is.EqualTo(string parent.BranchId))
+                Assert.That(reads[1].BranchName, Is.Empty)
+
+            for read in reads do
+                Assert.That(read.RepositoryId, Is.EqualTo request.RepositoryId)
+                Assert.That(read.RepositoryName, Is.EqualTo request.RepositoryName)
+
+            if byId then
+                Assert.That(request.RepositoryId, Is.EqualTo(string otherId))
+            else
+                Assert.That(request.RepositoryName, Is.EqualTo "other")
+                Assert.That(request.RepositoryId, Is.Empty)
+
+            Assert.That(request.ParentBranchId, Is.EqualTo(string expected.BranchId))
+            Assert.That(request.ParentBranchName, Is.Empty)
+            Assert.That(output, Does.Contain expected.BranchName)
+            Assert.That(Current().RepositoryId, Is.EqualTo repositoryId)
+            Assert.That(Current().BranchId, Is.EqualTo branchId))
+
     /// Check Create's output, cached configuration and saved bytes against a synthetic reply.
     [<TestCase("other", "Normal")>]
     [<TestCase("other-id", "Json")>]
