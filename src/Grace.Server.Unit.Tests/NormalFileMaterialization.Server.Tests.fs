@@ -660,6 +660,28 @@ type NormalFileMaterializationServerTests() =
             Assert.That(starts, Is.EqualTo(2))
         }
 
+    /// The first read fails as the second starts. Its error must wait for the second read to finish.
+    [<Test; NonParallelizable>]
+    member _.FirstFailureWaitsForLaterRead() =
+        task {
+            let first = TaskCompletionSource<Result<byte array, GraceError>>()
+            let second = TaskCompletionSource<Result<byte array, GraceError>>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let read index _ _ =
+                if index = 0 then
+                    first.Task
+                else
+                    first.SetResult(Error(GraceError.Create "first block missing" correlationId))
+                    second.Task
+
+            let operation = downloadBlocks 2 read (fun _ _ _ _ -> failwith "Unexpected write") CancellationToken.None
+            let returnedEarly = operation.IsCompleted
+            second.SetException(IOException("second read disconnected"))
+            let! result = operation.WaitAsync(TimeSpan.FromSeconds 10.0)
+            Assert.That(returnedEarly, Is.False)
+            expectErrorContains "first block missing" result
+        }
+
     /// Resolving a cold container can create it. Neither an account nor a container change may run ahead of failure.
     [<TestCase(true); TestCase(false); NonParallelizable>]
     member _.FailureDoesNotOpenAnotherStorageLocation(changeAccount: bool) =
