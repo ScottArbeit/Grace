@@ -63,7 +63,7 @@ export interface LibraryBootstrapPageDto {
      * @type {string}
      * @memberof LibraryBootstrapPageDto
      */
-    NextPageToken: string;
+    NextPageToken: string | null;
 }
 
 /**

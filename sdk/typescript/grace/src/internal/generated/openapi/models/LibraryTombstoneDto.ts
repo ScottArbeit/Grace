@@ -56,7 +56,7 @@ export interface LibraryTombstoneDto {
      * @type {string}
      * @memberof LibraryTombstoneDto
      */
-    LastContentVersionId: string;
+    LastContentVersionId: string | null;
 }
 
 /**
