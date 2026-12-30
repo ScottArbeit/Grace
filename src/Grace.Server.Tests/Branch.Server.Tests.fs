@@ -4338,11 +4338,11 @@ type BranchServer() =
                     })
         }
 
-    /// Repository creation from nested existing code records exact status only after its matching Save and event boundary succeed.
+    /// Init with or without the configured Repository name saves the working file and records status only after publication.
     [<Test; NonParallelizable>]
     member _.ProductionRepositoryInitializationCommitsExactStateOnlyAfterPublication() =
         task {
-            let runInitialization outputMode shouldFailBeforeSave =
+            let runInitialization outputMode shouldFailBeforeSave useRepositoryName =
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
                     task {
                         do! BranchServerTestHelpers.configureSdkForServerAsync ()
@@ -4365,7 +4365,8 @@ type BranchServer() =
 
                             Directory.CreateDirectory(Path.GetDirectoryName(nestedFilePath)) |> ignore
 
-                            File.WriteAllText(nestedFilePath, "nested repository initialization")
+                            let payload = Encoding.UTF8.GetBytes($"nested repository initialization {Guid.NewGuid():N}")
+                            File.WriteAllBytes(nestedFilePath, payload)
                             let newRepositoryId = Guid.NewGuid()
                             let newRepositoryName = $"ExistingCode{Guid.NewGuid():N}"
 
@@ -4399,8 +4400,13 @@ type BranchServer() =
                                 Grace.CLI.Command.Repository.setBeforeRepositoryInitializationSaveForTests (fun () ->
                                     invalidOp "forced repository initialization publication failure")
 
-                            let initExitCode, initOutput =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "repository"; "init"; "--output"; outputMode |]
+                            let initArgs =
+                                if useRepositoryName then
+                                    [| "repository"; "init"; "--repository-name"; newRepositoryName; "--output"; outputMode |]
+                                else
+                                    [| "repository"; "init"; "--output"; outputMode |]
+
+                            let initExitCode, initOutput = BranchServerTestHelpers.runGraceCommandWithCapturedStdout initArgs
 
                             Grace.CLI.Command.Repository.resetBeforeRepositoryInitializationSaveForTests ()
 
@@ -4467,6 +4473,8 @@ type BranchServer() =
                                 Assert.That(initializedBoundary.Value.Blake3Hash, Is.EqualTo(initializedStatus.RootDirectoryBlake3Hash))
                                 Assert.That(initializedBoundary.Value.EventCursor, Is.Not.Empty)
                                 let! branch = BranchServerTestHelpers.getBranchAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
+                                Assert.That(branch.LatestSave.ReferenceType, Is.EqualTo(ReferenceType.Save))
+                                Assert.That(branch.LatestSave.DirectoryId, Is.EqualTo(initializedStatus.RootDirectoryId))
 
                                 let! closureResponse =
                                     BranchServerTestHelpers.listContentsByShaAndBlake3HashResponseAsync
@@ -4488,6 +4496,16 @@ type BranchServer() =
                                     |> Set.ofSeq
 
                                 Assert.That((serverIds = localIds), Is.True)
+
+                                let expectedPath = RelativePath $"{nestedDirectoryPath}/existing.txt"
+                                let expectedHash = BranchServerTestHelpers.sha256Hex payload
+                                let localFile = initializedStatus.Index.Values |> Seq.collect (fun d -> d.Files) |> Seq.exactlyOne
+                                let savedFile = closure |> Seq.collect (fun d -> d.DirectoryVersion.Files) |> Seq.exactlyOne
+
+                                Assert.That(localFile.RelativePath, Is.EqualTo(expectedPath))
+                                Assert.That(localFile.Sha256Hash, Is.EqualTo(expectedHash))
+                                Assert.That(savedFile.RelativePath, Is.EqualTo(expectedPath))
+                                Assert.That(savedFile.Sha256Hash, Is.EqualTo(expectedHash))
 
                                 // Issue 394: init and maintenance root summaries report the root BLAKE3 hash by default and both full hashes in JSON.
                                 let rootBlake3Hash = string initializedStatus.RootDirectoryBlake3Hash
@@ -4533,11 +4551,12 @@ type BranchServer() =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
 
-            do! runInitialization "Json" false
-            do! runInitialization "Json" true
-            do! runInitialization "Minimal" false
-            do! runInitialization "Silent" false
-            do! runInitialization "Normal" false
+            do! runInitialization "Json" false false
+            do! runInitialization "Json" true false
+            do! runInitialization "Minimal" false false
+            do! runInitialization "Silent" false false
+            do! runInitialization "Normal" false false
+            do! runInitialization "Normal" false true
         }
 
     /// Issue 1142: in a new repository with no saves and no local status, `grace branch save` is the first save and its files are visible in the branch.
