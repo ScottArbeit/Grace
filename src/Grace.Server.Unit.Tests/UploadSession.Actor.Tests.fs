@@ -108,9 +108,7 @@ type UploadSessionActorTests() =
 
     /// Builds intent For Block test data for the server unit upload Session Actor scenarios in this file.
     let intentForBlock operationId (block: ContentBlockFormat.EncodedContentBlock) logicalOffset =
-        let logicalLength =
-            block.Chunks
-            |> Array.sumBy (fun chunk -> int64 chunk.Length)
+        let logicalLength = block.Chunks |> Array.sumBy (fun chunk -> int64 chunk.Length)
 
         intentAtWithLength operationId block.Address block.Payload.LongLength logicalOffset logicalLength
 
@@ -142,9 +140,7 @@ type UploadSessionActorTests() =
         let mutable offset = 0L
 
         for block in blocks do
-            let size =
-                block.Chunks
-                |> Array.sumBy (fun chunk -> int64 chunk.Length)
+            let size = block.Chunks |> Array.sumBy (fun chunk -> int64 chunk.Length)
 
             contentBlocks.Add(ContentBlock.Create(block.Address, offset, size))
             offset <- offset + size
@@ -219,21 +215,12 @@ type UploadSessionActorTests() =
     /// Builds claim test data for the server unit upload Session Actor scenarios in this file.
     let claim operationId hint metadata =
         UploadSessionCommand.ClaimReuseRanges
-            {
-                OperationId = operationId
-                DiscoveryOperationId = "op-discovery"
-                Ranges =
-                    [|
-                        { Hint = hint; Metadata = metadata }
-                    |]
-            }
+            { OperationId = operationId; DiscoveryOperationId = "op-discovery"; Ranges = [| { Hint = hint; Metadata = metadata } |] }
 
     let apply event dto = UploadSessionDto.UpdateDto event dto
 
     /// Applies all inputs to drive the server unit upload Session Actor state transition under test.
-    let applyAll events dto =
-        events
-        |> List.fold (fun current event -> apply event current) dto
+    let applyAll events dto = events |> List.fold (fun current event -> apply event current) dto
 
     /// Builds started Session test data for the server unit upload Session Actor scenarios in this file.
     let startedSession () =
@@ -282,12 +269,10 @@ type UploadSessionActorTests() =
         let services = ServiceCollection()
         let codeGenerationAssembly = Reflection.Assembly.Load("Grace.Orleans.CodeGen")
 
-        services.AddSerializer (fun builder ->
-            builder.AddAssembly(typeof<UploadSessionDto>.Assembly)
-            |> ignore
+        services.AddSerializer(fun builder ->
+            builder.AddAssembly(typeof<UploadSessionDto>.Assembly) |> ignore
 
-            builder.AddAssembly(codeGenerationAssembly)
-            |> ignore
+            builder.AddAssembly(codeGenerationAssembly) |> ignore
 
             builder.AddNodaTimeSerializers() |> ignore
 
@@ -600,12 +585,7 @@ type UploadSessionActorTests() =
         let startedAt = clock.Read()
 
         let parts =
-            [|
-                "first"
-                "second"
-                "third"
-                "fourth"
-            |]
+            [| "first"; "second"; "third"; "fourth" |]
             |> Array.map (fun part -> Text.Encoding.UTF8.GetBytes($"a long upload's {part} part"))
 
         let fileBytes = Array.concat parts
@@ -665,7 +645,7 @@ type UploadSessionActorTests() =
             snd finalized
             |> List.exists (fun recordedEvent ->
                 match recordedEvent.Event with
-                | UploadSessionEventType.Finalized ("op-finalize", finalizedManifest) -> finalizedManifest.ManifestAddress = manifest.ManifestAddress
+                | UploadSessionEventType.Finalized("op-finalize", finalizedManifest) -> finalizedManifest.ManifestAddress = manifest.ManifestAddress
                 | _ -> false),
             Is.True,
             "The long upload records Finalized for its manifest."
@@ -806,7 +786,7 @@ type UploadSessionActorTests() =
         let reminderId = UploadSessionActor.cleanupReminderId repositoryId sessionId
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(UploadSessionActor.cleanupReminderId repositoryId sessionId, Is.EqualTo reminderId, "The same session derives the same id.")
 
                 Assert.That(UploadSessionActor.cleanupReminderId repositoryId otherSessionId, Is.Not.EqualTo reminderId, "Another session derives another id.")
@@ -872,11 +852,7 @@ type UploadSessionActorTests() =
             Assert.That(decision.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.UploadingBlocks))
             Assert.That(decision.Session.BlockUploadIntents.Length, Is.EqualTo(1))
 
-            Assert.That(
-                decision.Session.BlockUploadIntents[0]
-                    .ContentBlockAddress,
-                Is.EqualTo(block.Address)
-            )
+            Assert.That(decision.Session.BlockUploadIntents[0].ContentBlockAddress, Is.EqualTo(block.Address))
         | Error error -> Assert.Fail($"Expected block upload intent to succeed, got {error.Error}.")
 
     /// Verifies that block Upload Intent Preserves Repeated Block Address At Different Logical Offsets.
@@ -910,17 +886,9 @@ type UploadSessionActorTests() =
         | Ok decision ->
             Assert.That(decision.Session.BlockUploadIntents.Length, Is.EqualTo(2))
 
-            Assert.That(
-                decision.Session.BlockUploadIntents[0]
-                    .LogicalOffset,
-                Is.EqualTo(0L)
-            )
+            Assert.That(decision.Session.BlockUploadIntents[0].LogicalOffset, Is.EqualTo(0L))
 
-            Assert.That(
-                decision.Session.BlockUploadIntents[1]
-                    .LogicalOffset,
-                Is.EqualTo(4096L)
-            )
+            Assert.That(decision.Session.BlockUploadIntents[1].LogicalOffset, Is.EqualTo(4096L))
         | Error error -> Assert.Fail($"Expected repeated block address intent to succeed, got {error.Error}.")
 
     /// Verifies that confirm Block Uploaded Validates Payload And Records Physical Ranges.
@@ -955,24 +923,11 @@ type UploadSessionActorTests() =
             Assert.That(decision.WasIdempotentReplay, Is.False)
             Assert.That(decision.Session.ConfirmedBlockUploads.Length, Is.EqualTo(1))
 
-            Assert.That(
-                decision.Session.ConfirmedBlockUploads[0]
-                    .ContentBlockAddress,
-                Is.EqualTo(block.Address)
-            )
+            Assert.That(decision.Session.ConfirmedBlockUploads[0].ContentBlockAddress, Is.EqualTo(block.Address))
 
-            Assert.That(
-                decision.Session.ConfirmedBlockUploads[0]
-                    .Ranges
-                    .Length,
-                Is.EqualTo(1)
-            )
+            Assert.That(decision.Session.ConfirmedBlockUploads[0].Ranges.Length, Is.EqualTo(1))
 
-            Assert.That(
-                decision.Session.ConfirmedBlockUploads[0].Ranges[0]
-                    .PhysicalLength,
-                Is.EqualTo(11L)
-            )
+            Assert.That(decision.Session.ConfirmedBlockUploads[0].Ranges[0].PhysicalLength, Is.EqualTo(11L))
         | Error error -> Assert.Fail($"Expected block upload confirmation to succeed, got {error.Error}.")
 
     /// Verifies that confirm Block Uploaded Rejects Null Storage Placement As Grace Error.
@@ -988,7 +943,7 @@ type UploadSessionActorTests() =
                     startedDto
                     (UploadSessionCommand.RegisterBlockUploadIntent(intent "op-block-intent" block.Address block.Payload.LongLength))
                     (metadata "corr-block-intent")
-                with
+            with
             | Ok decision -> decision.Session, startEvents @ decision.Events
             | Error error ->
                 Assert.Fail($"Expected intent to succeed, got {error.Error}.")
@@ -1066,7 +1021,7 @@ type UploadSessionActorTests() =
                     (UploadSessionCommand.RegisterBlockUploadIntent
                         { intentAt "op-block-intent" block.Address block.Payload.LongLength 0L with LogicalLength = 10L })
                     (metadata "corr-block-intent")
-                with
+            with
             | Ok decision -> decision.Session, startEvents @ decision.Events
             | Error error ->
                 Assert.Fail($"Expected intent to succeed, got {error.Error}.")
@@ -1098,7 +1053,7 @@ type UploadSessionActorTests() =
                     startedDto
                     (UploadSessionCommand.RegisterBlockUploadIntent(intent "op-block-intent" block.Address block.Payload.LongLength))
                     (metadata "corr-block-intent")
-                with
+            with
             | Ok decision -> decision.Session, startEvents @ decision.Events
             | Error error ->
                 Assert.Fail($"Expected intent to succeed, got {error.Error}.")
@@ -1139,7 +1094,7 @@ type UploadSessionActorTests() =
                     startedDto
                     (UploadSessionCommand.RegisterBlockUploadIntent(intent "op-block-intent" block.Address block.Payload.LongLength))
                     (metadata "corr-block-intent")
-                with
+            with
             | Ok decision -> decision.Session, startEvents @ decision.Events
             | Error error ->
                 Assert.Fail($"Expected intent to succeed, got {error.Error}.")
@@ -1313,40 +1268,28 @@ type UploadSessionActorTests() =
         let finalized, _ =
             step
                 resumed
-                (finalize
-                    "op-finalize"
-                    manifest
-                    [|
-                        payloadFor firstBlock
-                        payloadFor secondBlock
-                    |])
+                (finalize "op-finalize" manifest [| payloadFor firstBlock; payloadFor secondBlock |])
                 (at "corr-finalize" (resumedAt.Plus(Duration.FromMinutes 1L)))
 
         let confirmedAddresses (events: UploadSessionEvent list) =
             events
             |> List.choose (fun stored ->
                 match stored.Event with
-                | UploadSessionEventType.BlockUploadConfirmed (_, confirmed) -> Some confirmed.ContentBlockAddress
+                | UploadSessionEventType.BlockUploadConfirmed(_, confirmed) -> Some confirmed.ContentBlockAddress
                 | _ -> None)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(confirmedAddresses resumedConfirm.Events, Is.EqualTo [ secondBlock.Address ], "The resumed upload confirmed only the second block")
 
                 Assert.That(
                     (fst resumed).ConfirmedBlockUploads
                     |> Array.map (fun confirmed -> confirmed.ContentBlockAddress, confirmed.ConfirmedAt),
-                    Is.EqualTo [| firstBlock.Address, firstConfirmedAt
-                                  secondBlock.Address, resumedAt |],
+                    Is.EqualTo [| firstBlock.Address, firstConfirmedAt; secondBlock.Address, resumedAt |],
                     "The first confirmation is kept with its own instant"
                 )
 
-                Assert.That(
-                    confirmedAddresses (snd resumed),
-                    Is.EqualTo [ firstBlock.Address
-                                 secondBlock.Address ],
-                    "One confirmation per block"
-                )
+                Assert.That(confirmedAddresses (snd resumed), Is.EqualTo [ firstBlock.Address; secondBlock.Address ], "One confirmation per block")
 
                 Assert.That(finalized.WasIdempotentReplay, Is.False, "The finalize is fresh work")
                 Assert.That(finalized.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress), "The session finalized the manifest"))
@@ -1403,18 +1346,13 @@ type UploadSessionActorTests() =
                 |> Result.map (fun replay -> UploadSessionActor.stampFinalizeAtVerification decision.Session replay (verifiedAt + Duration.FromHours 1))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(finalizedAt, Is.EqualTo verifiedAt, "Finalized event")
                     Assert.That(decision.Session.CompletedAt, Is.EqualTo(Some verifiedAt), "CompletedAt")
 
                     Assert.That(
                         decision.Session.CleanupReminderScheduledAt,
-                        Is.EqualTo(
-                            Some(
-                                verifiedAt
-                                + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
-                            )
-                        ),
+                        Is.EqualTo(Some(verifiedAt + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)),
                         "Cleanup schedule"
                     )
 
@@ -1590,11 +1528,7 @@ type UploadSessionActorTests() =
 
             Assert.That(mergeDecision.Metadata.Ranges, Has.Length.EqualTo(1))
 
-            Assert.That(
-                mergeDecision.Metadata.Ranges[0]
-                    .ActiveManifestCount,
-                Is.EqualTo(metadataRange.ActiveManifestCount)
-            )
+            Assert.That(mergeDecision.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(metadataRange.ActiveManifestCount))
         | _ -> Assert.Fail("Expected claimed reuse finalization to create a ContentBlockMetadata MergePhysicalRanges command.")
 
     /// Verifies that finalize Manifest Accepts Covering Evidence For Claimed Reuse Subwindow.
@@ -1697,8 +1631,11 @@ type UploadSessionActorTests() =
         let fileBytes = Array.concat [ firstBytes; secondBytes ]
 
         let block =
-            encodedBlockFromChunks [ ContentBlockFormat.createChunk 0L firstBytes
-                                     ContentBlockFormat.createChunk (int64 firstBytes.Length) secondBytes ]
+            encodedBlockFromChunks
+                [
+                    ContentBlockFormat.createChunk 0L firstBytes
+                    ContentBlockFormat.createChunk (int64 firstBytes.Length) secondBytes
+                ]
 
         let manifest = manifestFor fileBytes [| block |]
 
@@ -1720,11 +1657,7 @@ type UploadSessionActorTests() =
                 ClaimedAt = timestamp.Plus(Duration.FromSeconds(int64 range.OrdinalStart))
             }
 
-        let claimedRanges =
-            [|
-                claimedRange secondRange
-                claimedRange firstRange
-            |]
+        let claimedRanges = [| claimedRange secondRange; claimedRange firstRange |]
 
         let session =
             { UploadSessionDto.Default with
@@ -1767,17 +1700,9 @@ type UploadSessionActorTests() =
             Assert.That(merge.ContentBlockAddress, Is.EqualTo(block.Address))
             Assert.That(merge.Ranges, Has.Length.EqualTo(2))
 
-            Assert.That(
-                merge.Ranges
-                |> Array.map (fun range -> range.OrdinalStart),
-                Is.EquivalentTo([| 0; 1 |])
-            )
+            Assert.That(merge.Ranges |> Array.map (fun range -> range.OrdinalStart), Is.EquivalentTo([| 0; 1 |]))
 
-            Assert.That(
-                merge.Ranges
-                |> Array.map (fun range -> range.ActiveManifestCount),
-                Is.All.Zero
-            )
+            Assert.That(merge.Ranges |> Array.map (fun range -> range.ActiveManifestCount), Is.All.Zero)
 
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| firstRange; secondRange |]))
         | _ -> Assert.Fail("Expected multi-range claimed reuse finalization to create one MergePhysicalRanges command.")
@@ -1790,8 +1715,11 @@ type UploadSessionActorTests() =
         let fileBytes = Array.concat [ firstBytes; secondBytes ]
 
         let block =
-            encodedBlockFromChunks [ ContentBlockFormat.createChunk 4096L firstBytes
-                                     ContentBlockFormat.createChunk 16384L secondBytes ]
+            encodedBlockFromChunks
+                [
+                    ContentBlockFormat.createChunk 4096L firstBytes
+                    ContentBlockFormat.createChunk 16384L secondBytes
+                ]
 
         let manifest = manifestFor fileBytes [| block |]
 
@@ -1820,11 +1748,7 @@ type UploadSessionActorTests() =
                 FileContentHash = manifest.FileContentHash
                 ExpectedSize = manifest.Size
                 ChunkingSuiteId = manifest.ChunkingSuiteId
-                ClaimedReuseRanges =
-                    [|
-                        claimedRange 7L firstRange
-                        claimedRange 8L secondRange
-                    |]
+                ClaimedReuseRanges = [| claimedRange 7L firstRange; claimedRange 8L secondRange |]
             }
 
         let currentMetadata = reuseMetadataFor block.Address 8L [| firstRange; secondRange |]
@@ -1856,8 +1780,11 @@ type UploadSessionActorTests() =
         let fileBytes = Array.concat [ firstBytes; secondBytes ]
 
         let block =
-            encodedBlockFromChunks [ ContentBlockFormat.createChunk 4096L firstBytes
-                                     ContentBlockFormat.createChunk 16384L secondBytes ]
+            encodedBlockFromChunks
+                [
+                    ContentBlockFormat.createChunk 4096L firstBytes
+                    ContentBlockFormat.createChunk 16384L secondBytes
+                ]
 
         let manifest = manifestFor fileBytes [| block |]
 
@@ -1886,11 +1813,7 @@ type UploadSessionActorTests() =
                 FileContentHash = manifest.FileContentHash
                 ExpectedSize = manifest.Size
                 ChunkingSuiteId = manifest.ChunkingSuiteId
-                ClaimedReuseRanges =
-                    [|
-                        claimedRange firstRange
-                        claimedRange secondRange
-                    |]
+                ClaimedReuseRanges = [| claimedRange firstRange; claimedRange secondRange |]
             }
 
         let firstEvidence = reuseMetadataFor block.Address 7L [| firstRange |]
@@ -1917,8 +1840,11 @@ type UploadSessionActorTests() =
         let fileBytes = Array.concat [ firstBytes; secondBytes ]
 
         let block =
-            encodedBlockFromChunks [ ContentBlockFormat.createChunk 0L firstBytes
-                                     ContentBlockFormat.createChunk (int64 firstBytes.Length) secondBytes ]
+            encodedBlockFromChunks
+                [
+                    ContentBlockFormat.createChunk 0L firstBytes
+                    ContentBlockFormat.createChunk (int64 firstBytes.Length) secondBytes
+                ]
 
         let manifest = manifestFor fileBytes [| block |]
 
@@ -1948,11 +1874,7 @@ type UploadSessionActorTests() =
                 FileContentHash = manifest.FileContentHash
                 ExpectedSize = manifest.Size
                 ChunkingSuiteId = manifest.ChunkingSuiteId
-                ClaimedReuseRanges =
-                    [|
-                        claimedRange firstRange
-                        claimedRange gappedSecondRange
-                    |]
+                ClaimedReuseRanges = [| claimedRange firstRange; claimedRange gappedSecondRange |]
             }
 
         let authoritativeMetadata = reuseMetadataFor block.Address 7L [| firstRange; gappedSecondRange |]
@@ -2191,14 +2113,7 @@ type UploadSessionActorTests() =
                 ClaimedReuseRanges = [| claimedRange |]
             }
 
-        let currentMetadata =
-            reuseMetadataFor
-                block.Address
-                9L
-                [|
-                    inactiveHistoricalRange
-                    activeCurrentRange
-                |]
+        let currentMetadata = reuseMetadataFor block.Address 9L [| inactiveHistoricalRange; activeCurrentRange |]
 
         let finalizeCommand = finalizeWithClaimedMetadata "op-finalize" manifest [| payloadFor block |] [| currentMetadata |]
         let result = UploadSessionActor.decideCommand [] session finalizeCommand (metadata "corr-finalize-matching-exact-range")
@@ -2236,8 +2151,11 @@ type UploadSessionActorTests() =
         let fileBytes = Array.concat [ firstBytes; secondBytes ]
 
         let block =
-            encodedBlockFromChunks [ ContentBlockFormat.createChunk 1024L firstBytes
-                                     ContentBlockFormat.createChunk (1024L + int64 firstBytes.Length) secondBytes ]
+            encodedBlockFromChunks
+                [
+                    ContentBlockFormat.createChunk 1024L firstBytes
+                    ContentBlockFormat.createChunk (1024L + int64 firstBytes.Length) secondBytes
+                ]
 
         let manifest = manifestFor fileBytes [| block |]
 
@@ -2277,15 +2195,7 @@ type UploadSessionActorTests() =
                 ClaimedReuseRanges = [| claimedRange |]
             }
 
-        let currentMetadata =
-            reuseMetadataFor
-                block.Address
-                10L
-                [|
-                    abandonedFirstCopy
-                    selectedFirstCopy
-                    selectedSecondCopy
-                |]
+        let currentMetadata = reuseMetadataFor block.Address 10L [| abandonedFirstCopy; selectedFirstCopy; selectedSecondCopy |]
 
         let finalizeCommand = finalizeWithClaimedMetadata "op-finalize" manifest [| payloadFor block |] [| currentMetadata |]
         let result = UploadSessionActor.decideCommand [] session finalizeCommand (metadata "corr-finalize-duplicate-active-chain")
@@ -2310,15 +2220,7 @@ type UploadSessionActorTests() =
             Assert.That(merge.Ranges[0].PhysicalOffset, Is.EqualTo(selectedFirstCopy.PhysicalOffset))
             Assert.That(merge.Ranges[1].PhysicalOffset, Is.EqualTo(selectedSecondCopy.PhysicalOffset))
 
-            Assert.That(
-                merge.ExpectedRanges,
-                Is.EquivalentTo(
-                    [|
-                        selectedFirstCopy
-                        selectedSecondCopy
-                    |]
-                )
-            )
+            Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| selectedFirstCopy; selectedSecondCopy |]))
         | _ -> Assert.Fail("Expected duplicate active range chain finalization to create one MergePhysicalRanges command.")
 
     /// Verifies that finalize Manifest Rejects Newer Partial Claim When Only Stale Full Claim Covers Block.
@@ -2468,8 +2370,8 @@ type UploadSessionActorTests() =
                     (UploadSessionActor.createClaimedBlockLookup secondSession manifest)
                     [| authoritativeMetadata |]
                     firstDecision.Metadata
-                with
-            | Ok (Some command) -> command
+            with
+            | Ok(Some command) -> command
             | Ok None ->
                 Assert.Fail("Expected second claimed reuse command to revalidate against current ContentBlockMetadata.")
                 secondCommands[0]
@@ -2484,11 +2386,7 @@ type UploadSessionActorTests() =
         Assert.That(secondDecision.WasIdempotentReplay, Is.False)
         Assert.That(secondDecision.Metadata.Ranges, Has.Length.EqualTo(1))
 
-        Assert.That(
-            secondDecision.Metadata.Ranges[0]
-                .ActiveManifestCount,
-            Is.Zero
-        )
+        Assert.That(secondDecision.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
 
     /// Verifies that finalize Metadata Merge Operation Ids Include Repository Scope For Shared Pool Sessions.
     [<Test>]
@@ -2725,18 +2623,10 @@ type UploadSessionActorTests() =
         let inactiveHistoricalDuplicate = { confirmedRange with ActiveManifestCount = 0; PhysicalOffset = 16384L }
 
         let authoritativeMetadata =
-            { reuseMetadataFor
-                  block.Address
-                  8L
-                  [|
-                      activeCurrentRange
-                      inactiveHistoricalDuplicate
-                  |] with
+            { reuseMetadataFor block.Address 8L [| activeCurrentRange; inactiveHistoricalDuplicate |] with
                 StoragePlacement = placementFor block.Address (Some "etag-current")
                 ActivePhysicalBytes = activeCurrentRange.PhysicalLength
-                TotalPhysicalBytes =
-                    activeCurrentRange.PhysicalLength
-                    + inactiveHistoricalDuplicate.PhysicalLength
+                TotalPhysicalBytes = activeCurrentRange.PhysicalLength + inactiveHistoricalDuplicate.PhysicalLength
             }
 
         let rebasedMerge = UploadSessionActor.rebaseUploadedMergeOnCurrentMetadata (Some authoritativeMetadata) uploadedMerge
@@ -2811,7 +2701,7 @@ type UploadSessionActorTests() =
                 advancedCurrentMetadata
 
         match advancedResult with
-        | Ok (Some (ContentBlockMetadataCommand.MergePhysicalRanges merge)) ->
+        | Ok(Some(ContentBlockMetadataCommand.MergePhysicalRanges merge)) ->
             Assert.That(merge.Ranges, Has.Length.EqualTo(1))
             Assert.That(merge.StoragePlacement.ETag, Is.EqualTo(advancedCurrentMetadata.StoragePlacement.ETag))
             Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
@@ -2834,7 +2724,7 @@ type UploadSessionActorTests() =
                 activeRelocatedMetadata
 
         match activeRelocatedResult with
-        | Ok (Some (ContentBlockMetadataCommand.MergePhysicalRanges merge)) ->
+        | Ok(Some(ContentBlockMetadataCommand.MergePhysicalRanges merge)) ->
             Assert.That(merge.Ranges, Has.Length.EqualTo(1))
             Assert.That(merge.Ranges[0].PhysicalOffset, Is.EqualTo(activeRelocatedRange.PhysicalOffset))
             Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
@@ -2909,13 +2799,7 @@ type UploadSessionActorTests() =
             UploadSessionActor.decideCommand
                 claimedEvents
                 claimedDto
-                (finalizeWithClaimedMetadata
-                    "op-finalize"
-                    manifest
-                    [| payloadFor block |]
-                    [|
-                        reuseMetadataFor block.Address 7L [| metadataRange |]
-                    |])
+                (finalizeWithClaimedMetadata "op-finalize" manifest [| payloadFor block |] [| reuseMetadataFor block.Address 7L [| metadataRange |] |])
                 (metadata "corr-finalize")
 
         match result with
@@ -3052,7 +2936,7 @@ type UploadSessionActorTests() =
                     UploadSessionDto.Default
                     (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
                     (metadata "corr-start")
-                with
+            with
             | Ok decision -> decision.Session, decision.Events
             | Error error ->
                 Assert.Fail($"Expected start to succeed, got {error.Error}.")
@@ -3065,7 +2949,7 @@ type UploadSessionActorTests() =
                     startedDto
                     (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
                     (metadata "corr-block-intent")
-                with
+            with
             | Ok decision -> decision.Session, startEvents @ decision.Events
             | Error error ->
                 Assert.Fail($"Expected intent to succeed, got {error.Error}.")
@@ -3078,7 +2962,7 @@ type UploadSessionActorTests() =
                     intentDto
                     (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-block-confirm" block.Address block.Payload))
                     (metadata "corr-block-confirm")
-                with
+            with
             | Ok decision -> decision.Session, intentEvents @ decision.Events
             | Error error ->
                 Assert.Fail($"Expected confirmation to succeed, got {error.Error}.")
@@ -3135,7 +3019,7 @@ type UploadSessionActorTests() =
                     UploadSessionDto.Default
                     (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
                     (metadata "corr-start")
-                with
+            with
             | Ok decision -> decision.Session, decision.Events
             | Error error ->
                 Assert.Fail($"Expected start to succeed, got {error.Error}.")
@@ -3148,7 +3032,7 @@ type UploadSessionActorTests() =
                     startedDto
                     (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
                     (metadata "corr-block-intent")
-                with
+            with
             | Ok decision -> decision.Session, startEvents @ decision.Events
             | Error error ->
                 Assert.Fail($"Expected intent to succeed, got {error.Error}.")
@@ -3161,7 +3045,7 @@ type UploadSessionActorTests() =
                     intentDto
                     (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-block-confirm" block.Address block.Payload))
                     (metadata "corr-block-confirm")
-                with
+            with
             | Ok decision -> decision.Session, intentEvents @ decision.Events
             | Error error ->
                 Assert.Fail($"Expected confirmation to succeed, got {error.Error}.")
@@ -3482,12 +3366,7 @@ type UploadSessionActorTests() =
                 Assert.Fail($"Expected discovery to succeed, got {error.Error}.")
                 UploadSessionDto.Default, []
 
-        let metadataWithoutRange =
-            reuseMetadata
-                7L
-                [|
-                    { reusableMetadataRange with OrdinalStart = 8; PhysicalOffset = 8192L }
-                |]
+        let metadataWithoutRange = reuseMetadata 7L [| { reusableMetadataRange with OrdinalStart = 8; PhysicalOffset = 8192L } |]
 
         let result = UploadSessionActor.decideCommand discoveryEvents discoveredDto (claim "op-claim" reuseHint metadataWithoutRange) (metadata "corr-claim")
 
@@ -3506,15 +3385,7 @@ type UploadSessionActorTests() =
         let subwindowHint = { reuseHint with OrdinalStart = 4; OrdinalCount = 4 }
 
         let authoritativeMetadata =
-            { reuseMetadata
-                  7L
-                  [|
-                      activeExactSubwindow
-                      activeCoveringRange
-                  |] with
-                TotalPhysicalBytes = 8192L
-                ActivePhysicalBytes = 8192L
-            }
+            { reuseMetadata 7L [| activeExactSubwindow; activeCoveringRange |] with TotalPhysicalBytes = 8192L; ActivePhysicalBytes = 8192L }
 
         let startedDto, startEvents = startedSession ()
 
@@ -3534,29 +3405,13 @@ type UploadSessionActorTests() =
         | Ok decision ->
             Assert.That(decision.Session.ClaimedReuseRanges, Has.Length.EqualTo(1))
 
-            Assert.That(
-                decision.Session.ClaimedReuseRanges[0]
-                    .OrdinalStart,
-                Is.EqualTo(4)
-            )
+            Assert.That(decision.Session.ClaimedReuseRanges[0].OrdinalStart, Is.EqualTo(4))
 
-            Assert.That(
-                decision.Session.ClaimedReuseRanges[0]
-                    .OrdinalCount,
-                Is.EqualTo(4)
-            )
+            Assert.That(decision.Session.ClaimedReuseRanges[0].OrdinalCount, Is.EqualTo(4))
 
-            Assert.That(
-                decision.Session.ClaimedReuseRanges[0]
-                    .PhysicalOffset,
-                Is.EqualTo(4096L)
-            )
+            Assert.That(decision.Session.ClaimedReuseRanges[0].PhysicalOffset, Is.EqualTo(4096L))
 
-            Assert.That(
-                decision.Session.ClaimedReuseRanges[0]
-                    .PhysicalLength,
-                Is.EqualTo(4096L)
-            )
+            Assert.That(decision.Session.ClaimedReuseRanges[0].PhysicalLength, Is.EqualTo(4096L))
         | Error error -> Assert.Fail($"Expected covered subwindow claim to succeed, got {error.Error}.")
 
     /// Verifies that claim Reuse Ranges Rejects Runs Below Minimum Reuse Length.
