@@ -38,21 +38,33 @@ module Diff =
 
     type private VersionHashIdentity = { Sha256Hash: Sha256Hash; Blake3Hash: Blake3Hash }
 
-    /// Gets a Dictionary for indexed lookups by relative path.
+    /// Reject ambiguous slots within one snapshot. Keep exact keys across snapshots so a rename displays both spellings.
     let private getLookupCache (graceIndex: ServerGraceIndex) =
+        let paths =
+            seq {
+                for directory in graceIndex.Values do
+                    yield directory.RelativePath
+
+                    for file in directory.Files do
+                        yield file.RelativePath
+            }
+
+        match Grace.Shared.Services.tryFindRepositoryPathCollision paths with
+        | Some message -> invalidOp message
+        | None -> ()
+
         let lookupCache = Dictionary<FileSystemEntryType * RelativePath, VersionHashIdentity>()
 
         for directoryVersion in graceIndex.Values do
             // Add the directory to the lookup cache.
-            lookupCache.TryAdd(
+            lookupCache.Add(
                 (FileSystemEntryType.Directory, directoryVersion.RelativePath),
                 { Sha256Hash = directoryVersion.Sha256Hash; Blake3Hash = directoryVersion.Blake3Hash }
             )
-            |> ignore
+
             // Add each file to the lookup cache.
             for file in directoryVersion.Files do
-                lookupCache.TryAdd((FileSystemEntryType.File, file.RelativePath), { Sha256Hash = file.Sha256Hash; Blake3Hash = file.Blake3Hash })
-                |> ignore
+                lookupCache.Add((FileSystemEntryType.File, file.RelativePath), { Sha256Hash = file.Sha256Hash; Blake3Hash = file.Blake3Hash })
 
         lookupCache
 
@@ -71,26 +83,19 @@ module Diff =
                 // Find the entries that changed
                 if
                     newerLookupCache.ContainsKey((fileSystemEntryType, relativePath))
-                    && versionIdentity
-                       <> newerLookupCache.Item((fileSystemEntryType, relativePath))
+                    && versionIdentity <> newerLookupCache.Item((fileSystemEntryType, relativePath))
                 then
                     differences.Add(FileSystemDifference.Create Change fileSystemEntryType relativePath)
 
                 // Find the entries that were deleted
-                elif
-                    not
-                    <| newerLookupCache.ContainsKey((fileSystemEntryType, relativePath))
-                then
+                elif not <| newerLookupCache.ContainsKey((fileSystemEntryType, relativePath)) then
                     differences.Add(FileSystemDifference.Create Delete fileSystemEntryType relativePath)
 
             // Find the entries that were added
             for kvp in newerLookupCache do
                 let ((fileSystemEntryType, relativePath), _) = kvp.Deconstruct()
 
-                if
-                    not
-                    <| olderLookupCache.ContainsKey((fileSystemEntryType, relativePath))
-                then
+                if not <| olderLookupCache.ContainsKey((fileSystemEntryType, relativePath)) then
                     differences.Add(FileSystemDifference.Create Add fileSystemEntryType relativePath)
 
             return differences
@@ -159,13 +164,15 @@ module Diff =
 
                 for dto in directories do
                     let directory = dto.DirectoryVersion
-                    if directory.RepositoryId <> repositoryId then belongsToRepository <- false
+
+                    if directory.RepositoryId <> repositoryId then
+                        belongsToRepository <- false
 
                     if directory.DirectoryVersionId = directoryId then
                         createdAt <- Some directory.CreatedAt
 
-                    graceIndex.TryAdd(directory.RelativePath, directory)
-                    |> ignore
+                    // Do not discard an exact duplicate before the snapshot check sees the tree.
+                    graceIndex.Add(directory.RelativePath, directory)
 
                 match belongsToRepository, createdAt with
                 | true, Some timestamp ->
@@ -196,7 +203,10 @@ module Diff =
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
-            if state.RecordExists then diffDto <- state.State
+
+            if state.RecordExists then
+                diffDto <- state.State
+
             Task.CompletedTask
 
         interface IDiffActor with
@@ -250,7 +260,7 @@ module Diff =
                                 (GraceError.Create
                                     $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName state}."
                                     this.correlationId)
-                                    .enhance ("IsRetryable", "false")
+                                    .enhance("IsRetryable", "false")
                             )
                 }
 
@@ -265,8 +275,7 @@ module Diff =
                     try
                         if repositoryId = RepositoryId.Empty then
                             return None
-                        elif diffDto.DirectoryVersionId1
-                             <> DiffDto.Default.DirectoryVersionId1 then
+                        elif diffDto.DirectoryVersionId1 <> DiffDto.Default.DirectoryVersionId1 then
                             if diffDto.RepositoryId = repositoryId then
                                 return Some(Ok "DiffActor.Compute: already populated.")
                             else
@@ -278,7 +287,7 @@ module Diff =
                             let! second = this.buildGraceIndex directoryVersionId2 repositoryId correlationId
 
                             match first, second with
-                            | Some (graceIndex1, createdAt1), Some (graceIndex2, createdAt2) ->
+                            | Some(graceIndex1, createdAt1), Some(graceIndex2, createdAt2) ->
                                 let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
 
@@ -331,7 +340,7 @@ module Diff =
                                                                     task {
                                                                         if isBinary then
                                                                             // A line diff of a binary file is slow, huge, and never shown. Large ones have no whole-file blob to read.
-                                                                            return List<DiffPiece []>(), List<DiffPiece []>(), List<DiffPiece []>()
+                                                                            return List<DiffPiece[]>(), List<DiffPiece[]>(), List<DiffPiece[]>()
                                                                         else
                                                                             use! fileStream1 = getFileStream fileVersion1
                                                                             use! fileStream2 = getFileStream fileVersion2
@@ -396,8 +405,7 @@ module Diff =
 
                                     return Some(Ok "DiffActor.Compute: populated.")
                             | _ -> return None
-                    with
-                    | ex ->
+                    with ex ->
                         // Storage exceptions can include signed URLs. Report only the exception type and parsed IDs.
                         let failure = $"Exception in DiffActor.Compute(): {ex.GetType().Name}"
                         let activity = Activity.Current
@@ -407,13 +415,11 @@ module Diff =
                             |> ignore
 
                         match inputIds with
-                        | Some (id1, id2) ->
+                        | Some(id1, id2) ->
                             logToConsole $"{failure}; directoryVersionId1: {id1}; directoryVersionId2: {id2}"
 
                             if not (isNull activity) then
-                                activity
-                                    .SetTag("directoryVersionId1", string id1)
-                                    .SetTag("directoryVersionId2", string id2)
+                                activity.SetTag("directoryVersionId1", string id1).SetTag("directoryVersionId2", string id2)
                                 |> ignore
                         | None -> logToConsole failure
 
@@ -425,7 +431,5 @@ module Diff =
                 task {
                     let! result = (this :> IDiffActor).Compute repositoryId correlationId
 
-                    return
-                        result
-                        |> Option.map (Result.map (fun _ -> diffDto))
+                    return result |> Option.map (Result.map (fun _ -> diffDto))
                 }
