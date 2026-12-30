@@ -2496,8 +2496,7 @@ module internal WorkingDirectoryUpdate =
 
                         match! WorkingDirectoryUpdateCoordination.Marker.readEvidence scope with
                         | Some evidence when evidence.CallerKind = connect ->
-                            let! saved =
-                                LocalStateDb.hasTerminalWorkingDirectoryUpdateEvidence configuration.GraceStatusFile evidence.OperationId evidence.Target
+                            let saved = LocalStateDb.hasTerminalEvidenceReadOnly configuration.GraceStatusFile evidence.OperationId evidence.Target
 
                             if
                                 saved

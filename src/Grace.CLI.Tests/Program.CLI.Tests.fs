@@ -3112,6 +3112,28 @@ module HelpDoesNotReadConfigTests =
 
             readAllFiles workingCopy |> should equal before)
 
+    /// A second lookup can miss the existing file or find a parent's defaults. Neither permits overwriting the file.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``config write overwrite requires inspection of the exact existing file`` (foundParent: bool) =
+        let path = Path.Combine("child", ".grace", "graceconfig.json")
+        let parent = Path.Combine(".grace", "graceconfig.json")
+
+        let inspection =
+            if foundParent then
+                Ok
+                    {
+                        Path = parent
+                        RootDirectory = "."
+                        Configuration = GraceConfiguration()
+                        Ignore = { Path = ".graceignore"; Exists = false; Entries = [||]; FileEntries = [||]; DirectoryEntries = [||]; ErrorMessage = None }
+                    }
+            else
+                Error(ConfigurationFileNotFound "Missing configuration")
+
+        let refusal = (Config.describeWriteRefusal inspection path true).GetAwaiter().GetResult()
+        Assert.That(Option.defaultValue "" refusal, Does.Contain(path).And.Contain("can't read"))
+
     /// Verifies that a failed replacement keeps the old configuration and every other file, and leaves no temporary file.
     [<Test>]
     let ``config write overwrite failure keeps the old configuration`` () =
