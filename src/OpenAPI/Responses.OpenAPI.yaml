@@ -1,11 +1,3 @@
-    # This is the default response for all endpoints returning a 200 status code.
-    # Endpoints returning a specific type will define that in the OpenAPI specification for that path.
-    '200':
-      description: OK
-      content:
-        application/json:
-          schema:
-            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceReturnValue'
     '400':
       description: Bad Request
       content:
@@ -198,9 +190,3 @@
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
                 Properties: {}
-    'OK':
-      description: OK
-      content:
-        application/json:
-          schema:
-            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceReturnValue'

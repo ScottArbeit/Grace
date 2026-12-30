@@ -706,14 +706,8 @@ components:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchName'
     CorrelationId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
-    ContainerName:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ContainerName'
     DirectoryId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryId'
-    FilePath:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/FilePath'
-    GraceIgnoreEntry:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceIgnoreEntry'
     OrganizationId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/OrganizationId'
     OrganizationName:
@@ -724,8 +718,6 @@ components:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/OwnerName'
     ReferenceId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
-    ReferenceName:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceName'
     ReferenceText:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceText'
     RepositoryId:

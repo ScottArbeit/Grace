@@ -40,9 +40,6 @@ components:
         Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct
         from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.
       example: cli-20260604T181500Z-0001
-    ContainerName:
-      type: string
-      description: The name of the container must be a valid Grace name. (See the Grace documentation for more information.)
     DirectoryId:
       type: string
       format: uuid
@@ -51,10 +48,6 @@ components:
       type: string
       format: uuid
       example: 33a4e36b-828f-4fae-9343-50b6560dc842
-    FilePath:
-      type: string
-    GraceIgnoreEntry:
-      type: string
     OrganizationId:
       type: string
       format: uuid
@@ -71,8 +64,6 @@ components:
       type: string
       format: uuid
       example: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
-    ReferenceName:
-      type: string
     ReferenceText:
       type: string
     RepositoryId:
