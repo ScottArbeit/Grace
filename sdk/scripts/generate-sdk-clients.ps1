@@ -21,8 +21,10 @@ $OpenApiGeneratorJarSha256 = '3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4
 # Spec validation stays on. modelPropertyNaming=original keeps Grace's PascalCase wire names so the generated oneOf
 # decoders match raw JSON keys. The null type mapping keeps 3.1 `type: 'null'` properties from importing a
 # nonexistent Null model.
+# All three clients use the first tag for the SDK class or module. Secondary tags such as Storage are for documentation.
 $TypeScriptGeneratorOptions = @(
     '-g', 'typescript-fetch',
+    '--openapi-normalizer', 'KEEP_ONLY_FIRST_TAG_IN_OPERATION=true',
     '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
     '--additional-properties', 'supportsES6=true,importFileExtension=.js,modelPropertyNaming=original',
     '--type-mappings', 'null=null',
@@ -35,6 +37,7 @@ $TypeScriptGeneratedSourceEntries = @('apis', 'models', 'runtime.ts', 'index.ts'
 # the existing grace-sdk package. Its third-party runtime dependencies are declared in that package's pyproject.toml.
 $PythonGeneratorOptions = @(
     '-g', 'python',
+    '--openapi-normalizer', 'KEEP_ONLY_FIRST_TAG_IN_OPERATION=true',
     '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
     '--additional-properties', 'packageName=grace_sdk._generated.openapi'
 )
@@ -66,6 +69,7 @@ $PythonProjectionTransforms = @(
 # Cargo.lock stay handwritten; the generator's manifest, README, CI files and scripts are not copied.
 $RustGeneratorOptions = @(
     '-g', 'rust',
+    '--openapi-normalizer', 'KEEP_ONLY_FIRST_TAG_IN_OPERATION=true',
     '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
     '--additional-properties', 'packageName=grace_sdk_openapi,library=reqwest,supportAsync=true',
     '--type-mappings', 'null=()',
