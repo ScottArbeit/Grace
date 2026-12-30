@@ -992,17 +992,31 @@ module Watch =
         relativePaths
         |> Seq.filter (fun relativePath -> normalizedPaths.Add(normalizeRelativePath relativePath))
 
+    /// Avoids allocating a set when either the path batch or the retained snapshot is small.
+    let private indexRetirementPaths (normalizedPaths: string array) retainedCount =
+        if normalizedPaths.Length <= 16 || retainedCount <= 16 then
+            ValueNone
+        else
+            ValueSome(HashSet<string>(normalizedPaths, stringComparerForWatchPathComparison watchPathComparison))
+
+    /// Uses the original paths if the active repository comparison has changed since the index was built.
+    let private matchesRetirementPath normalizedPaths (index: HashSet<string> voption) path =
+        match index with
+        | ValueSome paths when paths.Comparer = stringComparerForWatchPathComparison watchPathComparison -> paths.Contains(path)
+        | _ ->
+            normalizedPaths
+            |> Array.exists (fun candidate -> String.Equals(candidate, path, watchPathComparison))
+
     /// Removes uploaded identities after their matching watch work is either applied or proven content-equivalent.
     let private removeUploadedFileVersionsForPaths (relativePaths: seq<RelativePath>) =
         let normalizedPaths = relativePaths |> Seq.map normalizeFilePath |> Seq.toArray
+        let versions = uploadedFileVersions.Values.ToArray()
+        let pathIndex = indexRetirementPaths normalizedPaths versions.Length
 
-        for uploadedFileVersion in uploadedFileVersions.Values.ToArray() do
+        for uploadedFileVersion in versions do
             let normalizedUploadedPath = normalizeFilePath $"{uploadedFileVersion.RelativePath}"
 
-            if
-                normalizedPaths
-                |> Array.exists (fun relativePath -> String.Equals(relativePath, normalizedUploadedPath, watchPathComparison))
-            then
+            if matchesRetirementPath normalizedPaths pathIndex normalizedUploadedPath then
                 let mutable removedFileVersion = Unchecked.defaultof<FileVersion>
 
                 uploadedFileVersions.TryRemove(uploadedFileVersionIdentity uploadedFileVersion, &removedFileVersion)
@@ -1894,15 +1908,33 @@ module Watch =
     let private processedFileRelativePathsPendingStatusSnapshot () =
         lock processedFileRelativePathsPendingStatusLock (fun () -> processedFileRelativePathsPendingStatus.ToList())
 
-    /// Clears only uploaded file generations whose matching status boundary has completed or transferred responsibility.
-    let private clearProcessedFileRelativePathsPendingStatus (processedFiles: seq<ProcessedFileStatusSnapshot>) =
-        lock processedFileRelativePathsPendingStatusLock (fun () ->
-            for processedFile in processedFiles do
-                let normalizedRelativePath = normalizeRelativePath processedFile.RelativePath
+    /// Indexes the completed snapshot once so both cleanup steps match the same generation and normalized path.
+    let private completedFileStatusGenerations (processedFiles: List<ProcessedFileStatusSnapshot>) =
+        let pathComparer = stringComparerForWatchPathComparison watchPathComparison
 
-                processedFileRelativePathsPendingStatus.RemoveAll(fun existing ->
-                    existing.Generation = processedFile.Generation
-                    && String.Equals(normalizeRelativePath existing.RelativePath, normalizedRelativePath, watchPathComparison))
+        // Watch assigns a new generation to each observation. Only normalize paths when generations match.
+        let comparer =
+            { new IEqualityComparer<struct (int64 * string)> with
+                member _.Equals(struct (generation, path), struct (otherGeneration, otherPath)) =
+                    generation = otherGeneration
+                    && pathComparer.Equals(normalizeRelativePath path, normalizeRelativePath otherPath)
+
+                member _.GetHashCode(struct (generation, _)) = generation.GetHashCode()
+            }
+
+        let completed = HashSet<_>(processedFiles.Count, comparer)
+
+        for processedFile in processedFiles do
+            completed.Add(struct (processedFile.Generation, processedFile.RelativePath))
+            |> ignore
+
+        completed
+
+    /// Clears only uploaded file generations whose matching status boundary has completed or transferred responsibility.
+    let private clearProcessedFileRelativePathsPendingStatus (completed: HashSet<struct (int64 * string)>) =
+        lock processedFileRelativePathsPendingStatusLock (fun () ->
+            if completed.Count > 0 then
+                processedFileRelativePathsPendingStatus.RemoveAll(fun existing -> completed.Contains(struct (existing.Generation, existing.RelativePath)))
                 |> ignore)
 
     /// Clears every processed generation for paths whose upload proof was invalidated before a status boundary.
@@ -2326,16 +2358,60 @@ module Watch =
         else
             differences, true
 
+    /// Finds the first tracked file for each resolved path within one batch of completed uploads.
+    let private createUploadedFileLookup (status: GraceStatus) =
+        let comparison = watchPathComparison
+        let versions = lazy status.Index.Values
+        let fileCount = lazy (versions.Value |> Seq.sumBy (fun version -> version.Files.Count))
+        let mutable filesExamined = 0L
+
+        // Each status read supplies fresh file lists. Keep the first equivalent path in the same order as the scan.
+        let filesByPath =
+            lazy
+                let files = Dictionary<string, LocalFileVersion>(fileCount.Value, stringComparerForWatchPathComparison comparison)
+
+                for version in versions.Value do
+                    for file in version.Files do
+                        files.TryAdd(normalizeRelativePath file.RelativePath, file) |> ignore
+
+                files
+
+        fun relativePath ->
+            // A final-file read can resume under a different path comparison policy.
+            let activeComparison = watchPathComparison
+
+            if activeComparison <> comparison then
+                tryFindTrackedFileWithComparison activeComparison status relativePath
+            else
+                let path = normalizeRelativePath relativePath
+
+                // Skip counting on the first lookup. Early hits can stay cheap even in a large batch.
+                // Build the index once earlier lookups have examined the equivalent of three full scans.
+                if not versions.IsValueCreated || filesExamined < 3L * int64 fileCount.Value then
+                    let matches = Predicate<LocalFileVersion>(fun file -> String.Equals(normalizeRelativePath file.RelativePath, path, comparison))
+
+                    versions.Value
+                    |> Seq.tryPick (fun version ->
+                        let files = version.Files
+                        let index = files.FindIndex(matches)
+                        filesExamined <- filesExamined + int64 (if index < 0 then files.Count else index + 1)
+                        if index < 0 then None else Some files[index])
+                else
+                    match filesByPath.Value.TryGetValue(path) with
+                    | true, file -> Some file
+                    | false, _ -> None
+
     /// Derives add and change differences from uploads already completed by the watch loop.
     let private deriveUploadedFileDifferences (status: GraceStatus) (processedFilePaths: seq<RelativePath>) =
         task {
             let differences = List<FileSystemDifference>()
             let unresolvedFilePaths = List<RelativePath>()
+            let findTrackedFile = createUploadedFileLookup status
 
             for relativePath in processedFilePaths |> distinctNormalizedRelativePathsForWatch do
                 match! tryFindUploadedFinalFileVersion relativePath with
                 | UploadedFinalFileVersionFound uploadedFileVersion ->
-                    match tryFindTrackedFile status uploadedFileVersion.RelativePath with
+                    match findTrackedFile uploadedFileVersion.RelativePath with
                     | Some trackedFile when uploadedFileContentChanged trackedFile uploadedFileVersion ->
                         recordUploadedFileVersionForCanonicalPath trackedFile.RelativePath uploadedFileVersion
                         differences.Add(FileSystemDifference.Create Change FileSystemEntryType.File trackedFile.RelativePath)
@@ -2352,40 +2428,71 @@ module Watch =
             return differences, unresolvedFilePaths
         }
 
-    /// Derives delete differences from GraceStatus while rejecting stale deletes for paths that exist again.
+    /// Resolves only the requested spellings against one GraceStatus snapshot, in the order Watch encounters them.
+    let private indexTrackedDeletePaths (status: GraceStatus) (paths: string array) =
+        let comparer = stringComparerForWatchPathComparison watchPathComparison
+        let first = Dictionary<string, (FileSystemEntryType * RelativePath) option>(paths.Length, comparer)
+        let exact = Dictionary<string, (FileSystemEntryType * RelativePath) option>(paths.Length, StringComparer.Ordinal)
+
+        for path in paths do
+            first[path] <- None
+            exact[path] <- None
+
+        let mutable remaining = exact.Count
+
+        /// Keep the first compatible match and the first exact match, retaining the original tracked path for disk checks.
+        let remember entryType relativePath =
+            let key = normalizeRelativePath relativePath
+
+            match first.TryGetValue(key) with
+            | false, _ -> ()
+            | true, Some(FileSystemEntryType.File, _) when entryType = FileSystemEntryType.Directory -> ()
+            | true, previous ->
+                let tracked = Some(entryType, relativePath)
+
+                if previous.IsNone then
+                    first[key] <- tracked
+
+                match exact.TryGetValue(key) with
+                | true, None ->
+                    exact[key] <- tracked
+                    remaining <- remaining - 1
+                | _ -> ()
+
+        // A file wins even over an exact directory match. Stop early when every spelling has an exact file.
+        let directories = status.Index.Values
+        use iterator = directories.GetEnumerator()
+
+        while remaining > 0 && iterator.MoveNext() do
+            let files = iterator.Current.Files
+            let mutable i = 0
+
+            while remaining > 0 && i < files.Count do
+                remember FileSystemEntryType.File files[i].RelativePath
+                i <- i + 1
+
+        if remaining > 0 then
+            for directory in directories do
+                remember FileSystemEntryType.Directory directory.RelativePath
+
+        fun path -> exact[path] |> Option.orElse first[path]
+
+    /// Check the current kind for every tracked trigger, including repeated events whose disk state may have changed.
     let private deriveDeleteDifferences (status: GraceStatus) (statusTriggerSnapshot: StatusUpdateTriggerSnapshot array) =
         let differences = List<FileSystemDifference>()
 
-        for statusTrigger in statusTriggerSnapshot do
-            let relativePath = RelativePath statusTrigger.RelativePath
+        if statusTriggerSnapshot.Length > 0 then
+            let paths =
+                statusTriggerSnapshot
+                |> Array.map (fun trigger -> normalizeRelativePath trigger.RelativePath)
 
-            match trackedDeletedPathKind status statusTrigger.RelativePath with
-            | DeletedFile ->
-                let trackedFile =
-                    match tryFindTrackedFileWithComparison StringComparison.Ordinal status relativePath with
-                    | Some exactTrackedFile -> Some exactTrackedFile
-                    | None -> tryFindTrackedFileWithComparison watchPathComparison status relativePath
+            let tryFindTrackedPath = indexTrackedDeletePaths status paths
 
-                match trackedFile with
-                | Some trackedFile ->
-                    if not (finalPathMatchesEntryType FileSystemEntryType.File trackedFile.RelativePath) then
-                        differences.Add(FileSystemDifference.Create Delete FileSystemEntryType.File trackedFile.RelativePath)
-                | None ->
-                    if not (finalPathMatchesEntryType FileSystemEntryType.File relativePath) then
-                        differences.Add(FileSystemDifference.Create Delete FileSystemEntryType.File relativePath)
-            | DeletedDirectory ->
-                let trackedDirectoryRelativePath =
-                    match tryFindTrackedDirectoryWithComparison StringComparison.Ordinal status relativePath with
-                    | Some exactTrackedDirectory -> exactTrackedDirectory.RelativePath
-                    | None ->
-                        match tryFindTrackedDirectoryWithComparison watchPathComparison status relativePath with
-                        | Some trackedDirectory -> trackedDirectory.RelativePath
-                        | None -> relativePath
-
-                if not (finalPathMatchesEntryType FileSystemEntryType.Directory trackedDirectoryRelativePath) then
-                    differences.Add(FileSystemDifference.Create Delete FileSystemEntryType.Directory trackedDirectoryRelativePath)
-            | DeletedPathKindUnknown
-            | DeletedPathStatusUnavailable -> ()
+            for path in paths do
+                match tryFindTrackedPath path with
+                | Some(entryType, relativePath) when not (finalPathMatchesEntryType entryType relativePath) ->
+                    differences.Add(FileSystemDifference.Create Delete entryType relativePath)
+                | _ -> ()
 
         differences
 
@@ -2656,31 +2763,25 @@ module Watch =
     /// Retires evidence only for file states whose matching status paths reached a trusted terminal boundary.
     let private retireFileRecoveryEvidenceForPaths (relativePaths: seq<RelativePath>) =
         let normalizedRelativePaths = relativePaths |> Seq.map normalizeRelativePath |> Seq.toArray
+        let retainedEvidence = fileRecoveryEvidence.ToArray()
+        let pathIndex = indexRetirementPaths normalizedRelativePaths retainedEvidence.Length
 
-        for evidence in fileRecoveryEvidence.ToArray() do
+        for evidence in retainedEvidence do
             let evidenceRelativePath = relativePathForPendingFileWork evidence.Value
 
             if
                 pendingFileWorkMatchesCurrentScope evidence.Value
-                && (normalizedRelativePaths
-                    |> Array.exists (fun relativePath -> String.Equals(relativePath, normalizeRelativePath evidenceRelativePath, watchPathComparison)))
+                && matchesRetirementPath normalizedRelativePaths pathIndex evidenceRelativePath
             then
                 let mutable retiredEvidence = Unchecked.defaultof<PendingFileWorkSnapshot>
 
                 fileRecoveryEvidence.TryRemove(evidence.Key, &retiredEvidence) |> ignore
 
     /// Retires only the recovery evidence generation that a completed file status boundary actually accounted for.
-    let private retireFileRecoveryEvidenceForProcessedStatusFiles (processedFiles: seq<ProcessedFileStatusSnapshot>) =
-        let processedFileSnapshots = processedFiles |> Seq.toArray
-
+    let private retireFileRecoveryEvidenceForProcessedStatusFiles (completed: HashSet<struct (int64 * string)>) =
         for evidence in fileRecoveryEvidence.ToArray() do
             let evidenceRelativePath = relativePathForPendingFileWork evidence.Value
-
-            let accountedFor =
-                processedFileSnapshots
-                |> Array.exists (fun processedFile ->
-                    evidence.Value.Generation = processedFile.Generation
-                    && String.Equals(normalizeRelativePath evidenceRelativePath, normalizeRelativePath processedFile.RelativePath, watchPathComparison))
+            let accountedFor = completed.Contains(struct (evidence.Value.Generation, evidenceRelativePath))
 
             if pendingFileWorkMatchesCurrentScope evidence.Value && accountedFor then
                 (fileRecoveryEvidence :> ICollection<KeyValuePair<string, PendingFileWorkSnapshot>>).Remove(KeyValuePair(evidence.Key, evidence.Value))
@@ -2808,7 +2909,7 @@ module Watch =
             with ex ->
                 logToAnsiConsole
                     Colors.Error
-                    $"Unable to enumerate renamed directory {directoryPath}; status update will retry after file uploads can be queued. {Markup.Escape(ex.Message)}"
+                    $"Unable to enumerate renamed directory {directoryPath}; status update will retry after file uploads can be queued. {ex.Message}"
 
                 false
         else
@@ -5490,6 +5591,29 @@ module Watch =
         else
             Option.None
 
+    let private rebaseAndFileProcessing = new SemaphoreSlim(1, 1)
+
+    /// Serialize Watch's own Rebase and file processing, including the initial status read on either path.
+    let private withRebaseExclusion (work: unit -> Task<'a>) =
+        task {
+            do! rebaseAndFileProcessing.WaitAsync()
+
+            try
+                return! work ()
+            finally
+                rebaseAndFileProcessing.Release() |> ignore
+        }
+
+    /// A stopped Rebase leaves pending file events for a later pass. Do not scan or drain them yet.
+    let internal withWorkingTreeCapture deferred (work: unit -> Task<'a>) =
+        task {
+            match! Branch.tryAcquireWorkingTreeCapture () with
+            | None -> return deferred
+            | Some lease ->
+                use _capture = lease
+                return! work ()
+        }
+
     /// Runs the auto-rebase for a promotion of the trusted parent, unless Watch's branch identity changed first.
     let private rebaseAfterParentPromotion
         readStatus
@@ -5536,7 +5660,7 @@ module Watch =
                         tryParseAutomationEventGuidProperty "terminalPromotionReferenceId" envelope.DataJson
                         |> Option.filter (fun referenceId -> referenceId <> ReferenceId.Empty)
 
-                    do! rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription
+                    do! withRebaseExclusion (fun () -> rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription)
                 | None -> ()
             with ex ->
                 logToAnsiConsole Colors.Error $"Failed to process automation event payload for {envelope.EventType}: {Markup.Escape(ex.Message)}."
@@ -6964,17 +7088,28 @@ module Watch =
         (payload: CurrentBranchReferenceNotification)
         =
         task {
-            let! localSelfEchoConsumed = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+            let! completedLocalSave = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+            do! currentBranchMaterializationCoordinatorLane.WaitAsync()
 
-            if localSelfEchoConsumed then
-                retireCurrentBranchWaitTransition payload
+            try
+                // An earlier replay event may have replaced the root since this process completed the Save.
+                let localStatus = graceStatus
 
-                return
-                    { ReferenceId = payload.ReferenceId; Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed; Decision = None }
-            else
-                do! currentBranchMaterializationCoordinatorLane.WaitAsync()
+                if
+                    completedLocalSave
+                    && localStatus.RootDirectoryId = payload.DirectoryId
+                    && localStatus.RootDirectorySha256Hash = payload.Sha256Hash
+                    && localStatus.RootDirectoryBlake3Hash = payload.Blake3Hash
+                then
+                    retireCurrentBranchWaitTransition payload
 
-                try
+                    return
+                        {
+                            ReferenceId = payload.ReferenceId
+                            Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed
+                            Decision = None
+                        }
+                else
                     let! outcome = processCurrentBranchMaterializationNotification clients payload
 
                     match outcome.Reason with
@@ -6983,8 +7118,8 @@ module Watch =
                     | _ -> retireCurrentBranchWaitTransition payload
 
                     return outcome
-                finally
-                    currentBranchMaterializationCoordinatorLane.Release() |> ignore
+            finally
+                currentBranchMaterializationCoordinatorLane.Release() |> ignore
         }
 
     /// Names the terminal result of one cursor-backed replay wake.
@@ -9276,15 +9411,11 @@ module Watch =
                         let canceledFileUploadDeleteRelativePathsForStatus = canceledFileUploadDeleteRelativePathsSnapshot ()
                         let processedFileStatusSnapshotsForStatus = processedFileRelativePathsPendingStatusSnapshot ()
 
-                        let processedFileRelativePathsForStatus = List<RelativePath>()
-
-                        for processedFile in processedFileStatusSnapshotsForStatus do
-                            let alreadyCaptured =
-                                processedFileRelativePathsForStatus.Exists(fun relativePath ->
-                                    String.Equals(normalizeRelativePath relativePath, normalizeRelativePath processedFile.RelativePath, watchPathComparison))
-
-                            if not alreadyCaptured then
-                                processedFileRelativePathsForStatus.Add(processedFile.RelativePath)
+                        let processedFileRelativePathsForStatus =
+                            processedFileStatusSnapshotsForStatus
+                            |> Seq.map (fun processedFile -> processedFile.RelativePath)
+                            |> distinctNormalizedRelativePathsForWatch
+                            |> List<RelativePath>
 
                         let startupPendingDifferences = pendingStatusDifferencesSnapshot ()
 
@@ -9477,7 +9608,8 @@ module Watch =
 
                                     clearPendingStatusDifferences (mergeStatusDifferences pendingDifferencesToClear statusDifferencesForApply.Resolved)
                                     clearStartupReplaySequences (mergeStatusDifferences pendingDifferencesToClear statusDifferencesForApply.Resolved)
-                                    clearProcessedFileRelativePathsPendingStatus processedFileStatusSnapshotsForStatus
+                                    let completed = completedFileStatusGenerations processedFileStatusSnapshotsForStatus
+                                    clearProcessedFileRelativePathsPendingStatus completed
 
                                     let trustedFileStatusPaths =
                                         seq {
@@ -9489,7 +9621,7 @@ module Watch =
                                                 |> Seq.map (fun difference -> difference.RelativePath)
                                         }
 
-                                    retireFileRecoveryEvidenceForProcessedStatusFiles processedFileStatusSnapshotsForStatus
+                                    retireFileRecoveryEvidenceForProcessedStatusFiles completed
                                     retireFileRecoveryEvidenceForPaths trustedFileStatusPaths
 
                                     removeUploadedFileVersionsForPaths (
@@ -9501,8 +9633,9 @@ module Watch =
                             else
                                 clearPendingStatusDifferences pendingDifferencesToClear
                                 clearStartupReplaySequences pendingDifferencesToClear
-                                clearProcessedFileRelativePathsPendingStatus processedFileStatusSnapshotsForStatus
-                                retireFileRecoveryEvidenceForProcessedStatusFiles processedFileStatusSnapshotsForStatus
+                                let completed = completedFileStatusGenerations processedFileStatusSnapshotsForStatus
+                                clearProcessedFileRelativePathsPendingStatus completed
+                                retireFileRecoveryEvidenceForProcessedStatusFiles completed
 
                                 logToAnsiConsole
                                     Colors.Important
@@ -9625,8 +9758,8 @@ module Watch =
             applyGraceStatusIncrementalClient
             updateGraceWatchInterprocessFileClient
 
-    /// Coordinates process changed files behavior for this CLI command path.
-    let processChangedFiles () =
+    /// Drain local file work while the working tree is available for capture.
+    let private processAvailableFiles () =
         processChangedFilesWithGuardedClients
             readGraceStatusMeta
             readGraceStatusFile
@@ -9636,6 +9769,9 @@ module Watch =
             updateGraceStatusFromDifferences
             applyGraceStatusIncrementalAndRecordRevision
             updateGraceWatchInterprocessFile
+
+    /// Keep the working-directory lease through the final status write, then release it before replay.
+    let processChangedFiles () = withWorkingTreeCapture () processAvailableFiles
 
     /// Coordinates queue startup difference for watch behavior for this CLI command path.
     let internal queueStartupDifferenceForWatch (difference: FileSystemDifference) =
@@ -9869,7 +10005,7 @@ module Watch =
 
                 if startupRecovery.CompatibleReplayRows.Length > 0 then
                     graceStatus <- GraceStatus.Default
-                    do! processChangedFilesClient ()
+                    do! withRebaseExclusion processChangedFilesClient
 
             if attemptedStartupCompletion && not (hasPendingWatchWorkExceptManual ()) then
                 promoteStartupModeIfRecoverySucceeded ()
@@ -9935,8 +10071,13 @@ module Watch =
             let localWorkWasPending = hasPendingWork ()
             let resyncWasPending = isResyncPending ()
 
-            do! refreshGraceStatusIfChanged ()
-            do! processChangedFilesClient ()
+            do!
+                withRebaseExclusion (fun () ->
+                    task {
+                        do! refreshGraceStatusIfChanged ()
+                        do! processChangedFilesClient ()
+                    })
+
             do! completeStartupRecovery ()
 
             if
@@ -10264,9 +10405,12 @@ module Watch =
                                         task {
                                             let referenceId = ReferenceId.NewGuid()
 
-                                            let! _ = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
+                                            let! result = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
 
-                                            ()
+                                            if result <> 0 then
+                                                logToAnsiConsole
+                                                    Colors.Error
+                                                    "Automatic rebase failed. Watch will continue without retrying this notification."
                                         })
                                     envelope)
                                 :> Task
@@ -10370,7 +10514,9 @@ module Watch =
 
                     let! startupScan =
                         if isGraceWatchScanLegal (currentGraceWatchRuntimeMode ()) then
-                            tryScanForDifferencesWithWatchIgnoreSnapshot graceStatus
+                            withRebaseExclusion (fun () ->
+                                withWorkingTreeCapture (Error "Rebase has not finished updating the working directory.") (fun () ->
+                                    tryScanForDifferencesWithWatchIgnoreSnapshot graceStatus))
                         else
                             logToAnsiConsole Colors.Verbose $"Grace Watch skipped startup scan while runtime mode is {currentGraceWatchRuntimeMode ()}."
 
@@ -10408,7 +10554,7 @@ module Watch =
                         task {
                             adoptSavedConfigurationVersion ()
                             use _ = holdConfigurationVersionForWatchStatus ()
-                            do! processChangedFiles ()
+                            do! withRebaseExclusion processChangedFiles
 
                             do!
                                 completeStartupRecoveryIfPendingWorkDrainedWithReplay

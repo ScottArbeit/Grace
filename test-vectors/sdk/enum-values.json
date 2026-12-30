@@ -1,0 +1,165 @@
+{
+  "ApprovalPolicy": {
+    "Class": "ApprovalPolicy",
+    "ApprovalPolicyId": "00000000-0000-0000-0000-000000000000",
+    "Version": 1,
+    "Name": "",
+    "Subject": "",
+    "Scope": {
+      "OwnerId": "00000000-0000-0000-0000-000000000000",
+      "OrganizationId": "00000000-0000-0000-0000-000000000000",
+      "RepositoryId": "00000000-0000-0000-0000-000000000000",
+      "TargetBranchId": "00000000-0000-0000-0000-000000000000",
+      "PromotionSetId": null,
+      "StepsComputationAttempt": null,
+      "ApprovalPolicyId": null,
+      "ApprovalPolicyVersion": null
+    },
+    "RequiredResponder": "",
+    "NotificationUrl": {
+      "Url": "https://example.invalid/notify",
+      "Safety": "publicHttps"
+    },
+    "TimeoutSeconds": 60,
+    "OnTimeout": "reject",
+    "Status": "disabled",
+    "CreatedBy": "",
+    "CreatedAt": "2000-01-01T00:00:00Z",
+    "UpdatedAt": "2026-12-28T12:00:00Z"
+  },
+  "FileVersion": {
+    "Class": "FileVersion",
+    "RelativePath": "src/large.bin",
+    "Sha256Hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "Blake3Hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "IsBinary": true,
+    "Size": 4096,
+    "CreatedAt": "2026-12-28T12:00:00Z",
+    "BlobUri": "https://example.invalid/blob",
+    "ContentReference": {
+      "Class": "FileContentReference",
+      "ReferenceType": "wholeFileContent",
+      "Manifest": null
+    },
+    "GetObjectFileName": "large_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin",
+    "RelativeDirectory": "src"
+  },
+  "Repository": {
+    "Class": "RepositoryDto",
+    "RepositoryId": "11111111-2222-3333-4444-555555555555",
+    "OwnerId": "00000000-0000-0000-0000-000000000000",
+    "OrganizationId": "00000000-0000-0000-0000-000000000000",
+    "RepositoryName": "Sample",
+    "ObjectStorageProvider": "azureBlobStorage",
+    "StoragePoolId": "default",
+    "StorageAccountName": "",
+    "StorageContainerName": "grace-objects",
+    "RepositoryType": "private",
+    "RepositoryStatus": "active",
+    "AnonymousAccess": false,
+    "AllowsLargeFiles": false,
+    "DefaultServerApiVersion": "latest",
+    "DefaultBranchName": "main",
+    "LogicalDeleteDays": 30,
+    "SaveDays": 7,
+    "CheckpointDays": 365,
+    "DirectoryVersionCacheDays": 1,
+    "DiffCacheDays": 1,
+    "Description": "",
+    "RecordSaves": true,
+    "ConflictResolutionPolicy": {
+      "conflictsAllowed": 0.8
+    },
+    "ManifestEligibilityPolicy": {
+      "Class": "ManifestEligibilityPolicy",
+      "ThresholdBytes": 1048576,
+      "BinaryScanBytes": 8192
+    },
+    "CreatedAt": "2000-01-01T00:00:00Z",
+    "InitializedAt": null,
+    "UpdatedAt": null,
+    "DeletedAt": null,
+    "DeleteReason": ""
+  },
+  "S3Repository": {
+    "Class": "RepositoryDto",
+    "RepositoryId": "11111111-2222-3333-4444-555555555555",
+    "OwnerId": "00000000-0000-0000-0000-000000000000",
+    "OrganizationId": "00000000-0000-0000-0000-000000000000",
+    "RepositoryName": "Sample",
+    "ObjectStorageProvider": "awsS3",
+    "StoragePoolId": "default",
+    "StorageAccountName": "",
+    "StorageContainerName": "grace-objects",
+    "RepositoryType": "private",
+    "RepositoryStatus": "active",
+    "AnonymousAccess": false,
+    "AllowsLargeFiles": false,
+    "DefaultServerApiVersion": "latest",
+    "DefaultBranchName": "main",
+    "LogicalDeleteDays": 30,
+    "SaveDays": 7,
+    "CheckpointDays": 365,
+    "DirectoryVersionCacheDays": 1,
+    "DiffCacheDays": 1,
+    "Description": "",
+    "RecordSaves": true,
+    "ConflictResolutionPolicy": {
+      "conflictsAllowed": 0.8
+    },
+    "ManifestEligibilityPolicy": {
+      "Class": "ManifestEligibilityPolicy",
+      "ThresholdBytes": 1048576,
+      "BinaryScanBytes": 8192
+    },
+    "CreatedAt": "2000-01-01T00:00:00Z",
+    "InitializedAt": null,
+    "UpdatedAt": null,
+    "DeletedAt": null,
+    "DeleteReason": ""
+  },
+  "UploadSession": {
+    "Class": "UploadSessionDto",
+    "UploadSessionId": "11111111-2222-3333-4444-555555555555",
+    "OwnerId": "00000000-0000-0000-0000-000000000000",
+    "OrganizationId": "00000000-0000-0000-0000-000000000000",
+    "RepositoryId": "00000000-0000-0000-0000-000000000000",
+    "StoragePoolId": "pool",
+    "AuthorizedScope": "src",
+    "FileContentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ExpectedSize": 0,
+    "ChunkingSuiteId": "suite",
+    "SamplingPolicySnapshot": "sample",
+    "LifecycleState": "finalized",
+    "StartedAt": "2026-12-28T11:55:00Z",
+    "CompletedAt": "2026-12-28T12:00:00Z",
+    "FinalizedManifestAddress": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "FinalizedManifest": {
+      "Class": "FileManifest",
+      "ManifestAddress": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "Size": 0,
+      "Blocks": [],
+      "ChunkingSuiteId": "suite",
+      "FileContentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "StoragePoolId": "pool"
+    },
+    "LibraryPreparation": {
+      "OperationId": "11111111-2222-3333-4444-555555555555",
+      "PrincipalId": "test",
+      "ExpectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "BlockUploadIntents": [],
+    "ConfirmedBlockUploads": [],
+    "DedupeDiscovery": {
+      "OperationId": "discover",
+      "ExpiresAt": "2026-12-28T12:00:00Z",
+      "MinimumReuseRunLength": 1,
+      "Hints": []
+    },
+    "ClaimedReuseRanges": [],
+    "CleanupReminderScheduledAt": "2026-12-28T12:00:00Z",
+    "CleanupReminderOperationId": "cleanup",
+    "LastOperationId": "finish",
+    "BranchId": "11111111-2222-3333-4444-555555555555"
+  }
+}

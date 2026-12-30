@@ -1106,7 +1106,17 @@ module Review =
 
         result
 
-    /// Implements execute candidate retry for the server request pipeline.
+    /// Only Recompute can report a PromotionSet conflict. Queue failures keep their original status.
+    let private recomputeFailure (error: GraceError) =
+        let status =
+            if error.Error = Grace.Actors.PromotionSet.OperationInProgress then
+                StatusCodes.Status409Conflict
+            else
+                StatusCodes.Status400BadRequest
+
+        Error(status, error)
+
+    /// Recomputes the candidate before initializing or adding work to its queue.
     let internal executeCandidateRetry (context: HttpContext) (identity: CandidateIdentityProjection) (promotionSet: PromotionSetDto) =
         task {
             let graceIds = getGraceIds context
@@ -1116,7 +1126,7 @@ module Review =
             let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSet.PromotionSetId graceIds.RepositoryId correlationId
 
             match! promotionSetActorProxy.Recompute (Option.Some "candidate retry") metadata with
-            | Error error -> return Error error
+            | Error error -> return recomputeFailure error
             | Ok result when
                 result.Properties.ContainsKey("Status")
                 && string result.Properties["Status"] = "Succeeded"
@@ -1139,6 +1149,7 @@ module Review =
                         if String.IsNullOrWhiteSpace(snapshotId) then
                             return
                                 Error(
+                                    StatusCodes.Status400BadRequest,
                                     GraceError.Create "Candidate retry requires queue initialization, but policy snapshot context is unavailable." correlationId
                                 )
                         else
@@ -1150,7 +1161,7 @@ module Review =
                                     (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId))
                                     initializeMetadata
                             with
-                            | Error error -> return Error error
+                            | Error error -> return Error(StatusCodes.Status400BadRequest, error)
                             | Ok _ ->
                                 appliedOperations <- appliedOperations @ [ "Queue.Initialize" ]
 
@@ -1158,10 +1169,11 @@ module Review =
                                 | Ok _ ->
                                     appliedOperations <- appliedOperations @ [ "Queue.Enqueue" ]
                                     return Ok(createCandidateActionResult identity "retry" appliedOperations [])
-                                | Error error -> return Error error
+                                | Error error -> return Error(StatusCodes.Status400BadRequest, error)
                     | Option.None ->
                         return
                             Error(
+                                StatusCodes.Status400BadRequest,
                                 GraceError.Create "Candidate retry requires queue initialization, but no policy snapshot is currently available." correlationId
                             )
                 else
@@ -1169,7 +1181,7 @@ module Review =
                     | Ok _ ->
                         appliedOperations <- appliedOperations @ [ "Queue.Enqueue" ]
                         return Ok(createCandidateActionResult identity "retry" appliedOperations [])
-                    | Error error -> return Error error
+                    | Error error -> return Error(StatusCodes.Status400BadRequest, error)
         }
 
     /// Implements execute candidate cancel for the server request pipeline.
@@ -1213,7 +1225,7 @@ module Review =
                                 "Gate-specific validation trigger is unavailable; requested deterministic promotion-set recompute instead."
                             ]
                     )
-            | Error error -> return Error error
+            | Error error -> return recomputeFailure error
         }
 
     /// Resolves candidate identity mapping to the underlying PromotionSet identity.
@@ -1456,9 +1468,9 @@ module Review =
                                 |> enrichCandidateReturnValue context parameters
 
                             return! context |> result200Ok returnValue
-                        | Error error ->
+                        | Error(status, error) ->
                             let candidateError = enrichCandidateError context parameters error
-                            return! context |> result400BadRequest candidateError
+                            return! context |> returnResult status candidateError
                 with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
@@ -1541,9 +1553,9 @@ module Review =
                                     |> enrichCandidateReturnValue context parameters
 
                                 return! context |> result200Ok returnValue
-                            | Error error ->
+                            | Error(status, error) ->
                                 let candidateError = enrichCandidateError context parameters error
-                                return! context |> result400BadRequest candidateError
+                                return! context |> returnResult status candidateError
                 with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId

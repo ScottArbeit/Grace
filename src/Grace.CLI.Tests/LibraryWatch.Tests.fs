@@ -17,19 +17,21 @@ open System.Threading.Tasks
 module LibraryLockRetryTests =
 
     /// Release the file without another observation, or keep it locked through a reconnect at the maximum delay.
-    let private simulate observed otherEdit incompletePull reconnect =
+    let private simulate observed editDuration incompletePull reconnect =
         task {
             let start = DateTime.UnixEpoch
             let catalog = LibraryCatalogDto.CreateInitial(Guid.Empty, NodaTime.Instant.FromUnixTimeTicks(0L), "watch")
             let pending = Collections.Concurrent.ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
             let calls = List<int>()
+            let classifiedEdits = List<int>()
             let registrations = List<int>()
             let mutable second = 0
             let mutable wake = 0
             let mutable locked = true
             let mutable catchingUp = true
 
-            if observed then pending["Library/HELD.txt"] <- ()
+            if observed then
+                pending["Library/HELD.txt"] <- ()
 
             let registration =
                 LibraryWatch.Registration(
@@ -64,16 +66,24 @@ module LibraryLockRetryTests =
                     EnsureRegistered = registration.EnsureRegistered
                     Classify =
                         fun () ->
-                            if not locked then pending.TryRemove("Library/held.txt") |> ignore
-                            pending.TryRemove("Library/other.txt") |> ignore
+                            if not locked then
+                                pending.TryRemove("Library/held.txt") |> ignore
+
+                            if pending.TryRemove("Library/other.txt") |> fst then
+                                classifiedEdits.Add second
+
                             Task.CompletedTask
                     Run =
                         fun () ->
                             calls.Add second
                             catchingUp <- locked
+                            let captured = classifiedEdits.Contains second
 
                             let capture: LibrarySynchronization.CaptureOutcome =
-                                { Captured = false; DeferredName = false; LockedPaths = if locked then [ "Library/held.txt" ] else [] }
+                                { Captured = captured; DeferredName = false; LockedPaths = if locked then [ "Library/held.txt" ] else [] }
+
+                            if captured then
+                                second <- second + Option.defaultValue 0 editDuration
 
                             LibrarySynchronization.watchRetryPaths (not incompletePull || second > 0) 0 capture
                             |> Task.FromResult
@@ -86,10 +96,12 @@ module LibraryLockRetryTests =
 
             let mutable state = LibraryWatch.initialState start catalog
 
-            for tick in 0 .. (if reconnect then 617 else 40) do
-                second <- tick
-                if second = 16 && not reconnect then locked <- false
-                if second = 7 && otherEdit then pending["Library/other.txt"] <- ()
+            while second <= (if reconnect then 617 else 40) do
+                if second = 18 && not reconnect then
+                    locked <- false
+
+                if second = 7 && Option.isSome editDuration then
+                    pending["Library/other.txt"] <- ()
 
                 if reconnect && second = 316 then
                     registration.Reconnected()
@@ -98,8 +110,14 @@ module LibraryLockRetryTests =
                 let woke = Interlocked.Exchange(&wake, 0) = 1
                 let! next = LibraryWatch.tick ports CancellationToken.None (LibraryWatch.hasNewObservation pending state) woke state
                 state <- next
+                second <- second + 1
 
-            if not reconnect then Assert.That(pending, Is.Empty)
+            if Option.isSome editDuration then
+                Assert.That(classifiedEdits, Is.EqualTo([ 7 ]))
+
+            if not reconnect then
+                Assert.That(pending, Is.Empty)
+
             return calls, registrations
         }
 
@@ -107,7 +125,7 @@ module LibraryLockRetryTests =
     [<TestCase(false); TestCase(true)>]
     let ``a persistent lock spaces syncs until the file becomes readable`` observed =
         task {
-            let! calls, _ = simulate observed false false false
+            let! calls, _ = simulate observed None false false
             Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35 ]))
         }
 
@@ -122,15 +140,23 @@ module LibraryLockRetryTests =
     [<Test>]
     let ``a lock never delays a different edit or the next page`` () =
         task {
-            let! calls, _ = simulate true true true false
+            let! calls, _ = simulate true (Some 0) true false
             Assert.That(calls |> Seq.take 4, Is.EqualTo([ 0; 1; 6; 7 ]))
+        }
+
+    /// The edit finishes at 17, past the old deadline of 15. Release at 18 without a hint and wait until 37.
+    [<Test>]
+    let ``a slow unrelated edit gets one run before the locked file retries`` () =
+        task {
+            let! calls, _ = simulate true (Some 10) false false
+            Assert.That(calls, Is.EqualTo([ 0; 5; 7; 37 ]))
         }
 
     /// Reconnect must restore hints on the next tick, then the same persistent lock still waits five minutes.
     [<Test>]
     let ``reconnect wakes registration once during a five minute lock delay`` () =
         task {
-            let! calls, registrations = simulate true false false true
+            let! calls, registrations = simulate true None false true
             Assert.That(registrations, Is.EqualTo([ 0; 316 ]))
             Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35; 75; 155; 315; 316; 616 ]))
         }
@@ -251,7 +277,10 @@ module LibraryWatchTests =
 
             for second in 0..125 do
                 now <- DateTime.UnixEpoch.AddSeconds(float second)
-                if second = 61 then remote <- empty
+
+                if second = 61 then
+                    remote <- empty
+
                 let! next = LibraryWatch.tick timer CancellationToken.None false false state
                 state <- next
                 Assert.That(calls.CatalogReads, Is.EqualTo(second / 60), $"second {second}")
@@ -373,7 +402,10 @@ module LibraryWatchTests =
                 let active = { timer with ReadStatus = fun () -> Task.FromResult status }
                 let before = calls.Runs
                 let! next = LibraryWatch.tick active CancellationToken.None false (second = 10) state
-                if calls.Runs > before then runs.Add second
+
+                if calls.Runs > before then
+                    runs.Add second
+
                 state <- next
 
             Assert.That(runs, Is.EqualTo([ 0; 2; 3; 4; 10; 70 ]))
@@ -423,8 +455,7 @@ module LibraryWatchTests =
 
             /// Use the normal scan and SQLite insert without submitting to a server.
             let capture () =
-                LibrarySynchronization.captureSaved configuration
-                |> ignore
+                LibrarySynchronization.captureSaved configuration |> ignore
 
                 Task.CompletedTask
 
@@ -459,20 +490,7 @@ module LibraryWatchTests =
             [ 0; 1; 2; 3; 6; 7; 50 ]
             |> List.map (fun failures -> (LibraryWatch.retryDelay failures).TotalSeconds)
 
-        Assert.That(
-            seconds,
-            Is.EqualTo(
-                [
-                    0.0
-                    5.0
-                    10.0
-                    20.0
-                    160.0
-                    300.0
-                    300.0
-                ]
-            )
-        )
+        Assert.That(seconds, Is.EqualTo([ 0.0; 5.0; 10.0; 20.0; 160.0; 300.0; 300.0 ]))
 
     /// A failed catalog read never stops Watch, keeps the last catalog and is shown in status, whatever the copy's participation.
     [<TestCase("enabled"); TestCase("paused"); TestCase("disabled")>]
@@ -560,7 +578,8 @@ module LibraryWatchTests =
                 let! next = LibraryWatch.tick tickPorts CancellationToken.None false false state
                 state <- next
 
-                if calls.Runs > before then runsAt.Add second
+                if calls.Runs > before then
+                    runsAt.Add second
 
                 second <- second + 1
 
@@ -718,8 +737,8 @@ module LibraryWatchTests =
             try
                 let! _ = LibraryWatch.tick tickPorts cancellation.Token false false (LibraryWatch.initialState now startup)
                 Assert.Fail("Cancellation of Watch must propagate.")
-            with
-            | :? OperationCanceledException -> ()
+            with :? OperationCanceledException ->
+                ()
 
             let! status = LibrarySynchronization.status configuration
             Assert.That(status.LastError, Is.EqualTo(None))
@@ -739,11 +758,7 @@ module LibraryWatchTests =
             let! next = LibraryWatch.tick tickPorts CancellationToken.None false false (LibraryWatch.initialState now startup)
             Assert.That(next.Catalog, Is.EqualTo(changed))
 
-            Assert.That(
-                calls.Logs
-                |> Seq.exists (fun line -> line.Contains("Library catalog changed")),
-                Is.True
-            )
+            Assert.That(calls.Logs |> Seq.exists (fun line -> line.Contains("Library catalog changed")), Is.True)
         }
 
     /// Status text names the failure, the affected path and the next step, after the unchanged participation line.
