@@ -9453,8 +9453,9 @@ components:
         ObjectKey:
           type: string
         ETag:
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
       required:
         - StorageAccountName
         - StorageContainerName
@@ -9616,11 +9617,13 @@ components:
         StartedAt:
           $ref: '#/components/schemas/Instant'
         CompletedAt:
-          nullable: true
-          $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         FinalizedManifestAddress:
-          nullable: true
-          $ref: '#/components/schemas/ManifestAddress'
+          anyOf:
+            - $ref: '#/components/schemas/ManifestAddress'
+            - type: 'null'
         BlockUploadIntents:
           type: array
           items:
@@ -9630,21 +9633,25 @@ components:
           items:
             $ref: '#/components/schemas/ConfirmedBlockUpload'
         DedupeDiscovery:
-          nullable: true
-          $ref: '#/components/schemas/DedupeDiscoverySnapshot'
+          anyOf:
+            - $ref: '#/components/schemas/DedupeDiscoverySnapshot'
+            - type: 'null'
         ClaimedReuseRanges:
           type: array
           items:
             $ref: '#/components/schemas/ClaimedReuseRange'
         CleanupReminderScheduledAt:
-          nullable: true
-          $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         CleanupReminderOperationId:
-          nullable: true
-          $ref: '#/components/schemas/UploadSessionOperationId'
+          anyOf:
+            - $ref: '#/components/schemas/UploadSessionOperationId'
+            - type: 'null'
         LastOperationId:
-          nullable: true
-          $ref: '#/components/schemas/UploadSessionOperationId'
+          anyOf:
+            - $ref: '#/components/schemas/UploadSessionOperationId'
+            - type: 'null'
       required:
         - Class
         - UploadSessionId

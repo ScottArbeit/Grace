@@ -560,11 +560,13 @@ UploadSessionDto:
     StartedAt:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
     CompletedAt:
-      nullable: true
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+      anyOf:
+        - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        - type: 'null'
     FinalizedManifestAddress:
-      nullable: true
-      $ref: '#/ManifestAddress'
+      anyOf:
+        - $ref: '#/ManifestAddress'
+        - type: 'null'
     BlockUploadIntents:
       type: array
       items:
@@ -574,21 +576,25 @@ UploadSessionDto:
       items:
         $ref: '#/ConfirmedBlockUpload'
     DedupeDiscovery:
-      nullable: true
-      $ref: '#/DedupeDiscoverySnapshot'
+      anyOf:
+        - $ref: '#/DedupeDiscoverySnapshot'
+        - type: 'null'
     ClaimedReuseRanges:
       type: array
       items:
         $ref: '#/ClaimedReuseRange'
     CleanupReminderScheduledAt:
-      nullable: true
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+      anyOf:
+        - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        - type: 'null'
     CleanupReminderOperationId:
-      nullable: true
-      $ref: '#/UploadSessionOperationId'
+      anyOf:
+        - $ref: '#/UploadSessionOperationId'
+        - type: 'null'
     LastOperationId:
-      nullable: true
-      $ref: '#/UploadSessionOperationId'
+      anyOf:
+        - $ref: '#/UploadSessionOperationId'
+        - type: 'null'
   required:
     - Class
     - UploadSessionId
@@ -932,8 +938,7 @@ ContentBlockStoragePlacement:
     ObjectKey:
       type: string
     ETag:
-      type: string
-      nullable: true
+      type: [string, 'null']
   required:
     - StorageAccountName
     - StorageContainerName
