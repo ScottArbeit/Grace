@@ -219,6 +219,23 @@ type WebhookRulesActorTests() =
             let! _ = send store (WebhookRuleCommand.SetStatus(enabled.WebhookRuleId, WebhookRuleStatus.Deleted, later))
             let! saved = readAfterRestart store
             Assert.That(saved, Is.EqualTo [| { enabled with Status = WebhookRuleStatus.Deleted; UpdatedAt = Some later } |])
+
+            // Even a write of the same document would fail here.
+            store.WriteOutcome <- FailBeforeCommit
+            let! stale = send store (WebhookRuleCommand.Update { enabled with Name = "stale" })
+            Assert.That(stale, Is.EqualTo None)
+
+            for status in
+                [
+                    WebhookRuleStatus.Enabled
+                    WebhookRuleStatus.Disabled
+                    WebhookRuleStatus.Deleted
+                ] do
+                let! result = send store (WebhookRuleCommand.SetStatus(enabled.WebhookRuleId, status, later))
+                Assert.That(result, Is.EqualTo None)
+
+            let! unchanged = readAfterRestart store
+            Assert.That(unchanged, Is.EqualTo saved)
         }
 
     /// Failure 5. Only a Repository with no document has no rules.

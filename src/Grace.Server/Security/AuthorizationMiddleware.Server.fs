@@ -428,9 +428,10 @@ module AuthorizationMiddleware =
     /// Checks the permission a route resolves from its request, giving up at `deadline`. A route with a time budget
     /// passes its deadline so the permission check and its reads share one budget; a check the deadline cuts short is
     /// a retryable 503, not a decision.
-    let requiresPermissionResolvedWithin
+    let private checkResolvedPermission
         (deadline: HttpContext -> CancellationToken)
-        (resolve: HttpContext -> Task<Result<(Operation * Resource) * (Operation * Resource) option, GraceError>>)
+        (answerError: 'error -> HttpFunc)
+        (resolve: HttpContext -> Task<Result<(Operation * Resource) * (Operation * Resource) option, 'error>>)
         : HttpHandler
         =
         fun next context ->
@@ -445,7 +446,7 @@ module AuthorizationMiddleware =
                     let! resolved = resolve context
 
                     match resolved with
-                    | Error error -> return! context |> result400BadRequest error
+                    | Error error -> return! answerError error context
                     | Ok permissions ->
                         let principals = PrincipalMapper.getPrincipals context.User
                         let principalSummary = formatPrincipals principals
@@ -478,6 +479,23 @@ module AuthorizationMiddleware =
                             return! answerDenial visibility reason next context
                         | Some((operation, resource), (CouldNotEvaluate ex, _)) -> return! permissionUnavailable context operation resource ex next context
             }
+
+    /// Existing routes report a resolution error as a bad request.
+    let requiresPermissionResolvedWithin deadline (resolve: HttpContext -> Task<Result<(Operation * Resource) * (Operation * Resource) option, GraceError>>) =
+        checkResolvedPermission deadline result400BadRequest resolve
+
+    /// A valid ID with no stored scope ends the request here. Deleted items still require permission on their stored scope.
+    let requiresStoredMutationPermission (resolve: HttpContext -> Task<Result<Operation * Resource, GraceError option>>) : HttpHandler =
+        checkResolvedPermission
+            (fun _ -> CancellationToken.None)
+            (function
+            | None -> result404NotFound
+            | Some error -> result400BadRequest error)
+            (fun context ->
+                task {
+                    let! resolved = resolve context
+                    return Result.map (fun permission -> permission, None) resolved
+                })
 
     /// Handles the Grace Server requires permission resolved request.
     let requiresPermissionResolved (resolve: HttpContext -> Task<Result<Operation * Resource, GraceError>>) : HttpHandler =

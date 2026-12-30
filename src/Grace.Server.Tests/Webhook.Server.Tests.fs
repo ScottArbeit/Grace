@@ -282,10 +282,52 @@ type WebhookApiIntegrationTests() =
             Assert.That(disabled.Status, Is.EqualTo(WebhookRuleStatus.Disabled))
             Assert.That(disabled.UpdatedAt.IsSome, Is.True)
 
+            let edit = WebhookTestHelpers.updateRuleParameters repositoryId branchId (string created.WebhookRuleId)
+            let! editedResponse = adminClient.PostAsync("/webhook/rule/update", createJsonContent edit)
+            Assert.That(editedResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            let! edited = WebhookTestHelpers.readEnvelopeAsync<WebhookRule> editedResponse
+            Assert.That(edited.Name, Is.EqualTo(edit.Name))
+            Assert.That(edited.Status, Is.EqualTo(WebhookRuleStatus.Disabled))
+
             let! deleteResponse = adminClient.PostAsync("/webhook/rule/delete", createJsonContent deleteParameters)
             Assert.That(deleteResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! deleted = WebhookTestHelpers.readEnvelopeAsync<WebhookRule> deleteResponse
             Assert.That(deleted.Status, Is.EqualTo(WebhookRuleStatus.Deleted))
+
+            // A stale edit or repeated Delete must leave every field, including UpdatedAt, unchanged.
+            for id, expected in
+                [
+                    string created.WebhookRuleId, HttpStatusCode.NotFound
+                    string (Guid.NewGuid()), HttpStatusCode.NotFound
+                    "invalid", HttpStatusCode.BadRequest
+                ] do
+                for action in
+                    [
+                        "enable"
+                        "disable"
+                        "update"
+                        "delete"
+                    ] do
+                    let request = WebhookTestHelpers.updateRuleParameters repositoryId branchId id
+                    use! response = adminClient.PostAsync($"/webhook/rule/{action}", createJsonContent request)
+                    Assert.That(response.StatusCode, Is.EqualTo(expected), $"{action} {id}")
+
+            let! after = adminClient.PostAsync("/webhook/rule/show", createJsonContent showParameters)
+            Assert.That(after.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            let! shown = WebhookTestHelpers.readEnvelopeAsync<WebhookRule> after
+            Assert.That(shown, Is.EqualTo(deleted))
+
+            for includeDeleted in [ false; true ] do
+                let query = WebhookTestHelpers.listRuleParameters repositoryId branchId
+                query.IncludeDeleted <- includeDeleted
+                let! response = adminClient.PostAsync("/webhook/rule/list", createJsonContent query)
+                let! items = WebhookTestHelpers.readEnvelopeAsync<WebhookRule array> response
+
+                let matches =
+                    items
+                    |> Array.filter (fun item -> item.WebhookRuleId = created.WebhookRuleId)
+
+                Assert.That(matches, Is.EqualTo(if includeDeleted then [| deleted |] else [||]))
         }
 
     /// Verifies every Grace.SDK WebhookRule and WebhookDelivery method reads the running server's GraceReturnValue envelopes.
