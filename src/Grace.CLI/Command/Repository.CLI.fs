@@ -1093,6 +1093,23 @@ module Repository =
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
 
+    /// A count limit can leave a Branch in the table without its parent or the Promotion needed for comparison.
+    let internal branchTableRows (branches: seq<Grace.Types.Branch.BranchDto>) =
+        let rows = branches |> Seq.toArray
+        let byId = Dictionary<BranchId, Grace.Types.Branch.BranchDto>()
+
+        for branch in rows do
+            byId.TryAdd(branch.BranchId, branch) |> ignore
+
+        rows.OrderBy(fun branch -> branch.UpdatedAt)
+        |> Seq.map (fun branch ->
+            if branch.ParentBranchId = Constants.DefaultParentBranchId then
+                branch, "root", Some(branch.BasedOn.ReferenceId = branch.LatestPromotion.ReferenceId)
+            else
+                match byId.TryGetValue(branch.ParentBranchId) with
+                | true, parent -> branch, parent.BranchName, Some(branch.BasedOn.ReferenceId = parent.LatestPromotion.ReferenceId)
+                | _ -> branch, "unknown", None)
+
     /// Repository.GetBranches subcommand definition
     type GetBranches() =
         inherit AsynchronousCommandLineAction()
@@ -1159,63 +1176,25 @@ module Repository =
                                 )
                                 |> ignore
 
-                                let allBranches = returnValue.ReturnValue
-
-                                // Get the parent branch names and latest promotions for all branches
-                                let parents =
-                                    allBranches.Select(fun branch ->
-                                        {|
-                                            BranchId = branch.BranchId
-                                            BranchName =
-                                                if branch.ParentBranchId = Constants.DefaultParentBranchId then
-                                                    "root"
-                                                else
-                                                    allBranches.Where(fun br -> br.BranchId = branch.ParentBranchId).Select(fun br -> br.BranchName).First()
-                                            LatestPromotion =
-                                                if branch.ParentBranchId = Constants.DefaultParentBranchId then
-                                                    branch.LatestPromotion
-                                                else
-                                                    allBranches
-                                                        .Where(fun br -> br.BranchId = branch.ParentBranchId)
-                                                        .Select(fun br -> br.LatestPromotion)
-                                                        .First()
-                                        |})
-
-                                let branchesWithParentNames =
-                                    allBranches
-                                        .Join(
-                                            parents,
-                                            (fun branch -> branch.BranchId),
-                                            (fun parent -> parent.BranchId),
-                                            (fun branch parent ->
-                                                {|
-                                                    BranchId = branch.BranchId
-                                                    BranchName = branch.BranchName
-                                                    Sha256Hash = branch.LatestReference.Sha256Hash
-                                                    UpdatedAt = branch.UpdatedAt
-                                                    Ago = ago branch.CreatedAt
-                                                    ParentBranchName = parent.BranchName
-                                                    BasedOnLatestPromotion = (branch.BasedOn.ReferenceId = parent.LatestPromotion.ReferenceId)
-                                                |})
-                                        )
-                                        .OrderBy(fun branch -> branch.UpdatedAt)
-
-                                for br in branchesWithParentNames do
+                                for br, parentName, basedOnLatest in branchTableRows returnValue.ReturnValue do
                                     let updatedAt =
                                         match br.UpdatedAt with
                                         | Some t -> instantToLocalTime (t)
                                         | None -> String.Empty
 
+                                    let promotionStatus =
+                                        match basedOnLatest with
+                                        | Some true -> $"[{Colors.Added}]Yes[/]"
+                                        | Some false -> $"[{Colors.Important}]No[/]"
+                                        | None -> "unknown"
+
                                     table.AddRow(
                                         br.BranchName,
                                         $"[{Colors.Deemphasized}]{br.BranchId}[/]",
-                                        br.Sha256Hash |> getShortSha256Hash,
-                                        (if br.BasedOnLatestPromotion then
-                                             $"[{Colors.Added}]Yes[/]"
-                                         else
-                                             $"[{Colors.Important}]No[/]"),
-                                        br.ParentBranchName,
-                                        br.Ago,
+                                        br.LatestReference.Sha256Hash |> getShortSha256Hash,
+                                        promotionStatus,
+                                        parentName,
+                                        ago br.CreatedAt,
                                         $"[{Colors.Deemphasized}]{updatedAt}[/]"
                                     )
                                     |> ignore
