@@ -612,6 +612,8 @@ module RebaseTests =
                   "change-delete",
                   "add-add",
                   "first-promotion-identical",
+                  "first-promotion-two-unsaved",
+                  "first-promotion-two-saved",
                   "invalid-parent-path",
                   "nested",
                   "parent-add",
@@ -695,14 +697,18 @@ module RebaseTests =
             let originalFiles = Map.ofList [ "a.txt", bytes "old"; "b.txt", bytes "base" ]
 
             let added = scenario = "untracked" || scenario = "add-add"
+            let savedPair = scenario = "first-promotion-two-saved"
+            let matchingPair = savedPair || scenario = "first-promotion-two-unsaved"
+            let firstPromotion = matchingPair || scenario = "first-promotion-identical"
 
             let starting =
-                if scenario = "first-promotion-identical" then Map.empty
+                if firstPromotion then Map.empty
                 elif added then originalFiles.Remove "a.txt"
                 else originalFiles
 
             let child =
                 match scenario with
+                | _ when savedPair -> originalFiles
                 | "conflict"
                 | "saved" -> starting.Add("b.txt", bytes "child")
                 | "delete-change"
@@ -712,6 +718,7 @@ module RebaseTests =
 
             let working =
                 match scenario with
+                | _ when matchingPair -> originalFiles
                 | "first-promotion-identical" -> child.Add("a.txt", bytes "parent")
                 | _ when interrupted -> child.Add("draft.txt", draft)
                 | "disjoint" -> child.Add("b.txt", draft)
@@ -726,6 +733,7 @@ module RebaseTests =
 
             let parent =
                 match scenario with
+                | _ when matchingPair -> originalFiles
                 | "invalid-parent-path" -> starting.Add("a.txt", bytes "parent").Add("notes.", bytes "n")
                 | _ when interrupted -> starting.Add("a.txt", bytes "parent").Add("b.txt", bytes "parent b")
                 | "delete"
@@ -810,7 +818,7 @@ module RebaseTests =
                     Blake3Hash = tree.Blake3Hash
                 }
 
-            let parentBranch = { BranchDto.Default with BranchId = Guid.NewGuid(); BranchName = BranchName "parent"; LatestPromotion = reference after }
+            let parentBranch = { BranchDto.Default with BranchId = Guid.NewGuid(); BranchName = BranchName "main"; LatestPromotion = reference after }
 
             let branch =
                 { BranchDto.Default with
@@ -1376,6 +1384,8 @@ module RebaseTests =
             | "parent-add"
             | "child-add"
             | "first-promotion-identical"
+            | "first-promotion-two-unsaved"
+            | "first-promotion-two-saved"
             | "clean"
             | "delete"
             | "older-parent"
@@ -1410,31 +1420,57 @@ module RebaseTests =
                         Assert.That(final.Index.ContainsKey(trees[retryRoot].Directories[0]), Is.True)
                         Assert.That(File.ReadAllText("new/c.txt"), Is.EqualTo "nested")
 
-                if scenario = "first-promotion-identical" then
-                    let data = working["a.txt"]
+                if firstPromotion then
+                    let expectedFiles =
+                        working
+                        |> Map.toArray
+                        |> Array.map (fun (path, data) -> path, Convert.ToHexStringLower(SHA256.HashData data), ContentAddress.computeBlake3Hex data)
 
                     /// Count the original entries before any lookup by path can hide duplicates.
                     let checkRoot (directory: DirectoryVersion) =
-                        Assert.That(directory.Files, Has.Count.EqualTo 1)
-                        let file = directory.Files[0]
-                        Assert.That(file.RelativePath, Is.EqualTo "a.txt")
-                        Assert.That(file.Sha256Hash, Is.EqualTo(Convert.ToHexStringLower(SHA256.HashData data)))
-                        Assert.That(file.Blake3Hash, Is.EqualTo(ContentAddress.computeBlake3Hex data))
+                        Assert.That(directory.Directories, Is.Empty)
+
+                        let entries =
+                            directory.Files
+                            |> Seq.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+                            |> Seq.toArray
+
+                        Assert.That(entries, Has.Length.EqualTo(if matchingPair then 2 else 1))
+                        Assert.That(entries, Is.EquivalentTo expectedFiles)
                         Assert.That(directory.Sha256Hash, Is.EqualTo after.Sha256Hash)
                         Assert.That(directory.Blake3Hash, Is.EqualTo after.Blake3Hash)
 
-                    Assert.That(saves.Count, Is.EqualTo 2, "Local Save followed by the merged Save")
-                    checkRoot saves[0]
+                    Assert.That(saves.Count, Is.EqualTo(if savedPair then 1 else 2), "Only unsaved files require a local Save before the merged Save")
+
+                    for saved in saves do
+                        checkRoot saved
+
                     checkRoot (Option.get mergedRoot)
-                    checkRoot saves[1]
+                    let merged = Seq.last saves
                     Assert.That(recorded |> Seq.map snd, Is.EqualTo [| originalPromotionId |])
                     let commit = reference (Services.getRootDirectoryVersion final)
                     let promoted = promoteRebasedRoot branch parentBranch final commit
                     Assert.That(promoted.BranchId, Is.EqualTo(string parentBranch.BranchId))
-                    Assert.That(promoted.DirectoryVersionId, Is.EqualTo saves[1].DirectoryVersionId)
-                    Assert.That(promoted.Sha256Hash, Is.EqualTo saves[1].Sha256Hash)
-                    Assert.That(promoted.Blake3Hash, Is.EqualTo saves[1].Blake3Hash)
-                    checkRoot trees[promoted.DirectoryVersionId]
+                    Assert.That(promoted.DirectoryVersionId, Is.EqualTo merged.DirectoryVersionId)
+                    Assert.That(promoted.Sha256Hash, Is.EqualTo merged.Sha256Hash)
+                    Assert.That(promoted.Blake3Hash, Is.EqualTo merged.Blake3Hash)
+
+                    // Apply the synthetic Promotion through the same Branch projection used by the actor.
+                    let promotion =
+                        { ReferenceDto.Default with
+                            ReferenceId = promoted.ReferenceId
+                            BranchId = Guid.Parse promoted.BranchId
+                            ReferenceType = ReferenceType.Promotion
+                            DirectoryId = promoted.DirectoryVersionId
+                            Sha256Hash = promoted.Sha256Hash
+                            Blake3Hash = promoted.Blake3Hash
+                        }
+
+                    let event = BranchEventType.Promoted(promotion, promotion.DirectoryId, promotion.Sha256Hash, promotion.Blake3Hash, promoted.Message)
+                    let main = BranchDto.UpdateDto { Event = event; Metadata = EventMetadata.New "promote" "writer" } parentBranch
+                    Assert.That(main.LatestPromotion.DirectoryId, Is.EqualTo merged.DirectoryVersionId)
+                    Assert.That(main.LatestReference.DirectoryId, Is.EqualTo merged.DirectoryVersionId)
+                    checkRoot trees[main.LatestPromotion.DirectoryId]
                 elif scenario = "disjoint" || interrupted then
                     Assert.That(saves.Count, Is.EqualTo 2)
                     checkDraft ()
