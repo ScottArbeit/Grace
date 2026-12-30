@@ -16,15 +16,15 @@ use serde::{Deserialize, Serialize};
 pub struct LibraryParentDto {
     #[serde(rename = "Kind")]
     pub kind: Kind,
-    #[serde(rename = "LibraryPath")]
-    pub library_path: String,
-    #[serde(rename = "ItemId")]
-    pub item_id: uuid::Uuid,
+    #[serde(rename = "LibraryPath", deserialize_with = "Option::deserialize")]
+    pub library_path: Option<String>,
+    #[serde(rename = "ItemId", deserialize_with = "Option::deserialize")]
+    pub item_id: Option<uuid::Uuid>,
 }
 
 impl LibraryParentDto {
     /// Repository-owned root or directory parent identity.
-    pub fn new(kind: Kind, library_path: String, item_id: uuid::Uuid) -> LibraryParentDto {
+    pub fn new(kind: Kind, library_path: Option<String>, item_id: Option<uuid::Uuid>) -> LibraryParentDto {
         LibraryParentDto {
             kind,
             library_path,

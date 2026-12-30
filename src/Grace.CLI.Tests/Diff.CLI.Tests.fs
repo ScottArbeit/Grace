@@ -252,7 +252,7 @@ type DiffWithReferenceCommandTests() =
                 AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
 
             AnsiConsole.Console <- AnsiConsole.Create settings
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, output.ToString(), error.ToString()
         finally
             Console.SetOut savedOut

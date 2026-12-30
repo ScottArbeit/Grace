@@ -62,7 +62,8 @@ module LocalStateDbTests =
         if not (Directory.Exists(graceDir)) then
             Directory.CreateDirectory(graceDir) |> ignore
 
-        if not (File.Exists(configPath)) then File.WriteAllText(configPath, "{}")
+        if not (File.Exists(configPath)) then
+            File.WriteAllText(configPath, "{}")
 
     /// Runs the supplied action with temp dir applied.
     let private withTempDir (action: string -> GraceConfiguration -> Task<'T>) =
@@ -86,8 +87,8 @@ module LocalStateDbTests =
                     try
                         SqliteConnection.ClearAllPools()
                         Directory.Delete(root, true)
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
         }
 
     /// Builds a deterministic file version for test scenarios fixture for the CLI local State Db assertions.
@@ -145,8 +146,7 @@ module LocalStateDbTests =
         use cmd = connection.CreateCommand()
         cmd.CommandText <- sql
 
-        cmd.Parameters.AddWithValue(parameterName, parameterValue)
-        |> ignore
+        cmd.Parameters.AddWithValue(parameterName, parameterValue) |> ignore
 
         cmd.ExecuteScalar() |> Convert.ToInt32
 
@@ -184,8 +184,7 @@ module LocalStateDbTests =
         task {
             let! thrownException = Assert.ThrowsAsync<InvalidOperationException>(corruptedRead)
 
-            thrownException.Message
-            |> should equal expectedMessage
+            thrownException.Message |> should equal expectedMessage
         }
 
     /// Allocates Watch journal sequences without adding replay semantics beyond the schema scaffold.
@@ -238,8 +237,7 @@ module LocalStateDbTests =
 
     /// Builds seed schema version only test data used to exercise CLI local State Db behavior.
     let private seedSchemaVersionOnly (dbPath: string) (schemaVersion: string) =
-        Directory.CreateDirectory(Path.GetDirectoryName(dbPath))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath)) |> ignore
 
         use connection = openRawConnection dbPath
         executeNonQuery connection "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
@@ -247,8 +245,7 @@ module LocalStateDbTests =
 
     /// Builds seed current schema with status meta test data used to exercise CLI local State Db behavior.
     let private seedCurrentSchemaWithStatusMeta (dbPath: string) (rootId: Guid) rootSha256Hash rootBlake3Hash ticks =
-        Directory.CreateDirectory(Path.GetDirectoryName(dbPath))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath)) |> ignore
 
         use connection = openRawConnection dbPath
         executeNonQuery connection "PRAGMA journal_mode = WAL;"
@@ -429,8 +426,8 @@ module LocalStateDbTests =
                     Some { FileName = "dotnet"; ArgumentsPrefix = $"\"{dllPath}\"" }
                 else
                     None
-        with
-        | _ -> None
+        with _ ->
+            None
 
     /// Successful Connect persistence commits status and its matching branch cursor together.
     [<Test>]
@@ -477,7 +474,7 @@ module LocalStateDbTests =
                 let root = createDirectoryVersion configuration id Constants.RootDirectoryPath "root" Array.empty [| file |] 1L DateTime.UtcNow
                 let saved = Grace.CLI.Services.confirmedLocalDirectoryVersion root.ToDirectoryVersion DateTime.UtcNow
                 let status = { createTestStatus id root.Sha256Hash 123L with Index = GraceIndex(); RootDirectoryBlake3Hash = root.Blake3Hash }
-                status.Index[ id ] <- saved
+                status.Index[id] <- saved
                 do! LocalStateDb.replaceStatusSnapshot path status
                 let! first = LocalStateDb.readStatusSnapshot path
 
@@ -491,14 +488,7 @@ module LocalStateDbTests =
                 use command = connection.CreateCommand()
                 command.CommandText <- "SELECT saved_content_reference FROM object_cache_directory_files WHERE relative_path = 'a';"
 
-                Assert.That(
-                    command.ExecuteScalar(),
-                    Is.EqualTo(
-                        second.Index[id].Files[0]
-                            .SavedContentReference
-                            .Value
-                    )
-                )
+                Assert.That(command.ExecuteScalar(), Is.EqualTo(second.Index[id].Files[0].SavedContentReference.Value))
             })
 
 
@@ -568,7 +558,7 @@ module LocalStateDbTests =
 
                 let! _ =
                     Assert.ThrowsAsync<OperationCanceledException>(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             LocalStateDb.establishRemoteReferenceBoundaryIfAbsentWithBeforeCommit
                                 configuration.GraceStatusFile
                                 status
@@ -627,8 +617,8 @@ module LocalStateDbTests =
                     let! _ = LocalStateDb.establishRemoteReferenceBoundaryIfAbsent configuration.GraceStatusFile expectedStatus boundary CancellationToken.None
 
                     ()
-                with
-                | _ -> staleDecisionRejected <- true
+                with _ ->
+                    staleDecisionRejected <- true
 
                 Assert.That(staleDecisionRejected, Is.True)
 
@@ -672,7 +662,7 @@ module LocalStateDbTests =
 
                 do!
                     Assert.ThrowsAsync<InvalidOperationException>(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             LocalStateDb.establishRemoteReferenceBoundaryIfAbsent
                                 configuration.GraceStatusFile
                                 status
@@ -707,7 +697,7 @@ module LocalStateDbTests =
 
                 let! _ =
                     Assert.ThrowsAsync<ArgumentException>(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary
                                 configuration.GraceStatusFile
                                 replacementStatus
@@ -755,7 +745,7 @@ module LocalStateDbTests =
 
                 let! _ =
                     Assert.ThrowsAsync<SqliteException>(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary
                                 configuration.GraceStatusFile
                                 replacementStatus
@@ -807,8 +797,8 @@ module LocalStateDbTests =
                             cancellation.Cancel
 
                     ()
-                with
-                | :? OperationCanceledException -> cancelled <- true
+                with :? OperationCanceledException ->
+                    cancelled <- true
 
                 let! storedStatus = LocalStateDb.readStatusMeta configuration.GraceStatusFile
 
@@ -871,7 +861,7 @@ module LocalStateDbTests =
 
                 let! _ =
                     Assert.ThrowsAsync<InvalidOperationException>(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundaryForLocalStateRepairWithBeforeWriteClaim
                                 configuration.GraceStatusFile
                                 baseline
@@ -910,7 +900,11 @@ module LocalStateDbTests =
                     }
 
                 let! _ =
-                    LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary configuration.GraceStatusFile staleStatus staleBoundary CancellationToken.None
+                    LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary
+                        configuration.GraceStatusFile
+                        staleStatus
+                        staleBoundary
+                        CancellationToken.None
 
                 let repairedRoot = Guid.Parse("6a6a6a6a-8020-4000-8000-6a6a6a6a6a6a")
                 let repairedStatus = { createTestStatus repairedRoot (Sha256Hash "repaired") 14L with RootDirectoryBlake3Hash = Blake3Hash "repaired-blake3" }
@@ -1010,7 +1004,7 @@ module LocalStateDbTests =
 
                 let! _ =
                     Assert.ThrowsAsync<InvalidOperationException>(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             LocalStateDb.advanceRemoteReferenceBoundaryCursor
                                 configuration.GraceStatusFile
                                 originalBoundary
@@ -1049,7 +1043,7 @@ module LocalStateDbTests =
 
                 let! _ =
                     Assert.ThrowsAsync<OperationCanceledException>(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             LocalStateDb.advanceRemoteReferenceBoundaryCursorWithBeforeCommit
                                 configuration.GraceStatusFile
                                 originalBoundary
@@ -1068,7 +1062,7 @@ module LocalStateDbTests =
 
                 let! _ =
                     Assert.ThrowsAsync<SqliteException>(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             LocalStateDb.advanceRemoteReferenceBoundaryCursor
                                 configuration.GraceStatusFile
                                 originalBoundary
@@ -1151,8 +1145,7 @@ module LocalStateDbTests =
                 let! readThrough = LocalStateDb.readWatchJournalAppliedThroughSequence configuration.GraceStatusFile
                 readThrough |> should equal 0L
 
-                getCorruptBackups configuration.GraceStatusFile
-                |> should haveLength 1
+                getCorruptBackups configuration.GraceStatusFile |> should haveLength 1
             })
 
     /// Verifies that watch journal retention keeps unapplied rows and a bounded applied tail.
@@ -1198,8 +1191,7 @@ module LocalStateDbTests =
 
                 let! ex = Assert.ThrowsAsync<InvalidOperationException>(operation)
 
-                ex.Message
-                |> should contain "cannot move backward"
+                ex.Message |> should contain "cannot move backward"
 
                 let! readThrough = LocalStateDb.readWatchJournalAppliedThroughSequence configuration.GraceStatusFile
                 readThrough |> should equal 5L
@@ -1216,8 +1208,7 @@ module LocalStateDbTests =
 
                 let! ex = Assert.ThrowsAsync<InvalidOperationException>(operation)
 
-                ex.Message
-                |> should contain "only allocated through 0"
+                ex.Message |> should contain "only allocated through 0"
 
                 let! readThrough = LocalStateDb.readWatchJournalAppliedThroughSequence configuration.GraceStatusFile
                 readThrough |> should equal 0L
@@ -1244,11 +1235,9 @@ module LocalStateDbTests =
 
                 result.RowsDeleted |> should equal 3L
 
-                result.AppliedThroughSequenceBefore
-                |> should equal 2L
+                result.AppliedThroughSequenceBefore |> should equal 2L
 
-                result.AppliedThroughSequenceAfter
-                |> should equal 0L
+                result.AppliedThroughSequenceAfter |> should equal 0L
 
                 result.AllocatedSequenceBefore |> should equal 3L
                 result.AllocatedSequenceAfter |> should equal 0L
@@ -1267,8 +1256,7 @@ module LocalStateDbTests =
                 let! statusAfter = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
                 statusAfter.RootDirectoryId |> should equal rootId
 
-                statusAfter.RootDirectorySha256Hash
-                |> should equal rootHash
+                statusAfter.RootDirectorySha256Hash |> should equal rootHash
             })
 
     /// Verifies that clear-journal treats malformed SQLite allocation metadata as resettable journal-only state.
@@ -1292,16 +1280,13 @@ module LocalStateDbTests =
                     executeNonQuery connection "UPDATE meta SET value = '1' WHERE key = 'AppliedThroughSequence';"
                     executeNonQuery connection "UPDATE sqlite_sequence SET seq = 'not-a-number' WHERE name = 'watch_journal';"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 let! result = LocalStateDb.clearWatchJournal configuration.GraceStatusFile
 
                 result.RowsDeleted |> should equal 2L
 
-                result.AppliedThroughSequenceBefore
-                |> should equal 1L
+                result.AppliedThroughSequenceBefore |> should equal 1L
 
                 result.AllocatedSequenceBefore |> should equal 0L
                 result.AllocatedSequenceAfter |> should equal 0L
@@ -1319,9 +1304,7 @@ module LocalStateDbTests =
                 statusRootId |> should equal (string rootId)
                 objectCacheRows |> should equal 1
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal corruptBefore
             })
@@ -1331,24 +1314,20 @@ module LocalStateDbTests =
     let ``clear watch journal no-ops without creating a missing local state database`` () =
         withTempDir (fun _ configuration ->
             task {
-                File.Exists(configuration.GraceStatusFile)
-                |> should equal false
+                File.Exists(configuration.GraceStatusFile) |> should equal false
 
                 let! result = LocalStateDb.clearWatchJournal configuration.GraceStatusFile
 
                 result.RowsDeleted |> should equal 0L
 
-                result.AppliedThroughSequenceBefore
-                |> should equal 0L
+                result.AppliedThroughSequenceBefore |> should equal 0L
 
-                result.AppliedThroughSequenceAfter
-                |> should equal 0L
+                result.AppliedThroughSequenceAfter |> should equal 0L
 
                 result.AllocatedSequenceBefore |> should equal 0L
                 result.AllocatedSequenceAfter |> should equal 0L
 
-                File.Exists(configuration.GraceStatusFile)
-                |> should equal false
+                File.Exists(configuration.GraceStatusFile) |> should equal false
             })
 
     /// Verifies that journal-only clear repairs untrusted Watch metadata without recreating unrelated local state.
@@ -1376,16 +1355,13 @@ module LocalStateDbTests =
                     | "malformed" -> executeNonQuery connection "UPDATE meta SET value = 'not-a-sequence' WHERE key = 'AppliedThroughSequence';"
                     | value -> failwith $"Unsupported metadata case: {value}"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 let! result = LocalStateDb.clearWatchJournal configuration.GraceStatusFile
 
                 result.RowsDeleted |> should equal 2L
 
-                result.AppliedThroughSequenceAfter
-                |> should equal 0L
+                result.AppliedThroughSequenceAfter |> should equal 0L
 
                 result.AllocatedSequenceAfter |> should equal 0L
 
@@ -1402,9 +1378,7 @@ module LocalStateDbTests =
                 statusRootId |> should equal (string rootId)
                 objectCacheRows |> should equal 1
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal corruptBefore
             })
@@ -1428,15 +1402,11 @@ module LocalStateDbTests =
                         try
                             do! LocalStateDb.setWatchJournalAppliedThroughSequence configuration.GraceStatusFile sequence
                             return Some sequence
-                        with
-                        | :? InvalidOperationException as ex when ex.Message.Contains("cannot move backward", StringComparison.OrdinalIgnoreCase) -> return None
+                        with :? InvalidOperationException as ex when ex.Message.Contains("cannot move backward", StringComparison.OrdinalIgnoreCase) ->
+                            return None
                     }
 
-                let startAdvance sequence =
-                    Task
-                        .Factory
-                        .StartNew(Func<Task<int64 option>>(fun () -> runAdvance sequence))
-                        .Unwrap()
+                let startAdvance sequence = Task.Factory.StartNew(Func<Task<int64 option>>(fun () -> runAdvance sequence)).Unwrap()
 
                 let highTask = startAdvance 4L
                 do! Task.Delay(50)
@@ -1529,8 +1499,7 @@ module LocalStateDbTests =
 
                 let! cleanSummary = LocalStateDb.readWatchJournalPendingWorkSummary configuration.GraceStatusFile
 
-                cleanSummary.AppliedThroughSequence
-                |> should equal 3L
+                cleanSummary.AppliedThroughSequence |> should equal 3L
 
                 cleanSummary.PendingRowCount |> should equal 0L
                 cleanSummary.HasPendingRows |> should equal false
@@ -1545,8 +1514,7 @@ module LocalStateDbTests =
 
                 let! ex = Assert.ThrowsAsync<InvalidDataException>(operation)
 
-                ex.Message
-                |> should contain "local-state database is missing"
+                ex.Message |> should contain "local-state database is missing"
             })
 
     /// Verifies the pending-work summary avoids full diagnostic schema/index inspection in Watch hot paths.
@@ -1598,8 +1566,7 @@ module LocalStateDbTests =
                 let! snapshot = LocalStateDb.readWatchJournalSnapshot configuration.GraceStatusFile "pending" None 10
                 snapshot.Rows |> should haveLength 1
 
-                snapshot.Rows[0].State
-                |> should equal LocalStateDb.WatchJournalRowState.Pending
+                snapshot.Rows[0].State |> should equal LocalStateDb.WatchJournalRowState.Pending
             })
 
     /// Verifies that startup recovery quarantines persisted relative paths that would escape the watch root.
@@ -1662,8 +1629,7 @@ module LocalStateDbTests =
 
                 sequences |> should equal [| 1L |]
 
-                insensitiveRecovery.QuarantinedRows
-                |> should haveLength 0
+                insensitiveRecovery.QuarantinedRows |> should haveLength 0
 
                 insensitiveRecovery.CompatibleReplayRows
                 |> Array.map (fun row -> row.Sequence, row.RelativePath)
@@ -1673,11 +1639,7 @@ module LocalStateDbTests =
 
                 sensitiveRecovery.QuarantinedRows
                 |> Array.map (fun row -> row.Sequence, row.RelativePath, row.QuarantineReason)
-                |> should
-                    equal
-                    [|
-                        1L, Some "compatible.txt", Some "wrong workspace root"
-                    |]
+                |> should equal [| 1L, Some "compatible.txt", Some "wrong workspace root" |]
             })
 
     /// Verifies that startup recovery rejects non-canonical durable replay paths before they can become status keys.
@@ -1739,21 +1701,7 @@ module LocalStateDbTests =
 
                 let! recovery = LocalStateDb.recoverWatchJournalForStartup configuration.GraceStatusFile scope
 
-                sequences
-                |> should
-                    equal
-                    [|
-                        1L
-                        2L
-                        3L
-                        4L
-                        5L
-                        6L
-                        7L
-                        8L
-                        9L
-                        10L
-                    |]
+                sequences |> should equal [| 1L; 2L; 3L; 4L; 5L; 6L; 7L; 8L; 9L; 10L |]
 
                 recovery.QuarantinedRows
                 |> Array.map (fun row -> row.Sequence, row.RelativePath, row.QuarantineReason)
@@ -1853,8 +1801,7 @@ module LocalStateDbTests =
                 let! sequences = LocalStateDb.appendWatchJournalObservations configuration.GraceStatusFile observations
                 let! recovery = LocalStateDb.recoverWatchJournalForStartup configuration.GraceStatusFile scope
 
-                sequences
-                |> should equal [| 1L; 2L; 3L; 4L; 5L; 6L; 7L |]
+                sequences |> should equal [| 1L; 2L; 3L; 4L; 5L; 6L; 7L |]
 
                 recovery.QuarantinedRows
                 |> Array.map (fun row -> row.Sequence, row.RelativePath, row.QuarantineReason)
@@ -1924,9 +1871,7 @@ module LocalStateDbTests =
                     executeNonQuery connection "DROP TABLE watch_lifecycle_events;"
                     executeNonQuery connection "CREATE TABLE watch_lifecycle_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT);"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -1935,14 +1880,11 @@ module LocalStateDbTests =
 
                 let lifecycleColumns = executeScalarInt connection "SELECT COUNT(*) FROM pragma_table_info('watch_lifecycle_events');"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 lifecycleColumns |> should equal 13
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
 
@@ -1972,21 +1914,16 @@ module LocalStateDbTests =
                         connection
                         "CREATE TABLE watch_lifecycle_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, created_at_unix_ticks INTEGER NOT NULL, repository_id TEXT, branch_id TEXT, workspace_root TEXT, watch_root TEXT, root_directory_version_id TEXT, root_directory_blake3_hash TEXT, watch_mode TEXT, event_type TEXT NOT NULL, message TEXT NOT NULL, replayable INTEGER NOT NULL CHECK (replayable = 1));"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
                 use connection = openRawConnection configuration.GraceStatusFile
                 let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
 
@@ -2049,32 +1986,24 @@ module LocalStateDbTests =
 
                 readBack.RootDirectoryId |> should equal rootId
 
-                readBack.RootDirectorySha256Hash
-                |> should equal rootDirectory.Sha256Hash
+                readBack.RootDirectorySha256Hash |> should equal rootDirectory.Sha256Hash
 
                 use connection = openRawConnection configuration.GraceStatusFile
                 let persistedRootBlake3 = executeScalarString connection "SELECT root_directory_blake3_hash FROM status_meta WHERE id = 1;"
 
-                persistedRootBlake3
-                |> should equal (string rootDirectory.Blake3Hash)
+                persistedRootBlake3 |> should equal (string rootDirectory.Blake3Hash)
 
                 readBack.Index.Count |> should equal 2
 
-                let files =
-                    readBack.Index.Values
-                    |> Seq.collect (fun dv -> dv.Files)
-                    |> Seq.toList
+                let files = readBack.Index.Values |> Seq.collect (fun dv -> dv.Files) |> Seq.toList
 
                 files.Length |> should equal 2
 
-                let srcRead =
-                    files
-                    |> Seq.find (fun file -> file.RelativePath = "src/file.txt")
+                let srcRead = files |> Seq.find (fun file -> file.RelativePath = "src/file.txt")
 
                 srcRead.Sha256Hash |> should equal "src-hash"
 
-                srcRead.Blake3Hash
-                |> should equal (String.replicate 64 "3")
+                srcRead.Blake3Hash |> should equal (String.replicate 64 "3")
 
                 srcRead.Size |> should equal 34L
             })
@@ -2153,11 +2082,9 @@ module LocalStateDbTests =
 
                 let newIndex = GraceIndex()
 
-                newIndex.TryAdd(newRootId, newRootDirectory)
-                |> ignore
+                newIndex.TryAdd(newRootId, newRootDirectory) |> ignore
 
-                newIndex.TryAdd(newSrcId, newSrcDirectory)
-                |> ignore
+                newIndex.TryAdd(newSrcId, newSrcDirectory) |> ignore
 
                 let updatedStatus = { status with Index = newIndex; RootDirectoryId = newRootId; RootDirectorySha256Hash = newRootDirectory.Sha256Hash }
 
@@ -2174,12 +2101,9 @@ module LocalStateDbTests =
                 let! readBack = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
                 readBack.RootDirectoryId |> should equal newRootId
 
-                readBack.Index.ContainsKey(oldId)
-                |> should equal false
+                readBack.Index.ContainsKey(oldId) |> should equal false
 
-                let srcRead =
-                    readBack.Index.Values
-                    |> Seq.find (fun dv -> dv.RelativePath = "src")
+                let srcRead = readBack.Index.Values |> Seq.find (fun dv -> dv.RelativePath = "src")
 
                 srcRead.Files.Count |> should equal 2
 
@@ -2187,12 +2111,9 @@ module LocalStateDbTests =
                 |> Seq.exists (fun file -> file.RelativePath = "src/new.txt")
                 |> should equal true
 
-                let changedRead =
-                    srcRead.Files
-                    |> Seq.find (fun file -> file.RelativePath = "src/file.txt")
+                let changedRead = srcRead.Files |> Seq.find (fun file -> file.RelativePath = "src/file.txt")
 
-                changedRead.Blake3Hash
-                |> should equal (String.replicate 64 "4")
+                changedRead.Blake3Hash |> should equal (String.replicate 64 "4")
 
                 readBack.Index.Values
                 |> Seq.collect (fun dv -> dv.Files)
@@ -2254,8 +2175,7 @@ module LocalStateDbTests =
                 let! meta = LocalStateDb.readStatusMeta configuration.GraceStatusFile
                 meta.RootDirectoryId |> should equal rootId
 
-                meta.RootDirectorySha256Hash
-                |> should equal rootHash
+                meta.RootDirectorySha256Hash |> should equal rootHash
             })
 
     /// Proves a complete prior v10 database is replaced instead of being read through as the current typed-selector shape.
@@ -2265,9 +2185,7 @@ module LocalStateDbTests =
             task {
                 seedSchemaVersionOnly configuration.GraceStatusFile "10"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2286,9 +2204,7 @@ module LocalStateDbTests =
 
                 selectorColumn |> should equal 1
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2343,8 +2259,7 @@ module LocalStateDbTests =
                         SpinWait.SpinUntil(
                             (fun () ->
                                 blockedFiles |> Array.forall File.Exists
-                                || competitors
-                                   |> Array.exists (fun competitor -> competitor.HasExited)),
+                                || competitors |> Array.exists (fun competitor -> competitor.HasExited)),
                             30000
                         )
                         |> ignore
@@ -2360,23 +2275,16 @@ module LocalStateDbTests =
                         do
                             // Windows refuses this open if a waiting process already has the database open, which would also block the upgrade.
                             use exclusive = new FileStream(dbPath, FileMode.Open, FileAccess.Read, FileShare.None)
-                            let currentBytes = Array.zeroCreate<byte> (int exclusive.Length)
+                            let currentBytes = Array.zeroCreate<byte>(int exclusive.Length)
                             exclusive.ReadExactly(currentBytes)
                             currentBytes |> should equal originalBytes
 
                         holder.Kill()
 
                         for competitor in competitors do
-                            let! errorOutput =
-                                competitor
-                                    .StandardError
-                                    .ReadToEndAsync()
-                                    .WaitAsync(TimeSpan.FromSeconds(60.0))
+                            let! errorOutput = competitor.StandardError.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(60.0))
 
-                            do!
-                                competitor
-                                    .WaitForExitAsync()
-                                    .WaitAsync(TimeSpan.FromSeconds(60.0))
+                            do! competitor.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60.0))
 
                             Assert.That(competitor.ExitCode, Is.EqualTo(0), errorOutput)
                     finally
@@ -2423,9 +2331,7 @@ module LocalStateDbTests =
 
                     executeNonQuery connection $"UPDATE meta SET value = '{appliedThroughValue}' WHERE key = 'AppliedThroughSequence';"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2433,17 +2339,14 @@ module LocalStateDbTests =
                 let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
 
                 let! readThrough = LocalStateDb.readWatchJournalAppliedThroughSequence configuration.GraceStatusFile
                 readThrough |> should equal 0L
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2465,9 +2368,7 @@ module LocalStateDbTests =
                     executeNonQuery connection "UPDATE meta SET value = '1' WHERE key = 'AppliedThroughSequence';"
                     executeNonQuery connection $"UPDATE sqlite_sequence SET seq = '{allocatedSequence}' WHERE name = 'watch_journal';"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2476,15 +2377,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2505,9 +2403,7 @@ module LocalStateDbTests =
                     executeNonQuery connection "DELETE FROM meta WHERE key = 'AppliedThroughSequence';"
                     executeNonQuery connection $"INSERT INTO sqlite_sequence (name, seq) VALUES ('watch_journal', '{allocatedSequence}');"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2517,16 +2413,13 @@ module LocalStateDbTests =
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
                 let allocationRows = executeScalarInt connection "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'watch_journal';"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
                 allocationRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2546,9 +2439,7 @@ module LocalStateDbTests =
                     insertWatchJournalRows connection 2L
                     executeNonQuery connection "DELETE FROM sqlite_sequence WHERE name = 'watch_journal';"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2557,15 +2448,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2585,9 +2473,7 @@ module LocalStateDbTests =
                     insertWatchJournalRows connection 2L
                     executeNonQuery connection "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'watch_journal';"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2596,15 +2482,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2624,9 +2507,7 @@ module LocalStateDbTests =
                     insertWatchJournalRows connection 2L
                     executeNonQuery connection "UPDATE meta SET value = '3' WHERE key = 'AppliedThroughSequence';"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2635,15 +2516,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2669,12 +2547,9 @@ module LocalStateDbTests =
 
                 inspection.OpenedReadOnly |> should equal true
 
-                inspection.WatchJournalAppliedThroughMetadataValid
-                |> should equal (Some false)
+                inspection.WatchJournalAppliedThroughMetadataValid |> should equal (Some false)
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2683,15 +2558,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2718,12 +2590,9 @@ module LocalStateDbTests =
 
                 inspection.OpenedReadOnly |> should equal true
 
-                inspection.WatchJournalAppliedThroughMetadataValid
-                |> should equal (Some false)
+                inspection.WatchJournalAppliedThroughMetadataValid |> should equal (Some false)
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2732,15 +2601,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2766,12 +2632,9 @@ module LocalStateDbTests =
 
                 inspection.OpenedReadOnly |> should equal true
 
-                inspection.WatchJournalAppliedThroughMetadataValid
-                |> should equal (Some false)
+                inspection.WatchJournalAppliedThroughMetadataValid |> should equal (Some false)
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2780,15 +2643,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2816,12 +2676,9 @@ module LocalStateDbTests =
 
                 inspection.OpenedReadOnly |> should equal true
 
-                inspection.WatchJournalAppliedThroughMetadataValid
-                |> should equal (Some false)
+                inspection.WatchJournalAppliedThroughMetadataValid |> should equal (Some false)
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2830,15 +2687,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2862,9 +2716,7 @@ module LocalStateDbTests =
 
                     executeNonQuery connection "DELETE FROM meta WHERE key = 'AppliedThroughSequence';"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -2873,15 +2725,12 @@ module LocalStateDbTests =
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
                 let journalRows = executeScalarInt connection "SELECT COUNT(*) FROM watch_journal;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 appliedThrough |> should equal "0"
                 journalRows |> should equal 0
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2894,9 +2743,7 @@ module LocalStateDbTests =
                 Directory.CreateDirectory(Path.GetDirectoryName(configuration.GraceStatusFile))
                 |> ignore
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 let bytes = Encoding.UTF8.GetBytes("this is not a sqlite database")
                 File.WriteAllBytes(configuration.GraceStatusFile, bytes)
@@ -2906,12 +2753,9 @@ module LocalStateDbTests =
                 use connection = openRawConnection configuration.GraceStatusFile
                 let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -2941,12 +2785,10 @@ module LocalStateDbTests =
                 File.Exists(journalPath) |> should equal false
 
                 if File.Exists(walPath) then
-                    File.GetLastWriteTimeUtc(walPath)
-                    |> should be (greaterThan oldTime)
+                    File.GetLastWriteTimeUtc(walPath) |> should be (greaterThan oldTime)
 
                 if File.Exists(shmPath) then
-                    File.GetLastWriteTimeUtc(shmPath)
-                    |> should be (greaterThan oldTime)
+                    File.GetLastWriteTimeUtc(shmPath) |> should be (greaterThan oldTime)
             })
 
     /// Verifies that read only inspection reports valid database metadata.
@@ -2961,23 +2803,17 @@ module LocalStateDbTests =
                 inspection.OpenedReadOnly |> should equal true
                 inspection.OpenError |> should equal None
 
-                inspection.SchemaVersion
-                |> should equal (Some LocalStateDb.SchemaVersion)
+                inspection.SchemaVersion |> should equal (Some LocalStateDb.SchemaVersion)
 
-                inspection.MissingRequiredTables
-                |> should equal Array.empty<string>
+                inspection.MissingRequiredTables |> should equal Array.empty<string>
 
-                inspection.MissingRequiredIndexes
-                |> should equal Array.empty<string>
+                inspection.MissingRequiredIndexes |> should equal Array.empty<string>
 
-                inspection.IntegrityCheckRows
-                |> should equal [| "ok" |]
+                inspection.IntegrityCheckRows |> should equal [| "ok" |]
 
-                inspection.ForeignKeyViolations
-                |> should equal Array.empty<string>
+                inspection.ForeignKeyViolations |> should equal Array.empty<string>
 
-                inspection.ObjectCacheReadable
-                |> should equal (Some true)
+                inspection.ObjectCacheReadable |> should equal (Some true)
 
                 inspection.ObjectCacheError |> should equal None
             })
@@ -2994,7 +2830,9 @@ module LocalStateDbTests =
                 let shmPath = configuration.GraceStatusFile + "-shm"
 
                 [| walPath; shmPath |]
-                |> Array.iter (fun sidecar -> if File.Exists(sidecar) then File.Delete(sidecar))
+                |> Array.iter (fun sidecar ->
+                    if File.Exists(sidecar) then
+                        File.Delete(sidecar))
 
                 File.Exists(walPath) |> should equal false
                 File.Exists(shmPath) |> should equal false
@@ -3006,17 +2844,13 @@ module LocalStateDbTests =
                 inspection.OpenedReadOnly |> should equal true
                 inspection.OpenError |> should equal None
 
-                inspection.SchemaVersion
-                |> should equal (Some LocalStateDb.SchemaVersion)
+                inspection.SchemaVersion |> should equal (Some LocalStateDb.SchemaVersion)
 
-                inspection.IntegrityCheckRows
-                |> should equal [| "ok" |]
+                inspection.IntegrityCheckRows |> should equal [| "ok" |]
 
-                inspection.ObjectCacheReadable
-                |> should equal (Some true)
+                inspection.ObjectCacheReadable |> should equal (Some true)
 
-                snapshotFile configuration.GraceStatusFile
-                |> should equal dbBefore
+                snapshotFile configuration.GraceStatusFile |> should equal dbBefore
 
                 File.Exists(walPath) |> should equal false
                 File.Exists(shmPath) |> should equal false
@@ -3031,14 +2865,12 @@ module LocalStateDbTests =
 
                 let inspection = LocalStateDb.inspectReadOnly missingDbPath
 
-                inspection.ParentDirectoryExists
-                |> should equal false
+                inspection.ParentDirectoryExists |> should equal false
 
                 inspection.DbFileExists |> should equal false
                 inspection.OpenedReadOnly |> should equal false
 
-                Directory.Exists(Path.GetDirectoryName(missingDbPath))
-                |> should equal false
+                Directory.Exists(Path.GetDirectoryName(missingDbPath)) |> should equal false
 
                 File.Exists(missingDbPath) |> should equal false
             })
@@ -3068,25 +2900,18 @@ module LocalStateDbTests =
                 let dbBefore = snapshotFile configuration.GraceStatusFile
                 let sidecarsBefore = sidecars |> Array.map snapshotFile
 
-                let backupsBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let backupsBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 let inspection = LocalStateDb.inspectReadOnly configuration.GraceStatusFile
 
                 inspection.OpenedReadOnly |> should equal false
                 inspection.OpenError.IsSome |> should equal true
 
-                snapshotFile configuration.GraceStatusFile
-                |> should equal dbBefore
+                snapshotFile configuration.GraceStatusFile |> should equal dbBefore
 
-                sidecars
-                |> Array.map snapshotFile
-                |> should equal sidecarsBefore
+                sidecars |> Array.map snapshotFile |> should equal sidecarsBefore
 
-                let backupsAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let backupsAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 backupsAfter |> should equal backupsBefore
             })
@@ -3099,29 +2924,22 @@ module LocalStateDbTests =
                 seedSchemaVersionOnly configuration.GraceStatusFile "0"
                 let dbBefore = snapshotFile configuration.GraceStatusFile
 
-                let backupsBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let backupsBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 let inspection = LocalStateDb.inspectReadOnly configuration.GraceStatusFile
 
                 inspection.OpenedReadOnly |> should equal true
 
-                inspection.SchemaVersion
-                |> should equal (Some "0")
+                inspection.SchemaVersion |> should equal (Some "0")
 
-                inspection.MissingRequiredTables
-                |> should contain "status_meta"
+                inspection.MissingRequiredTables |> should contain "status_meta"
 
                 inspection.MissingRequiredIndexes
                 |> should contain "ix_object_cache_files_path_hash"
 
-                snapshotFile configuration.GraceStatusFile
-                |> should equal dbBefore
+                snapshotFile configuration.GraceStatusFile |> should equal dbBefore
 
-                let backupsAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let backupsAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 backupsAfter |> should equal backupsBefore
             })
@@ -3134,23 +2952,17 @@ module LocalStateDbTests =
                 seedSchemaVersionOnly configuration.GraceStatusFile "0"
                 let dbBefore = snapshotFile configuration.GraceStatusFile
 
-                let backupsBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let backupsBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 let operation = Func<Task>(fun () -> LocalStateDb.readWatchJournalSnapshot configuration.GraceStatusFile "all" None 10 :> Task)
 
                 let! ex = Assert.ThrowsAsync<InvalidDataException>(operation)
 
-                ex.Message
-                |> should contain "healthy local state database"
+                ex.Message |> should contain "healthy local state database"
 
-                snapshotFile configuration.GraceStatusFile
-                |> should equal dbBefore
+                snapshotFile configuration.GraceStatusFile |> should equal dbBefore
 
-                let backupsAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let backupsAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 backupsAfter |> should equal backupsBefore
             })
@@ -3223,8 +3035,7 @@ module LocalStateDbTests =
 
                 inspection.OpenedReadOnly |> should equal true
 
-                inspection.ForeignKeyViolations.Length
-                |> should be (greaterThan 0)
+                inspection.ForeignKeyViolations.Length |> should be (greaterThan 0)
 
                 let orphanCount = executeScalarInt connection "SELECT COUNT(*) FROM object_cache_directory_files WHERE relative_path = 'orphan.txt';"
                 orphanCount |> should equal 1
@@ -3268,8 +3079,7 @@ module LocalStateDbTests =
                         "table:watch_journal"
                     |]
 
-                expected
-                |> Array.iter (fun name -> objects.Contains(name) |> should equal true)
+                expected |> Array.iter (fun name -> objects.Contains(name) |> should equal true)
             })
 
     /// Verifies that ensure db initialized is idempotent and preserves created at.
@@ -3312,7 +3122,9 @@ module LocalStateDbTests =
                     configuration.GraceStatusFile + "-shm"
                     configuration.GraceStatusFile + "-journal"
                 |]
-                |> Array.iter (fun path -> if File.Exists(path) then File.Delete(path))
+                |> Array.iter (fun path ->
+                    if File.Exists(path) then
+                        File.Delete(path))
 
                 Assert.That(File.Exists(configuration.GraceStatusFile), Is.False)
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
@@ -3353,9 +3165,7 @@ module LocalStateDbTests =
                         connection
                         $"INSERT OR REPLACE INTO status_meta (id, root_directory_version_id, root_directory_sha256_hash, last_successful_file_upload_unix_ticks, last_successful_directory_version_upload_unix_ticks) VALUES (1, '{rootId}', '{rootHash}', {ticks}, {ticks});"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -3364,17 +3174,13 @@ module LocalStateDbTests =
                 let readRootId = executeScalarString connection2 "SELECT root_directory_version_id FROM status_meta WHERE id = 1;"
                 let readRootHash = executeScalarString connection2 "SELECT root_directory_sha256_hash FROM status_meta WHERE id = 1;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
-                readRootId
-                |> should not' (equal (rootId.ToString()))
+                readRootId |> should not' (equal (rootId.ToString()))
 
                 readRootHash |> should not' (equal rootHash)
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -3391,9 +3197,7 @@ module LocalStateDbTests =
                 let rootBlake3Hash = "custom-root-blake3"
                 seedCurrentSchemaWithStatusMeta configuration.GraceStatusFile rootId rootHash rootBlake3Hash ticks
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -3403,8 +3207,7 @@ module LocalStateDbTests =
                 let readRootHash = executeScalarString connection "SELECT root_directory_sha256_hash FROM status_meta WHERE id = 1;"
                 let readRootBlake3Hash = executeScalarString connection "SELECT root_directory_blake3_hash FROM status_meta WHERE id = 1;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 readRootId |> should equal (rootId.ToString())
                 readRootHash |> should equal rootHash
@@ -3424,12 +3227,9 @@ module LocalStateDbTests =
 
                 let updatedRootHash = executeScalarString connection "SELECT root_directory_sha256_hash FROM status_meta WHERE id = 1;"
 
-                updatedRootHash
-                |> should equal "replacement-root-hash"
+                updatedRootHash |> should equal "replacement-root-hash"
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal corruptBefore
             })
@@ -3459,9 +3259,7 @@ module LocalStateDbTests =
 
                     executeNonQuery seedConnection "DROP TABLE watch_journal_valid;"
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -3475,16 +3273,13 @@ module LocalStateDbTests =
 
                 let appliedThrough = executeScalarString connection "SELECT value FROM meta WHERE key = 'AppliedThroughSequence';"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 hiddenRequiredColumns |> should equal 0
                 journalColumns |> should equal 15
                 appliedThrough |> should equal "0"
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -3508,9 +3303,7 @@ module LocalStateDbTests =
 
                 seedConnection.Dispose()
 
-                let corruptBefore =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptBefore = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
 
@@ -3519,15 +3312,12 @@ module LocalStateDbTests =
                 let statusDirectoryCount = executeScalarInt connection "SELECT COUNT(*) FROM status_directories;"
                 let statusMetaCount = executeScalarInt connection "SELECT COUNT(*) FROM status_meta;"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 statusDirectoryCount |> should equal 0
                 statusMetaCount |> should equal 1
 
-                let corruptAfter =
-                    getCorruptBackups configuration.GraceStatusFile
-                    |> Array.length
+                let corruptAfter = getCorruptBackups configuration.GraceStatusFile |> Array.length
 
                 corruptAfter |> should equal (corruptBefore + 1)
             })
@@ -3542,8 +3332,7 @@ module LocalStateDbTests =
                 use connection = openRawConnection configuration.GraceStatusFile
                 let journalMode = executeScalarString connection "PRAGMA journal_mode;"
 
-                journalMode.ToLowerInvariant()
-                |> should equal "wal"
+                journalMode.ToLowerInvariant() |> should equal "wal"
             })
 
     /// Verifies that non busy sqlite failures are not retried.
@@ -3571,8 +3360,7 @@ module LocalStateDbTests =
 
                 stopwatch.Stop()
 
-                stopwatch.ElapsedMilliseconds
-                |> should be (lessThan 1500L)
+                stopwatch.ElapsedMilliseconds |> should be (lessThan 1500L)
             })
 
     /// Verifies that each committed status transaction returns and persists one monotonic local-status revision.
@@ -3594,8 +3382,7 @@ module LocalStateDbTests =
 
                 let! durableRevision = LocalStateDb.readLocalStatusRevision configuration.GraceStatusFile
 
-                durableRevision
-                |> should equal incrementalRevision
+                durableRevision |> should equal incrementalRevision
             })
 
     /// Verifies malformed local-status revision metadata is rejected instead of becoming an incremental baseline.
@@ -3665,8 +3452,7 @@ module LocalStateDbTests =
 
                 let! readBack = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
 
-                readBack.RootDirectorySha256Hash
-                |> should equal statusA.RootDirectorySha256Hash
+                readBack.RootDirectorySha256Hash |> should equal statusA.RootDirectorySha256Hash
 
                 readBack.LastSuccessfulFileUpload
                 |> should equal statusA.LastSuccessfulFileUpload
@@ -3675,8 +3461,7 @@ module LocalStateDbTests =
 
                 let! revisionAfterFailure = LocalStateDb.readLocalStatusRevision configuration.GraceStatusFile
 
-                revisionAfterFailure
-                |> should equal revisionBeforeFailure
+                revisionAfterFailure |> should equal revisionBeforeFailure
             })
 
     /// Verifies a pending Working Directory Update completion durably joins the exact status and object-cache facts.
@@ -3733,6 +3518,359 @@ module LocalStateDbTests =
                 |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Pending)
             })
 
+    /// Builds a complete two-level status from the supplied DirectoryVersions.
+    let private switchStatus configuration hash ticks (children: LocalDirectoryVersion array) =
+        let status, root = completionStatus configuration (Guid.NewGuid()) (String.replicate 64 hash) (String.replicate 64 "b") ticks
+
+        for child in children do
+            root.Directories.Add(child.DirectoryVersionId)
+
+            status.Index.TryAdd(child.DirectoryVersionId, child) |> should equal true
+
+        status
+
+    /// Uses the ordinary status replacement and independent cache writer as the expected result.
+    let private writeFullSnapshot dbPath (status: GraceStatus) =
+        task {
+            do! LocalStateDb.replaceStatusSnapshot dbPath status
+            do! LocalStateDb.upsertObjectCache dbPath status.Index.Values
+        }
+
+    /// Compares every persisted column, including times, file ownership and cache rows retained from older versions.
+    let private assertSwitchSnapshot (dbPath: string) (expectedPath: string) =
+        SqliteConnection.ClearAllPools()
+        use connection = new SqliteConnection($"Data Source={dbPath};Pooling=False")
+        connection.Open()
+        use attach = connection.CreateCommand()
+        attach.CommandText <- "ATTACH DATABASE $expected AS expected;"
+
+        attach.Parameters.AddWithValue("$expected", expectedPath) |> ignore
+
+        attach.ExecuteNonQuery() |> ignore
+
+        for table in
+            [
+                "status_meta"
+                "status_directories"
+                "status_files"
+                "object_cache_directories"
+                "object_cache_directory_children"
+                "object_cache_directory_files"
+            ] do
+            for left, right in [ "main", "expected"; "expected", "main" ] do
+                let extra = executeScalarInt connection $"SELECT COUNT(*) FROM (SELECT * FROM {left}.{table} EXCEPT SELECT * FROM {right}.{table});"
+                Assert.That(extra, Is.Zero, $"{left}.{table} contains rows missing from {right}.{table}")
+
+        executeScalarInt connection "SELECT COUNT(*) FROM pragma_foreign_key_check;"
+        |> should equal 0
+
+    /// A Branch switch must copy or clear a confirmed reference even when the file and its parent keep the same hashes and IDs.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``Branch switch matches a full rewrite when only the saved content reference changes`` (saveReference: bool) =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let expectedPath = Path.Combine(root, "full.db")
+                let id = Guid.NewGuid()
+                let sha = String.replicate 64 "a"
+                let blake = String.replicate 64 "b"
+                let status, directory = completionStatus configuration id sha blake 1L
+                let file = createFileVersion "a" "sha" false 1L (getCurrentInstant ()) directory.LastWriteTimeUtc
+                directory.Files.Add(file)
+                let confirmed = Grace.CLI.Services.confirmedLocalDirectoryVersion directory.ToDirectoryVersion directory.LastWriteTimeUtc
+                let reference = confirmed.Files[0].SavedContentReference.Value
+                let saved = { file with SavedContentReference = Some reference }
+                directory.Files[0] <- if saveReference then file else saved
+                do! writeFullSnapshot dbPath status
+                do! writeFullSnapshot expectedPath status
+
+                directory.Files[0] <- if saveReference then saved else file
+                do! writeFullSnapshot expectedPath status
+                let target, operation, details = completionTargetAndOperation configuration id sha blake
+                let! _ = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath status status.Index.Values details target operation
+
+                let! actual = LocalStateDb.readStatusSnapshot dbPath
+
+                actual.Index[id].Files[0].SavedContentReference
+                |> should equal directory.Files[0].SavedContentReference
+
+                assertSwitchSnapshot dbPath expectedPath
+            })
+
+    /// A switch can select different DirectoryVersion IDs with identical hashes. Replay must also retain their creation times.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Branch switch replay preserves DirectoryVersion identity and creation ticks`` (readOnly: bool) =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let replayPath = Path.Combine(root, "replay.db")
+                let time = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+
+                /// Build two versions of the same tree with distinct IDs.
+                let makeStatus () =
+                    let file = createFileVersion "src/a" "sha" false 1L (Instant.FromUnixTimeTicks(77L)) time
+                    let child = createDirectoryVersion configuration (Guid.NewGuid()) "src" "child" [||] [| file |] 1L time
+                    let status = switchStatus configuration "a" 1L [| child |]
+                    status.Index[status.RootDirectoryId].CreatedAt <- Instant.FromUnixTimeTicks(123456789L)
+                    child.CreatedAt <- Instant.FromUnixTimeTicks(987654321L)
+                    status, child.DirectoryVersionId
+
+                let before, _ = makeStatus ()
+                let selected, childId = makeStatus ()
+                do! writeFullSnapshot dbPath before
+                do! writeFullSnapshot replayPath before
+
+                let target, operation, details =
+                    completionTargetAndOperation configuration selected.RootDirectoryId selected.RootDirectorySha256Hash selected.RootDirectoryBlake3Hash
+
+                let! _ = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath selected selected.Index.Values details target operation
+
+                let! actual =
+                    task {
+                        if readOnly then
+                            let! result =
+                                LocalStateDb.readStatusSnapshotReadOnly dbPath configuration.OwnerId configuration.OrganizationId configuration.RepositoryId
+
+                            return result |> Result.defaultWith (fun error -> failwithf "%A" error)
+                        else
+                            return! LocalStateDb.readStatusSnapshot dbPath
+                    }
+
+                actual.RootDirectoryId |> should equal selected.RootDirectoryId
+                let rootVersion = actual.Index[selected.RootDirectoryId]
+                rootVersion.DirectoryVersionId |> should equal selected.RootDirectoryId
+                rootVersion.Directories |> Seq.exactlyOne |> should equal childId
+                actual.Index[childId].DirectoryVersionId |> should equal childId
+                rootVersion.CreatedAt.ToUnixTimeTicks() |> should equal 123456789L
+                actual.Index[childId].CreatedAt.ToUnixTimeTicks() |> should equal 987654321L
+                do! writeFullSnapshot replayPath actual
+                assertSwitchSnapshot dbPath replayPath
+            })
+
+    /// Counts writes for the 99 retained DirectoryVersions and their 9,900 files separately from the changed subtree.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Branch switch with one changed file among 10000 counts writes for retained paths`` (refreshTimes: bool) =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let expectedPath = Path.Combine(root, "full.db")
+                let time = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let created = Instant.FromUnixTimeTicks(123L)
+
+                /// Each DirectoryVersion owns 100 files, so changing its ID affects all 100 foreign keys.
+                let makeChild i changed =
+                    let path = $"group-{i}"
+
+                    let files =
+                        Array.init 100 (fun j ->
+                            let hash = if changed && j = 0 then "edited" else "original"
+                            createFileVersion $"{path}/{j}.txt" hash false 1L created time)
+
+                    createDirectoryVersion configuration (Guid.NewGuid()) path (if changed then "changed" else "old") [||] files 100L time
+
+                // Switch projects the same server versions again. Verification restores file write times only.
+                let sources = Array.init 100 (fun i -> (makeChild i false).ToDirectoryVersion)
+                let verifiedTimes = Dictionary<RelativePath, DateTime>()
+
+                /// Fix both local timestamps so the result is independent of clock resolution.
+                let project timestamp createdAt (source: DirectoryVersion) =
+                    let local = Grace.CLI.Services.confirmedLocalDirectoryVersion source timestamp
+                    local.CreatedAt <- createdAt
+
+                    for file in local.Files do
+                        verifiedTimes[file.RelativePath] <- time
+
+                    local
+
+                let children = sources |> Array.map (project time created)
+                let before = switchStatus configuration "a" 1L children
+                Grace.CLI.Services.recordVerifiedWriteTimes verifiedTimes before
+
+                let nextTime = time.AddSeconds(1.0)
+                let nextCreated = created + Duration.FromSeconds(1L)
+                let edited = (makeChild 0 true).ToDirectoryVersion
+
+                let selected =
+                    sources
+                    |> Array.mapi (fun i source ->
+                        if i = 0 then project nextTime nextCreated edited
+                        elif refreshTimes then project nextTime nextCreated source
+                        else project time created source)
+
+                let after = switchStatus configuration "c" 2L selected
+                verifiedTimes[edited.Files[0].RelativePath] <- nextTime
+                Grace.CLI.Services.recordVerifiedWriteTimes verifiedTimes after
+                do! writeFullSnapshot dbPath before
+                do! writeFullSnapshot expectedPath before
+                do! writeFullSnapshot expectedPath after
+
+                use observer = openRawConnection dbPath
+                executeNonQuery observer "CREATE TABLE retained_writes (source TEXT, action TEXT, path TEXT);"
+
+                for table, filter in
+                    [
+                        "status_directories", "NOT IN ('.', 'group-0')"
+                        "object_cache_directories", "NOT IN ('.', 'group-0')"
+                        "status_files", "NOT GLOB 'group-0/*'"
+                        "object_cache_directory_files", "NOT GLOB 'group-0/*'"
+                    ] do
+                    for action, row in [ "DELETE", "OLD"; "INSERT", "NEW"; "UPDATE", "NEW" ] do
+                        executeNonQuery
+                            observer
+                            $"CREATE TRIGGER count_{table}_{action} AFTER {action} ON {table} WHEN {row}.relative_path {filter} BEGIN INSERT INTO retained_writes VALUES ('{table}', '{action}', {row}.relative_path); END;"
+
+                let target =
+                    WorkingDirectoryUpdate.Target.create
+                        configuration.RepositoryId
+                        configuration.BranchId
+                        after.RootDirectoryId
+                        after.RootDirectorySha256Hash
+                        after.RootDirectoryBlake3Hash
+                    |> requiredWorkingDirectoryUpdate
+
+                let operation =
+                    WorkingDirectoryUpdate.Operation.branchSwitchWithSelection
+                        configuration.BranchId
+                        WorkingDirectoryUpdate.BranchSelection.DirectoryVersion
+                        target
+                    |> requiredWorkingDirectoryUpdate
+
+                let details = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchDirectoryVersionFinalization configuration.BranchId
+                let! revision = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath after after.Index.Values details target operation
+
+                // Status compares all columns. The cache currently upserts every DirectoryVersion unconditionally.
+                let statusUpdates = if refreshTimes then 99 else 0
+
+                for table, expected in [ "status_directories", statusUpdates; "object_cache_directories", 99 ] do
+                    executeScalarInt observer $"SELECT COUNT(DISTINCT path) FROM retained_writes WHERE source = '{table}' AND action = 'UPDATE';"
+                    |> should equal expected
+
+                executeScalarInt observer "SELECT COUNT(*) FROM retained_writes WHERE source IN ('status_files', 'object_cache_directory_files');"
+                |> should equal 0
+
+                executeScalarInt observer "SELECT COUNT(*) FROM retained_writes;"
+                |> should equal (statusUpdates + 99)
+
+                observer.Close()
+                assertSwitchSnapshot dbPath expectedPath
+                revision |> should equal 2L
+                let! completion = LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation
+
+                completion
+                |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Terminal)
+            })
+
+    /// Exercises Reference switch rollback and retry with renamed paths, deleted rows and metadata-only edits.
+    [<Test>]
+    let ``Branch switch preserves the previous snapshot on rollback then commits exactly the full rewrite on retry`` () =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let expectedPath = Path.Combine(root, "full.db")
+                let time = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let created = Instant.FromUnixTimeTicks(123L)
+
+                /// Each name is relative to its parent so case-only renames exercise SQLite's exact path keys.
+                let child id path names =
+                    let files =
+                        names
+                        |> Array.map (fun name -> createFileVersion $"{path}/{name}" "same" false 1L created time)
+
+                    createDirectoryVersion configuration id path "child" [||] files (int64 files.Length) time
+
+                let retainedId = Guid.NewGuid()
+                // The old snapshot includes a stale file under an ID the switch keeps.
+                let retained = child retainedId "src-old" [| "stamp"; "keep"; "stale" |]
+                let refreshed = child retainedId "src-old" [| "stamp"; "keep" |]
+                refreshed.LastWriteTimeUtc <- time.AddTicks(2L)
+                refreshed.Files[0] <- { refreshed.Files[0] with LastWriteTimeUtc = time.AddTicks(1L); UploadedToObjectStorage = false }
+
+                let before =
+                    switchStatus
+                        configuration
+                        "a"
+                        1L
+                        [|
+                            retained
+                            child (Guid.NewGuid()) "src" [| "remove" |]
+                            child (Guid.NewGuid()) "Old" [| "name" |]
+                            child (Guid.NewGuid()) "edit" [| "old"; "delete"; "change" |]
+                        |]
+
+                let edited = child (Guid.NewGuid()) "edit" [| "new"; "add"; "change" |]
+                edited.Files[2] <- { edited.Files[2] with Blake3Hash = "different"; IsBinary = true }
+
+                let after =
+                    switchStatus
+                        configuration
+                        "d"
+                        2L
+                        [|
+                            refreshed
+                            child (Guid.NewGuid()) "old" [| "name" |]
+                            child (Guid.NewGuid()) "added" [||]
+                            edited
+                        |]
+
+                // The cache can receive a separate copy with a different write time from the verified status.
+                let cacheCopy = child edited.DirectoryVersionId "edit" [||]
+                cacheCopy.Files <- List<LocalFileVersion>(edited.Files)
+                cacheCopy.Files[0] <- { edited.Files[0] with LastWriteTimeUtc = time.AddSeconds(1.0) }
+
+                let metadata =
+                    after.Index.Values
+                    |> Seq.map (fun d -> if d.DirectoryVersionId = edited.DirectoryVersionId then cacheCopy else d)
+
+                do! writeFullSnapshot dbPath before
+                do! writeFullSnapshot expectedPath before
+                use observer = openRawConnection dbPath
+                executeNonQuery observer "CREATE TABLE sibling_writes (action TEXT);"
+
+                for action, row in [ "DELETE", "OLD"; "INSERT", "NEW"; "UPDATE", "NEW" ] do
+                    executeNonQuery
+                        observer
+                        $"CREATE TRIGGER guard_{action} AFTER {action} ON status_files WHEN {row}.relative_path = 'src-old/keep' BEGIN INSERT INTO sibling_writes VALUES ('{action}'); END;"
+
+                observer.Close()
+
+                let target, operation, details =
+                    completionTargetAndOperation configuration after.RootDirectoryId after.RootDirectorySha256Hash after.RootDirectoryBlake3Hash
+
+                let failingCommit =
+                    Func<Task>(fun () ->
+                        LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit dbPath after metadata details target operation (fun () ->
+                            invalidOp "stop before commit")
+                        :> Task)
+
+                let! failure = Assert.ThrowsAsync<InvalidOperationException>(failingCommit)
+
+                failure.Message |> should equal "stop before commit"
+
+                assertSwitchSnapshot dbPath expectedPath
+                let! oldRevision = LocalStateDb.readLocalStatusRevision dbPath
+                oldRevision |> should equal 1L
+                let! absent = LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation
+                absent |> should equal None
+
+                do! LocalStateDb.replaceStatusSnapshot expectedPath after
+                do! LocalStateDb.upsertObjectCache expectedPath metadata
+                let! revision = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath after metadata details target operation
+                assertSwitchSnapshot dbPath expectedPath
+                revision |> should equal 2L
+                let! pending = LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation
+
+                pending
+                |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Pending)
+
+                use reopened = openRawConnection dbPath
+
+                executeScalarInt reopened "SELECT COUNT(*) FROM sibling_writes;"
+                |> should equal 0
+            })
+
     /// Verifies restart reconstructs exact Branch and Watch finalizers and rejects altered persisted facts.
     [<Test>]
     let ``working directory update pending finalization reconstructs typed Branch and Watch facts after restart`` () =
@@ -3772,18 +3910,17 @@ module LocalStateDbTests =
                 let! branchPending = LocalStateDb.readPendingWorkingDirectoryUpdateFinalization configuration.GraceStatusFile
 
                 match branchPending with
-                | Some (LocalStateDb.PendingWorkingDirectoryUpdateFinalization.PendingBranchFinalization (persistedTarget,
-                                                                                                          persistedOperation,
-                                                                                                          persistedPreviousBranchId,
-                                                                                                          persistedSelection)) ->
+                | Some(LocalStateDb.PendingWorkingDirectoryUpdateFinalization.PendingBranchFinalization(persistedTarget,
+                                                                                                        persistedOperation,
+                                                                                                        persistedPreviousBranchId,
+                                                                                                        persistedSelection)) ->
                     WorkingDirectoryUpdate.Target.canonical persistedTarget
                     |> should equal (WorkingDirectoryUpdate.Target.canonical target)
 
                     WorkingDirectoryUpdate.Operation.value persistedOperation
                     |> should equal (WorkingDirectoryUpdate.Operation.value branchOperation)
 
-                    persistedPreviousBranchId
-                    |> should equal previousBranchId
+                    persistedPreviousBranchId |> should equal previousBranchId
 
                     persistedSelection
                     |> should equal (WorkingDirectoryUpdate.BranchSelection.Reference selectedReferenceId)
@@ -3815,7 +3952,7 @@ module LocalStateDbTests =
                 let! watchPending = LocalStateDb.readPendingWorkingDirectoryUpdateFinalization configuration.GraceStatusFile
 
                 match watchPending with
-                | Some (LocalStateDb.PendingWorkingDirectoryUpdateFinalization.PendingWatchFinalization (persistedTarget, persistedOperation, persistedCursor)) ->
+                | Some(LocalStateDb.PendingWorkingDirectoryUpdateFinalization.PendingWatchFinalization(persistedTarget, persistedOperation, persistedCursor)) ->
                     WorkingDirectoryUpdate.Target.canonical persistedTarget
                     |> should equal (WorkingDirectoryUpdate.Target.canonical target)
 
@@ -4057,7 +4194,7 @@ module LocalStateDbTests =
                 let completionDetails = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.ConnectCompletion(cursor, localRootScope)
 
                 let mismatchedIdentityCommit =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4104,22 +4241,17 @@ module LocalStateDbTests =
                 let! persistedBoundary =
                     LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
 
-                persistedStatus.RootDirectoryId
-                |> should equal rootId
+                persistedStatus.RootDirectoryId |> should equal rootId
 
-                persistedStatus.RootDirectorySha256Hash
-                |> should equal sha256Hash
+                persistedStatus.RootDirectorySha256Hash |> should equal sha256Hash
 
-                persistedStatus.RootDirectoryBlake3Hash
-                |> should equal blake3Hash
+                persistedStatus.RootDirectoryBlake3Hash |> should equal blake3Hash
 
                 match persistedBoundary with
                 | Some boundary ->
-                    boundary.RepositoryId
-                    |> should equal configuration.RepositoryId
+                    boundary.RepositoryId |> should equal configuration.RepositoryId
 
-                    boundary.BranchId
-                    |> should equal configuration.BranchId
+                    boundary.BranchId |> should equal configuration.BranchId
 
                     boundary.DirectoryId |> should equal rootId
                     boundary.Sha256Hash |> should equal sha256Hash
@@ -4176,7 +4308,7 @@ module LocalStateDbTests =
                 let directoryVersionDetails = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchDirectoryVersionFinalization previousBranchId
 
                 let mismatchedReferenceWrite =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4187,7 +4319,7 @@ module LocalStateDbTests =
                         :> Task)
 
                 let mismatchedDirectoryVersionWrite =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4210,7 +4342,7 @@ module LocalStateDbTests =
                     |> requiredWorkingDirectoryUpdate
 
                 let invalidDirectoryVersionWrite =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4255,7 +4387,7 @@ module LocalStateDbTests =
                 let completionDetails = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.ConnectCompletion(cursor, localRootScope)
 
                 let failingCommit =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit
                             configuration.GraceStatusFile
                             status
@@ -4271,8 +4403,7 @@ module LocalStateDbTests =
                 let! persistedStatus = LocalStateDb.readStatusMeta configuration.GraceStatusFile
                 let! revisionAfter = LocalStateDb.readLocalStatusRevision configuration.GraceStatusFile
 
-                persistedStatus.RootDirectoryId
-                |> should equal DirectoryVersionId.Empty
+                persistedStatus.RootDirectoryId |> should equal DirectoryVersionId.Empty
 
                 revisionAfter |> should equal revisionBefore
 
@@ -4305,7 +4436,7 @@ module LocalStateDbTests =
                 let target, operation, completionDetails = completionTargetAndOperation configuration rootId sha256Hash targetBlake3Hash
 
                 let mismatchedCommit =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4351,7 +4482,7 @@ module LocalStateDbTests =
                         (DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc))
 
                 let mismatchedCommit =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4402,7 +4533,7 @@ module LocalStateDbTests =
                 let repositoryMismatchOperation, repositoryMismatchCompletionDetails = branchCompletion repositoryMismatchTarget
 
                 let repositoryMismatchCommit =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4421,7 +4552,7 @@ module LocalStateDbTests =
                 let rootMismatchOperation, rootMismatchCompletionDetails = branchCompletion rootMismatchTarget
 
                 let rootMismatchCommit =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4515,7 +4646,7 @@ module LocalStateDbTests =
                 let displacedPending, displacedPendingCompletionDetails = branchOperation ()
 
                 let conflictingCommit =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         LocalStateDb.commitWorkingDirectoryUpdateCompletion
                             configuration.GraceStatusFile
                             status
@@ -4603,21 +4734,17 @@ module LocalStateDbTests =
 
                 let updatedStatus = { statusA with RootDirectorySha256Hash = "root-dir-hash-NEW"; LastSuccessfulFileUpload = Instant.FromUnixTimeTicks(2222L) }
 
-                let differences =
-                    [
-                        FileSystemDifference.Create Add FileSystemEntryType.File "src/file.txt"
-                    ]
+                let differences = [ FileSystemDifference.Create Add FileSystemEntryType.File "src/file.txt" ]
 
                 let operation =
-                    Func<Task> (fun () ->
+                    Func<Task>(fun () ->
                         task { do! LocalStateDb.applyStatusIncremental configuration.GraceStatusFile updatedStatus [ updatedSrc ] differences } :> Task)
 
                 let! _ = Assert.ThrowsAsync<SqliteException>(operation)
 
                 let! meta = LocalStateDb.readStatusMeta configuration.GraceStatusFile
 
-                meta.RootDirectorySha256Hash
-                |> should equal statusA.RootDirectorySha256Hash
+                meta.RootDirectorySha256Hash |> should equal statusA.RootDirectorySha256Hash
 
                 let! readBack = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
 
@@ -4628,8 +4755,7 @@ module LocalStateDbTests =
 
                 let! revisionAfterFailure = LocalStateDb.readLocalStatusRevision configuration.GraceStatusFile
 
-                revisionAfterFailure
-                |> should equal revisionBeforeFailure
+                revisionAfterFailure |> should equal revisionBeforeFailure
             })
 
     /// Runs a test against a new temporary database without reading or replacing the current Grace configuration.
@@ -4647,7 +4773,9 @@ module LocalStateDbTests =
                 do! action configuration
             finally
                 SqliteConnection.ClearAllPools()
-                if Directory.Exists(root) then Directory.Delete(root, true)
+
+                if Directory.Exists(root) then
+                    Directory.Delete(root, true)
         }
 
     /// Reads every row of every table, so a comparison detects any change to the stored data.
@@ -4740,11 +4868,7 @@ module LocalStateDbTests =
 
                 use connection = openRawConnection legacy
 
-                for table in
-                    [
-                        "status_files"
-                        "object_cache_directory_files"
-                    ] do
+                for table in [ "status_files"; "object_cache_directory_files" ] do
                     executeScalarInt connection $"SELECT COUNT(*) FROM {table} WHERE saved_content_reference IS NULL;"
                     |> should equal 1
 
@@ -4764,7 +4888,7 @@ module LocalStateDbTests =
                     reads.Add rootId
                     Task.FromResult(Ok [| root.ToDirectoryVersion |])
 
-                let changed = previous.Index[ id ].CopyForUpdate()
+                let changed = previous.Index[id].CopyForUpdate()
                 changed.DirectoryVersionId <- Guid.NewGuid()
                 let! result = Grace.CLI.Services.resolveSaveInputs operations previous readTree [ changed ] Array.empty
                 reads |> Seq.toList |> should equal [ id ]
@@ -4856,10 +4980,7 @@ module LocalStateDbTests =
                     configureVerboseLogging ()
                     Console.SetOut(originalOut)
 
-                let lines =
-                    output
-                        .ToString()
-                        .Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+                let lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
 
                 Assert.That(lines, Is.Not.Empty)
                 Assert.That(lines, Has.All.Matches(@"^\([^()]+ LogLevel\.Verbose\) \S"))
@@ -4872,16 +4993,12 @@ module LocalStateDbTests =
             task {
                 let tasks = Array.init 16 (fun _ -> LocalStateDb.ensureDbInitialized configuration.GraceStatusFile)
 
-                do!
-                    Task
-                        .WhenAll(tasks |> Array.map (fun t -> t :> Task))
-                        .WaitAsync(TimeSpan.FromSeconds(15.0))
+                do! Task.WhenAll(tasks |> Array.map (fun t -> t :> Task)).WaitAsync(TimeSpan.FromSeconds(15.0))
 
                 use connection = openRawConnection configuration.GraceStatusFile
                 let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                 let statusMetaCount = executeScalarInt connection "SELECT COUNT(*) FROM status_meta;"
                 statusMetaCount |> should equal 1
@@ -4904,16 +5021,12 @@ module LocalStateDbTests =
                         LocalStateDb.ensureDbInitialized pathB
                     |]
 
-                do!
-                    Task
-                        .WhenAll(tasks |> Array.map (fun t -> t :> Task))
-                        .WaitAsync(TimeSpan.FromSeconds(15.0))
+                do! Task.WhenAll(tasks |> Array.map (fun t -> t :> Task)).WaitAsync(TimeSpan.FromSeconds(15.0))
 
                 use connection = openRawConnection configuration.GraceStatusFile
                 let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
 
-                schemaVersion
-                |> should equal LocalStateDb.SchemaVersion
+                schemaVersion |> should equal LocalStateDb.SchemaVersion
             })
 
     /// Verifies non-Windows filesystems can initialize case-distinct local-state paths without rewriting the temp root.
@@ -4927,8 +5040,7 @@ module LocalStateDbTests =
 
                 let alternateGraceDirectory = Path.Combine(root, Constants.GraceConfigDirectory.ToUpperInvariant())
 
-                Directory.CreateDirectory(alternateGraceDirectory)
-                |> ignore
+                Directory.CreateDirectory(alternateGraceDirectory) |> ignore
 
                 let alternatePath = Path.Combine(alternateGraceDirectory, Constants.GraceLocalStateDbFileName)
 
@@ -4942,8 +5054,7 @@ module LocalStateDbTests =
                         )
                         .WaitAsync(TimeSpan.FromSeconds(15.0))
 
-                File.Exists(configuration.GraceStatusFile)
-                |> should equal true
+                File.Exists(configuration.GraceStatusFile) |> should equal true
 
                 File.Exists(alternatePath) |> should equal true
 
@@ -5057,8 +5168,7 @@ module LocalStateDbTests =
 
                 rootParent |> should equal String.Empty
 
-                srcParent
-                |> should equal Constants.RootDirectoryPath
+                srcParent |> should equal Constants.RootDirectoryPath
 
                 utilParent |> should equal "src"
             })
@@ -5100,13 +5210,11 @@ module LocalStateDbTests =
 
                 let rootRead = readBack.Index[rootId]
 
-                rootRead.Directories.Contains(srcId)
-                |> should equal true
+                rootRead.Directories.Contains(srcId) |> should equal true
 
                 let srcRead = readBack.Index[srcId]
 
-                srcRead.Directories.Contains(utilId)
-                |> should equal true
+                srcRead.Directories.Contains(utilId) |> should equal true
             })
 
     /// Verifies that read status snapshot round trips last write ticks as utc.
@@ -5139,21 +5247,15 @@ module LocalStateDbTests =
 
                 let rootRead = readBack.Index[rootId]
 
-                rootRead.LastWriteTimeUtc.Ticks
-                |> should equal lastWrite.Ticks
+                rootRead.LastWriteTimeUtc.Ticks |> should equal lastWrite.Ticks
 
-                rootRead.LastWriteTimeUtc.Kind
-                |> should equal DateTimeKind.Utc
+                rootRead.LastWriteTimeUtc.Kind |> should equal DateTimeKind.Utc
 
-                let fileRead =
-                    rootRead.Files
-                    |> Seq.find (fun f -> f.RelativePath = "root.txt")
+                let fileRead = rootRead.Files |> Seq.find (fun f -> f.RelativePath = "root.txt")
 
-                fileRead.LastWriteTimeUtc.Ticks
-                |> should equal lastWrite.Ticks
+                fileRead.LastWriteTimeUtc.Ticks |> should equal lastWrite.Ticks
 
-                fileRead.LastWriteTimeUtc.Kind
-                |> should equal DateTimeKind.Utc
+                fileRead.LastWriteTimeUtc.Kind |> should equal DateTimeKind.Utc
             })
 
     /// Verifies that read status snapshot read only preserves persisted file blake3 hashes.
@@ -5193,15 +5295,11 @@ module LocalStateDbTests =
                 | Ok readBack ->
                     let rootRead = readBack.Index[rootId]
 
-                    let fileRead =
-                        rootRead.Files
-                        |> Seq.find (fun f -> f.RelativePath = "root.txt")
+                    let fileRead = rootRead.Files |> Seq.find (fun f -> f.RelativePath = "root.txt")
 
-                    fileRead.Blake3Hash
-                    |> should equal (Blake3Hash blake3Hash)
+                    fileRead.Blake3Hash |> should equal (Blake3Hash blake3Hash)
 
-                    rootRead.Blake3Hash
-                    |> should equal rootDir.Blake3Hash
+                    rootRead.Blake3Hash |> should equal rootDir.Blake3Hash
                 | Error error -> Assert.Fail($"Expected read-only snapshot to load, but got: {error}")
             })
 
@@ -5244,11 +5342,9 @@ module LocalStateDbTests =
                 match readOnlyResult with
                 | Ok _ -> Assert.Fail("Expected legacy SHA-only local state to be rejected.")
                 | Error error ->
-                    error
-                    |> should contain "schema version is incompatible"
+                    error |> should contain "schema version is incompatible"
 
-                    error
-                    |> should contain "reset the local state database"
+                    error |> should contain "reset the local state database"
             })
 
     /// Verifies that read status snapshot read only rejects partial v4 object cache schema missing blake3 columns.
@@ -5298,14 +5394,11 @@ module LocalStateDbTests =
                 match readOnlyResult with
                 | Ok _ -> Assert.Fail("Expected partial object-cache BLAKE3 schema to be rejected.")
                 | Error error ->
-                    error
-                    |> should contain "object_cache_directories.blake3_hash"
+                    error |> should contain "object_cache_directories.blake3_hash"
 
-                    error
-                    |> should contain "object_cache_directory_files.blake3_hash"
+                    error |> should contain "object_cache_directory_files.blake3_hash"
 
-                    error
-                    |> should contain "reset the local state database"
+                    error |> should contain "reset the local state database"
             })
 
     /// Verifies that read status snapshot read only rejects empty persisted blake3 values with reset guidance.
@@ -5348,8 +5441,7 @@ module LocalStateDbTests =
                 | Error error ->
                     error |> should contain "empty BLAKE3 values"
 
-                    error
-                    |> should contain "reset the local state database"
+                    error |> should contain "reset the local state database"
             })
 
     /// Verifies Watch's shared local-state reader accepts a complete nested graph and rejects truncation or malformed relationships.
@@ -5487,11 +5579,9 @@ module LocalStateDbTests =
 
                 let! readBack = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
 
-                readBack.RootDirectoryId
-                |> should equal DirectoryVersionId.Empty
+                readBack.RootDirectoryId |> should equal DirectoryVersionId.Empty
 
-                readBack.RootDirectorySha256Hash
-                |> should equal (Sha256Hash String.Empty)
+                readBack.RootDirectorySha256Hash |> should equal (Sha256Hash String.Empty)
 
                 readBack.Index.Count |> should equal 1
             })
@@ -5513,7 +5603,7 @@ module LocalStateDbTests =
                 let orphanId = Guid.NewGuid()
 
                 Assert.Throws<SqliteException>(
-                    Action (fun () ->
+                    Action(fun () ->
                         executeNonQuery
                             connection
                             $"INSERT OR REPLACE INTO status_files (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks) VALUES ('orphan.txt', 'missing', '{orphanId}', 'hash', '', 0, 1, 0, 0, 0);")
@@ -5551,30 +5641,22 @@ module LocalStateDbTests =
                         configuration.GraceStatusFile
                         status1
                         [ rootDir; srcDir1 ]
-                        [
-                            FileSystemDifference.Create Add FileSystemEntryType.File "src/file.txt"
-                        ]
+                        [ FileSystemDifference.Create Add FileSystemEntryType.File "src/file.txt" ]
 
                 let! readBack1 = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
 
-                let srcRead1 =
-                    readBack1.Index.Values
-                    |> Seq.find (fun dv -> dv.RelativePath = "src")
+                let srcRead1 = readBack1.Index.Values |> Seq.find (fun dv -> dv.RelativePath = "src")
 
-                let fileRead1 =
-                    srcRead1.Files
-                    |> Seq.find (fun f -> f.RelativePath = "src/file.txt")
+                let fileRead1 = srcRead1.Files |> Seq.find (fun f -> f.RelativePath = "src/file.txt")
 
                 fileRead1.Sha256Hash |> should equal "hash-1"
                 fileRead1.IsBinary |> should equal true
 
-                fileRead1.UploadedToObjectStorage
-                |> should equal false
+                fileRead1.UploadedToObjectStorage |> should equal false
 
                 fileRead1.Size |> should equal 10L
 
-                fileRead1.LastWriteTimeUtc.Ticks
-                |> should equal lastWrite1.Ticks
+                fileRead1.LastWriteTimeUtc.Ticks |> should equal lastWrite1.Ticks
 
                 let file2 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-2" (String.replicate 64 "2") false 25L now true lastWrite2
 
@@ -5587,30 +5669,22 @@ module LocalStateDbTests =
                         configuration.GraceStatusFile
                         status2
                         [ srcDir2 ]
-                        [
-                            FileSystemDifference.Create Change FileSystemEntryType.File "src/file.txt"
-                        ]
+                        [ FileSystemDifference.Create Change FileSystemEntryType.File "src/file.txt" ]
 
                 let! readBack2 = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
 
-                let srcRead2 =
-                    readBack2.Index.Values
-                    |> Seq.find (fun dv -> dv.RelativePath = "src")
+                let srcRead2 = readBack2.Index.Values |> Seq.find (fun dv -> dv.RelativePath = "src")
 
-                let fileRead2 =
-                    srcRead2.Files
-                    |> Seq.find (fun f -> f.RelativePath = "src/file.txt")
+                let fileRead2 = srcRead2.Files |> Seq.find (fun f -> f.RelativePath = "src/file.txt")
 
                 fileRead2.Sha256Hash |> should equal "hash-2"
                 fileRead2.IsBinary |> should equal false
 
-                fileRead2.UploadedToObjectStorage
-                |> should equal true
+                fileRead2.UploadedToObjectStorage |> should equal true
 
                 fileRead2.Size |> should equal 25L
 
-                fileRead2.LastWriteTimeUtc.Ticks
-                |> should equal lastWrite2.Ticks
+                fileRead2.LastWriteTimeUtc.Ticks |> should equal lastWrite2.Ticks
             })
 
     /// Verifies that apply status incremental preserves root blake3 metadata for meta only status updates.
@@ -5649,8 +5723,7 @@ module LocalStateDbTests =
 
                 let! meta = LocalStateDb.readStatusMeta configuration.GraceStatusFile
 
-                meta.RootDirectoryBlake3Hash
-                |> should equal rootDir.Blake3Hash
+                meta.RootDirectoryBlake3Hash |> should equal rootDir.Blake3Hash
 
                 meta.LastSuccessfulFileUpload
                 |> should equal metaOnlyStatus.LastSuccessfulFileUpload
@@ -5685,13 +5758,11 @@ module LocalStateDbTests =
 
                 let! staleResult = LocalStateDb.applyStatusIncrementalIfRevision configuration.GraceStatusFile readRevision staleStatus [ staleRoot ] []
 
-                staleResult
-                |> should equal (Error watchRevision: Result<int64, int64>)
+                staleResult |> should equal (Error watchRevision: Result<int64, int64>)
 
                 let! afterStale = LocalStateDb.readStatusMeta configuration.GraceStatusFile
 
-                afterStale.RootDirectoryId
-                |> should equal watchStatus.RootDirectoryId
+                afterStale.RootDirectoryId |> should equal watchStatus.RootDirectoryId
 
                 let! revisionAfterStale = LocalStateDb.readLocalStatusRevision configuration.GraceStatusFile
                 revisionAfterStale |> should equal watchRevision
@@ -5699,13 +5770,11 @@ module LocalStateDbTests =
                 // At the current revision the same write commits.
                 let! currentResult = LocalStateDb.applyStatusIncrementalIfRevision configuration.GraceStatusFile watchRevision staleStatus [ staleRoot ] []
 
-                currentResult
-                |> should equal (Ok(watchRevision + 1L): Result<int64, int64>)
+                currentResult |> should equal (Ok(watchRevision + 1L): Result<int64, int64>)
 
                 let! afterCurrent = LocalStateDb.readStatusMeta configuration.GraceStatusFile
 
-                afterCurrent.RootDirectoryId
-                |> should equal staleStatus.RootDirectoryId
+                afterCurrent.RootDirectoryId |> should equal staleStatus.RootDirectoryId
             })
 
     /// Verifies that apply status incremental does not preserve root blake3 metadata for different root identity.
@@ -5722,8 +5791,7 @@ module LocalStateDbTests =
 
                 let index = GraceIndex()
 
-                index.TryAdd(originalRootId, originalRoot)
-                |> ignore
+                index.TryAdd(originalRootId, originalRoot) |> ignore
 
                 let statusWithRoot =
                     { GraceStatus.Default with
@@ -5749,14 +5817,12 @@ module LocalStateDbTests =
 
                 let! meta = LocalStateDb.readStatusMeta configuration.GraceStatusFile
 
-                meta.RootDirectoryId
-                |> should equal replacementRootId
+                meta.RootDirectoryId |> should equal replacementRootId
 
                 meta.RootDirectorySha256Hash
                 |> should equal (Sha256Hash "replacement-root-hash")
 
-                meta.RootDirectoryBlake3Hash
-                |> should equal (Blake3Hash String.Empty)
+                meta.RootDirectoryBlake3Hash |> should equal (Blake3Hash String.Empty)
             })
 
     /// Verifies that replace status snapshot writes empty root blake3 for default status.
@@ -5787,11 +5853,9 @@ module LocalStateDbTests =
 
                 let! meta = LocalStateDb.readStatusMeta configuration.GraceStatusFile
 
-                meta.RootDirectoryId
-                |> should equal DirectoryVersionId.Empty
+                meta.RootDirectoryId |> should equal DirectoryVersionId.Empty
 
-                meta.RootDirectoryBlake3Hash
-                |> should equal (Blake3Hash String.Empty)
+                meta.RootDirectoryBlake3Hash |> should equal (Blake3Hash String.Empty)
             })
 
     /// Verifies that apply status incremental keeps unchanged files when directory version id changes.
@@ -5860,9 +5924,7 @@ module LocalStateDbTests =
                         configuration.GraceStatusFile
                         status2
                         [ rootDir2 ]
-                        [
-                            FileSystemDifference.Create Change FileSystemEntryType.File "LICENSE.md"
-                        ]
+                        [ FileSystemDifference.Create Change FileSystemEntryType.File "LICENSE.md" ]
 
                 let! readBack = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
                 readBack.RootDirectoryId |> should equal rootId2
@@ -5874,15 +5936,11 @@ module LocalStateDbTests =
                 rootRead.Files.Count |> should equal 2
 
                 rootRead.Files
-                |> Seq.exists (fun file ->
-                    file.RelativePath = "LICENSE.md"
-                    && file.Sha256Hash = "license-hash-2")
+                |> Seq.exists (fun file -> file.RelativePath = "LICENSE.md" && file.Sha256Hash = "license-hash-2")
                 |> should equal true
 
                 rootRead.Files
-                |> Seq.exists (fun file ->
-                    file.RelativePath = "README.md"
-                    && file.Sha256Hash = "readme-hash-1")
+                |> Seq.exists (fun file -> file.RelativePath = "README.md" && file.Sha256Hash = "readme-hash-1")
                 |> should equal true
             })
 
@@ -5940,14 +5998,11 @@ module LocalStateDbTests =
 
                 use connection = openRawConnection configuration.GraceStatusFile
 
-                countStatusFileRows connection "src/delete-me.txt"
-                |> should equal 0
+                countStatusFileRows connection "src/delete-me.txt" |> should equal 0
 
-                countStatusFileRows connection "src/delete-me-too.txt"
-                |> should equal 1
+                countStatusFileRows connection "src/delete-me-too.txt" |> should equal 1
 
-                countStatusDirectoryRows connection "src"
-                |> should equal 1
+                countStatusDirectoryRows connection "src" |> should equal 1
             })
 
     /// Verifies that apply status incremental delete directory removes only the matching status directory row.
@@ -5995,11 +6050,9 @@ module LocalStateDbTests =
 
                 use connection = openRawConnection configuration.GraceStatusFile
 
-                countStatusDirectoryRows connection "src"
-                |> should equal 0
+                countStatusDirectoryRows connection "src" |> should equal 0
 
-                countStatusDirectoryRows connection "src-old"
-                |> should equal 1
+                countStatusDirectoryRows connection "src-old" |> should equal 1
 
                 countStatusDirectoryRows connection Constants.RootDirectoryPath
                 |> should equal 1
@@ -6070,23 +6123,17 @@ module LocalStateDbTests =
 
                 use connection = openRawConnection configuration.GraceStatusFile
 
-                countStatusDirectoryRows connection "src"
-                |> should equal 0
+                countStatusDirectoryRows connection "src" |> should equal 0
 
-                countStatusDirectoryRows connection "src/nested"
-                |> should equal 0
+                countStatusDirectoryRows connection "src/nested" |> should equal 0
 
-                countStatusFileRows connection "src/delete-me.txt"
-                |> should equal 0
+                countStatusFileRows connection "src/delete-me.txt" |> should equal 0
 
-                countStatusFileRows connection "src/nested/delete-me.txt"
-                |> should equal 0
+                countStatusFileRows connection "src/nested/delete-me.txt" |> should equal 0
 
-                countStatusDirectoryRows connection "src-old"
-                |> should equal 1
+                countStatusDirectoryRows connection "src-old" |> should equal 1
 
-                countStatusFileRows connection "src-old/keep-me.txt"
-                |> should equal 1
+                countStatusFileRows connection "src-old/keep-me.txt" |> should equal 1
             })
 
     /// Verifies that upsert object cache enforces foreign keys.
@@ -6106,6 +6153,72 @@ module LocalStateDbTests =
 
                 let! exists = LocalStateDb.isDirectoryVersionInObjectCache configuration.GraceStatusFile parentId
                 exists |> should equal false
+            })
+
+    /// A failed replacement restores the original parent. A retry can mix cached and later children and repeat an edge.
+    [<Test>]
+    let ``upsertObjectCache retries a parent with cached and later children and keeps the last ordinal`` () =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let lastWrite = DateTime(2022, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let parentId, cachedId, laterId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+                let cached = createDirectoryVersion configuration cachedId "src/old" "cached" [||] [||] 0L lastWrite
+                let file = createFileVersion "src/old.txt" "old" false 1L (Instant.FromUnixTimeTicks(9000L)) lastWrite
+                let original = createDirectoryVersion configuration parentId "src" "original" [| cachedId |] [| file |] file.Size lastWrite
+                do! LocalStateDb.upsertObjectCache path [ cached; original ]
+                let before = readAllRows path
+                let replacement = createDirectoryVersion configuration parentId "src" "replacement" [| cachedId; laterId; cachedId |] [||] 0L lastWrite
+
+                /// Attempt the update before the second child is available.
+                let replace () : Task = LocalStateDb.upsertObjectCache path [ replacement ]
+
+                let! error = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(replace))
+
+                error.Message
+                |> should equal $"Cannot upsert object cache because child DirectoryVersionId {laterId} is missing. Parent DirectoryVersionId: {parentId}."
+
+                Assert.That(readAllRows path, Is.EqualTo<string array>(before))
+
+                let later = createDirectoryVersion configuration laterId "src/new" "later" [||] [||] 0L lastWrite
+                do! LocalStateDb.upsertObjectCache path [ replacement; later ]
+                use connection = openRawConnection path
+
+                /// Read the persisted order for this parent's child.
+                let ordinal childId =
+                    executeScalarInt
+                        connection
+                        $"SELECT ordinal FROM object_cache_directory_children WHERE parent_directory_version_id = '{parentId}' AND child_directory_version_id = '{childId}';"
+
+                ordinal laterId |> should equal 1
+                ordinal cachedId |> should equal 2
+
+                executeScalarInt connection $"SELECT COUNT(*) FROM object_cache_directory_files WHERE directory_version_id = '{parentId}';"
+                |> should equal 0
+            })
+
+    /// A case-only match passes Grace's ID check, leaving SQLite to reject the mismatched foreign key.
+    [<Test>]
+    let ``upsertObjectCache preserves the SQLite error for a child ID stored in uppercase`` () =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let childId = Guid.Parse("abcdef12-abcd-4abc-8def-0123456789ab")
+                let parent = createDirectoryVersion configuration (Guid.NewGuid()) "src" "parent" [| childId |] [||] 0L DateTime.UtcNow
+                do! LocalStateDb.upsertObjectCache path Seq.empty
+
+                do
+                    use connection = openRawConnection path
+                    seedObjectCacheDirectory connection (childId.ToString().ToUpperInvariant()) "src/child" "child" "child-blake3"
+
+                let before = readAllRows path
+
+                /// Write the edge using the normal Guid spelling against the uppercase row.
+                let write () : Task = LocalStateDb.upsertObjectCache path [ parent ]
+
+                let! error = Assert.ThrowsAsync<SqliteException>(Func<Task>(write))
+                error.SqliteExtendedErrorCode |> should equal 787 // SQLITE_CONSTRAINT_FOREIGNKEY
+                Assert.That(readAllRows path, Is.EqualTo<string array>(before))
             })
 
     /// Verifies that upsert object cache supports parent before child order.
@@ -6215,8 +6328,7 @@ module LocalStateDbTests =
                 use childrenCmd = connection.CreateCommand()
                 childrenCmd.CommandText <- "SELECT COUNT(*) FROM object_cache_directory_children WHERE parent_directory_version_id = $id;"
 
-                childrenCmd.Parameters.AddWithValue("$id", parentId.ToString())
-                |> ignore
+                childrenCmd.Parameters.AddWithValue("$id", parentId.ToString()) |> ignore
 
                 let childrenCount = childrenCmd.ExecuteScalar() |> Convert.ToInt32
                 childrenCount |> should equal 0
@@ -6224,8 +6336,7 @@ module LocalStateDbTests =
                 use filesCmd = connection.CreateCommand()
                 filesCmd.CommandText <- "SELECT COUNT(*) FROM object_cache_directory_files WHERE directory_version_id = $id;"
 
-                filesCmd.Parameters.AddWithValue("$id", parentId.ToString())
-                |> ignore
+                filesCmd.Parameters.AddWithValue("$id", parentId.ToString()) |> ignore
 
                 let filesCount = filesCmd.ExecuteScalar() |> Convert.ToInt32
                 filesCount |> should equal 0
@@ -6277,8 +6388,7 @@ module LocalStateDbTests =
                 let initialization = Task.Run<unit>(fun () -> LocalStateDb.ensureDbInitialized dbPath)
 
                 while not initialization.IsCompleted do
-                    observedCounts.Add(countSchemaObjects ())
-                    |> ignore
+                    observedCounts.Add(countSchemaObjects ()) |> ignore
 
                 do! initialization
                 let completeCount = countSchemaObjects ()
@@ -6294,7 +6404,7 @@ module LocalStateDbTests =
     [<Test>]
     let ``multi-process writers do not crash or corrupt database`` () =
         withTempDir (fun _ configuration ->
-            Task.Run<unit> (fun () ->
+            Task.Run<unit>(fun () ->
                 match tryGetWorkerCommand () with
                 | None -> Assert.Ignore("Worker binary was not found; build the solution before running this test.")
                 | Some worker ->
@@ -6321,7 +6431,8 @@ module LocalStateDbTests =
                             let proc = new Process()
                             proc.StartInfo <- startInfo
 
-                            if not (proc.Start()) then failwith "Failed to start worker process."
+                            if not (proc.Start()) then
+                                failwith "Failed to start worker process."
 
                             proc)
 
@@ -6337,8 +6448,8 @@ module LocalStateDbTests =
 
                                 try
                                     proc.Kill(true)
-                                with
-                                | _ -> ()
+                                with _ ->
+                                    ()
 
                                 failures.Add("Worker process timed out.")
                             elif proc.ExitCode <> 0 then
@@ -6349,7 +6460,8 @@ module LocalStateDbTests =
 
                         proc.Dispose())
 
-                    if failed then Assert.Fail(String.Join(Environment.NewLine, failures))
+                    if failed then
+                        Assert.Fail(String.Join(Environment.NewLine, failures))
 
                     use connection = openRawConnection dbPath
                     let integrity = executeScalarString connection "PRAGMA integrity_check;"
@@ -6357,19 +6469,15 @@ module LocalStateDbTests =
 
                     let schemaVersion = executeScalarString connection "SELECT value FROM meta WHERE key = 'schema_version';"
 
-                    schemaVersion
-                    |> should equal LocalStateDb.SchemaVersion
+                    schemaVersion |> should equal LocalStateDb.SchemaVersion
 
                     let statusMetaCount = executeScalarInt connection "SELECT COUNT(*) FROM status_meta;"
                     statusMetaCount |> should equal 1
 
-                    let meta =
-                        LocalStateDb.readStatusMeta dbPath
-                        |> fun task -> task.GetAwaiter().GetResult()
+                    let meta = LocalStateDb.readStatusMeta dbPath |> fun task -> task.GetAwaiter().GetResult()
 
                     meta.RootDirectoryId |> should equal rootId
 
-                    meta.RootDirectorySha256Hash
-                    |> should equal rootHash
+                    meta.RootDirectorySha256Hash |> should equal rootHash
 
                 ()))

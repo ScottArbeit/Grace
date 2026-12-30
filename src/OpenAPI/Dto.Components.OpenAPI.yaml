@@ -105,37 +105,6 @@
         DeleteReason:
           type: string
 
-    OwnerDto:
-      description: (automatically generated)
-      type: object
-      properties:
-        Class:
-          type: string
-        OwnerId:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/OwnerId
-        OwnerName:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/OwnerName
-        OwnerType:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/OwnerType
-        Description:
-          type: string
-        SearchVisibility:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/SearchVisibility
-        CreatedAt:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
-        UpdatedAt:
-          type: object
-          properties:
-            value:
-              $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
-        DeletedAt:
-          type: object
-          properties:
-            value:
-              $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
-        DeleteReason:
-          type: string
-
     ReferenceDto:
       description: (automatically generated)
       type: object
@@ -185,6 +154,8 @@
           type: string
         StorageContainerName:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/StorageContainerName
+        RepositoryType:
+          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility
         RepositoryVisibility:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility
         RepositoryStatus:
