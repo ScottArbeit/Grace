@@ -6736,7 +6736,6 @@ module Branch =
             parentBranchPanel.Header <- PanelHeader(parentBranchHeader, Justify.Left)
             parentBranchPanel.Border <- BoxBorder.Double
             outerTable.AddRow(parentBranchPanel) |> ignore
-        | FetchError error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
         | NoParentBranch -> outerTable.AddRow($"[{Colors.Important}]Parent branch[/]: None") |> ignore
 
         outerTable.AddEmptyRow().AddRow(ownerOrgRepoHeader) |> ignore
