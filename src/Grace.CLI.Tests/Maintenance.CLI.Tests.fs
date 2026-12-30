@@ -656,7 +656,7 @@ module MaintenanceCliTests =
 
             let arguments =
                 match command with
-                | "repository" -> [ "repository"; "init"; "--directory"; root ]
+                | "repository" -> [ "repository"; "init" ]
                 | _ -> [ "branch"; "save"; "--message"; "changed"; "--output"; "Json" ]
 
             /// Compare the working files and all object bytes, including any newly created files.
@@ -767,17 +767,7 @@ module MaintenanceCliTests =
             let blob = Current().ServerUri + "/blobs/second.txt"
             receivedBlobs.TryRemove blob |> ignore
 
-            let exitCode, output, error =
-                run
-                    [
-                        "--output"
-                        outputMode
-                        group
-                        command
-                        if group = "repository" then
-                            "--directory"
-                            root
-                    ]
+            let exitCode, output, error = run [ "--output"; outputMode; group; command ]
 
             Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content", output + error)
 

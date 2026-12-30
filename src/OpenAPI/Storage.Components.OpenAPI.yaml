@@ -911,8 +911,6 @@ ContentBlockReuseRangeHint:
   properties:
     StoragePoolId:
       $ref: '#/StoragePoolId'
-    ManifestAddress:
-      $ref: '#/ManifestAddress'
     ContentBlockAddress:
       $ref: '#/ContentBlockAddress'
     OrdinalStart:
@@ -922,10 +920,6 @@ ContentBlockReuseRangeHint:
     MetadataVersion:
       type: integer
       format: int64
-    ProtectedChunkAddresses:
-      type: array
-      items:
-        type: string
 
 ContentBlockStoragePlacement:
   description: Object-storage placement metadata for a confirmed ContentBlock payload.

@@ -416,11 +416,13 @@
         CreatedAt:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
         UpdatedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
       required:
@@ -604,11 +606,13 @@
         CreatedAt:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
         UpdatedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
       required:

@@ -2,23 +2,12 @@
   "schemaVersion": 1,
   "generatedBy": "grace-sdk-harness",
   "generatorVersion": "0.1.0",
-  "generatorPinned": true,
   "generatedClientBoundary": "internal-behind-facades",
   "sourceProjection": "src/OpenAPI/Grace.OpenAPI.3.1.2.yaml",
-  "sourceProjectionSha256": "7f07fe3307764cf9dce4a6164fe31857238202ceb780d0f9592d906068dcb424",
+  "sourceProjectionSha256": "d5ce6968550c22dca6fd9e461527f2e52906dc1e376110e680472a90a2f31df0",
   "openApiVersion": "3.1.2",
   "apiContractVersion": "2023-10-01",
   "pathCount": 134,
-  "toolVersionDiagnostics": "console-only",
-  "toolVersionCommands": [
-    "pwsh",
-    "dotnet",
-    "node",
-    "npm",
-    "python",
-    "cargo",
-    "rustc"
-  ],
   "generatedFiles": [
     {
       "path": "sdk/typescript/grace/src/internal/generated/grace-raw-client-metadata.ts",
@@ -35,10 +24,6 @@
     {
       "path": "sdk/rust/grace-sdk/src/generated.rs",
       "kind": "rust-generated-metadata"
-    },
-    {
-      "path": "sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs",
-      "kind": "dotnet-generated-metadata"
     }
   ],
   "generatedClients": [
@@ -51,6 +36,8 @@
       "generatorOptions": [
         "-g",
         "typescript-fetch",
+        "--openapi-normalizer",
+        "KEEP_ONLY_FIRST_TAG_IN_OPERATION=true",
         "--global-property",
         "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
         "--additional-properties",
@@ -76,6 +63,8 @@
       "generatorOptions": [
         "-g",
         "python",
+        "--openapi-normalizer",
+        "KEEP_ONLY_FIRST_TAG_IN_OPERATION=true",
         "--global-property",
         "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
         "--additional-properties",
@@ -105,6 +94,8 @@
       "generatorOptions": [
         "-g",
         "rust",
+        "--openapi-normalizer",
+        "KEEP_ONLY_FIRST_TAG_IN_OPERATION=true",
         "--global-property",
         "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
         "--additional-properties",

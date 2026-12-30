@@ -14010,6 +14010,46 @@ module WatchTests =
             uploadCalls |> should equal 2
             updateCalls |> should equal 1)
 
+    /// Exercises Watch path admission without creating the synthetic drive or enumerating its contents.
+    [<TestCase("/")>]
+    [<TestCase("/Repo")>]
+    [<TestCase(@"D:\", IncludePlatform = "Win")>]
+    let ``Watch root paths retain tracked deletes and nested additions`` (root: string) =
+        withTempRepo (fun _ ->
+            let root = Path.GetFullPath(root)
+            use _scope = Watch.usePathRootForWatchTests root
+            let status = graceStatusTracking [| "ReadMe.md" |] Array.empty<string>
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForWatchTests (fun () -> Task.FromResult(status))
+
+            use assertions = Assert.EnterMultipleScope()
+
+            Watch.enqueueStatusUpdateTriggerFrom root (Path.Combine(root, "ReadMe.md"))
+            |> should equal true
+
+            Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests().StatusUpdateTriggers
+            |> should equal [| "ReadMe.md" |]
+
+            let nested = Path.Combine(root, "Src", "New")
+
+            Watch.directoryAndAncestorsShouldNotBeIgnoredFrom root nested
+            |> should equal true
+
+            Watch.repositoryRelativePathFrom root nested |> should equal (Some "Src/New")
+
+            Watch.repositoryRelativePathFrom root root
+            |> should equal (Some Constants.RootDirectoryPath)
+
+            if not (Path.EndsInDirectorySeparator(root)) then
+                let outside = Path.Combine(root + "-other", "ReadMe.md")
+                Watch.enqueueStatusUpdateTriggerFrom root outside |> should equal false
+
+                Watch.directoryAndAncestorsShouldNotBeIgnoredFrom root (Path.GetDirectoryName(outside))
+                |> should equal false
+
+                Watch.repositoryRelativePathFrom root outside
+                |> should equal (None: string option))
+
     /// Verifies that one new file is uploaded once however Watch finds it, and that deleting it cancels that upload.
     [<Test>]
     let ``file in a new nested directory is queued once from its event, its directory and startup`` () =
@@ -15729,6 +15769,20 @@ module WatchTests =
 
             updateCalls |> should equal 1
             uploadCalls |> should equal 0)
+
+    /// Startup must identify the same directory as a live event with an absolute path.
+    [<Test>]
+    let ``startup directories resolve from the repository root`` () =
+        let root = if OperatingSystem.IsWindows() then @"D:\Repo" else "/Repo"
+
+        Watch.startupDirectoryPath root "docs"
+        |> should equal (Path.Combine(root, "docs"))
+
+        Watch.startupDirectoryPath root "src/new"
+        |> should equal (Path.Combine(root, "src", "new"))
+
+        Watch.startupDirectoryPath root "src/Release Notes/images"
+        |> should equal (Path.Combine(root, "src", "Release Notes", "images"))
 
     /// Starting in src must upload only the edited README even when the repository root has one too.
     [<Test>]
@@ -20787,15 +20841,26 @@ module WatchTests =
 
         handles |> should haveLength 3
 
-    /// Verifies that an exact local self-reference echo is consumed before active cursor replay reaches coordinator clients.
+    /// Suppress a completed local Save only while Watch still has its exact root.
     [<Test; Category("CurrentBranchSelfReferenceEcho"); Category("CurrentBranchReferenceReplay")>]
-    let ``exact replay self-reference echo is consumed before coordinator work`` () =
+    let ``replay consumes a local Save only while its root is current`` () =
         withTempRepo (fun root ->
             Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ()
+
+            let originalStatus = Watch.graceStatusForWatchTests ()
 
             try
                 let repositoryId, branchId = configureCurrentWatchIdentity root "current-repo" "current-branch"
                 let payload = localSelfReferenceNotification repositoryId branchId "replay-self-reference"
+
+                let savedStatus =
+                    { GraceStatus.Default with
+                        RootDirectoryId = payload.DirectoryId
+                        RootDirectorySha256Hash = payload.Sha256Hash
+                        RootDirectoryBlake3Hash = payload.Blake3Hash
+                    }
+
+                Watch.setGraceStatusForWatchTests savedStatus
                 let intent = Watch.recordLocalCurrentBranchReferenceIntentForWatchTests payload
                 Watch.completeLocalCurrentBranchReferenceIntentForWatchTests intent payload.ReferenceId
                 let mutable coordinatorCalls = 0
@@ -20817,7 +20882,46 @@ module WatchTests =
                 |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed
 
                 coordinatorCalls |> should equal 0
+
+                // An earlier event has since replaced the root, but the same Save is still in the ledger.
+                let previous = liveWatchStatus (Guid.NewGuid())
+
+                Watch.setGraceStatusForWatchTests
+                    { savedStatus with
+                        RootDirectoryId = previous.RootDirectoryId
+                        RootDirectorySha256Hash = previous.RootDirectorySha256Hash
+                        RootDirectoryBlake3Hash = previous.RootDirectoryBlake3Hash
+                    }
+
+                // The retained echo must now respect unsaved work instead of acknowledging the event.
+                let dirty = { previous with IsWorkingTreeClean = false; HasPendingWatchWork = true }
+
+                let inspection: Services.GraceWatchStatusInspection =
+                    {
+                        Exists = true
+                        Status = Some dirty
+                        PersistedMode = Some dirty.Mode
+                        SafetyFlags = dirty.SafetyFlags
+                        ReadError = None
+                        WatchIsRunning = true
+                    }
+
+                let replayed =
+                    (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests
+                        (fun () -> Task.FromResult(inspection))
+                        (fun _ -> Assert.Fail("Dirty status must not request resync."))
+                        (fun _ _ -> unexpected "materialization while dirty")
+                        payload)
+                        .GetAwaiter()
+                        .GetResult()
+
+                replayed.Value.Reason
+                |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
+
+                replayed.Value.Decision.Value.Reason
+                |> should equal Services.LatestCurrentBranchReferenceDecisionReason.RemoteMaterializationRequired
             finally
+                Watch.setGraceStatusForWatchTests originalStatus
                 Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ())
 
     /// Verifies that timer recovery samples pending work before clearing it and requests one replay wake after the work drains.
@@ -21404,7 +21508,7 @@ module WatchTests =
             appliedReferences.ToArray()
             |> should equal [| referenceA.ReferenceId; referenceB.ReferenceId |])
 
-    /// Verifies that local Watch work arriving after dirty publication blocks change at the final pre-apply inspection.
+    /// Verifies that a late local edit delays the Reference until local work finishes and reports the wait once.
     [<Test; Category("CurrentBranchMaterializationCoordinator"); Category("BranchSwitchSerialization")>]
     let ``current branch materialization coordinator rechecks clean gate after pending publication`` () =
         withTempRepo (fun root ->
@@ -21422,17 +21526,24 @@ module WatchTests =
                     (Blake3Hash "post-pending-root-blake3")
 
             let mutable inspectionCount = 0
+            let mutable localWorkFinished = false
 
             let inspectStatus () =
                 inspectionCount <- inspectionCount + 1
 
-                if inspectionCount < 4 then
+                if inspectionCount < 4 || localWorkFinished then
                     Task.FromResult(watchStatusInspection cleanStatus)
                 else
                     Task.FromResult(watchStatusInspection dirtyStatus)
 
             let requestDegradedResync _ = Assert.Fail("New local work must wait for a safe point rather than request degraded resync.")
-            let applyReference _ _ = Task.FromException<unit>(InvalidOperationException("post-pending local work must not apply"))
+            let appliedReferences = ResizeArray<ReferenceId>()
+
+            /// Records which Reference reached the fake client.
+            let applyReference (payload: CurrentBranchReferenceNotification) _ =
+                appliedReferences.Add(payload.ReferenceId)
+                Task.FromResult(())
+
             let diagnostics = ResizeArray<string>()
 
             /// Processes the same notification and checks that it is still waiting.
@@ -21457,6 +21568,17 @@ module WatchTests =
 
                 processAndExpectWaiting ()
 
+                appliedReferences.Count |> should equal 0
+                localWorkFinished <- true
+
+                let resumed =
+                    (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference notification).Result
+
+                resumed.Value.Reason
+                |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied
+
+                appliedReferences.ToArray() |> should equal [| notification.ReferenceId |]
+
                 diagnostics.ToArray()
                 |> should equal [| "safe local Watch point: local Watch status has dirty or pending work" |]
             finally
@@ -21468,7 +21590,7 @@ module WatchTests =
         let error = InvalidOperationException("synthetic connection error")
 
         Watch.signalRConnectionClosedMessage null
-        |> should contain "Live notifications have stopped"
+        |> should equal "SignalR connection closed. Live notifications have stopped."
 
         Watch.signalRConnectionClosedMessage error |> should contain error.Message
 
@@ -23148,10 +23270,11 @@ module WatchTests =
 
                 File.Exists(ipcFileName) |> should equal true))
 
-    /// Replay the same Reference after a failed transfer or bad bytes. Only verified content may advance the cursor.
+    /// Replay the same Reference after cancellation, a failed transfer or bad bytes. Only verified content may advance the cursor.
     [<TestCase("missing")>]
     [<TestCase("corrupt")>]
     [<TestCase("manifest")>]
+    [<TestCase("cancel")>]
     [<TestCase("corrupt-manifest")>]
     [<TestCase("complete")>]
     [<Category("CurrentBranchCursorReplay")>]
@@ -23174,7 +23297,9 @@ module WatchTests =
 
             let manifest = FileManifest.Create("test-manifest", "test-suite", file.Blake3Hash, file.Size, [])
 
-            if scenario = "manifest" || scenario = "corrupt-manifest" then
+            use stop = new CancellationTokenSource()
+
+            if scenario = "manifest" || scenario = "corrupt-manifest" || scenario = "cancel" then
                 file.ContentReference <- FileContentReference.FileManifest manifest
 
             let remote = remoteDirectoryVersion (Guid.NewGuid()) Constants.RootDirectoryPath [||] [| file |]
@@ -23222,6 +23347,9 @@ module WatchTests =
                 let bytes = Text.Encoding.UTF8.GetBytes(content)
                 request.OutputStream.Value.Write(bytes, 0, bytes.Length)
 
+                if scenario = "cancel" then
+                    stop.Cancel()
+
                 let result: Grace.SDK.ManifestDownload.ManifestDownloadResult =
                     {
                         FileVersion = request.FileVersion
@@ -23247,6 +23375,17 @@ module WatchTests =
             let previousBoundary = boundary ()
 
             let retry = scenario = "missing" || scenario = "corrupt" || scenario = "corrupt-manifest"
+
+            if scenario = "cancel" then
+                let pending = Watch.applyCurrentBranchReferenceWithClients metadata blocks whole payload accepted "next-cursor" stop.Token
+                let cancelled = Assert.Catch<OperationCanceledException>(fun () -> pending.GetAwaiter().GetResult())
+                let errors = ResizeArray<string>()
+                Watch.reportReplayFailure stop.Token errors.Add cancelled
+                Assert.That(cancelled.CancellationToken, Is.EqualTo stop.Token)
+                Assert.That(Watch.isGraceWatchResyncPendingForWatchTests (), Is.False)
+                Assert.That(errors, Is.Empty)
+                Assert.That(File.Exists path, Is.False)
+                Assert.That(boundary (), Is.EqualTo previousBoundary)
 
             if retry then
                 let error = Assert.Throws<InvalidOperationException>(Action replay)

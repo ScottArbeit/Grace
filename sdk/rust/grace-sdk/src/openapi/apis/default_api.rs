@@ -97,6 +97,7 @@ pub enum GetDownloadUriError {
 #[serde(untagged)]
 pub enum GetOpenApiError {
     Status400(),
+    Status500(),
     UnknownValue(serde_json::Value),
 }
 

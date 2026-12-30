@@ -26,12 +26,6 @@ export interface ContentBlockReuseRangeHint {
      */
     StoragePoolId?: string;
     /**
-     * Lowercase 64-character BLAKE3-derived FileManifest address.
-     * @type {string}
-     * @memberof ContentBlockReuseRangeHint
-     */
-    ManifestAddress?: string;
-    /**
      * Lowercase 64-character BLAKE3-derived ContentBlock address.
      * @type {string}
      * @memberof ContentBlockReuseRangeHint
@@ -55,12 +49,6 @@ export interface ContentBlockReuseRangeHint {
      * @memberof ContentBlockReuseRangeHint
      */
     MetadataVersion?: number;
-    /**
-     *
-     * @type {Array<string>}
-     * @memberof ContentBlockReuseRangeHint
-     */
-    ProtectedChunkAddresses?: Array<string>;
 }
 
 /**
@@ -81,12 +69,10 @@ export function ContentBlockReuseRangeHintFromJSONTyped(json: any, ignoreDiscrim
     return {
 
         'StoragePoolId': json['StoragePoolId'] == null ? undefined : json['StoragePoolId'],
-        'ManifestAddress': json['ManifestAddress'] == null ? undefined : json['ManifestAddress'],
         'ContentBlockAddress': json['ContentBlockAddress'] == null ? undefined : json['ContentBlockAddress'],
         'OrdinalStart': json['OrdinalStart'] == null ? undefined : json['OrdinalStart'],
         'OrdinalCount': json['OrdinalCount'] == null ? undefined : json['OrdinalCount'],
         'MetadataVersion': json['MetadataVersion'] == null ? undefined : json['MetadataVersion'],
-        'ProtectedChunkAddresses': json['ProtectedChunkAddresses'] == null ? undefined : json['ProtectedChunkAddresses'],
     };
 }
 
@@ -102,11 +88,9 @@ export function ContentBlockReuseRangeHintToJSONTyped(value?: ContentBlockReuseR
     return {
 
         'StoragePoolId': value['StoragePoolId'],
-        'ManifestAddress': value['ManifestAddress'],
         'ContentBlockAddress': value['ContentBlockAddress'],
         'OrdinalStart': value['OrdinalStart'],
         'OrdinalCount': value['OrdinalCount'],
         'MetadataVersion': value['MetadataVersion'],
-        'ProtectedChunkAddresses': value['ProtectedChunkAddresses'],
     };
 }

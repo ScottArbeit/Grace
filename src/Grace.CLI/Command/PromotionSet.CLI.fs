@@ -27,10 +27,7 @@ module PromotionSetCommand =
         let promotionSetId =
             new Option<string>(
                 "--promotion-set",
-                [|
-                    "--promotion-set-id"
-                    "--promotionSetId"
-                |],
+                [| "--promotion-set-id"; "--promotionSetId" |],
                 Required = true,
                 Description = "The promotion set ID <Guid>.",
                 Arity = ArgumentArity.ExactlyOne
@@ -39,10 +36,7 @@ module PromotionSetCommand =
         let promotionSetIdOptional =
             new Option<string>(
                 "--promotion-set",
-                [|
-                    "--promotion-set-id"
-                    "--promotionSetId"
-                |],
+                [| "--promotion-set-id"; "--promotionSetId" |],
                 Required = false,
                 Description = "The promotion set ID <Guid>. If omitted, a new one is generated.",
                 Arity = ArgumentArity.ExactlyOne
@@ -213,9 +207,11 @@ module PromotionSetCommand =
     let private tryParseGuid (value: string) (errorMessage: string) (parseResult: ParseResult) =
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace(value)
-           || Guid.TryParse(value, &parsed) = false
-           || parsed = Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace(value)
+            || Guid.TryParse(value, &parsed) = false
+            || parsed = Guid.Empty
+        then
             Error(GraceError.Create errorMessage (getCorrelationId parseResult))
         else
             Ok parsed
@@ -238,20 +234,19 @@ module PromotionSetCommand =
                 let decisionsResult =
                     try
                         Ok(JsonSerializer.Deserialize<ConflictResolutionDecision list>(fileContent, Constants.JsonSerializerOptions))
-                    with
-                    | _ ->
+                    with _ ->
                         try
                             let wrapped = JsonSerializer.Deserialize<ConflictDecisionsWrapper>(fileContent, Constants.JsonSerializerOptions)
                             Ok wrapped.Decisions
-                        with
-                        | _ -> Error "Decisions file must be valid JSON as an array or { \"decisions\": [...] }."
+                        with _ ->
+                            Error "Decisions file must be valid JSON as an array or { \"decisions\": [...] }."
 
                 match decisionsResult with
                 | Ok decisions when List.isEmpty decisions -> Error "Decisions file must contain at least one decision."
                 | Ok decisions -> Ok decisions
                 | Error error -> Error error
-            with
-            | ex -> Error($"Unable to read decisions file: {ex.Message}")
+            with ex ->
+                Error($"Unable to read decisions file: {ex.Message}")
 
     /// Tries to map deserialize promotion pointers from file and returns a GraceError instead of throwing on unsupported input.
     let private tryDeserializePromotionPointersFromFile (filePath: string) =
@@ -264,13 +259,12 @@ module PromotionSetCommand =
                 let pointersResult =
                     try
                         Ok(JsonSerializer.Deserialize<PromotionPointer list>(fileContent, Constants.JsonSerializerOptions))
-                    with
-                    | _ ->
+                    with _ ->
                         try
                             let wrapped = JsonSerializer.Deserialize<PromotionPointersWrapper>(fileContent, Constants.JsonSerializerOptions)
                             Ok wrapped.PromotionPointers
-                        with
-                        | _ -> Error "Promotion pointers file must be valid JSON as an array or { \"promotionPointers\": [...] }."
+                        with _ ->
+                            Error "Promotion pointers file must be valid JSON as an array or { \"promotionPointers\": [...] }."
 
                 match pointersResult with
                 | Ok pointers ->
@@ -281,8 +275,8 @@ module PromotionSetCommand =
                     else
                         Ok normalizedPointers
                 | Error error -> Error error
-            with
-            | ex -> Error($"Unable to read promotion pointers file: {ex.Message}")
+            with ex ->
+                Error($"Unable to read promotion pointers file: {ex.Message}")
 
     /// Tries to map approval summary from properties and returns a GraceError instead of throwing on unsupported input.
     let internal tryApprovalSummaryFromProperties (properties: Collections.Generic.IDictionary<string, obj>) =
@@ -295,8 +289,8 @@ module PromotionSetCommand =
                 | _ ->
                     let jsonText = JsonSerializer.Serialize(value, Constants.JsonSerializerOptions)
                     Option.Some(JsonSerializer.Deserialize<PromotionSetApprovalSummary>(jsonText, Constants.JsonSerializerOptions))
-            with
-            | _ -> Option.None
+            with _ ->
+                Option.None
         | _ -> Option.None
 
     /// Reads promotion set from ParseResult, local configuration, or Grace ids.
@@ -337,10 +331,7 @@ module PromotionSetCommand =
 
     /// Renders promotion set results only when the selected output mode includes human-readable console text.
     let private renderPromotionSet (parseResult: ParseResult) (promotionSet: PromotionSetDto) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("Field") |> ignore
             table.AddColumn("Value") |> ignore
@@ -360,8 +351,7 @@ module PromotionSetCommand =
             table.AddRow("StepsComputationAttempt", promotionSet.StepsComputationAttempt.ToString())
             |> ignore
 
-            table.AddRow("StepCount", promotionSet.Steps.Length.ToString())
-            |> ignore
+            table.AddRow("StepCount", promotionSet.Steps.Length.ToString()) |> ignore
 
             AnsiConsole.Write(table)
 
@@ -374,19 +364,12 @@ module PromotionSetCommand =
         renderPromotionSet parseResult promotionSet
 
         match approvalSummary with
-        | Option.Some summary when
-            summary.State
-            <> PromotionSetApprovalState.NotRequired
-            ->
-            ApprovalCommand.renderApprovalSummary parseResult summary
+        | Option.Some summary when summary.State <> PromotionSetApprovalState.NotRequired -> ApprovalCommand.renderApprovalSummary parseResult summary
         | _ -> ()
 
     /// Renders promotion set list results only when the selected output mode includes human-readable console text.
     let internal renderPromotionSetList (parseResult: ParseResult) (items: (PromotionSetDto * PromotionSetApprovalSummary option) seq) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("PromotionSetId") |> ignore
             table.AddColumn("TargetBranchId") |> ignore
@@ -420,10 +403,7 @@ module PromotionSetCommand =
 
     /// Renders promotion set events results only when the selected output mode includes human-readable console text.
     let private renderPromotionSetEvents (parseResult: ParseResult) (promotionSetId: PromotionSetId) (events: PromotionSetEvent seq) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let eventsList = events |> Seq.toList
 
             if List.isEmpty eventsList then
@@ -472,10 +452,7 @@ module PromotionSetCommand =
 
     /// Renders conflict summary results only when the selected output mode includes human-readable console text.
     let private renderConflictSummary (parseResult: ParseResult) (promotionSet: PromotionSetDto) (result: ConflictShowResult) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             AnsiConsole.MarkupLine($"[bold]Promotion Set[/] {Markup.Escape(result.PromotionSetId.ToString())}")
 
             AnsiConsole.MarkupLine(
@@ -497,13 +474,20 @@ module PromotionSetCommand =
                 AnsiConsole.WriteLine($"Conflict report {page.ReportStatus}. Showing {page.ReturnedCount} of {page.TotalCount} conflicts.")
 
                 if
-                    page.ReturnedCount = 0 && page.Complete
+                    page.ReturnedCount = 0
+                    && page.Complete
                     && not (String.IsNullOrEmpty(parseResult.GetValue Options.conflictPath))
                 then
                     AnsiConsole.WriteLine("The requested path is not among the conflicts for this step.")
 
                 for entry in page.Entries do
                     AnsiConsole.WriteLine($"{entry.RelativePath}  {entry.Kind}")
+
+                    if entry.AccumulatedPath <> entry.IncomingPath then
+                        let accumulated = Option.defaultValue "(absent)" entry.AccumulatedPath
+                        let incoming = Option.defaultValue "(absent)" entry.IncomingPath
+                        AnsiConsole.WriteLine($"  Accumulated  {accumulated}")
+                        AnsiConsole.WriteLine($"  Incoming     {incoming}")
 
                     if not (String.IsNullOrEmpty(parseResult.GetValue Options.conflictPath)) then
                         AnsiConsole.WriteLine(serialize entry)
@@ -522,15 +506,7 @@ module PromotionSetCommand =
 
                 let table = Table(Border = TableBorder.Rounded)
 
-                table.AddColumns(
-                    [|
-                        "Order"
-                        "StepId"
-                        "ConflictStatus"
-                        "ArtifactId"
-                        "DownloadUri"
-                    |]
-                )
+                table.AddColumns([| "Order"; "StepId"; "ConflictStatus"; "ArtifactId"; "DownloadUri" |])
                 |> ignore
 
                 result.ConflictedSteps
@@ -573,13 +549,12 @@ module PromotionSetCommand =
                 | Ok response ->
                     match response.Properties.TryGetValue "ConflictInspection" with
                     | true, value ->
-                        let page = deserialize<ConflictInspection> (serialize value)
+                        let page = deserialize<ConflictInspection>(serialize value)
 
-                        if page.PromotionSetId
-                           <> response.ReturnValue.PromotionSetId
-                           || (current.Offset > 0
-                               && page.BlockedCorrelationId
-                                  <> current.BlockedCorrelationId) then
+                        if
+                            page.PromotionSetId <> response.ReturnValue.PromotionSetId
+                            || (current.Offset > 0 && page.BlockedCorrelationId <> current.BlockedCorrelationId)
+                        then
                             result <- Error(GraceError.Create "The blocked computation changed. Refresh the conflict summary." response.CorrelationId)
                         else
                             entries.AddRange page.Entries
@@ -599,10 +574,7 @@ module PromotionSetCommand =
                                                 AvailableCount = max entries.Count page.AvailableCount
                                             }
                                     )
-                    | _ when
-                        current.Offset > 0
-                        || response.ReturnValue.PromotionSetId = PromotionSetId.Empty
-                        ->
+                    | _ when current.Offset > 0 || response.ReturnValue.PromotionSetId = PromotionSetId.Empty ->
                         result <- Error(GraceError.Create "PromotionSet unavailable." response.CorrelationId)
                     | _ -> result <- Ok(response.ReturnValue, Option.None)
 
@@ -617,7 +589,9 @@ module PromotionSetCommand =
         =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
 
@@ -634,12 +608,11 @@ module PromotionSetCommand =
 
                     match! readPages (getPromotionSet graceIds promotionSetId) request with
                     | Error error -> return Error error
-                    | Ok (promotionSet, inspection) ->
+                    | Ok(promotionSet, inspection) ->
                         let conflictedSteps =
                             (if inspection.IsSome then [] else promotionSet.Steps)
                             |> List.filter (fun step ->
-                                step.ConflictStatus
-                                <> StepConflictStatus.NoConflicts
+                                step.ConflictStatus <> StepConflictStatus.NoConflicts
                                 || step.ConflictSummaryArtifactId.IsSome)
 
                         let! displays =
@@ -660,8 +633,8 @@ module PromotionSetCommand =
 
                         renderConflictSummary parseResult promotionSet result
                         return Ok(GraceReturnValue.Create result graceIds.CorrelationId)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Runs the show conflicts command with injected reads and returns the CLI exit code.
@@ -687,7 +660,9 @@ module PromotionSetCommand =
     let private createPromotionSetHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetIdOptional)
                 let targetBranchIdRaw = parseResult.GetValue(Options.targetBranchId)
@@ -715,18 +690,15 @@ module PromotionSetCommand =
 
                         match result with
                         | Ok returnValue ->
-                            if
-                                not (parseResult |> json)
-                                && not (parseResult |> silent)
-                            then
+                            if not (parseResult |> json) && not (parseResult |> silent) then
                                 AnsiConsole.MarkupLine(
                                     $"[green]Created promotion set[/] {Markup.Escape(promotionSetId.ToString())} [green]for target branch[/] {Markup.Escape(targetBranchId.ToString())}"
                                 )
 
                             return Ok returnValue
                         | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the create promotion set command by binding ParseResult values to the SDK request and CLI output contract.
@@ -744,7 +716,9 @@ module PromotionSetCommand =
     let private getPromotionSetHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
 
@@ -763,8 +737,8 @@ module PromotionSetCommand =
                         | Option.None -> ()
 
                         return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the get promotion set command by binding ParseResult values to the SDK request and CLI output contract.
@@ -783,8 +757,10 @@ module PromotionSetCommand =
     let private getCurrentBranchId (graceIds: GraceIds) =
         match Client.Configuration.tryCurrent () with
         | Ok configuration when configuration.BranchId <> BranchId.Empty ->
-            if graceIds.RepositoryId <> RepositoryId.Empty
-               && graceIds.RepositoryId = configuration.RepositoryId then
+            if
+                graceIds.RepositoryId <> RepositoryId.Empty
+                && graceIds.RepositoryId = configuration.RepositoryId
+            then
                 Ok configuration.BranchId
             else
                 Error(
@@ -816,10 +792,7 @@ module PromotionSetCommand =
             else
                 let mutable parsed = Guid.Empty
 
-                if
-                    Guid.TryParse(branchRaw, &parsed)
-                    && parsed <> Guid.Empty
-                then
+                if Guid.TryParse(branchRaw, &parsed) && parsed <> Guid.Empty then
                     return Ok parsed
                 else
                     let parameters =
@@ -848,7 +821,9 @@ module PromotionSetCommand =
         =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let! targetBranchIdResult = resolveTargetBranchId getBranch Options.branch parseResult graceIds
 
@@ -909,7 +884,7 @@ module PromotionSetCommand =
                                     (GraceError.Create
                                         $"Unable to list promotion sets because {failures.Length} promotion set fetch(es) failed."
                                         graceIds.CorrelationId)
-                                        .enhance ("Errors", details)
+                                        .enhance("Errors", details)
                                 )
                         else
                             let successful =
@@ -921,8 +896,8 @@ module PromotionSetCommand =
 
                             renderPromotionSetList parseResult successful
                             return Ok(GraceReturnValue.Create successful graceIds.CorrelationId)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Routes the list promotion sets command from parsed options through validation, the SDK call, and result rendering.
@@ -943,7 +918,9 @@ module PromotionSetCommand =
     let private getPromotionSetEventsHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
 
@@ -969,8 +946,8 @@ module PromotionSetCommand =
                         renderPromotionSetEvents parseResult promotionSetId returnValue.ReturnValue
                         return Ok returnValue
                     | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the get promotion set events command by binding ParseResult values to the SDK request and CLI output contract.
@@ -988,7 +965,9 @@ module PromotionSetCommand =
     let private updateInputPromotionsHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
                 let promotionPointersFilePath = parseResult.GetValue(Options.promotionPointersFile)
@@ -1016,18 +995,15 @@ module PromotionSetCommand =
 
                         match result with
                         | Ok returnValue ->
-                            if
-                                not (parseResult |> json)
-                                && not (parseResult |> silent)
-                            then
+                            if not (parseResult |> json) && not (parseResult |> silent) then
                                 AnsiConsole.MarkupLine(
                                     $"[green]Updated input promotions for promotion set[/] {Markup.Escape(promotionSetId.ToString())} [green]with[/] {promotionPointers.Length} [green]pointer(s).[/]"
                                 )
 
                             return Ok returnValue
                         | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the update input promotions command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1045,7 +1021,9 @@ module PromotionSetCommand =
     let private recomputePromotionSetHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
 
@@ -1074,10 +1052,7 @@ module PromotionSetCommand =
 
                     match result with
                     | Ok returnValue ->
-                        if
-                            not (parseResult |> json)
-                            && not (parseResult |> silent)
-                        then
+                        if not (parseResult |> json) && not (parseResult |> silent) then
                             if returnValue.ReturnValue = "PromotionSet was already applied." then
                                 AnsiConsole.MarkupLine($"[green]PromotionSet was already applied.[/] {Markup.Escape(promotionSetId.ToString())}")
                             else
@@ -1085,8 +1060,8 @@ module PromotionSetCommand =
 
                         return Ok returnValue
                     | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the recompute promotion set command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1104,7 +1079,9 @@ module PromotionSetCommand =
     let private applyPromotionSetHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
 
@@ -1127,10 +1104,7 @@ module PromotionSetCommand =
 
                     match result with
                     | Ok returnValue ->
-                        if
-                            not (parseResult |> json)
-                            && not (parseResult |> silent)
-                        then
+                        if not (parseResult |> json) && not (parseResult |> silent) then
                             if returnValue.ReturnValue = "PromotionSet was already applied." then
                                 AnsiConsole.MarkupLine($"[green]PromotionSet was already applied.[/] {Markup.Escape(promotionSetId.ToString())}")
 
@@ -1149,8 +1123,8 @@ module PromotionSetCommand =
                         | Option.None -> ()
 
                         return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the apply promotion set command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1168,7 +1142,9 @@ module PromotionSetCommand =
     let private deletePromotionSetHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
                 let force = parseResult.GetValue(Options.force)
@@ -1199,16 +1175,13 @@ module PromotionSetCommand =
 
                     match result with
                     | Ok returnValue ->
-                        if
-                            not (parseResult |> json)
-                            && not (parseResult |> silent)
-                        then
+                        if not (parseResult |> json) && not (parseResult |> silent) then
                             AnsiConsole.MarkupLine($"[green]Deleted promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 
                         return Ok returnValue
                     | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the delete promotion set command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1226,7 +1199,9 @@ module PromotionSetCommand =
     let private resolveConflictsHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
                 let stepIdRaw = parseResult.GetValue(Options.stepId)
@@ -1260,18 +1235,15 @@ module PromotionSetCommand =
 
                             match result with
                             | Ok returnValue ->
-                                if
-                                    not (parseResult |> json)
-                                    && not (parseResult |> silent)
-                                then
+                                if not (parseResult |> json) && not (parseResult |> silent) then
                                     AnsiConsole.MarkupLine(
                                         $"[green]Submitted conflict decisions for promotion set[/] {Markup.Escape(promotionSetId.ToString())} [green]step[/] {Markup.Escape(stepId.ToString())}"
                                     )
 
                                 return Ok returnValue
                             | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the resolve conflicts command by binding ParseResult values to the SDK request and CLI output contract.

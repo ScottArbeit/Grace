@@ -2,7 +2,9 @@ namespace Grace.CLI.Command
 
 open Grace.CLI
 open Grace.Shared.Client
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Constants
+open Grace.Types.Common
 open System
 open System.Globalization
 open System.IO
@@ -69,10 +71,10 @@ module internal WorkingDirectoryUpdateCoordination =
     type private SidecarDocument = { SchemaVersion: int; OperationId: string; CompletedUtc: string }
 
     /// Extracts the repository identifier from a private scope before marker parsing validates persisted facts.
-    let private scopeRepositoryId (Scope (repositoryId, _, _)) = repositoryId
+    let private scopeRepositoryId (Scope(repositoryId, _, _)) = repositoryId
 
     /// Extracts the lower-case root hash from a private scope before marker parsing validates persisted facts.
-    let private scopeValue (Scope (_, rootScope, _)) = rootScope
+    let private scopeValue (Scope(_, rootScope, _)) = rootScope
 
     /// Converts private caller-kind tags to the stable marker vocabulary.
     let internal callerKindText =
@@ -114,8 +116,8 @@ module internal WorkingDirectoryUpdateCoordination =
         value.StartsWith("sha256:", StringComparison.Ordinal)
         && Sha256FullHashRegex.IsMatch(value.Substring("sha256:".Length))
 
-    /// Validates the exact canonical target encoding retained in a marker without exposing a mutable target object.
-    let private isCanonicalTarget (repositoryId: string) (branchId: string) (target: string) =
+    /// Reads the saved root ID only after checking the complete marker encoding and scope.
+    let private tryTargetRoot (repositoryId: string) (branchId: string) (target: string) =
         let lines = target.Split('\n', StringSplitOptions.None)
 
         /// Decodes one named canonical target field only when its Base64 spelling round-trips exactly.
@@ -124,36 +126,32 @@ module internal WorkingDirectoryUpdateCoordination =
 
             if
                 index >= lines.Length
-                || not
-                    (
-                        lines[index]
-                            .StartsWith(prefix, StringComparison.Ordinal)
-                    )
+                || not (lines[index].StartsWith(prefix, StringComparison.Ordinal))
             then
                 None
             else
                 try
-                    let encoded = lines[ index ].Substring(prefix.Length)
+                    let encoded = lines[index].Substring(prefix.Length)
                     let value = Encoding.UTF8.GetString(Convert.FromBase64String(encoded))
 
-                    if lines[index] = prefix
-                                      + Convert.ToBase64String(Encoding.UTF8.GetBytes(value)) then
+                    if lines[index] = prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes(value)) then
                         Some value
                     else
                         None
-                with
-                | :? FormatException -> None
+                with :? FormatException ->
+                    None
 
-        if lines.Length <> 7
-           || lines[0]
-              <> "grace.working-directory-update.target.v1"
-           || lines[6] <> String.Empty then
-            false
+        if
+            lines.Length <> 7
+            || lines[0] <> "grace.working-directory-update.target.v1"
+            || lines[6] <> String.Empty
+        then
+            None
         else
             match tryDecode 1 "repository", tryDecode 2 "branch", tryDecode 3 "root-directory-version", tryDecode 4 "sha256", tryDecode 5 "blake3" with
             | Some targetRepositoryId, Some targetBranchId, Some rootDirectoryVersionId, Some sha256Hash, Some blake3Hash ->
                 match Guid.TryParseExact(targetRepositoryId, "N"), Guid.TryParseExact(targetBranchId, "N"), Guid.TryParseExact(rootDirectoryVersionId, "N") with
-                | (true, parsedRepositoryId), (true, parsedBranchId), (true, parsedRootDirectoryVersionId) ->
+                | (true, parsedRepositoryId), (true, parsedBranchId), (true, parsedRootDirectoryVersionId) when
                     parsedRepositoryId <> Guid.Empty
                     && parsedBranchId <> Guid.Empty
                     && parsedRootDirectoryVersionId <> Guid.Empty
@@ -161,8 +159,10 @@ module internal WorkingDirectoryUpdateCoordination =
                     && targetBranchId = branchId
                     && Sha256FullHashRegex.IsMatch(sha256Hash)
                     && Blake3FullHashRegex.IsMatch(blake3Hash)
-                | _ -> false
-            | _ -> false
+                    ->
+                    Some parsedRootDirectoryVersionId
+                | _ -> None
+            | _ -> None
 
     /// Parses a marker only when every schema field and scope fact is complete and known.
     let private tryReadMarkerDocument (scope: Scope) (content: string) =
@@ -171,21 +171,21 @@ module internal WorkingDirectoryUpdateCoordination =
             let root = document.RootElement
 
             let expectedNames =
-                Set.ofList [ "schemaVersion"
-                             "attemptToken"
-                             "callerKind"
-                             "operationId"
-                             "repositoryId"
-                             "branchId"
-                             "target"
-                             "localRootScope"
-                             "startedUtc"
-                             "processId" ]
+                Set.ofList
+                    [
+                        "schemaVersion"
+                        "attemptToken"
+                        "callerKind"
+                        "operationId"
+                        "repositoryId"
+                        "branchId"
+                        "target"
+                        "localRootScope"
+                        "startedUtc"
+                        "processId"
+                    ]
 
-            let actualNames =
-                root.EnumerateObject()
-                |> Seq.map (fun property -> property.Name)
-                |> Set.ofSeq
+            let actualNames = root.EnumerateObject() |> Seq.map (fun property -> property.Name) |> Set.ofSeq
 
             let mutable schemaElement = Unchecked.defaultof<JsonElement>
             let mutable processElement = Unchecked.defaultof<JsonElement>
@@ -198,15 +198,16 @@ module internal WorkingDirectoryUpdateCoordination =
                 && schemaElement.TryGetInt32(&schemaVersion)
                 && processElement.TryGetInt32(&processId)
 
-            match requiredString root "attemptToken",
-                  requiredString root "callerKind",
-                  requiredString root "operationId",
-                  requiredString root "repositoryId",
-                  requiredString root "branchId",
-                  requiredString root "target",
-                  requiredString root "localRootScope",
-                  requiredString root "startedUtc"
-                with
+            match
+                requiredString root "attemptToken",
+                requiredString root "callerKind",
+                requiredString root "operationId",
+                requiredString root "repositoryId",
+                requiredString root "branchId",
+                requiredString root "target",
+                requiredString root "localRootScope",
+                requiredString root "startedUtc"
+            with
             | Some attemptToken, Some callerKind, Some operationId, Some repositoryId, Some branchId, Some target, Some localRootScope, Some startedUtc when
                 root.ValueKind = JsonValueKind.Object
                 && actualNames = expectedNames
@@ -216,19 +217,20 @@ module internal WorkingDirectoryUpdateCoordination =
                 && isAttemptToken attemptToken
                 && isKnownCallerKind callerKind
                 && isOperationId operationId
-                && isCanonicalTarget repositoryId branchId target
                 ->
-                match Guid.TryParseExact(repositoryId, "N"),
-                      Guid.TryParseExact(branchId, "N"),
-                      DateTimeOffset.TryParse(startedUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
-                    with
-                | (true, markerRepositoryId), (true, markerBranchId), (true, _) when
+                match
+                    Guid.TryParseExact(repositoryId, "N"),
+                    Guid.TryParseExact(branchId, "N"),
+                    tryTargetRoot repositoryId branchId target,
+                    DateTimeOffset.TryParse(startedUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                with
+                | (true, markerRepositoryId), (true, markerBranchId), Some rootId, (true, _) when
                     markerRepositoryId <> Guid.Empty
                     && markerBranchId <> Guid.Empty
                     && markerRepositoryId = scopeRepositoryId scope
                     && localRootScope = scopeValue scope
                     ->
-                    Ok
+                    Ok(
                         {
                             SchemaVersion = schemaVersion
                             AttemptToken = attemptToken
@@ -240,7 +242,9 @@ module internal WorkingDirectoryUpdateCoordination =
                             LocalRootScope = localRootScope
                             StartedUtc = startedUtc
                             ProcessId = processId
-                        }
+                        },
+                        rootId
+                    )
                 | _ -> Error "Marker repository, branch, timestamp, or scope is not valid for this update."
             | _ -> Error "Marker does not match the supported Working Directory Update schema."
         with
@@ -267,7 +271,7 @@ module internal WorkingDirectoryUpdateCoordination =
         let repositoryId (scope: Scope) = scopeRepositoryId scope
 
         /// Returns the directory that contains this scope's lease, marker, and sidecar files.
-        let directory (Scope (_, _, directory)) = directory
+        let directory (Scope(_, _, directory)) = directory
 
         /// Returns the exclusive lease file path for this stable scope.
         let leasePath (scope: Scope) = Path.Combine(directory scope, leaseFileName)
@@ -283,8 +287,7 @@ module internal WorkingDirectoryUpdateCoordination =
         /// Waits for one real exclusive handle on the named lease file while respecting cancellation between contention retries.
         let private acquireFile (leasePath: string) (cancellationToken: CancellationToken) =
             task {
-                Directory.CreateDirectory(Path.GetDirectoryName leasePath)
-                |> ignore
+                Directory.CreateDirectory(Path.GetDirectoryName leasePath) |> ignore
 
                 let mutable lease = None
 
@@ -293,8 +296,8 @@ module internal WorkingDirectoryUpdateCoordination =
 
                     try
                         lease <- Some(new FileStream(leasePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
-                    with
-                    | :? IOException -> do! Task.Delay(retryDelay, cancellationToken)
+                    with :? IOException ->
+                        do! Task.Delay(retryDelay, cancellationToken)
 
                 return new Lease(Option.get lease)
             }
@@ -327,8 +330,81 @@ module internal WorkingDirectoryUpdateCoordination =
         /// Releases the held operating-system handle without deleting durable coordination evidence.
         let dispose (lease: Lease) = (lease :> IDisposable).Dispose()
 
+        /// Serialize working-tree capture and publication of a Rebase plan across processes.
+        let acquireWorkingTree () =
+            let config = Current()
+
+            let scope =
+                Scope.create config.RepositoryId config.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            acquire scope CancellationToken.None
+
+        /// A stopped Rebase releases its handle but leaves its unfinished Save in SQLite.
+        let tryAcquireCapture () =
+            task {
+                let! lease = acquireWorkingTree ()
+                let mutable handedOff = false
+
+                try
+                    if LocalStateDb.rebaseSavePending (Current().GraceStatusFile) then
+                        return None
+                    else
+                        handedOff <- true
+                        return Some lease
+                finally
+                    if not handedOff then
+                        dispose lease
+            }
+
+        /// Explain why a command cannot create a new Save yet.
+        let captureError correlationId =
+            GraceError.Create "Rebase has not finished saving the merged files. Retry Rebase before saving other changes." correlationId
+
+        /// Keep the configured working copy available for Rebase until its merged Save succeeds.
+        let selectionMessage = "Retry Rebase to save the merged files before changing the working copy configuration."
+
+        /// Attach the refusing command's correlation ID.
+        let selectionError correlationId = GraceError.Create selectionMessage correlationId
+
+        /// Serialize a switching Create with Rebase from before the server write through local selection.
+        let admitCreate switches correlationId validation =
+            task {
+                if
+                    Result.isError validation
+                    || not switches
+                    || (Current()).RepositoryId = Guid.Empty
+                then
+                    return (null: IDisposable), validation
+                else
+                    match! tryAcquireCapture () with
+                    | None -> return null, Error(selectionError correlationId)
+                    | Some lease -> return (lease :> IDisposable), validation
+            }
+
+        /// Hold the lease from before the first scan through the Save and its local status write.
+        let withCapture correlationId (work: unit -> Task<Result<'a, GraceError>>) =
+            task {
+                match! tryAcquireCapture () with
+                | None -> return Error(captureError correlationId)
+                | Some lease ->
+                    use _capture = lease
+                    return! work ()
+            }
+
     /// Supplies versioned marker serialization, inspection, and exact-token cleanup.
     module Marker =
+        /// Before capturing working files, distinguish a missing marker from an unreadable or invalid one.
+        let readForCapture scope =
+            try
+                File.ReadAllText(Scope.markerPath scope)
+                |> tryReadMarkerDocument scope
+                |> Result.defaultWith invalidOp
+                |> Some
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> None
+
         /// Reads exact logical evidence only from a current, structurally valid marker in this scope.
         let readEvidence scope =
             task {
@@ -339,7 +415,7 @@ module internal WorkingDirectoryUpdateCoordination =
                 else
                     try
                         match tryReadMarkerDocument scope (File.ReadAllText(path)) with
-                        | Ok marker ->
+                        | Ok(marker, _) ->
                             return
                                 Some
                                     {
@@ -356,8 +432,7 @@ module internal WorkingDirectoryUpdateCoordination =
 
         /// Creates an owned marker only when its target, operation, and repository facts bind to the same scope.
         let create scope attemptToken target operation =
-            if WorkingDirectoryUpdate.Target.repositoryId target
-               <> Scope.repositoryId scope then
+            if WorkingDirectoryUpdate.Target.repositoryId target <> Scope.repositoryId scope then
                 Error "Working Directory Update marker repository does not match its local-root scope."
             elif not (WorkingDirectoryUpdate.Operation.matchesTarget target operation) then
                 Error "Working Directory Update marker operation does not match its target."
@@ -366,13 +441,9 @@ module internal WorkingDirectoryUpdateCoordination =
                     {
                         SchemaVersion = markerSchemaVersion
                         AttemptToken = WorkingDirectoryUpdate.AttemptToken.value attemptToken
-                        CallerKind =
-                            WorkingDirectoryUpdate.Operation.callerKind operation
-                            |> callerKindText
+                        CallerKind = WorkingDirectoryUpdate.Operation.callerKind operation |> callerKindText
                         OperationId = WorkingDirectoryUpdate.Operation.value operation
-                        RepositoryId =
-                            Scope.repositoryId scope
-                            |> fun value -> value.ToString("N")
+                        RepositoryId = Scope.repositoryId scope |> fun value -> value.ToString("N")
                         BranchId =
                             WorkingDirectoryUpdate.Target.branchId target
                             |> fun value -> value.ToString("N")
@@ -385,8 +456,7 @@ module internal WorkingDirectoryUpdateCoordination =
         /// Publishes a complete owned marker atomically while exposing the pre-publication boundary to focused tests.
         let internal writeWithBeforePublish (scope: Scope) (marker: MarkerDocument) (beforePublish: unit -> unit) =
             task {
-                Directory.CreateDirectory(Scope.directory scope)
-                |> ignore
+                Directory.CreateDirectory(Scope.directory scope) |> ignore
 
                 let serialized =
                     JsonSerializer.Serialize(
@@ -419,7 +489,8 @@ module internal WorkingDirectoryUpdateCoordination =
                     beforePublish ()
                     File.Move(temporaryPath, markerPath, overwrite = true)
                 finally
-                    if File.Exists(temporaryPath) then File.Delete(temporaryPath)
+                    if File.Exists(temporaryPath) then
+                        File.Delete(temporaryPath)
             }
 
         /// Writes a complete owned marker after the caller holds the matching scope lease.
@@ -440,11 +511,10 @@ module internal WorkingDirectoryUpdateCoordination =
                             let content = File.ReadAllText(path)
 
                             match tryReadMarkerDocument scope content with
-                            | Ok marker when
+                            | Ok(marker, _) when
                                 marker.OperationId = WorkingDirectoryUpdate.Operation.value operation
                                 && marker.Target = WorkingDirectoryUpdate.Target.canonical expectedTarget
-                                && marker.CallerKind = (WorkingDirectoryUpdate.Operation.callerKind operation
-                                                        |> callerKindText)
+                                && marker.CallerKind = (WorkingDirectoryUpdate.Operation.callerKind operation |> callerKindText)
                                 ->
                                 return ExactMatch
                             | Ok _ -> return DifferentOperation
@@ -466,7 +536,7 @@ module internal WorkingDirectoryUpdateCoordination =
                         let content = File.ReadAllText(path)
 
                         match tryReadMarkerDocument scope content with
-                        | Ok marker when marker.AttemptToken = WorkingDirectoryUpdate.AttemptToken.value attemptToken ->
+                        | Ok(marker, _) when marker.AttemptToken = WorkingDirectoryUpdate.AttemptToken.value attemptToken ->
                             try
                                 deleteMarker path
                                 return ExactMatchCleaned
@@ -487,10 +557,7 @@ module internal WorkingDirectoryUpdateCoordination =
         let tryRemoveTerminalEvidenceWithDelete scope operationId target deleteMarker =
             task {
                 match! readEvidence scope with
-                | Some evidence when
-                    evidence.OperationId = operationId
-                    && evidence.Target = target
-                    ->
+                | Some evidence when evidence.OperationId = operationId && evidence.Target = target ->
                     try
                         deleteMarker (Scope.markerPath scope)
                         return ExactMatchCleaned
@@ -518,8 +585,7 @@ module internal WorkingDirectoryUpdateCoordination =
         /// Writes the completed operation identity as derived local notification evidence for the held scope.
         let write (scope: Scope) operation =
             task {
-                Directory.CreateDirectory(Scope.directory scope)
-                |> ignore
+                Directory.CreateDirectory(Scope.directory scope) |> ignore
 
                 let sidecar: SidecarDocument =
                     {

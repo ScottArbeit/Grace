@@ -19,7 +19,7 @@ import re  # noqa: F401
 import json
 
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
 from grace_sdk._generated.openapi.models.library_content_version_dto import LibraryContentVersionDto
@@ -37,10 +37,10 @@ class LibraryItemDto(BaseModel):
     item_id: UUID = Field(alias="ItemId")
     item_kind: LibraryItemKind = Field(alias="ItemKind")
     last_change_cursor: Annotated[str, Field(min_length=1, strict=True, max_length=2048)] = Field(description="Opaque repository cursor. Clients must not parse or compare its contents.", alias="LastChangeCursor")
-    namespace: LibraryNamespaceDto = Field(alias="Namespace")
-    content: LibraryContentVersionDto = Field(alias="Content")
-    content_revision: Annotated[str, Field(min_length=1, strict=True, max_length=2048)] = Field(description="Opaque repository cursor. Clients must not parse or compare its contents.", alias="ContentRevision")
-    tombstone: LibraryTombstoneDto = Field(alias="Tombstone")
+    namespace: Optional[LibraryNamespaceDto] = Field(alias="Namespace")
+    content: Optional[LibraryContentVersionDto] = Field(alias="Content")
+    content_revision: Optional[Annotated[str, Field(min_length=1, strict=True, max_length=2048)]] = Field(description="Opaque repository cursor. Clients must not parse or compare its contents.", alias="ContentRevision")
+    tombstone: Optional[LibraryTombstoneDto] = Field(alias="Tombstone")
     __properties: ClassVar[List[str]] = ["ItemId", "ItemKind", "LastChangeCursor", "Namespace", "Content", "ContentRevision", "Tombstone"]
 
     model_config = ConfigDict(
@@ -91,6 +91,26 @@ class LibraryItemDto(BaseModel):
         # override the default output from pydantic by calling `to_dict()` of tombstone
         if self.tombstone:
             _dict['Tombstone'] = self.tombstone.to_dict()
+        # set to None if namespace (nullable) is None
+        # and model_fields_set contains the field
+        if self.namespace is None and "namespace" in self.model_fields_set:
+            _dict['Namespace'] = None
+
+        # set to None if content (nullable) is None
+        # and model_fields_set contains the field
+        if self.content is None and "content" in self.model_fields_set:
+            _dict['Content'] = None
+
+        # set to None if content_revision (nullable) is None
+        # and model_fields_set contains the field
+        if self.content_revision is None and "content_revision" in self.model_fields_set:
+            _dict['ContentRevision'] = None
+
+        # set to None if tombstone (nullable) is None
+        # and model_fields_set contains the field
+        if self.tombstone is None and "tombstone" in self.model_fields_set:
+            _dict['Tombstone'] = None
+
         return _dict
 
     @classmethod

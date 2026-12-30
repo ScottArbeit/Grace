@@ -416,7 +416,7 @@ module Watch =
                     )
         }
 
-    /// Reports whether a candidate path is the Grace internal directory itself or belongs to its descendant namespace.
+    /// Checks a directory and its descendants using the repository's path comparison.
     let private isPathWithinDirectoryForWatch (directoryPath: string) (candidatePath: string) =
         isPathWithinDirectoryWithComparison watchPathComparison directoryPath candidatePath
 
@@ -964,22 +964,47 @@ module Watch =
         | DeletedPathStatusUnavailable -> RepositoryPathKind.RemovalReconciliationPath
         | DeletedPathKindUnknown -> RepositoryPathKind.UnknownPath
 
-    /// Coordinates repository relative path behavior for this CLI command path.
-    let private repositoryRelativePath (fullPath: string) =
-        let rootDirectory = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
+    /// Supplies an in-memory Watch snapshot without reading configuration from a synthetic root.
+    let internal usePathRootForWatchTests root =
+        let previousSnapshot = activeWatchIgnoreSnapshot
+
+        activeWatchIgnoreSnapshot <-
+            Some
+                {
+                    RootDirectory = root
+                    GraceDirectory = Path.Combine(root, ".grace")
+                    GraceStatusFile = Path.Combine(root, ".grace", "status")
+                    FileEntries = Array.empty
+                    DirectoryEntries = Array.empty
+                    Libraries = Array.empty
+                }
+
+        { new IDisposable with
+            member _.Dispose() = activeWatchIgnoreSnapshot <- previousSnapshot
+        }
+
+    /// Converts a Watch event path to the repository spelling used by status updates.
+    let internal repositoryRelativePathFrom root (fullPath: string) =
+        let rootDirectory = root |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
 
         let normalizedFullPath = Path.GetFullPath(fullPath)
 
         if normalizedFullPath.Equals(rootDirectory, watchPathComparison) then
             Some Constants.RootDirectoryPath
-        else
-            let rootDirectoryWithSeparator = rootDirectory + string Path.DirectorySeparatorChar
+        elif isPathWithinDirectoryForWatch rootDirectory normalizedFullPath then
+            // A volume root already includes its separator. Keep the event's spelling after the root.
+            let start =
+                if Path.EndsInDirectorySeparator(rootDirectory) then
+                    rootDirectory.Length
+                else
+                    rootDirectory.Length + 1
 
-            if normalizedFullPath.StartsWith(rootDirectoryWithSeparator, watchPathComparison) then
-                normalizedFullPath.Substring(rootDirectoryWithSeparator.Length).Replace(Path.DirectorySeparatorChar, '/')
-                |> Some
-            else
-                None
+            Some(normalizedFullPath.Substring(start).Replace(Path.DirectorySeparatorChar, '/'))
+        else
+            None
+
+    /// Resolves an event against the active repository.
+    let private repositoryRelativePath fullPath = repositoryRelativePathFrom (Current().RootDirectory) fullPath
 
     /// Normalizes Grace ids for relative path by keeping explicit scope values and clearing implicit child scopes.
     let private normalizeRelativePath (relativePath: RelativePath) =
@@ -1490,7 +1515,7 @@ module Watch =
     let mutable private requestCurrentBranchReferenceReplayAfterTransitionCompletion = ignore
 
     /// Requests current-branch cursor replay only after transition SignalR subscriptions are current.
-    let private requestCurrentBranchReplayAfterTransitionSubscriptionRefresh () =
+    let internal requestCurrentBranchReplayAfterTransitionSubscriptionRefresh () =
         let request = lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion)
         request ()
 
@@ -1849,18 +1874,12 @@ module Watch =
     let mutable private enumerateFilesForDirectoryUpload = fun directoryPath -> Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories)
 
     /// Checks whether a directory and each repository-relative ancestor remains eligible for watch indexing.
-    let private directoryAndAncestorsShouldNotBeIgnored (directoryPath: string) =
-        let rootDirectory = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
-
-        let rootDirectoryWithSeparator = rootDirectory + string Path.DirectorySeparatorChar
+    let internal directoryAndAncestorsShouldNotBeIgnoredFrom root (directoryPath: string) =
+        let rootDirectory = root |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
 
         let normalizedDirectoryPath = directoryPath |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
 
-        let isInsideRepository =
-            normalizedDirectoryPath.Equals(rootDirectory, watchPathComparison)
-            || normalizedDirectoryPath.StartsWith(rootDirectoryWithSeparator, watchPathComparison)
-
-        let mutable eligible = isInsideRepository
+        let mutable eligible = isPathWithinDirectoryForWatch rootDirectory normalizedDirectoryPath
         let mutable currentDirectory = DirectoryInfo(normalizedDirectoryPath)
 
         while eligible
@@ -1872,6 +1891,9 @@ module Watch =
                 eligible <- false
 
         eligible
+
+    /// Stops the ancestor check at the active repository root.
+    let private directoryAndAncestorsShouldNotBeIgnored path = directoryAndAncestorsShouldNotBeIgnoredFrom (Current().RootDirectory) path
 
     /// Enumerates directory-add candidates under an affected subtree while pruning ignored directory branches.
     let private enumerateDirectoriesForDirectoryStatusAddWithPruning directoryPath =
@@ -2671,9 +2693,9 @@ module Watch =
         classifyRepositoryPathForWatch (repositoryPathKindForDeletedPath pathKind) fullPath
         <> Eligible
 
-    /// Coordinates enqueue status update trigger behavior for this CLI command path.
-    let private enqueueStatusUpdateTrigger fullPath =
-        match repositoryRelativePath fullPath with
+    /// Queues an eligible deletion under its repository-relative spelling.
+    let internal enqueueStatusUpdateTriggerFrom root fullPath =
+        match repositoryRelativePathFrom root fullPath with
         | Some relativePath when
             not
             <| shouldIgnoreDeletedPath (readTrackedDeletedPathKind relativePath) fullPath
@@ -2685,6 +2707,9 @@ module Watch =
 
             true
         | _ -> false
+
+    /// Queues a deletion for the active repository.
+    let private enqueueStatusUpdateTrigger fullPath = enqueueStatusUpdateTriggerFrom (Current().RootDirectory) fullPath
 
     /// Compares pending file work scopes, using stored repository and branch names only when their accepted identifiers were absent.
     let private pendingFileWorkMatchesScope (acceptedPendingFile: PendingFileWorkSnapshot) (candidatePendingFile: PendingFileWorkSnapshot) =
@@ -5073,12 +5098,34 @@ module Watch =
     /// Combines status differences without applying the same filesystem observation twice.
     let private mergeStatusDifferences (first: List<FileSystemDifference>) (second: List<FileSystemDifference>) =
         let merged = List<FileSystemDifference>()
+        let mutable index: HashSet<FileSystemDifference> option = None
 
-        let addIfMissing (difference: FileSystemDifference) =
-            if
-                not
-                <| merged.Exists(fun existing -> statusDifferenceMatches existing difference)
-            then
+        /// Avoid building a set for small batches or repeated deliveries of a few changes.
+        let inline addIfMissing (difference: FileSystemDifference) =
+            let isNew =
+                match index with
+                | Some seen -> seen.Add(difference)
+                | None when merged.Count < 10 ->
+                    let mutable i = 0
+
+                    while i < merged.Count && not (statusDifferenceMatches merged[i] difference) do
+                        i <- i + 1
+
+                    i = merged.Count
+                | None ->
+                    let comparer = StringComparer.FromComparison watchPathComparison
+
+                    /// Hash the same kinds and normalized path that statusDifferenceMatches compares.
+                    let hash (item: FileSystemDifference) =
+                        HashCode.Combine(item.DifferenceType, item.FileSystemEntryType, comparer.GetHashCode(normalizeRelativePath item.RelativePath))
+
+                    // The second batch may replay the first, so reserve space for the larger input.
+                    let seen = HashSet<FileSystemDifference>(max first.Count second.Count, HashIdentity.FromFunctions hash statusDifferenceMatches)
+                    seen.UnionWith(merged)
+                    index <- Some seen
+                    seen.Add(difference)
+
+            if isNew then
                 merged.Add(difference)
 
         for difference in first do
@@ -5591,6 +5638,29 @@ module Watch =
         else
             Option.None
 
+    let private rebaseAndFileProcessing = new SemaphoreSlim(1, 1)
+
+    /// Serialize Watch's own Rebase and file processing, including the initial status read on either path.
+    let private withRebaseExclusion (work: unit -> Task<'a>) =
+        task {
+            do! rebaseAndFileProcessing.WaitAsync()
+
+            try
+                return! work ()
+            finally
+                rebaseAndFileProcessing.Release() |> ignore
+        }
+
+    /// A stopped Rebase leaves pending file events for a later pass. Do not scan or drain them yet.
+    let internal withWorkingTreeCapture deferred (work: unit -> Task<'a>) =
+        task {
+            match! Branch.tryAcquireWorkingTreeCapture () with
+            | None -> return deferred
+            | Some lease ->
+                use _capture = lease
+                return! work ()
+        }
+
     /// Runs the auto-rebase for a promotion of the trusted parent, unless Watch's branch identity changed first.
     let private rebaseAfterParentPromotion
         readStatus
@@ -5637,7 +5707,7 @@ module Watch =
                         tryParseAutomationEventGuidProperty "terminalPromotionReferenceId" envelope.DataJson
                         |> Option.filter (fun referenceId -> referenceId <> ReferenceId.Empty)
 
-                    do! rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription
+                    do! withRebaseExclusion (fun () -> rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription)
                 | None -> ()
             with ex ->
                 logToAnsiConsole Colors.Error $"Failed to process automation event payload for {envelope.EventType}: {Markup.Escape(ex.Message)}."
@@ -6475,6 +6545,12 @@ module Watch =
             })
         |> WorkingDirectoryUpdateContracts.PreparedManifest.create
 
+    /// Report a failed replay unless Watch was asked to stop.
+    let internal reportReplayFailure (token: CancellationToken) report (ex: exn) =
+        match ex with
+        | :? OperationCanceledException when token.IsCancellationRequested -> ()
+        | _ -> report $"Watch replay stopped without acknowledging the failing event: {Markup.Escape(ex.Message)}."
+
     /// Resolves and applies one exact cursor-backed current-Reference through the shared WDU transaction.
     let internal applyCurrentBranchReferenceWithClients
         (getDirectories: GetParameters -> Task<GraceResult<IEnumerable<Grace.Types.DirectoryVersion.DirectoryVersionDto>>>)
@@ -6590,7 +6666,10 @@ module Watch =
                     | Ok() -> cancellationToken.ThrowIfCancellationRequested()
 
                 do! verifyCurrentBranchMaterializationBinaryClassifications plan
-            with ex ->
+            with
+            // Stopping before or after a download does not invalidate the working copy.
+            | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+            | ex ->
                 requestGraceWatchExplicitResync $"Watch WDU preparation validation failed: {ex.Message}"
                 return raise ex
 
@@ -6615,7 +6694,6 @@ module Watch =
                     (targetStatus.Index.Values |> Seq.toArray)
                     preparedContent
                     eventCursor
-                    (string payload.CorrelationId)
                     revisionBefore
                     cancellationToken
                     WorkingDirectoryUpdate.Watch.none
@@ -7065,17 +7143,28 @@ module Watch =
         (payload: CurrentBranchReferenceNotification)
         =
         task {
-            let! localSelfEchoConsumed = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+            let! completedLocalSave = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+            do! currentBranchMaterializationCoordinatorLane.WaitAsync()
 
-            if localSelfEchoConsumed then
-                retireCurrentBranchWaitTransition payload
+            try
+                // An earlier replay event may have replaced the root since this process completed the Save.
+                let localStatus = graceStatus
 
-                return
-                    { ReferenceId = payload.ReferenceId; Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed; Decision = None }
-            else
-                do! currentBranchMaterializationCoordinatorLane.WaitAsync()
+                if
+                    completedLocalSave
+                    && localStatus.RootDirectoryId = payload.DirectoryId
+                    && localStatus.RootDirectorySha256Hash = payload.Sha256Hash
+                    && localStatus.RootDirectoryBlake3Hash = payload.Blake3Hash
+                then
+                    retireCurrentBranchWaitTransition payload
 
-                try
+                    return
+                        {
+                            ReferenceId = payload.ReferenceId
+                            Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed
+                            Decision = None
+                        }
+                else
                     let! outcome = processCurrentBranchMaterializationNotification clients payload
 
                     match outcome.Reason with
@@ -7084,8 +7173,8 @@ module Watch =
                     | _ -> retireCurrentBranchWaitTransition payload
 
                     return outcome
-                finally
-                    currentBranchMaterializationCoordinatorLane.Release() |> ignore
+            finally
+                currentBranchMaterializationCoordinatorLane.Release() |> ignore
         }
 
     /// Names the terminal result of one cursor-backed replay wake.
@@ -7854,9 +7943,8 @@ module Watch =
                 | CurrentBranchReferenceReplayOutcomeReason.EventNotAcknowledged -> ()
                 | CurrentBranchReferenceReplayOutcomeReason.IntervalAcknowledged -> ()
                 | _ -> logToAnsiConsole Colors.Error "Watch replay returned an unsupported local outcome; the durable cursor remains unchanged."
-            with
-            | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
-            | ex -> logToAnsiConsole Colors.Error $"Watch replay stopped without acknowledging the failing event: {Markup.Escape(ex.Message)}."
+            with ex ->
+                reportReplayFailure cancellationToken (logToAnsiConsole Colors.Error) ex
         }
 
     /// Replays for a wake admitted by a completed SignalR registration, only while that registration is still current once
@@ -7864,20 +7952,29 @@ module Watch =
     let private replayCurrentBranchReferenceEvents (wake: SignalRBranchSubscriptionRefreshAuthority) (cancellationToken: CancellationToken) =
         replayCurrentBranchReferenceEventsWhile (Some wake.BranchId) (fun () -> signalRReplayWakeStillCurrent wake) cancellationToken
 
-    /// The production transition and marker replay wake, admitted by a completed SignalR registration.
-    let private requestRegisteredCurrentBranchReplay () =
-        replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake CancellationToken.None)
-        |> ignore
+    /// Keep the transition and marker callbacks registered only for the lifetime of this Watch command.
+    let internal registerTransitionReplay (token: CancellationToken) replay =
+        let request () = replay token
+        lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- request)
 
-    do lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- requestRegisteredCurrentBranchReplay)
+        { new IDisposable with
+            member _.Dispose() =
+                lock transitionReplayRequestLock (fun () ->
+                    if obj.ReferenceEquals(requestCurrentBranchReferenceReplayAfterTransitionCompletion, request) then
+                        requestCurrentBranchReferenceReplayAfterTransitionCompletion <- ignore)
+        }
+
+    /// The production transition and marker replay wake, admitted by a completed SignalR registration.
+    let private requestRegisteredCurrentBranchReplay cancellationToken =
+        replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken)
+        |> ignore
 
     /// Installs a deterministic cursor-replay wake used by marker and transition tests.
     let internal setCurrentBranchReferenceReplayRequestForWatchTests request =
         lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- request)
 
-    /// Restores the production cursor-replay wake after focused tests replace it.
-    let internal resetCurrentBranchReferenceReplayRequestForWatchTests () =
-        lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- requestRegisteredCurrentBranchReplay)
+    /// Clear the test callback when no Watch command is running.
+    let internal resetCurrentBranchReferenceReplayRequestForWatchTests () = setCurrentBranchReferenceReplayRequestForWatchTests ignore
 
     /// Exposes sequential cursor replay to deterministic Watch tests without a server or filesystem watcher.
     let internal replayCurrentBranchReferenceEventsWithClientsForWatchTests replayGate clients cancellationToken =
@@ -9724,8 +9821,8 @@ module Watch =
             applyGraceStatusIncrementalClient
             updateGraceWatchInterprocessFileClient
 
-    /// Coordinates process changed files behavior for this CLI command path.
-    let processChangedFiles () =
+    /// Drain local file work while the working tree is available for capture.
+    let private processAvailableFiles () =
         processChangedFilesWithGuardedClients
             readGraceStatusMeta
             readGraceStatusFile
@@ -9736,24 +9833,32 @@ module Watch =
             applyGraceStatusIncrementalAndRecordRevision
             updateGraceWatchInterprocessFile
 
-    /// Coordinates queue startup difference for watch behavior for this CLI command path.
+    /// Keep the working-directory lease through the final status write, then release it before replay.
+    let processChangedFiles () = withWorkingTreeCapture () processAvailableFiles
+
+    /// Resolve a startup directory against the repository root so its queue key matches live events.
+    let internal startupDirectoryPath (root: string) (relativePath: RelativePath) = Path.GetFullPath(relativePath, root)
+
+    /// Keep status differences repository-relative and queue directory work by full path.
     let internal queueStartupDifferenceForWatch (difference: FileSystemDifference) =
         addPendingStatusDifference difference
 
         match difference.FileSystemEntryType, difference.DifferenceType with
         | Directory, _ ->
+            let root = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
+            let fullPath = startupDirectoryPath root difference.RelativePath
             let generation = Interlocked.Increment(&directoryWorkGeneration)
 
             directoriesToProcess.TryAdd(
-                difference.RelativePath,
+                fullPath,
                 {
-                    FullPath = difference.RelativePath
+                    FullPath = fullPath
                     Generation = generation
                     RepositoryId = Current().RepositoryId
                     RepositoryName = Current().RepositoryName
                     BranchId = Current().BranchId
                     BranchName = Current().BranchName
-                    RootDirectory = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
+                    RootDirectory = root
                 }
             )
             |> ignore
@@ -9968,7 +10073,7 @@ module Watch =
 
                 if startupRecovery.CompatibleReplayRows.Length > 0 then
                     graceStatus <- GraceStatus.Default
-                    do! processChangedFilesClient ()
+                    do! withRebaseExclusion processChangedFilesClient
 
             if attemptedStartupCompletion && not (hasPendingWatchWorkExceptManual ()) then
                 promoteStartupModeIfRecoverySucceeded ()
@@ -10034,8 +10139,13 @@ module Watch =
             let localWorkWasPending = hasPendingWork ()
             let resyncWasPending = isResyncPending ()
 
-            do! refreshGraceStatusIfChanged ()
-            do! processChangedFilesClient ()
+            do!
+                withRebaseExclusion (fun () ->
+                    task {
+                        do! refreshGraceStatusIfChanged ()
+                        do! processChangedFilesClient ()
+                    })
+
             do! completeStartupRecovery ()
 
             if
@@ -10179,6 +10289,8 @@ module Watch =
                     // A live watcher waits one timer interval after the most recent raw callback before it reads filesystem state.
                     configureLocalObservationCandidateScheduler liveLocalObservationQuietWindow
                     setLocalObservationCandidateSchedulingActive true
+
+                    use transitionReplay = registerTransitionReplay cancellationToken requestRegisteredCurrentBranchReplay
 
                     // Create the FileSystemWatcher, but don't enable it yet.
                     use rootDirectoryFileSystemWatcher = createFileSystemWatcher operationalConfiguration.RootDirectory
@@ -10363,9 +10475,12 @@ module Watch =
                                         task {
                                             let referenceId = ReferenceId.NewGuid()
 
-                                            let! _ = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
+                                            let! result = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
 
-                                            ()
+                                            if result <> 0 then
+                                                logToAnsiConsole
+                                                    Colors.Error
+                                                    "Automatic rebase failed. Watch will continue without retrying this notification."
                                         })
                                     envelope)
                                 :> Task
@@ -10469,7 +10584,9 @@ module Watch =
 
                     let! startupScan =
                         if isGraceWatchScanLegal (currentGraceWatchRuntimeMode ()) then
-                            tryScanForDifferencesWithWatchIgnoreSnapshot graceStatus
+                            withRebaseExclusion (fun () ->
+                                withWorkingTreeCapture (Error "Rebase has not finished updating the working directory.") (fun () ->
+                                    tryScanForDifferencesWithWatchIgnoreSnapshot graceStatus))
                         else
                             logToAnsiConsole Colors.Verbose $"Grace Watch skipped startup scan while runtime mode is {currentGraceWatchRuntimeMode ()}."
 
@@ -10507,7 +10624,7 @@ module Watch =
                         task {
                             adoptSavedConfigurationVersion ()
                             use _ = holdConfigurationVersionForWatchStatus ()
-                            do! processChangedFiles ()
+                            do! withRebaseExclusion processChangedFiles
 
                             do!
                                 completeStartupRecoveryIfPendingWorkDrainedWithReplay

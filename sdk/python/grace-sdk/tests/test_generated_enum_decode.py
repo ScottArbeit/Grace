@@ -23,7 +23,7 @@ class GeneratedEnumDecodeTests(unittest.TestCase):
     """Check the actual model values, including enums nested in other models."""
 
     def test_repository(self):
-        """Issue #1757 leaves RepositoryType unmapped, so check that token separately."""
+        """Check both storage providers, repository status, and the case of the RepositoryType token."""
         repo = decode(VECTORS["Repository"])
         self.assertEqual(repo.object_storage_provider.value, "azureBlobStorage")
         self.assertEqual(repo.repository_status.value, "active")
