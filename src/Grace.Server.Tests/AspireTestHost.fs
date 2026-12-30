@@ -1917,6 +1917,14 @@ module AspireTestHost =
             // On another thread, so a start that blocks its caller is reported too.
             let start = Task.Run(fun () -> app.StartAsync())
             let mutable reader = Task.CompletedTask
+
+            // A closed progress stream must not let cleanup run before startup finishes.
+            let report message =
+                try
+                    report message
+                with _ ->
+                    ()
+
             use finished = new CancellationTokenSource()
             let! first = Task.WhenAny(start, Task.Delay(reportAfter, finished.Token))
             finished.Cancel()

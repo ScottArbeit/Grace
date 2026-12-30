@@ -479,7 +479,14 @@ type UnfinishedStartReportTests() =
 
     /// Starts a synthetic application whose start is `start`, and returns every line it reported. SQL Server has one
     /// failed health report, and `readLogs` supplies each resource's log.
-    let startWithAsync (health: HealthReportSnapshot) readLogs reportAfter (runDocker: string -> Task<AspireTestHost.ProcessResult>) (start: unit -> Task) =
+    let startWithAsync
+        onReport
+        (health: HealthReportSnapshot)
+        readLogs
+        reportAfter
+        (runDocker: string -> Task<AspireTestHost.ProcessResult>)
+        (start: unit -> Task)
+        =
         task {
             let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
 
@@ -536,7 +543,16 @@ type UnfinishedStartReportTests() =
                 }
 
             let started =
-                AspireTestHost.startApplicationAsync operations (fun _ name -> readLogs name) run serviceBusConnection reportAfter reported.Enqueue app
+                AspireTestHost.startApplicationAsync
+                    operations
+                    (fun _ name -> readLogs name)
+                    run
+                    serviceBusConnection
+                    reportAfter
+                    (fun line ->
+                        onReport line
+                        reported.Enqueue line)
+                    app
 
             let! finished = Task.WhenAny(started, Task.Delay(TimeSpan.FromSeconds 30.0))
             Assert.That(obj.ReferenceEquals(finished, started), Is.True, "The start did not finish.")
@@ -546,6 +562,7 @@ type UnfinishedStartReportTests() =
     /// Starts a synthetic application with a plain failed health check and a log that repeats two secrets.
     let startAsync reportAfter runDocker start =
         startWithAsync
+            ignore
             (HealthReportSnapshot("sql", Nullable(), "not ready", null))
             // Aspire reads a container's log through its orchestrator, so the log is supplied.
             (fun _ -> Task.FromResult [ $"SQL Server is recovering. {sqlPassword} {serviceBusKey}" ])
@@ -562,7 +579,8 @@ type UnfinishedStartReportTests() =
                 release.SetResult()
                 Task.FromResult result
 
-            let! started, report = startWithAsync health (fun _ -> Task.FromResult [ log ]) (TimeSpan.FromMilliseconds 50.0) runDocker (fun () -> release.Task)
+            let! started, report =
+                startWithAsync ignore health (fun _ -> Task.FromResult [ log ]) (TimeSpan.FromMilliseconds 50.0) runDocker (fun () -> release.Task)
 
             do! started
             return report
@@ -581,6 +599,25 @@ type UnfinishedStartReportTests() =
                 Error = None
             }
         )
+
+    /// A closed output stream must not release the application while startup is still pending.
+    [<Test>]
+    member _.ClosedProgressStream() =
+        task {
+            let release = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let closed _ = raise (IOException("closed"))
+
+            let runDocker arguments =
+                release.SetResult()
+                docker arguments
+
+            try
+                let! started, _ = startWithAsync closed healthy (fun _ -> Task.FromResult []) TimeSpan.Zero runDocker (fun () -> release.Task)
+                do! started
+                Assert.That(release.Task.IsCompleted, Is.True)
+            finally
+                release.TrySetResult() |> ignore
+        }
 
     /// A start that is still waiting names each resource's state, this run's containers and the log lines that say why,
     /// without a secret. It is only reported: a start that finishes afterwards still succeeds. A start that blocks its
