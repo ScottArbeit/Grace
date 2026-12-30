@@ -2311,7 +2311,7 @@ type NotificationServerTests() =
             Assert.That(actual, Is.SameAs(failure))
         }
 
-    /// Current Branch delivery follows Save preparation and precedes the parent lookup.
+    /// Only the Save pair may be prepared before delivery. Commit and Checkpoint comparisons belong to GetDiff.
     [<Test>]
     member _.SaveCurrentBranchNotificationRunsAfterSaveDiff() =
         let notificationServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Notification.Server.fs"))
@@ -2333,6 +2333,15 @@ type NotificationServerTests() =
 
         Assert.Multiple(
             Action(fun () ->
+                Assert.That(saveBranch, Does.Not.Contain("getLatestCommit"), "A Save must leave the Commit comparison to GetDiff.")
+                Assert.That(saveBranch, Does.Not.Contain("getLatestCheckpoint"), "A Save must leave the Checkpoint comparison to GetDiff.")
+
+                Assert.That(
+                    Regex.Matches(saveBranch, @"\bdiffTwoDirectoryVersions\b").Count,
+                    Is.EqualTo(1),
+                    "Only the consecutive Save comparison should reach the Diff actor."
+                )
+
                 Assert.That(parentNotificationIndex, Is.GreaterThanOrEqualTo(0), "Save handling must preserve parent notification.")
                 Assert.That(saveDiffIndex, Is.GreaterThanOrEqualTo(0), "Save-to-save diff work should remain in the Save branch.")
                 Assert.That(preparationIndex, Is.GreaterThan(saveDiffIndex), "Prepare the diff after reading the latest Saves.")
