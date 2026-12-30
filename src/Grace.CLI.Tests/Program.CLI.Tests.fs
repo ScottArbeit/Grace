@@ -2587,6 +2587,66 @@ module HelpDoesNotReadConfigTests =
                 handlerOut |> should equal String.Empty
                 handlerError |> should contain message)
 
+    /// Runs the public command from Issue #1747 as a separate process, so this covers grace.dll's own entry point. The
+    /// arguments don't parse, so the command never contacts a server.
+    [<Test>]
+    let ``grace branch get prints parse errors in the requested format`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            /// Runs `grace branch get --bogus` with these arguments added.
+            let run (arguments: string array) =
+                let startInfo = Diagnostics.ProcessStartInfo("dotnet", WorkingDirectory = root, RedirectStandardOutput = true, RedirectStandardError = true)
+
+                for argument in
+                    [|
+                        Path.Combine(AppContext.BaseDirectory, "grace.dll")
+                        "branch"
+                        "get"
+                        "--bogus"
+                        yield! arguments
+                    |] do
+                    startInfo.ArgumentList.Add(argument)
+
+                TestUserDirectory.addTo startInfo
+                use cli = Diagnostics.Process.Start(startInfo)
+                let standardOut = cli.StandardOutput.ReadToEndAsync()
+                let standardError = cli.StandardError.ReadToEndAsync()
+                let command = String.Join(' ', arguments)
+
+                if not (cli.WaitForExit(TimeSpan.FromSeconds(60.0))) then
+                    cli.Kill(true)
+                    Assert.Fail($"grace branch get --bogus {command} did not exit within 60 seconds.")
+
+                let output, error = standardOut.GetAwaiter().GetResult(), standardError.GetAwaiter().GetResult()
+                TestContext.Out.WriteLine($"> grace branch get --bogus {command}\nexit code {cli.ExitCode}\nstdout: {output.Trim()}\nstderr: {error.Trim()}\n")
+                cli.ExitCode, output, error
+
+            File.WriteAllLines(Path.Combine(root, "output.rsp"), [| "--output"; "Json" |])
+
+            for arguments in
+                [
+                    [| "--output"; "Json" |]
+                    [| "--output=Json" |]
+                    [| "--output:Json" |]
+                    [| "-o"; "Json" |]
+                    [| "-o=Json" |]
+                    [| "-o:Json" |]
+                    [| "-oJson" |]
+                    [| "@output.rsp" |]
+                ] do
+                let exitCode, standardOut, standardError = run arguments
+                exitCode |> should not' (equal 0)
+
+                assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+                |> should contain "--bogus"
+
+            for arguments in [ [| "--output"; "Normal" |]; [| "--"; "--output"; "Json" |] ] do
+                let exitCode, standardOut, standardError = run arguments
+                exitCode |> should equal 1
+                standardError |> should contain "--bogus"
+                standardOut |> should contain "branch get [options]")
+
     /// Text given to an option reaches the handler exactly as typed. `--source` is an ordinary text option on every command.
     [<TestCase("--source|--Force now works on Windows", "--Force now works on Windows")>]
     [<TestCase("--source|--Force", "--Force")>]
