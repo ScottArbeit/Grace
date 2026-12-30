@@ -4054,6 +4054,67 @@ module BranchCommandTests =
         output |> should contain "/app/[slug] "
         output |> should contain "|- [id].tsx"
 
+    /// Runs the recursive size command with a made-up SDK result and returns its exit code and complete stdout.
+    let private runRecursiveSize (outputMode: string) (result: GraceResult<int64>) =
+        let parsed = GraceCommand.fullRootCommand.Value.Parse(withIds [| "branch"; "get-recursive-size"; "--output"; outputMode |])
+
+        Assert.That(parsed.Errors, Is.Empty)
+        let action = Branch.GetRecursiveSize(fun _ -> Task.FromResult result)
+
+        captureOutput (fun () ->
+            AnsiConsole.Profile.Width <- 400
+            action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+
+    /// A successful Json result is one document that still holds the size, with no text around it.
+    [<Test>]
+    let ``recursive size json success is one document`` () =
+        let exitCode, output = runRecursiveSize "Json" (Ok(GraceReturnValue.Create 1234567L correlationId))
+
+        exitCode |> should equal 0
+        use document = JsonDocument.Parse(output)
+
+        document.RootElement.GetProperty("ReturnValue").GetInt64()
+        |> should equal 1234567L
+
+        document.RootElement.GetProperty("CorrelationId").GetString()
+        |> should equal correlationId
+
+    /// A failed Json result is one document that holds the original error, even when the error looks like formatting.
+    [<TestCase("Cannot read app/my%20file.")>]
+    [<TestCase("Cannot read [red]file[/] in app/[id].tsx.")>]
+    let ``recursive size json failure is one document with the original error`` (message: string) =
+        let error = GraceError.Create message correlationId
+        error.enhance ("Path", "app/[[copy]]/a%2Fb") |> ignore
+
+        let exitCode, output = runRecursiveSize "Json" (Error error)
+
+        exitCode |> should equal -1
+        use document = JsonDocument.Parse(output)
+
+        document.RootElement.GetProperty("Error").GetString() |> should equal message
+
+        document.RootElement.GetProperty("CorrelationId").GetString()
+        |> should equal correlationId
+
+        output |> should contain "app/[[copy]]/a%2Fb"
+
+    /// People still see the size, and the whole error with brackets and percent signs as typed.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``recursive size text output shows the size and the error as typed`` (outputMode: string) =
+        let successCode, success = runRecursiveSize outputMode (Ok(GraceReturnValue.Create 1234567L correlationId))
+        successCode |> should equal 0
+
+        success |> should contain $"Total file size: {1234567L:N0}"
+
+        let message = "Cannot read [red]file[/] in app/[id]/my%20file."
+        let failureCode, failure = runRecursiveSize outputMode (Error(GraceError.Create message correlationId))
+        failureCode |> should equal -1
+
+        failure |> should contain $"Error: {message}"
+        failure |> should contain $"CorrelationId: {correlationId}"
+
     /// Verifies that the References table prints brackets in a message as typed, including text that looks like a closing tag.
     [<TestCase("Normal")>]
     [<TestCase("Verbose")>]
