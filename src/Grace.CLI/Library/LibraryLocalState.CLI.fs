@@ -930,21 +930,57 @@ module internal LibraryLocalState =
     /// #1148: records a conflict-copy move, without an interruption.
     let recordConflictCopyMove dbPath repositoryId rows = recordConflictCopyMoveWith ignore dbPath repositoryId rows
 
-    /// Consumes the observable completed publication once; completion has already retired superseded echoes.
-    let consumeEcho dbPath repositoryId relativePath fingerprint =
-        let matches =
-            readOperations dbPath repositoryId
-            |> Array.filter (fun operation ->
-                operation.Terminal
-                && operation.EchoPending
-                && String.Equals(operation.TargetPath, relativePath, StringComparison.OrdinalIgnoreCase)
-                && operationItem operation
-                   |> Option.exists (fun item -> echoFingerprint item = fingerprint))
+    /// Indexes validated rows for one Watch batch. A failed guard discards the snapshot before the next path.
+    let watchEchoLookup (version: unit -> int64) (read: unit -> PendingOperation array) write =
+        let echoes = Collections.Generic.Dictionary<string, PendingOperation list>(StringComparer.OrdinalIgnoreCase)
+        let mutable loaded = None
 
-        match matches with
-        | [| operation |] ->
-            use connection = openConnection dbPath
+        fun relativePath fingerprint ->
+            // Sample before reading so a commit during the read also forces a refresh on the next observation.
+            let current = version ()
 
+            if loaded <> Some current then
+                echoes.Clear()
+
+                for operation in read () do
+                    if operation.Terminal && operation.EchoPending && not (isNull operation.TargetPath) then
+                        let path = operation.TargetPath
+
+                        match echoes.TryGetValue path with
+                        | true, previous -> echoes[path] <- operation :: previous
+                        | _ -> echoes[path] <- [ operation ]
+
+                loaded <- Some current
+
+            match echoes.TryGetValue relativePath with
+            | false, _ -> false
+            | true, candidates ->
+                let matches, remaining =
+                    candidates
+                    |> List.partition (fun operation ->
+                        operationItem operation
+                        |> Option.exists (fun item -> echoFingerprint item = fingerprint))
+
+                match matches with
+                | [ operation ] ->
+                    if write operation then
+                        echoes[relativePath] <- remaining
+                        true
+                    else
+                        loaded <- None
+                        false
+                | _ -> false
+
+    /// SQLite reports other connections' commits through data_version only when compared on the same connection.
+    let consumeEchoOn (connection: SqliteConnection) (repositoryId: Guid) =
+        /// Check between observations without holding a read transaction across paths.
+        let version () =
+            use command = connection.CreateCommand()
+            command.CommandText <- "PRAGMA data_version;"
+            unbox<int64>(command.ExecuteScalar())
+
+        /// Commit each match independently so interruption preserves earlier classifications.
+        let write operation =
             let updated = LibraryOperation.setEcho false operation
 
             execute
@@ -959,7 +995,13 @@ module internal LibraryLocalState =
                  ])
                 =
                 1
-        | _ -> false
+
+        watchEchoLookup version (fun () -> readOperationsWith connection None repositoryId) write
+
+    /// Consumes a single observation outside a Watch batch.
+    let consumeEcho dbPath repositoryId relativePath fingerprint =
+        use connection = openConnection dbPath
+        consumeEchoOn connection repositoryId relativePath fingerprint
 
     /// Bounds classified terminal history while retaining the applied tip, unclassified echoes and every pending save's predecessor.
     let pruneClassified dbPath repositoryId retainedCount =
