@@ -2,23 +2,12 @@
   "schemaVersion": 1,
   "generatedBy": "grace-sdk-harness",
   "generatorVersion": "0.1.0",
-  "generatorPinned": true,
   "generatedClientBoundary": "internal-behind-facades",
   "sourceProjection": "src/OpenAPI/Grace.OpenAPI.3.1.2.yaml",
   "sourceProjectionSha256": "d949cb72414d7627488c52f80107e98d7b11ad04c75609674a94bad46ba798cf",
   "openApiVersion": "3.1.2",
   "apiContractVersion": "2023-10-01",
   "pathCount": 134,
-  "toolVersionDiagnostics": "console-only",
-  "toolVersionCommands": [
-    "pwsh",
-    "dotnet",
-    "node",
-    "npm",
-    "python",
-    "cargo",
-    "rustc"
-  ],
   "generatedFiles": [
     {
       "path": "sdk/typescript/grace/src/internal/generated/grace-raw-client-metadata.ts",
@@ -35,10 +24,6 @@
     {
       "path": "sdk/rust/grace-sdk/src/generated.rs",
       "kind": "rust-generated-metadata"
-    },
-    {
-      "path": "sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs",
-      "kind": "dotnet-generated-metadata"
     }
   ],
   "generatedClients": [
