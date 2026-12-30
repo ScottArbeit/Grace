@@ -3675,6 +3675,23 @@ module LocalStateDbTests =
                          None
                      else
                          Some LocalStateDb.WorkingDirectoryUpdateCompletion.Pending)
+
+                let! pending = LocalStateDb.readPendingWorkingDirectoryUpdateFinalization dbPath
+
+                match beforeCommit, pending with
+                | true, None -> ()
+                | false, Some(LocalStateDb.PendingBranchFinalization(savedTarget, savedOperation, previous, selection)) ->
+                    WorkingDirectoryUpdate.Target.canonical savedTarget
+                    |> should equal (WorkingDirectoryUpdate.Target.canonical target)
+
+                    WorkingDirectoryUpdate.Operation.value savedOperation
+                    |> should equal (WorkingDirectoryUpdate.Operation.value operation)
+
+                    previous |> should equal previousId
+
+                    selection
+                    |> should equal (WorkingDirectoryUpdate.BranchSelection.Reference referenceId)
+                | _ -> failwith "The pending Branch finalization did not match the committed switch."
             })
 
     /// A Branch switch must copy or clear a confirmed reference even when the file and its parent keep the same hashes and IDs.
