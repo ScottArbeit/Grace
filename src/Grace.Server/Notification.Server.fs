@@ -1810,7 +1810,8 @@ module Notification =
 
         /// Requests the validations of every ValidationSet that matches an event. SignalR clients hear about each
         /// AsyncCallback validation and Synchronous validations are recorded first, so a slow webhook receiver delays
-        /// neither. `sendWebhook` then gets each AsyncCallback validation once the PromotionSet's steps have been computed,
+        /// neither. If a webhook's retry can't be queued, the event is delivered again and repeats both; a repeated
+        /// Synchronous Pass changes nothing, because one Pass is enough. `sendWebhook` then gets each AsyncCallback validation once the PromotionSet's steps have been computed,
         /// because /validation-result/record refuses a result for attempt 0.
         let internal emitValidationRequestedEventsWith
             resolveContext

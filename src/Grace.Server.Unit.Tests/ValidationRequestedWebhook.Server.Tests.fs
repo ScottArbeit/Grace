@@ -212,6 +212,9 @@ module private ValidationRequestedWebhookHelpers =
         /// The PromotionSet the actor would return now.
         member val PromotionSet = publicPromotionSet with get, set
 
+        /// The queue that waiting deliveries go to. Without one they wait in memory.
+        member val RetryQueue: RetryQueue option = Option.None with get, set
+
         /// The outbound requests recorded so far.
         member _.Requests = transport.Requests
 
@@ -231,7 +234,7 @@ module private ValidationRequestedWebhookHelpers =
 
                 let sendWebhook request =
                     WebhookDispatch.dispatchValidationRequestAsync
-                        Option.None
+                        this.RetryQueue
                         NullLogger.Instance
                         configuration
                         hostEnvironment
@@ -478,6 +481,50 @@ type ValidationRequestedWebhookTests() =
 
             if staysPublic then
                 Assert.That(server.Requests[1].PayloadJson, Is.EqualTo server.Requests[0].PayloadJson)
+        }
+
+    /// When a retry can't be queued, the event fails so it is delivered again. SignalR clients have already heard, and the
+    /// second delivery of the event queues the waiting webhook without sending it twice.
+    [<Test>]
+    member _.``a retry that could not be queued is queued when the event is delivered again``() =
+        task {
+            let set = ValidationRequestedWebhookHelpers.validationSet [ ValidationRequestedWebhookHelpers.callback "tests" "1.0" ]
+            let rule = ValidationRequestedWebhookHelpers.requestedRule Option.None
+
+            let server =
+                ValidationRequestedWebhookHelpers.Simulation(
+                    [ rule ],
+                    [ set ],
+                    [
+                        OutboundWebhookResult.TransientFailure(Some 503, "receiver offline")
+                    ]
+                )
+
+            let queued = List<string>()
+            let mutable available = false
+
+            server.RetryQueue <-
+                Some
+                    {
+                        Blobs = WebhookDispatchTestHelpers.noBlobs
+                        Receive = fun _ -> failwith "Unexpected receive."
+                        Schedule =
+                            fun body _ _ ->
+                                if available then
+                                    queued.Add((decodeRetry body).PayloadJson)
+                                    Task.CompletedTask
+                                else
+                                    Task.FromException(TimeoutException())
+                    }
+
+            let deliver () = server.Process(ValidationRequestedWebhookHelpers.stepsUpdated, Some 1)
+            let! _ = Assert.ThrowsAsync<RetryScheduleFailed>(Func<Task>(fun () -> deliver () :> Task))
+            Assert.That(server.Notifications, Has.Length.EqualTo 1)
+
+            available <- true
+            do! deliver ()
+            Assert.That(server.Requests, Has.Length.EqualTo 1)
+            Assert.That(queued, Is.EqualTo [| server.Requests[0].PayloadJson |])
         }
 
     /// A rule for the receiving Branch gets the request. Rules for other Branches, Repositories and events don't.
