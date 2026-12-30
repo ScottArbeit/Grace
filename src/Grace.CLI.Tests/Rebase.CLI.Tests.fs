@@ -1040,7 +1040,14 @@ module RebaseTests =
 
                             let action =
                                 Grace.CLI.Command.Branch.Create(
-                                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create branch "test"))),
+                                    (fun request ->
+                                        let reply =
+                                            if request.BranchId = string parentBranch.BranchId then
+                                                { parentBranch with PromotionEnabled = true }
+                                            else
+                                                branch
+
+                                        Task.FromResult(Ok(GraceReturnValue.Create reply "test"))),
                                     (fun _ ->
                                         creates <- creates + 1
                                         Task.FromResult(Ok(GraceReturnValue.Create "created" "test")))

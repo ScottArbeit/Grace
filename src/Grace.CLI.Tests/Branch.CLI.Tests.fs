@@ -3421,6 +3421,94 @@ module BranchCommandTests =
         Branch.formatListContentsVersionHash displayMode directoryBlake3Hash directorySha256Hash
         |> should equal $"{directoryBlake3Hash} (SHA-256 {directorySha256Hash})"
 
+    /// Exercise parent selection through Create without switching or contacting a server.
+    [<TestCase("current")>]
+    [<TestCase("parent")>]
+    [<TestCase("name")>]
+    [<TestCase("id")>]
+    [<TestCase("unreadable")>]
+    [<TestCase("root")>]
+    [<TestCase("empty")>]
+    [<TestCase("missing-parent")>]
+    [<TestCase("disabled-parent")>]
+    let ``branch create resolves its parent before sending Create`` scenario =
+        withTempBranchSwitchRepo (fun () ->
+            let parentId = Guid.NewGuid()
+            let newId = Guid.NewGuid()
+
+            let options =
+                match scenario with
+                | "name" -> [| "--parent-branch-name"; "Release" |]
+                | "id" -> [| "--parent-branch-id"; string parentId |]
+                | "parent" -> [| "--branch-id"; string newId |]
+                | _ -> [||]
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(Array.append [| "branch"; "create"; "-b"; "dev"; "--do-not-switch"; "--output"; "Normal" |] options)
+
+            Assert.That(parsed.Errors, Is.Empty)
+            let reads = ResizeArray<string>()
+            let creates = ResizeArray<CreateBranchParameters>()
+
+            let current =
+                { BranchDto.Default with
+                    BranchId = branchId
+                    BranchName = "topic"
+                    PromotionEnabled = scenario = "current"
+                    ParentBranchId =
+                        match scenario with
+                        | "root" -> Constants.DefaultParentBranchId
+                        | "empty" -> Guid.Empty
+                        | _ -> parentId
+                }
+
+            let parent = { BranchDto.Default with BranchId = parentId; BranchName = "main"; PromotionEnabled = scenario <> "disabled-parent" }
+
+            /// Return only the two Branches in this synthetic Repository.
+            let getBranch (request: GetBranchParameters) =
+                reads.Add request.BranchId
+
+                match request.BranchId with
+                | id when id = string branchId && scenario <> "unreadable" -> Ok(GraceReturnValue.Create current correlationId)
+                | id when id = string parentId && scenario <> "missing-parent" -> Ok(GraceReturnValue.Create parent correlationId)
+                | _ -> Error(GraceError.Create "Branch unavailable" correlationId)
+                |> Task.FromResult
+
+            /// Record every attempted Create, including any sent after a failed read.
+            let createBranch request =
+                creates.Add request
+                Task.FromResult(Ok(GraceReturnValue.Create "created" correlationId))
+
+            let action = Branch.Create(getBranch, createBranch)
+            let code, output = captureOutput (fun () -> action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+
+            match scenario with
+            | "current"
+            | "parent"
+            | "name"
+            | "id" ->
+                Assert.That(code, Is.Zero, output)
+                let request = Seq.exactlyOne creates
+
+                let expectedId, expectedName, label, expectedReads =
+                    match scenario with
+                    | "current" -> string branchId, "", "topic", [ string branchId ]
+                    | "parent" -> string parentId, "", "main", [ string branchId; string parentId ]
+                    | "name" -> "", "Release", "Release", []
+                    | _ -> string parentId, "", string parentId, []
+
+                Assert.That(request.ParentBranchId, Is.EqualTo expectedId)
+                Assert.That(request.ParentBranchName, Is.EqualTo expectedName)
+                Assert.That(List.ofSeq reads, Is.EqualTo expectedReads)
+                Assert.That(output, Does.Contain label)
+
+                if scenario = "parent" then
+                    Assert.That(request.BranchId, Is.EqualTo(string newId))
+            | _ ->
+                Assert.That(creates, Is.Empty)
+                Assert.That(code, Is.Not.Zero)
+                Assert.That(output, Does.Contain("Branch")))
+
     /// Check Create's output, cached configuration and saved bytes against a synthetic reply.
     [<TestCase("other", "Normal")>]
     [<TestCase("other-id", "Json")>]

@@ -192,7 +192,7 @@ module Branch =
                 OptionName.ParentBranchId,
                 [||],
                 Required = false,
-                Description = "The parent branch's ID <Guid>.",
+                Description = "Parent Branch ID. Defaults to the current Branch if it accepts Promotions, otherwise its parent.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -201,7 +201,7 @@ module Branch =
                 OptionName.ParentBranchName,
                 [||],
                 Required = false,
-                Description = "The name of the parent branch. [default: current branch]",
+                Description = "Parent Branch name. Defaults to the current Branch if it accepts Promotions, otherwise its parent.",
                 Arity = ArgumentArity.ExactlyOne,
                 DefaultValueFactory = (fun _ -> String.Empty)
             )
@@ -904,6 +904,58 @@ module Branch =
                     Grace.CLI.LocalStateDb.establishRemoteReferenceBoundaryIfAbsent (Current().GraceStatusFile) status boundary cancellationToken
         }
 
+    /// Keep explicit selectors intact. For an implicit parent, consider only the current Branch and its immediate parent.
+    let private resolveCreateParent (parseResult: ParseResult) (ids: GraceIds) (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>) =
+        task {
+            let currentId = Current().BranchId
+
+            /// Read a candidate by ID without sending the new Branch's name.
+            let readBranch (id: BranchId) =
+                getBranch (
+                    GetBranchParameters(
+                        OwnerId = ids.OwnerIdString,
+                        OwnerName = ids.OwnerName,
+                        OrganizationId = ids.OrganizationIdString,
+                        OrganizationName = ids.OrganizationName,
+                        RepositoryId = ids.RepositoryIdString,
+                        RepositoryName = ids.RepositoryName,
+                        BranchId = string id,
+                        BranchName = String.Empty,
+                        CorrelationId = ids.CorrelationId
+                    )
+                )
+
+            /// Explain how to supply a parent when Grace cannot choose one.
+            let refuse reason = Error(GraceError.Create $"{reason} Specify --parent-branch-name or --parent-branch-id." ids.CorrelationId)
+
+            let implicitId = isOptionResultImplicit parseResult OptionName.ParentBranchId
+            let implicitName = isOptionResultImplicit parseResult OptionName.ParentBranchName
+
+            if not implicitId || not implicitName then
+                let id = parseResult.GetValue(Options.parentBranchId)
+                let name = parseResult.GetValue(Options.parentBranchName) |> valueOrEmpty
+                let idText = if implicitId then String.Empty else string id
+                return Ok(idText, name, if String.IsNullOrEmpty name then idText else name)
+            elif currentId = Guid.Empty then
+                return refuse "No current Branch is configured."
+            else
+                match! readBranch currentId with
+                | Error error -> return Error error
+                | Ok reply ->
+                    let current = reply.ReturnValue
+                    let parentId = current.ParentBranchId
+
+                    if current.PromotionEnabled then
+                        return Ok(string currentId, String.Empty, current.BranchName)
+                    elif parentId = Guid.Empty || parentId = Constants.DefaultParentBranchId then
+                        return refuse $"Branch {current.BranchName} does not accept Promotions and has no parent."
+                    else
+                        match! readBranch parentId with
+                        | Error error -> return Error error
+                        | Ok parent when parent.ReturnValue.PromotionEnabled -> return Ok(string parentId, String.Empty, parent.ReturnValue.BranchName)
+                        | Ok parent -> return refuse $"Neither Branch {current.BranchName} nor its parent {parent.ReturnValue.BranchName} accepts Promotions."
+        }
+
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
     type Create internal (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>, createBranch: CreateBranchParameters -> Task<GraceResult<string>>) =
@@ -930,77 +982,17 @@ module Branch =
                     let! lease, admission = WorkingDirectoryUpdateCoordination.Lease.admitCreate switches graceIds.CorrelationId validateIncomingParameters
                     use _selection = lease
 
-                    match admission with
-                    | Ok _ ->
-                        let parentBranchId = parseResult.GetValue(Options.parentBranchId)
-                        let parentBranchNameResult = parseResult.GetResult(Options.parentBranchName)
-                        let parentBranchIdResult = parseResult.GetResult(Options.parentBranchId)
+                    let! parent =
+                        match admission with
+                        | Error error -> Task.FromResult(Error error)
+                        | Ok _ -> resolveCreateParent parseResult graceIds getBranch
 
-                        let parentBranchNameExplicit = not <| isNull parentBranchNameResult && not parentBranchNameResult.Implicit
+                    match parent with
+                    | Ok(parentBranchId, parentBranchName, label) ->
+                        let parameters = buildCreateParameters parseResult graceIds parentBranchId parentBranchName
 
-                        let parentBranchIdExplicit = not <| isNull parentBranchIdResult && not parentBranchIdResult.Implicit
-
-                        let parentBranchName =
-                            let suppliedParentBranchName = parseResult.GetValue(Options.parentBranchName) |> valueOrEmpty
-
-                            if
-                                not parentBranchNameExplicit
-                                && not parentBranchIdExplicit
-                                && suppliedParentBranchName = String.Empty
-                                && parentBranchId = Guid.Empty
-                            then
-                                Current().BranchName
-                            else
-                                suppliedParentBranchName
-
-                        let! parentBranchIdString =
-                            task {
-                                match parentBranchId, parentBranchName with
-                                | parentBranchId, parentBranchName when parentBranchId <> Guid.Empty -> return parentBranchId.ToString()
-                                | parentBranchId, parentBranchName when parentBranchName <> String.Empty -> return String.Empty
-                                | _ ->
-                                    // No parent specified, determine based on current branch's promotion support
-                                    if parseResult.GetResult(Options.branchId).Implicit then
-                                        // Get the current branch (before we changed graceIds.BranchId to the new branch)
-                                        let currentBranchId = Current().BranchId
-
-                                        if currentBranchId <> Guid.Empty then
-                                            // Get current branch details to check if it supports promotions
-                                            let currentBranchParameters =
-                                                GetBranchParameters(
-                                                    OwnerId = graceIds.OwnerIdString,
-                                                    OwnerName = graceIds.OwnerName,
-                                                    OrganizationId = graceIds.OrganizationIdString,
-                                                    OrganizationName = graceIds.OrganizationName,
-                                                    RepositoryId = graceIds.RepositoryIdString,
-                                                    RepositoryName = graceIds.RepositoryName,
-                                                    BranchId = $"{currentBranchId}",
-                                                    BranchName = String.Empty,
-                                                    CorrelationId = graceIds.CorrelationId
-                                                )
-
-                                            match! getBranch currentBranchParameters with
-                                            | Ok returnValue ->
-                                                let currentBranch = returnValue.ReturnValue
-                                                // If current branch supports promotions, use it as parent
-                                                if currentBranch.PromotionEnabled then
-                                                    return $"{currentBranchId}"
-                                                // If current branch doesn't support promotions, use its parent (if valid)
-                                                elif currentBranch.ParentBranchId <> Guid.Empty then
-                                                    return $"{currentBranch.ParentBranchId}"
-                                                else
-                                                    // Current branch has no valid parent, let server handle the error
-                                                    return String.Empty
-                                            | Error _ ->
-                                                // If we can't get current branch info, let server handle validation
-                                                return String.Empty
-                                        else
-                                            return String.Empty
-                                    else
-                                        return String.Empty
-                            }
-
-                        let parameters = buildCreateParameters parseResult graceIds parentBranchIdString parentBranchName
+                        if hasOutput parseResult && not (hasSelect parseResult) then
+                            AnsiConsole.WriteLine($"Parent Branch for {parameters.BranchName} is {label}.")
 
                         let! result =
                             if parseResult |> hasOutput then
