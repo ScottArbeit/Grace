@@ -43,12 +43,7 @@ module internal LibraryActorSnapshots =
     let private partitionKey (document: Dictionary<string, JsonElement>) =
         let builder = PartitionKeyBuilder()
 
-        for name in
-            [|
-                "PartitionKey"
-                "PartitionKey2"
-                "PartitionKey3"
-            |] do
+        for name in [| "PartitionKey"; "PartitionKey2"; "PartitionKey3" |] do
             match document.TryGetValue name with
             | true, value when value.ValueKind = JsonValueKind.String -> builder.Add(value.GetString()) |> ignore
             | _ -> ()
@@ -59,7 +54,7 @@ module internal LibraryActorSnapshots =
     let private writableDocument (document: Dictionary<string, JsonElement>) =
         let writable = Dictionary<string, obj>()
 
-        for KeyValue (name, value) in document do
+        for KeyValue(name, value) in document do
             if not (name.StartsWith("_", StringComparison.Ordinal)) then
                 writable[name] <- value
 
@@ -114,9 +109,7 @@ module internal LibraryActorSnapshots =
                         match document.TryGetValue "GrainType", document.TryGetValue "State" with
                         | (true, storedType), (true, storedState) when
                             storedType.ValueKind = JsonValueKind.String
-                            && storedType
-                                .GetString()
-                                .Equals(grainType, StringComparison.Ordinal)
+                            && storedType.GetString().Equals(grainType, StringComparison.Ordinal)
                             ->
                             try
                                 let current = JsonSerializer.Deserialize<'T>(storedState.GetRawText(), Constants.JsonSerializerOptions)
@@ -125,17 +118,16 @@ module internal LibraryActorSnapshots =
                                     let replacement = rewrite current
                                     let writable = writableDocument document
                                     writable["State"] <- JsonSerializer.SerializeToElement(replacement, Constants.JsonSerializerOptions)
-                                    let id = document[ "id" ].GetString()
-                                    let options = ItemRequestOptions(IfMatchEtag = document[ "_etag" ].GetString())
+                                    let id = document["id"].GetString()
+                                    let options = ItemRequestOptions(IfMatchEtag = document["_etag"].GetString())
 
                                     try
                                         let! _ = container.ReplaceItemAsync(writable, id, partitionKey document, options)
                                         result <- Some(current, replacement)
-                                    with
-                                    | :? CosmosException as error when error.StatusCode = HttpStatusCode.PreconditionFailed ->
+                                    with :? CosmosException as error when error.StatusCode = HttpStatusCode.PreconditionFailed ->
                                         ()
-                            with
-                            | :? JsonException -> ()
+                            with :? JsonException ->
+                                ()
                         | _ -> ()
 
             return result
@@ -151,7 +143,8 @@ module internal LibraryActorSnapshots =
                 let! candidate = tryRewriteFrom<'T> state containerName grainType matches rewrite
                 result <- candidate
 
-                if result.IsNone then do! System.Threading.Tasks.Task.Delay 10
+                if result.IsNone then
+                    do! System.Threading.Tasks.Task.Delay 10
 
             return
                 result
@@ -186,9 +179,9 @@ module internal LibraryActorSnapshots =
 
             let document =
                 documents
-                |> Array.find (fun document -> document[ "GrainType" ].GetString() = Grace.Actors.LibraryRecords.controlType)
+                |> Array.find (fun document -> document["GrainType"].GetString() = Grace.Actors.LibraryRecords.controlType)
 
-            return document, JsonSerializer.Deserialize<LibraryControlDocument>(document[ "State" ].GetRawText(), Constants.JsonSerializerOptions)
+            return document, JsonSerializer.Deserialize<LibraryControlDocument>(document["State"].GetRawText(), Constants.JsonSerializerOptions)
         }
 
     /// Runs `work` while a copy of the last accepted change occupies the next cursor, then deletes that copy. The Library
@@ -207,12 +200,9 @@ module internal LibraryActorSnapshots =
 
             let last =
                 documents
-                |> Array.find (fun document ->
-                    document["id"]
-                        .GetString()
-                        .EndsWith(committedSuffix, StringComparison.Ordinal))
+                |> Array.find (fun document -> document["id"].GetString().EndsWith(committedSuffix, StringComparison.Ordinal))
 
-            let lastId = last[ "id" ].GetString()
+            let lastId = last["id"].GetString()
 
             let occupiedId =
                 lastId.Substring(0, lastId.Length - committedSuffix.Length)
@@ -228,8 +218,8 @@ module internal LibraryActorSnapshots =
                     try
                         let! value = work ()
                         return Ok value
-                    with
-                    | error -> return Error(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+                    with error ->
+                        return Error(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
                 }
 
             let! _ = changes.DeleteItemAsync<obj>(occupiedId, key)
@@ -254,13 +244,13 @@ module internal LibraryActorSnapshots =
             let! document, control = readControl container repositoryId
 
             match control.Pending with
-            | Some (LibraryPendingDecision.ItemChange record) when record.Change.OperationId = operationId -> ()
+            | Some(LibraryPendingDecision.ItemChange record) when record.Change.OperationId = operationId -> ()
             | _ -> invalidOp $"Library control does not hold the saved decision for operation {operationId:D}."
 
             let writable = writableDocument document
-            let id = document[ "id" ].GetString()
+            let id = document["id"].GetString()
             let key = partitionKey document
-            let etag = ref (document[ "_etag" ].GetString())
+            let etag = ref (document["_etag"].GetString())
             let rewrites = ref 0
 
             /// Replaces control with the same content under a new ETag.
@@ -279,8 +269,8 @@ module internal LibraryActorSnapshots =
             while not running.IsCompleted && failure.IsNone do
                 try
                     do! rewrite ()
-                with
-                | error -> failure <- Some error
+                with error ->
+                    failure <- Some error
 
             let! result = running
 
@@ -288,8 +278,7 @@ module internal LibraryActorSnapshots =
                 match failure with
                 | Some error -> raise error
                 | None -> do! rewrite ()
-            with
-            | error ->
+            with error ->
                 raise (
                     InvalidOperationException(
                         $"Library control for operation {operationId:D} could not be rewritten after {rewrites.Value} rewrites. The interrupted call returned {result}.",
@@ -316,16 +305,14 @@ module internal LibraryActorSnapshots =
                         match document.TryGetValue "GrainType", document.TryGetValue "State" with
                         | (true, storedType), (true, storedState) when
                             storedType.ValueKind = JsonValueKind.String
-                            && storedType
-                                .GetString()
-                                .Equals(grainType, StringComparison.Ordinal)
+                            && storedType.GetString().Equals(grainType, StringComparison.Ordinal)
                             ->
                             let current = JsonSerializer.Deserialize<'T>(storedState.GetRawText(), Constants.JsonSerializerOptions)
 
                             if matches current then
                                 let writable = writableDocument document
                                 let key = partitionKey document
-                                let! _ = container.DeleteItemAsync<obj>(document[ "id" ].GetString(), key)
+                                let! _ = container.DeleteItemAsync<obj>(document["id"].GetString(), key)
                                 retained <- Some(writable, key)
                         | _ -> ()
 
@@ -352,19 +339,18 @@ module internal LibraryActorSnapshots =
                 Host
                     .CreateDefaultBuilder()
                     .UseOrleansClient(fun clientBuilder ->
-                        clientBuilder.Configure<ClusterOptions> (fun (options: ClusterOptions) ->
+                        clientBuilder.Configure<ClusterOptions>(fun (options: ClusterOptions) ->
                             options.ClusterId <- clusterId
                             options.ServiceId <- serviceId)
                         |> ignore
 
-                        clientBuilder.UseAzureStorageClustering (fun (options: AzureStorageGatewayOptions) ->
+                        clientBuilder.UseAzureStorageClustering(fun (options: AzureStorageGatewayOptions) ->
                             options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
                         |> ignore
 
                         // The same codecs the silo registers, so grain results carrying NodaTime values decode here.
-                        clientBuilder.Services.AddSerializer (fun serializerBuilder ->
-                            serializerBuilder.AddNodaTimeSerializers()
-                            |> ignore
+                        clientBuilder.Services.AddSerializer(fun serializerBuilder ->
+                            serializerBuilder.AddNodaTimeSerializers() |> ignore
 
                             serializerBuilder.AddJsonSerializer(
                                 isSupported =
@@ -397,16 +383,11 @@ module internal LibraryActorSnapshots =
 module private StoragePlacementTestHelpers =
     /// Defines fragment parameter behavior for the surrounding tests used by the server integration storage scenario.
     let private fragmentParameter (name: string) (uri: Uri) =
-        uri
-            .Fragment
-            .TrimStart('#')
-            .Split('&', StringSplitOptions.RemoveEmptyEntries)
+        uri.Fragment.TrimStart('#').Split('&', StringSplitOptions.RemoveEmptyEntries)
         |> Array.tryPick (fun part ->
             let pieces = part.Split('=', 2)
 
-            if pieces.Length = 2
-               && pieces[0]
-                   .Equals(name, StringComparison.OrdinalIgnoreCase) then
+            if pieces.Length = 2 && pieces[0].Equals(name, StringComparison.OrdinalIgnoreCase) then
                 Some(Uri.UnescapeDataString pieces[1])
             else
                 None)
@@ -414,16 +395,12 @@ module private StoragePlacementTestHelpers =
     /// Defines content block placement from URI behavior for the surrounding tests used by the server integration storage scenario.
     let contentBlockPlacementFromUri (blobUriWithSasToken: Uri) eTag =
         let pathSegments =
-            blobUriWithSasToken
-                .AbsolutePath
-                .Trim('/')
-                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
+            blobUriWithSasToken.AbsolutePath.Trim('/').Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
             |> Array.map Uri.UnescapeDataString
 
         let isPathStyleAzurite =
             blobUriWithSasToken.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || IPAddress.TryParse(blobUriWithSasToken.Host)
-               |> fst
+            || IPAddress.TryParse(blobUriWithSasToken.Host) |> fst
 
         let accountFragment = fragmentParameter "graceStorageAccount" blobUriWithSasToken
 
@@ -442,8 +419,7 @@ module private StoragePlacementTestHelpers =
             | Some accountName when
                 isPathStyleAzurite
                 && pathSegments.Length >= 3
-                && pathSegments[0]
-                    .Equals(accountName, StringComparison.OrdinalIgnoreCase)
+                && pathSegments[0].Equals(accountName, StringComparison.OrdinalIgnoreCase)
                 ->
                 1
             | Some _ -> 0
@@ -459,11 +435,7 @@ module private StoragePlacementTestHelpers =
 
     /// Defines storage connection string from upload URI behavior for the surrounding tests used by the server integration storage scenario.
     let storageConnectionStringFromUploadUri (uploadUri: Uri) =
-        let pathSegments =
-            uploadUri
-                .AbsolutePath
-                .Trim('/')
-                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
+        let pathSegments = uploadUri.AbsolutePath.Trim('/').Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
 
         let isPathStyleAzurite =
             uploadUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
@@ -557,11 +529,7 @@ type StorageWholeFileCompatibility() =
             Assert.That(uploadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), uploadContent)
             let metadata = getUploadMetadataJson uploadContent
 
-            let uploadUri =
-                Uri(
-                    (requireJsonProperty "BlobUriWithSasToken" metadata)
-                        .GetString()
-                )
+            let uploadUri = Uri((requireJsonProperty "BlobUriWithSasToken" metadata).GetString())
 
             let storedPayload = if fileVersion.IsBinary then payload else gzipWholeFilePayload payload
 
@@ -692,31 +660,15 @@ type StorageWholeFileCompatibility() =
 
             let metadata = getUploadMetadataJson uploadContent
 
-            Assert.That(
-                (requireJsonProperty "RelativePath" metadata)
-                    .GetString(),
-                Is.EqualTo(relativePath)
-            )
+            Assert.That((requireJsonProperty "RelativePath" metadata).GetString(), Is.EqualTo(relativePath))
 
-            Assert.That(
-                (requireJsonProperty "Sha256Hash" metadata)
-                    .GetString(),
-                Is.EqualTo(sha256Hash)
-            )
+            Assert.That((requireJsonProperty "Sha256Hash" metadata).GetString(), Is.EqualTo(sha256Hash))
 
-            Assert.That(
-                (requireJsonProperty "Blake3Hash" metadata)
-                    .GetString(),
-                Is.EqualTo($"{blake3Hash}")
-            )
+            Assert.That((requireJsonProperty "Blake3Hash" metadata).GetString(), Is.EqualTo($"{blake3Hash}"))
 
             assertWholeFileContentReference metadata
 
-            let blobUri =
-                Uri(
-                    (requireJsonProperty "BlobUriWithSasToken" metadata)
-                        .GetString()
-                )
+            let blobUri = Uri((requireJsonProperty "BlobUriWithSasToken" metadata).GetString())
 
             Assert.That(blobUri.IsAbsoluteUri, Is.True)
 
@@ -772,29 +724,17 @@ type StorageWholeFileCompatibility() =
             let firstMetadata = getUploadMetadataJson firstUploadContent
             let secondMetadata = getUploadMetadataJson secondUploadContent
 
-            let firstUploadUri =
-                (requireJsonProperty "BlobUriWithSasToken" firstMetadata)
-                    .GetString()
+            let firstUploadUri = (requireJsonProperty "BlobUriWithSasToken" firstMetadata).GetString()
 
-            let secondUploadUri =
-                (requireJsonProperty "BlobUriWithSasToken" secondMetadata)
-                    .GetString()
+            let secondUploadUri = (requireJsonProperty "BlobUriWithSasToken" secondMetadata).GetString()
 
             Assert.That(firstUploadUri, Does.Contain($"small_{sharedSha256Hash}_{firstFileVersion.Blake3Hash}.bin"))
             Assert.That(secondUploadUri, Does.Contain($"small_{sharedSha256Hash}_{secondFileVersion.Blake3Hash}.bin"))
             Assert.That(firstUploadUri, Is.Not.EqualTo(secondUploadUri))
 
-            Assert.That(
-                (requireJsonProperty "Blake3Hash" firstMetadata)
-                    .GetString(),
-                Is.EqualTo(firstFileVersion.Blake3Hash)
-            )
+            Assert.That((requireJsonProperty "Blake3Hash" firstMetadata).GetString(), Is.EqualTo(firstFileVersion.Blake3Hash))
 
-            Assert.That(
-                (requireJsonProperty "Blake3Hash" secondMetadata)
-                    .GetString(),
-                Is.EqualTo(secondFileVersion.Blake3Hash)
-            )
+            Assert.That((requireJsonProperty "Blake3Hash" secondMetadata).GetString(), Is.EqualTo(secondFileVersion.Blake3Hash))
         }
 
     /// Verifies the small whole file download uses current BLAKE3 key after server reachability proof scenario.
@@ -1370,10 +1310,7 @@ type StorageContentBlockDiscoveryRoutes() =
 
     /// Builds a deterministic discovery JSON for integration setup fixture for the server integration storage assertions.
     let createDiscoveryJson repositoryId (keyChunkAddresses: string array) =
-        let encodedAddresses =
-            keyChunkAddresses
-            |> Array.map JsonSerializer.Serialize
-            |> String.concat ","
+        let encodedAddresses = keyChunkAddresses |> Array.map JsonSerializer.Serialize |> String.concat ","
 
         String.Concat(
             "{",
@@ -1421,11 +1358,7 @@ type StorageContentBlockDiscoveryRoutes() =
             let repositoryId = repositoryIds[0]
             let repoReader = $"{Guid.NewGuid()}"
 
-            let requestedChunkAddresses =
-                [|
-                    $"chunk-{Guid.NewGuid():N}"
-                    $"chunk-{Guid.NewGuid():N}"
-                |]
+            let requestedChunkAddresses = [| $"chunk-{Guid.NewGuid():N}"; $"chunk-{Guid.NewGuid():N}" |]
 
             let! grantReader = grantRoleAsync Client "repo" ownerId organizationId repositoryId "" repoReader "RepositoryReader"
             Assert.That(grantReader.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -1452,47 +1385,19 @@ type StorageContentBlockDiscoveryRoutes() =
             let policy = requireJsonProperty "Policy" returnValue
             let candidates = requireJsonProperty "CandidateContentBlocks" returnValue
 
-            Assert.That(
-                (requireJsonProperty "MaxKeyChunkAddresses" policy)
-                    .GetInt32(),
-                Is.EqualTo(maxDiscoveryKeyChunkAddresses)
-            )
+            Assert.That((requireJsonProperty "MaxKeyChunkAddresses" policy).GetInt32(), Is.EqualTo(maxDiscoveryKeyChunkAddresses))
 
-            Assert.That(
-                (requireJsonProperty "PositiveCandidatesEnabled" policy)
-                    .GetBoolean(),
-                Is.True
-            )
+            Assert.That((requireJsonProperty "PositiveCandidatesEnabled" policy).GetBoolean(), Is.True)
 
-            Assert.That(
-                (requireJsonProperty "EmptyResponseMeansAbsent" policy)
-                    .GetBoolean(),
-                Is.False
-            )
+            Assert.That((requireJsonProperty "EmptyResponseMeansAbsent" policy).GetBoolean(), Is.False)
 
-            Assert.That(
-                (requireJsonProperty "IsAuthoritative" policy)
-                    .GetBoolean(),
-                Is.False
-            )
+            Assert.That((requireJsonProperty "IsAuthoritative" policy).GetBoolean(), Is.False)
 
-            Assert.That(
-                (requireJsonProperty "RequestedKeyChunkCount" returnValue)
-                    .GetInt32(),
-                Is.EqualTo(requestedChunkAddresses.Length)
-            )
+            Assert.That((requireJsonProperty "RequestedKeyChunkCount" returnValue).GetInt32(), Is.EqualTo(requestedChunkAddresses.Length))
 
-            Assert.That(
-                (requireJsonProperty "AcceptedKeyChunkCount" returnValue)
-                    .GetInt32(),
-                Is.EqualTo(requestedChunkAddresses.Length)
-            )
+            Assert.That((requireJsonProperty "AcceptedKeyChunkCount" returnValue).GetInt32(), Is.EqualTo(requestedChunkAddresses.Length))
 
-            Assert.That(
-                (requireJsonProperty "IsPartial" returnValue)
-                    .GetBoolean(),
-                Is.True
-            )
+            Assert.That((requireJsonProperty "IsPartial" returnValue).GetBoolean(), Is.True)
 
             Assert.That(candidates.GetArrayLength(), Is.EqualTo(0))
         }
@@ -1682,10 +1587,7 @@ module internal StorageManifestUploadHelpers =
 
     /// Builds a deterministic discovery JSON for integration setup fixture for the server integration storage assertions.
     let createDiscoveryJson repositoryId (keyChunkAddresses: string array) =
-        let encodedAddresses =
-            keyChunkAddresses
-            |> Array.map JsonSerializer.Serialize
-            |> String.concat ","
+        let encodedAddresses = keyChunkAddresses |> Array.map JsonSerializer.Serialize |> String.concat ","
 
         String.Concat(
             "{",
@@ -1713,9 +1615,7 @@ module internal StorageManifestUploadHelpers =
         client.PostAsync("/storage/discoverContentBlocks", createJsonContentFromString (createDiscoveryJson repositoryId keyChunkAddresses))
 
     /// Defines decoded chunk addresses behavior for the surrounding tests used by the server integration storage scenario.
-    let decodedChunkAddresses (block: ContentBlockFormat.EncodedContentBlock) =
-        block.Chunks
-        |> Array.map (fun chunk -> chunk.Address)
+    let decodedChunkAddresses (block: ContentBlockFormat.EncodedContentBlock) = block.Chunks |> Array.map (fun chunk -> chunk.Address)
 
     /// Defines discover content blocks behavior for the surrounding tests used by the server integration storage scenario.
     let discoverContentBlocks repositoryId (block: ContentBlockFormat.EncodedContentBlock) =
@@ -1738,8 +1638,7 @@ module internal StorageManifestUploadHelpers =
             let! first = discoverContentBlocks repositoryId block
             let mutable discovery = first
 
-            while not (isReady discovery.ReturnValue)
-                  && DateTime.UtcNow < timeoutAt do
+            while not (isReady discovery.ReturnValue) && DateTime.UtcNow < timeoutAt do
                 do! Threading.Tasks.Task.Delay(TimeSpan.FromMilliseconds(250.0))
                 let! next = discoverContentBlocks repositoryId block
                 discovery <- next
@@ -1757,17 +1656,13 @@ module internal StorageManifestUploadHelpers =
 
             use iterator =
                 container.GetItemQueryIterator<JsonElement>(
-                    QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope")
-                        .WithParameter("@scope", partitionKey)
+                    QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope").WithParameter("@scope", partitionKey)
                 )
 
             let sizes = ResizeArray<int>()
 
             while iterator.HasMoreResults do
-                let! page =
-                    iterator
-                        .ReadNextAsync(cancellationToken)
-                        .WaitAsync(cancellationToken)
+                let! page = iterator.ReadNextAsync(cancellationToken).WaitAsync(cancellationToken)
 
                 for document in page do
                     sizes.Add(Encoding.UTF8.GetByteCount(document.GetRawText()))
@@ -1807,16 +1702,11 @@ module internal StorageManifestUploadHelpers =
 
     /// Defines query parameter behavior for the surrounding tests used by the server integration storage scenario.
     let queryParameter (name: string) (uri: Uri) =
-        uri
-            .Query
-            .TrimStart('?')
-            .Split('&', StringSplitOptions.RemoveEmptyEntries)
+        uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
         |> Array.tryPick (fun part ->
             let pieces = part.Split('=', 2)
 
-            if pieces.Length = 2
-               && pieces[0]
-                   .Equals(name, StringComparison.OrdinalIgnoreCase) then
+            if pieces.Length = 2 && pieces[0].Equals(name, StringComparison.OrdinalIgnoreCase) then
                 Some(Uri.UnescapeDataString pieces[1])
             else
                 None)
@@ -1845,8 +1735,7 @@ module internal StorageManifestUploadHelpers =
         task {
             try
                 return! putContentBlockWithSas payload uploadUri
-            with
-            | :? Azure.RequestFailedException as ex ->
+            with :? Azure.RequestFailedException as ex ->
                 Assert.Fail($"Expected SAS upload to succeed for {sanitizedSasShape uploadUri}, got {ex.Status} {ex.ErrorCode}: {ex.Message}")
                 return Unchecked.defaultof<string>
         }
@@ -1861,11 +1750,7 @@ module internal StorageManifestUploadHelpers =
 
     /// Defines final content block client from upload URI behavior for the surrounding tests used by the server integration storage scenario.
     let finalContentBlockClientFromUploadUri (uploadUri: Uri) (contentBlockAddress: ContentBlockAddress) =
-        let pathSegments =
-            uploadUri
-                .AbsolutePath
-                .Trim('/')
-                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
+        let pathSegments = uploadUri.AbsolutePath.Trim('/').Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
 
         let isPathStyleAzurite =
             uploadUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
@@ -1963,9 +1848,7 @@ module internal StorageManifestUploadHelpers =
             issue.AuthorizedScope <- authorizedScope
             issue.OperationId <- operationId
 
-            issue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            issue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             issue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             issue.KeyChunkAddresses <- keyChunkAddresses
@@ -2269,8 +2152,8 @@ type StorageManifestUploadSessionRoutes() =
             try
                 let! _ = putContentBlockWithSas block.Payload uploadUri
                 Assert.Fail("Expected conditional CAS retry to fail instead of overwriting existing content.")
-            with
-            | :? Azure.RequestFailedException as ex -> Assert.That(ex.Status, Is.EqualTo(int HttpStatusCode.Conflict))
+            with :? Azure.RequestFailedException as ex ->
+                Assert.That(ex.Status, Is.EqualTo(int HttpStatusCode.Conflict))
 
             let confirm = Parameters.Storage.ConfirmContentBlockUploadParameters()
             setStorageParameters confirm repositoryId correlationId
@@ -2283,9 +2166,7 @@ type StorageManifestUploadSessionRoutes() =
 
             let! confirmResult = postUploadSessionDecision "/storage/confirmContentBlockUpload" confirm
 
-            let confirmedPlacement =
-                confirmResult.ReturnValue.Session.ConfirmedBlockUploads[0]
-                    .StoragePlacement
+            let confirmedPlacement = confirmResult.ReturnValue.Session.ConfirmedBlockUploads[0].StoragePlacement
 
             Assert.That(confirmedPlacement.ObjectKey, Is.EqualTo(StorageKeys.contentBlockObjectKey block.Address))
             Assert.That(confirmedPlacement.ObjectKey, Does.Not.Contain("cas/content-blocks"))
@@ -2341,14 +2222,7 @@ type StorageManifestUploadSessionRoutes() =
 
             Assert.That(Convert.ToHexString(downloadedPayload), Is.EqualTo(Convert.ToHexString(block.Payload)))
 
-            match
-                ManifestValidation.validate
-                    RabinChunking.SuiteName
-                    manifest
-                    [
-                        ManifestValidation.createBlockPayload block.Address downloadedPayload
-                    ]
-                with
+            match ManifestValidation.validate RabinChunking.SuiteName manifest [ ManifestValidation.createBlockPayload block.Address downloadedPayload ] with
             | Ok reconstructedBytes -> Assert.That(Convert.ToHexString(reconstructedBytes), Is.EqualTo(Convert.ToHexString(payload)))
             | Error error -> Assert.Fail($"Expected downloaded ContentBlock to reconstruct the manifest bytes, got {error}.")
         }
@@ -2431,14 +2305,7 @@ type StorageManifestUploadSessionRoutes() =
 
             let! downloadedPayload = downloadContentBlockWithSas (Uri correctDownloadBody)
 
-            match
-                ManifestValidation.validate
-                    RabinChunking.SuiteName
-                    manifest
-                    [
-                        ManifestValidation.createBlockPayload block.Address downloadedPayload
-                    ]
-                with
+            match ManifestValidation.validate RabinChunking.SuiteName manifest [ ManifestValidation.createBlockPayload block.Address downloadedPayload ] with
             | Ok reconstructedBytes -> Assert.That(Convert.ToHexString(reconstructedBytes), Is.EqualTo(Convert.ToHexString(payload)))
             | Error error -> Assert.Fail($"Expected recorded-pool ContentBlock to reconstruct the manifest bytes, got {error}.")
         }
@@ -2488,9 +2355,7 @@ type StorageManifestUploadSessionRoutes() =
                     "register-cross-repo-source"
                     "confirm-cross-repo-source"
 
-            let firstPlacement =
-                firstConfirm.ReturnValue.Session.ConfirmedBlockUploads[0]
-                    .StoragePlacement
+            let firstPlacement = firstConfirm.ReturnValue.Session.ConfirmedBlockUploads[0].StoragePlacement
 
             Assert.That(firstPlacement.ObjectKey, Is.EqualTo(StorageKeys.contentBlockObjectKey block.Address))
             Assert.That(firstPlacement.ObjectKey, Does.Not.Contain("cas/content-blocks"))
@@ -2583,9 +2448,7 @@ type StorageManifestUploadSessionRoutes() =
             forgedIssue.AuthorizedScope <- secondScope
             forgedIssue.OperationId <- "issue-cross-repo-forged"
 
-            forgedIssue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            forgedIssue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             forgedIssue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             forgedIssue.Hints <- [| reuseHint |]
@@ -2606,11 +2469,7 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(issuedDiscovery.ReturnValue.Session.DedupeDiscovery, Is.Not.EqualTo(None))
             Assert.That(issuedDiscovery.ReturnValue.Session.DedupeDiscovery.Value.Hints, Has.Length.EqualTo(1))
 
-            Assert.That(
-                issuedDiscovery.ReturnValue.Session.DedupeDiscovery.Value.Hints[0]
-                    .StoragePoolId,
-                Is.EqualTo(sharedStoragePoolId)
-            )
+            Assert.That(issuedDiscovery.ReturnValue.Session.DedupeDiscovery.Value.Hints[0].StoragePoolId, Is.EqualTo(sharedStoragePoolId))
 
             let! claimed =
                 claimReuseRanges
@@ -2717,11 +2576,7 @@ type StorageManifestUploadSessionRoutes() =
             let relativePath = RelativePath $"{relativeDirectory}/Flora.mp4"
             let authorizedScope = $"/{relativePath}"
 
-            let payload =
-                pseudoRandomBytes (
-                    int ManifestEligibilityPolicy.Default.ThresholdBytes
-                    + 4096
-                )
+            let payload = pseudoRandomBytes (int ManifestEligibilityPolicy.Default.ThresholdBytes + 4096)
 
             payload[0] <- 0x46uy
             payload[1] <- 0x4cuy
@@ -2938,11 +2793,7 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(replayConfirm.ReturnValue.WasIdempotentReplay, Is.True)
             Assert.That(replayConfirm.ReturnValue.Session.ConfirmedBlockUploads.Length, Is.EqualTo(1))
 
-            Assert.That(
-                replayConfirm.ReturnValue.Session.ConfirmedBlockUploads[0]
-                    .ContentBlockAddress,
-                Is.EqualTo(block.Address)
-            )
+            Assert.That(replayConfirm.ReturnValue.Session.ConfirmedBlockUploads[0].ContentBlockAddress, Is.EqualTo(block.Address))
         }
 
     /// #1276 1276A: a confirmation commits its final bytes, then the manifest completes without that block. Completion and
@@ -3012,16 +2863,7 @@ type StorageManifestUploadSessionRoutes() =
                     let! final = finalBlob.DownloadContentAsync()
                     Assert.That(final.Value.Details.ETag, Is.EqualTo committed.Value.ETag, $"Final ETag {step}")
 
-                    Assert.That(
-                        final
-                            .Value
-                            .Content
-                            .ToArray()
-                            .AsSpan()
-                            .SequenceEqual(omittedBlock.Payload),
-                        Is.True,
-                        $"Final bytes {step}"
-                    )
+                    Assert.That(final.Value.Content.ToArray().AsSpan().SequenceEqual(omittedBlock.Payload), Is.True, $"Final bytes {step}")
                 }
 
             let! completed = finalizeManifestUpload repositoryId correlationId sessionId scope "finalize-omitted" manifest
@@ -3051,10 +2893,7 @@ type StorageManifestUploadSessionRoutes() =
             let secondPayload = pseudoRandomBytes 220000
             secondPayload[0] <- 3uy
 
-            Guid
-                .NewGuid()
-                .ToByteArray()
-                .CopyTo(secondPayload, 1)
+            Guid.NewGuid().ToByteArray().CopyTo(secondPayload, 1)
 
             let firstBlock = encodeBlock firstPayload
             let secondBlock = encodeBlock secondPayload
@@ -3640,16 +3479,10 @@ type StorageManifestUploadSessionRoutes() =
 
             Assert.That(Seq.max manifestRecordSizes, Is.LessThan(4096), "Each manifest record holds only its own manifest's blocks.")
 
-            Assert.That(
-                Seq.max manifestRecordSizes
-                - Seq.min manifestRecordSizes,
-                Is.LessThanOrEqualTo(16),
-                "Manifest records do not grow."
-            )
+            Assert.That(Seq.max manifestRecordSizes - Seq.min manifestRecordSizes, Is.LessThanOrEqualTo(16), "Manifest records do not grow.")
 
             Assert.That(
-                sharedBlockWindowSizes[manifestCount - 1]
-                - sharedBlockWindowSizes[0],
+                sharedBlockWindowSizes[manifestCount - 1] - sharedBlockWindowSizes[0],
                 Is.LessThanOrEqualTo(16),
                 "The shared block-window record does not grow with the manifests that contain the block."
             )
@@ -3761,9 +3594,7 @@ type StorageManifestUploadSessionRoutes() =
             let encodedBlocks = blockPayloads |> Array.map encodeBlock
             let payload = Array.concat blockPayloads
 
-            let offsets =
-                blockPayloads
-                |> Array.scan (fun offset bytes -> offset + int64 bytes.Length) 0L
+            let offsets = blockPayloads |> Array.scan (fun offset bytes -> offset + int64 bytes.Length) 0L
 
             let blocks = Array.init blockCount (fun index -> encodedBlocks[index], offsets[index], int64 blockPayloads[index].Length)
 
@@ -3818,9 +3649,7 @@ type StorageManifestUploadSessionRoutes() =
                 encodedBlocks
                 |> Array.map (fun block -> DedupeIndex.blockWindowsKey storagePoolId block.Address)
 
-            let keyChunkAddresses =
-                encodedBlocks
-                |> Array.map (fun block -> block.Chunks[0].Address)
+            let keyChunkAddresses = encodedBlocks |> Array.map (fun block -> block.Chunks[0].Address)
 
             let postingKeys =
                 keyChunkAddresses
@@ -3843,7 +3672,8 @@ type StorageManifestUploadSessionRoutes() =
                             for postingKey in Seq.toArray missingPostings do
                                 let! sizes = partitionItemSizesAsync state postingKey cancellationToken
 
-                                if sizes.Length = 1 then missingPostings.Remove postingKey |> ignore
+                                if sizes.Length = 1 then
+                                    missingPostings.Remove postingKey |> ignore
 
                             return missingPostings.Count = 0
                         })
@@ -3869,18 +3699,13 @@ type StorageManifestUploadSessionRoutes() =
                     else
                         Grace.Actors.Constants.StateName.DedupeTokenPosting
 
-                PartitionKeyBuilder()
-                    .Add(key)
-                    .Add(kind)
-                    .Add(key)
-                    .Build()
+                PartitionKeyBuilder().Add(key).Add(kind).Add(key).Build()
 
             let itemIdAsync (partitionKey: string) =
                 task {
                     use iterator =
                         container.GetItemQueryIterator<string>(
-                            QueryDefinition("SELECT VALUE c.id FROM c WHERE c.PartitionKey = @scope")
-                                .WithParameter("@scope", partitionKey)
+                            QueryDefinition("SELECT VALUE c.id FROM c WHERE c.PartitionKey = @scope").WithParameter("@scope", partitionKey)
                         )
 
                     let ids = ResizeArray<string>()
@@ -3925,14 +3750,7 @@ type StorageManifestUploadSessionRoutes() =
                     Assert.That(stored.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {stored.StatusCode}.")
                     let item = Nodes.JsonNode.Parse(stored.Content).AsObject()
 
-                    for systemProperty in
-                        [
-                            "_rid"
-                            "_self"
-                            "_etag"
-                            "_attachments"
-                            "_ts"
-                        ] do
+                    for systemProperty in [ "_rid"; "_self"; "_etag"; "_attachments"; "_ts" ] do
                         item.Remove systemProperty |> ignore
 
                     return id, item
@@ -4011,7 +3829,7 @@ type StorageManifestUploadSessionRoutes() =
                         | _ -> Error "on a window that is not a JSON object"
 
                     match posted with
-                    | Ok () -> ()
+                    | Ok() -> ()
                     | Error problem ->
                         Assert.Fail $"The stored block-window record in {partitionKey} has a window whose Posted is {problem}; every window must be posted."
 
@@ -4090,7 +3908,8 @@ type StorageManifestUploadSessionRoutes() =
                 let withinBudget = if maxCharge <= budget then "within budget" else "over budget"
                 let verdict = if passes then "PASS" else "FAIL"
 
-                if not passes then failures.Add operation
+                if not passes then
+                    failures.Add operation
 
                 $"| {operation} | {multiplier * charges.Length} | {float multiplier * Array.sum charges:F2} | {maxCharge:F2} | {largest} | {hardLimit} | {budget:F0} RU per request | {verdict}, {withinBudget} |"
 
@@ -4108,9 +3927,7 @@ type StorageManifestUploadSessionRoutes() =
 
             let upkeepRequests = upkeep |> List.sumBy Array.length
 
-            let upkeepCharge =
-                upkeep
-                |> List.sumBy (fun charges -> total charges 1)
+            let upkeepCharge = upkeep |> List.sumBy (fun charges -> total charges 1)
 
             // Each distinct token comes from one block, so every posting must hold exactly one reference, read at
             // State.References. A posting that can't be read that way fails rather than counting as zero.
@@ -4237,10 +4054,7 @@ type StorageManifestUploadSessionRoutes() =
             finalize.OperationId <- "finalize"
             finalize.Manifest <- manifest
 
-            finalize.BlockPayloads <-
-                [|
-                    { Address = block.Address; Payload = block.Payload }
-                |]
+            finalize.BlockPayloads <- [| { Address = block.Address; Payload = block.Payload } |]
 
             let! finalizeResult = postUploadSessionDecision "/storage/finalizeManifestUpload" finalize
             Assert.That(finalizeResult.ReturnValue.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
@@ -4325,13 +4139,7 @@ type StorageManifestUploadSessionRoutes() =
             assertJsonContent downloadUriResponse
             Assert.That(downloadUriBody, Does.Contain("AuthorizedScope"))
 
-            let! discoveryResponse =
-                postDiscoveryAsync
-                    Client
-                    repositoryId
-                    [|
-                        $"chunk-contract-{Guid.NewGuid():N}"
-                    |]
+            let! discoveryResponse = postDiscoveryAsync Client repositoryId [| $"chunk-contract-{Guid.NewGuid():N}" |]
 
             let! discoveryBody = discoveryResponse.Content.ReadAsStringAsync()
             Assert.That(discoveryResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), discoveryBody)
@@ -4342,17 +4150,9 @@ type StorageManifestUploadSessionRoutes() =
             let returnValue = requireJsonProperty "ReturnValue" discoveryRoot
             let policy = requireJsonProperty "Policy" returnValue
 
-            Assert.That(
-                (requireJsonProperty "IsAuthoritative" policy)
-                    .GetBoolean(),
-                Is.False
-            )
+            Assert.That((requireJsonProperty "IsAuthoritative" policy).GetBoolean(), Is.False)
 
-            Assert.That(
-                (requireJsonProperty "EmptyResponseMeansAbsent" policy)
-                    .GetBoolean(),
-                Is.False
-            )
+            Assert.That((requireJsonProperty "EmptyResponseMeansAbsent" policy).GetBoolean(), Is.False)
 
             let oversizedKeyChunks = Array.init (maxDiscoveryKeyChunkAddresses + 1) (fun index -> $"chunk-contract-{index}-{Guid.NewGuid():N}")
 
@@ -4363,17 +4163,9 @@ type StorageManifestUploadSessionRoutes() =
 
             use errorDocument = JsonDocument.Parse(badDiscoveryBody)
 
-            Assert.That(
-                (requireJsonProperty "Error" errorDocument.RootElement)
-                    .GetString(),
-                Does.Contain("KeyChunkAddresses")
-            )
+            Assert.That((requireJsonProperty "Error" errorDocument.RootElement).GetString(), Does.Contain("KeyChunkAddresses"))
 
-            Assert.That(
-                (requireJsonProperty "CorrelationId" errorDocument.RootElement)
-                    .GetString(),
-                Is.Not.Empty
-            )
+            Assert.That((requireJsonProperty "CorrelationId" errorDocument.RootElement).GetString(), Is.Not.Empty)
         }
 
     /// Verifies the upload session mutations reject authorized scope mismatch scenario.
@@ -4481,9 +4273,7 @@ type StorageManifestUploadSessionRoutes() =
             issue.AuthorizedScope <- exactUploadScope sessionId
             issue.OperationId <- "discovery-active"
 
-            issue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            issue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             issue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             issue.Hints <- Array.empty
@@ -4516,9 +4306,7 @@ type StorageManifestUploadSessionRoutes() =
             issue.AuthorizedScope <- "/"
             issue.OperationId <- "discovery"
 
-            issue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            issue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             issue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             issue.Hints <- Array.init (Parameters.Storage.MaxReuseRangeClaims + 1) reuseHint
@@ -4541,9 +4329,7 @@ type StorageManifestUploadSessionRoutes() =
             issue.AuthorizedScope <- "/"
             issue.OperationId <- "discovery"
 
-            issue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            issue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             issue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             issue.Hints <- [| reuseHint 0 |]
@@ -4583,9 +4369,7 @@ type StorageManifestUploadSessionRoutes() =
             issue.AuthorizedScope <- exactUploadScope sessionId
             issue.OperationId <- "discovery"
 
-            issue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            issue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             issue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             issue.KeyChunkAddresses <- [| (decodedChunkAddresses block)[0] |]
@@ -4626,9 +4410,7 @@ type StorageManifestUploadSessionRoutes() =
             issue.AuthorizedScope <- exactUploadScope sessionId
             issue.OperationId <- "discovery"
 
-            issue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            issue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             issue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             issue.Hints <- null
@@ -4668,9 +4450,7 @@ type StorageManifestUploadSessionRoutes() =
             issue.AuthorizedScope <- exactUploadScope sessionId
             issue.OperationId <- "discovery-active"
 
-            issue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            issue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             issue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             issue.Hints <- Array.empty
@@ -4720,9 +4500,7 @@ type StorageManifestUploadSessionRoutes() =
             issue.AuthorizedScope <- exactUploadScope sessionId
             issue.OperationId <- "discovery-active"
 
-            issue.ExpiresAt <-
-                getCurrentInstant()
-                    .Plus(NodaTime.Duration.FromMinutes 5L)
+            issue.ExpiresAt <- getCurrentInstant().Plus(NodaTime.Duration.FromMinutes 5L)
 
             issue.MinimumReuseRunLength <- Parameters.Storage.MinimumAcceptedReuseRunLength
             issue.Hints <- Array.empty
@@ -4923,9 +4701,7 @@ module LibraryRestartScenarios =
             let! catalogBody = catalogResponse.Content.ReadAsStringAsync()
             Assert.That(catalogResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), catalogBody)
 
-            let catalog =
-                (deserialize<GraceReturnValue<LibraryCatalogDto>> catalogBody)
-                    .ReturnValue
+            let catalog = (deserialize<GraceReturnValue<LibraryCatalogDto>> catalogBody).ReturnValue
 
             let addLibrary = Parameters.Library.AddLibraryParameters()
             addLibrary.OwnerId <- ownerId
@@ -4939,9 +4715,7 @@ module LibraryRestartScenarios =
             let! addBody = addResponse.Content.ReadAsStringAsync()
             Assert.That(addResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), addBody)
 
-            let configuredCatalogResult =
-                (deserialize<GraceReturnValue<LibraryCatalogChangeResultDto>> addBody)
-                    .ReturnValue
+            let configuredCatalogResult = (deserialize<GraceReturnValue<LibraryCatalogChangeResultDto>> addBody).ReturnValue
 
             let configuredCatalog = configuredCatalogResult.LibraryCatalog
 
@@ -4949,9 +4723,7 @@ module LibraryRestartScenarios =
             let! addReplayBody = addReplayResponse.Content.ReadAsStringAsync()
             Assert.That(addReplayResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), addReplayBody)
 
-            let addReplay =
-                (deserialize<GraceReturnValue<LibraryCatalogChangeResultDto>> addReplayBody)
-                    .ReturnValue
+            let addReplay = (deserialize<GraceReturnValue<LibraryCatalogChangeResultDto>> addReplayBody).ReturnValue
 
             Assert.That(addReplay, Is.EqualTo(configuredCatalogResult))
 
@@ -4971,18 +4743,14 @@ module LibraryRestartScenarios =
 
             Assert.That(prepareResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/content/prepare")
 
-            let prepared =
-                (deserialize<GraceReturnValue<LibraryContentPreparationDto>> prepareBody)
-                    .ReturnValue
+            let prepared = (deserialize<GraceReturnValue<LibraryContentPreparationDto>> prepareBody).ReturnValue
 
             do! System.Threading.Tasks.Task.Delay 25
             use! prepareReplayResponse = Client.PostAsync("/libraries/content/prepare", createJsonContent prepare)
             let! prepareReplayBody = prepareReplayResponse.Content.ReadAsStringAsync()
             Assert.That(prepareReplayResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), prepareReplayBody)
 
-            let preparedReplay =
-                (deserialize<GraceReturnValue<LibraryContentPreparationDto>> prepareReplayBody)
-                    .ReturnValue
+            let preparedReplay = (deserialize<GraceReturnValue<LibraryContentPreparationDto>> prepareReplayBody).ReturnValue
 
             Assert.That(preparedReplay, Is.EqualTo(prepared))
 
@@ -5033,9 +4801,7 @@ module LibraryRestartScenarios =
 
                     Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/changes/submit")
 
-                    return
-                        (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body)
-                            .ReturnValue
+                    return (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body).ReturnValue
                 }
 
             /// Reads the exact accepted revision and compares its downloaded bytes with the upload.
@@ -5055,9 +4821,7 @@ module LibraryRestartScenarios =
                     let! body = response.Content.ReadAsStringAsync()
                     Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-                    let descriptor =
-                        (deserialize<GraceReturnValue<LibraryContentReadDto>> body)
-                            .ReturnValue
+                    let descriptor = (deserialize<GraceReturnValue<LibraryContentReadDto>> body).ReturnValue
 
                     use! download = Client.GetAsync(descriptor.DownloadPath)
                     let! bytes = download.Content.ReadAsByteArrayAsync()
@@ -5083,9 +4847,7 @@ module LibraryRestartScenarios =
                     let! prepareContentBody = prepareContentResponse.Content.ReadAsStringAsync()
                     Assert.That(prepareContentResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), prepareContentBody)
 
-                    let preparedContent =
-                        (deserialize<GraceReturnValue<LibraryContentPreparationDto>> prepareContentBody)
-                            .ReturnValue
+                    let preparedContent = (deserialize<GraceReturnValue<LibraryContentPreparationDto>> prepareContentBody).ReturnValue
 
                     let contentScope = RelativePath preparedContent.AuthorizedScope
                     let contentManifest = manifestForStoragePool preparedContent.StoragePoolId contentPayload contentBlock
@@ -5126,7 +4888,7 @@ module LibraryRestartScenarios =
             let! deniedSubmitBody = deniedSubmitResponse.Content.ReadAsStringAsync()
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(deniedCatalogResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), deniedCatalogBody)
                     Assert.That(deniedCatalogBody, Does.Not.Contain(configuredCatalog.Version.ToString("D")))
                     Assert.That(deniedSubmitResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), deniedSubmitBody)
@@ -5195,7 +4957,7 @@ module LibraryRestartScenarios =
                         let! acceptedAfterExpiry = submitAsync submit
 
                         Assert.Multiple(
-                            Action (fun () ->
+                            Action(fun () ->
                                 Assert.That(liveReceipt.Outcome, Is.EqualTo(OutcomeKind.Accepted), $"At 16 minutes got {liveReceipt.ReasonCode}.")
                                 Assert.That(expiredReceipt.Outcome, Is.EqualTo(OutcomeKind.Rejected))
                                 Assert.That(expiredReceipt.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
@@ -5280,7 +5042,7 @@ module LibraryRestartScenarios =
 
                     let capturedPendingRecord =
                         match capturedControl.Pending with
-                        | Some (LibraryPendingDecision.ItemChange record) when record.Change.OperationId = updateYOperationId -> record
+                        | Some(LibraryPendingDecision.ItemChange record) when record.Change.OperationId = updateYOperationId -> record
                         | _ -> invalidOp "Expected the interrupted Library item decision to remain pending."
 
                     let capturedReceipt =
@@ -5305,7 +5067,7 @@ module LibraryRestartScenarios =
                     let trackedOperationY = Grace.Actors.LibraryTransfer.counterOperationId updateYOperationId contentVersionY
 
                     Assert.Multiple(
-                        Action (fun () ->
+                        Action(fun () ->
                             Assert.That(capturedReceipt.RequestHash, Is.EqualTo(capturedPendingRecord.RequestHash))
                             Assert.That(capturedReceipt.Outcome, Is.EqualTo(LibraryOperationOutcome.AcceptedChange capturedPendingRecord.Cursor))
                             Assert.That(capturedCounter.Count, Is.EqualTo(1L))
@@ -5410,7 +5172,7 @@ module LibraryRestartScenarios =
                         |> Array.find (fun control -> control.Catalog.RepositoryId = Guid.Parse repositoryId)
 
                     Assert.Multiple(
-                        Action (fun () ->
+                        Action(fun () ->
                             Assert.That(interveningCounter.Count, Is.EqualTo(2L))
                             Assert.That(interveningCounter.Revision, Is.GreaterThan(capturedCounter.Revision))
                             Assert.That(interveningCounter.PendingTrackedAdd, Is.EqualTo(None))
@@ -5420,7 +5182,7 @@ module LibraryRestartScenarios =
                             Assert.That(interveningWorkflow, Is.EqualTo(capturedWorkflow))
 
                             match interveningControl.Pending with
-                            | Some (LibraryPendingDecision.ItemChange record) -> Assert.That(record.Change.OperationId, Is.EqualTo(updateYOperationId))
+                            | Some(LibraryPendingDecision.ItemChange record) -> Assert.That(record.Change.OperationId, Is.EqualTo(updateYOperationId))
                             | _ -> Assert.Fail("The original Library operation must remain pending until restart recovery."))
                     )
 
@@ -5468,7 +5230,7 @@ module LibraryRestartScenarios =
                                 |> Array.find (fun receipt -> receipt.OperationId = updateYOperationId)
 
                             Assert.Multiple(
-                                Action (fun () ->
+                                Action(fun () ->
                                     Assert.That(updateYReceipt.Outcome, Is.EqualTo(OutcomeKind.Accepted))
                                     Assert.That(updateYReplay, Is.EqualTo(updateYReceipt))
                                     Assert.That(recoveredCounter, Is.EqualTo(interveningCounter))
@@ -5612,9 +5374,7 @@ module LibraryRestartScenarios =
 
                     Assert.That(bootstrapResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/bootstrap/start")
 
-                    let bootstrapPage =
-                        (deserialize<GraceReturnValue<LibraryBootstrapPageDto>> bootstrapBody)
-                            .ReturnValue
+                    let bootstrapPage = (deserialize<GraceReturnValue<LibraryBootstrapPageDto>> bootstrapBody).ReturnValue
 
                     let continueBootstrap = Parameters.Library.ContinueLibraryBootstrapParameters()
                     continueBootstrap.OwnerId <- ownerId
@@ -5632,9 +5392,7 @@ module LibraryRestartScenarios =
                             let! body = response.Content.ReadAsStringAsync()
                             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-                            return
-                                (deserialize<GraceReturnValue<LibraryBootstrapPageDto>> body)
-                                    .ReturnValue
+                            return (deserialize<GraceReturnValue<LibraryBootstrapPageDto>> body).ReturnValue
                         }
 
                     let! secondBootstrapPage = continueBootstrapAsync ()
@@ -5648,9 +5406,7 @@ module LibraryRestartScenarios =
                     let! statusBody = statusResponse.Content.ReadAsStringAsync()
                     Assert.That(statusResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), statusBody)
 
-                    let repositoryStatus =
-                        (deserialize<GraceReturnValue<LibraryRepositoryStatusDto>> statusBody)
-                            .ReturnValue
+                    let repositoryStatus = (deserialize<GraceReturnValue<LibraryRepositoryStatusDto>> statusBody).ReturnValue
 
                     let! before = LibraryActorSnapshots.read<RepositoryContentCounterDto> state "RepoContentCounter"
                     let! workflowsBefore = LibraryActorSnapshots.read<ManifestContributionWorkflowDto> state "ManifestContributionWorkflow"
@@ -5760,7 +5516,7 @@ module LibraryRestartScenarios =
                                     && value.ManifestAddress = manifestY.ManifestAddress)
 
                             Assert.Multiple(
-                                Action (fun () ->
+                                Action(fun () ->
                                     Assert.That(replayReceipt, Is.EqualTo(firstReceipt))
                                     Assert.That(replayDescriptor.Content, Is.EqualTo(firstDescriptor.Content))
                                     Assert.That(historicalDescriptor.Content, Is.EqualTo(firstDescriptor.Content))
@@ -5798,8 +5554,11 @@ module LibraryRestartScenarios =
                                         |> Set.ofArray,
                                         Is.EqualTo(
                                             box (
-                                                Set.ofList [ deleteReceipt.Change.Value.Item.ItemId
-                                                             directoryReceipt.Change.Value.Item.ItemId ]
+                                                Set.ofList
+                                                    [
+                                                        deleteReceipt.Change.Value.Item.ItemId
+                                                        directoryReceipt.Change.Value.Item.ItemId
+                                                    ]
                                             )
                                         )
                                     )
@@ -5810,19 +5569,13 @@ module LibraryRestartScenarios =
 
                                     Assert.That(
                                         currentSlotsBefore
-                                        |> Array.filter (fun value ->
-                                            value.LastCursor > 0L
-                                            && value.Slot.Parent.LibraryPath = Some libraryPath),
+                                        |> Array.filter (fun value -> value.LastCursor > 0L && value.Slot.Parent.LibraryPath = Some libraryPath),
                                         Has.Length.EqualTo(3)
                                     )
 
                                     Assert.That(baselineManifestBefore.Catalog, Is.EqualTo(configuredCatalog))
 
-                                    Assert.That(
-                                        baselineManifestBefore.Shards
-                                        |> Array.sumBy (fun value -> value.ItemCount),
-                                        Is.EqualTo(2)
-                                    )
+                                    Assert.That(baselineManifestBefore.Shards |> Array.sumBy (fun value -> value.ItemCount), Is.EqualTo(2))
 
                                     Assert.That(counterBefore.Count, Is.EqualTo(2L))
                                     Assert.That(counterBefore.PendingTrackedAdd, Is.EqualTo(None))
@@ -5835,8 +5588,7 @@ module LibraryRestartScenarios =
                                         |> Array.forall (fun value ->
                                             value.LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
                                             && value.Ranges = expectedRanges
-                                            && (value.CompletedRanges
-                                                |> Array.map (fun progress -> progress.Range)) = expectedRanges
+                                            && (value.CompletedRanges |> Array.map (fun progress -> progress.Range)) = expectedRanges
                                             && value.CounterRevision = counterBefore.Revision
                                             && Array.isEmpty value.FailedRanges),
                                         Is.True
@@ -5845,12 +5597,7 @@ module LibraryRestartScenarios =
                                     Assert.That(workflowYBefore.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
                                     Assert.That(workflowYBefore.Ranges = expectedRangesY, Is.True)
 
-                                    Assert.That(
-                                        (workflowYBefore.CompletedRanges
-                                         |> Array.map (fun value -> value.Range)) =
-                                            expectedRangesY,
-                                        Is.True
-                                    )
+                                    Assert.That((workflowYBefore.CompletedRanges |> Array.map (fun value -> value.Range)) = expectedRangesY, Is.True)
 
                                     Assert.That(workflowYBefore.FailedRanges, Is.Empty)
                                     Assert.That(counterAfter.Count, Is.EqualTo(counterBefore.Count))
@@ -5891,9 +5638,7 @@ module LibraryRestartScenarios =
             let! catalogBody = catalogResponse.Content.ReadAsStringAsync()
             Assert.That(catalogResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), catalogBody)
 
-            let catalog =
-                (deserialize<GraceReturnValue<LibraryCatalogDto>> catalogBody)
-                    .ReturnValue
+            let catalog = (deserialize<GraceReturnValue<LibraryCatalogDto>> catalogBody).ReturnValue
 
             let addLibrary = Parameters.Library.AddLibraryParameters()
             addLibrary.OwnerId <- ownerId
@@ -5907,9 +5652,7 @@ module LibraryRestartScenarios =
             let! addBody = addResponse.Content.ReadAsStringAsync()
             Assert.That(addResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), addBody)
 
-            let configuredCatalogResult =
-                (deserialize<GraceReturnValue<LibraryCatalogChangeResultDto>> addBody)
-                    .ReturnValue
+            let configuredCatalogResult = (deserialize<GraceReturnValue<LibraryCatalogChangeResultDto>> addBody).ReturnValue
 
             let configuredCatalog = configuredCatalogResult.LibraryCatalog
 
@@ -5917,9 +5660,7 @@ module LibraryRestartScenarios =
             let! addReplayBody = addReplayResponse.Content.ReadAsStringAsync()
             Assert.That(addReplayResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), addReplayBody)
 
-            let addReplay =
-                (deserialize<GraceReturnValue<LibraryCatalogChangeResultDto>> addReplayBody)
-                    .ReturnValue
+            let addReplay = (deserialize<GraceReturnValue<LibraryCatalogChangeResultDto>> addReplayBody).ReturnValue
 
             Assert.That(addReplay, Is.EqualTo(configuredCatalogResult))
 
@@ -5933,9 +5674,7 @@ module LibraryRestartScenarios =
 
                     Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/changes/submit")
 
-                    return
-                        (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body)
-                            .ReturnValue
+                    return (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body).ReturnValue
                 }
 
             let mutable cursor199 = String.Empty
@@ -5958,9 +5697,12 @@ module LibraryRestartScenarios =
                 createPagedDirectory.CorrelationId <- generateCorrelationId ()
                 let! receipt = submitAsync createPagedDirectory
 
-                if cursor = 199L then cursor199 <- receipt.Change.Value.Item.LastChangeCursor
-                elif cursor = 200L then cursor200OperationId <- operationId
-                elif cursor = 201L then cursor201OperationId <- operationId
+                if cursor = 199L then
+                    cursor199 <- receipt.Change.Value.Item.LastChangeCursor
+                elif cursor = 200L then
+                    cursor200OperationId <- operationId
+                elif cursor = 201L then
+                    cursor201OperationId <- operationId
 
             let mutable retainedCursor200 = None
 
@@ -5972,9 +5714,7 @@ module LibraryRestartScenarios =
                             state
                             "grace-library-changes"
                             "Grace.Library.Change.v2"
-                            (fun record ->
-                                record.Cursor = 200L
-                                && record.Change.OperationId = cursor200OperationId)
+                            (fun record -> record.Cursor = 200L && record.Change.OperationId = cursor200OperationId)
                             "Library accepted change cursor 200"
 
                     retainedCursor200 <- Some retained
@@ -5999,19 +5739,15 @@ module LibraryRestartScenarios =
                             if response.StatusCode <> HttpStatusCode.OK then
                                 return Choice2Of2(InvalidOperationException($"Library change-page request failed with {response.StatusCode}: {body}") :> exn)
                             else
-                                return
-                                    Choice1Of2(
-                                        (deserialize<GraceReturnValue<LibraryChangePageDto>> body)
-                                            .ReturnValue
-                                    )
+                                return Choice1Of2((deserialize<GraceReturnValue<LibraryChangePageDto>> body).ReturnValue)
                         }
 
                     let! initialGapResult =
                         task {
                             try
                                 return! getChanges ()
-                            with
-                            | error -> return Choice2Of2 error
+                            with error ->
+                                return Choice2Of2 error
                         }
 
                     do!
@@ -6027,7 +5763,7 @@ module LibraryRestartScenarios =
                         | Choice2Of2 error -> raise error
 
                     Assert.Multiple(
-                        Action (fun () ->
+                        Action(fun () ->
                             Assert.That(initialGapPage.Changes, Is.Empty)
                             Assert.That(initialGapPage.LastCursor, Is.EqualTo(cursor199))
                             Assert.That(initialGapPage.HasMore, Is.True))
@@ -6041,14 +5777,10 @@ module LibraryRestartScenarios =
                         | Choice2Of2 error -> raise error
 
                     Assert.Multiple(
-                        Action (fun () ->
+                        Action(fun () ->
                             Assert.That(
-                                resumedGapPage.Changes
-                                |> Array.map (fun change -> change.OperationId),
-                                Is.EqualTo(
-                                    box [| cursor200OperationId
-                                           cursor201OperationId |]
-                                )
+                                resumedGapPage.Changes |> Array.map (fun change -> change.OperationId),
+                                Is.EqualTo(box [| cursor200OperationId; cursor201OperationId |])
                             )
 
                             Assert.That(resumedGapPage.HasMore, Is.False))

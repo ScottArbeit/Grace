@@ -201,9 +201,7 @@ type AuthEndpoints() =
 
             let createdId = createdReturn.ReturnValue.Summary.TokenId
 
-            let containsToken =
-                listReturn.ReturnValue
-                |> List.exists (fun token -> token.TokenId = createdId)
+            let containsToken = listReturn.ReturnValue |> List.exists (fun token -> token.TokenId = createdId)
 
             Assert.That(containsToken, Is.True)
 
@@ -216,8 +214,7 @@ type AuthEndpoints() =
             listWithRevoked.IncludeRevoked <- true
             let! revokedResponse = Client.PostAsync("/authenticate/token/list", createJsonContent listWithRevoked)
 
-            revokedResponse.EnsureSuccessStatusCode()
-            |> ignore
+            revokedResponse.EnsureSuccessStatusCode() |> ignore
 
             let! revokedReturn = deserializeContent<GraceReturnValue<PersonalAccessTokenSummary list>> revokedResponse
 
