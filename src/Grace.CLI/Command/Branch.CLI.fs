@@ -1052,8 +1052,12 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
-    /// Reads recursive size impl from ParseResult, local configuration, or Grace ids.
-    let private getRecursiveSizeImpl (parseResult: ParseResult) : Tasks.Task<int> =
+    /// Gets the recursive size with the supplied SDK call and prints it. Json output is only the result document.
+    let private getRecursiveSizeImpl
+        (getRecursiveSize: Parameters.Branch.ListContentsParameters -> Task<GraceResult<int64>>)
+        (parseResult: ParseResult)
+        : Tasks.Task<int>
+        =
         if parseResult |> verbose then
             printParseResult parseResult
 
@@ -1103,29 +1107,33 @@ module Branch =
                                 task {
                                     let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                    let! response = Branch.GetRecursiveSize(sdkParameters)
+                                    let! response = getRecursiveSize sdkParameters
                                     t0.Increment(100.0)
                                     return response
                                 })
                     else
-                        Branch.GetRecursiveSize(sdkParameters)
+                        getRecursiveSize sdkParameters
 
-                match result with
-                | Ok returnValue -> AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Total file size: {returnValue.ReturnValue:N0}[/]"
-                | Error error -> AnsiConsole.MarkupLine $"[{Colors.Error}]{error}[/]"
+                if not (parseResult |> json) then
+                    match result with
+                    | Ok returnValue -> AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Total file size: {returnValue.ReturnValue:N0}[/]"
+                    | Error error -> AnsiConsole.MarkupLine $"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]"
 
                 return result |> renderOutput parseResult
             }
 
     /// Executes the get recursive size command by binding ParseResult values to the SDK request and CLI output contract.
-    type GetRecursiveSize() =
+    type GetRecursiveSize internal (getRecursiveSize: Parameters.Branch.ListContentsParameters -> Task<GraceResult<int64>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Creates the action that calls the Grace server.
+        new() = GetRecursiveSize(Branch.GetRecursiveSize)
 
         /// Runs the asynchronous get recursive size action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    return! getRecursiveSizeImpl parseResult
+                    return! getRecursiveSizeImpl getRecursiveSize parseResult
                 with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
