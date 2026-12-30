@@ -1280,6 +1280,119 @@ module LocalStateDb =
         setMetaValue connection LocalStatusRevisionMetaKey $"{committedRevision}"
         committedRevision
 
+    /// The snapshots contain version metadata and object references. The object cache holds the bytes.
+    [<CLIMutable>]
+    type internal RebaseRecovery =
+        {
+            Scope: string
+            RepositoryId: Guid
+            BranchId: Guid
+            ParentBranchId: Guid
+            BasedOnId: Guid
+            PromotionId: Guid
+            ReferenceId: Guid
+            SaveId: Guid
+            SaveMessage: string
+            OperationId: string
+            Prior: GraceStatus
+            Accepted: GraceStatus
+            Merged: GraceStatus
+            Revision: int64
+            Applied: bool
+            Saved: bool
+        }
+
+    [<Literal>]
+    let private rebaseKey = "RebaseRecovery"
+
+    /// Omit computed properties such as ToDirectoryVersion and include zero-length file metadata.
+    let private recoveryJson =
+        let options = System.Text.Json.JsonSerializerOptions(Constants.JsonSerializerOptions)
+        options.IgnoreReadOnlyProperties <- true
+        options.DefaultIgnoreCondition <- System.Text.Json.Serialization.JsonIgnoreCondition.Never
+        options
+
+    /// Read only the unfinished operation for this local database.
+    let private readRecovery connection =
+        tryGetMetaValue connection rebaseKey
+        |> Option.map (fun value -> System.Text.Json.JsonSerializer.Deserialize<RebaseRecovery>(value, recoveryJson))
+
+    /// Save inside the same transaction as the corresponding local status.
+    let private writeRecovery connection (recovery: RebaseRecovery) =
+        setMetaValue connection rebaseKey (System.Text.Json.JsonSerializer.Serialize(recovery, recoveryJson))
+
+    /// A retry must see the last committed step even if the process died before removing the marker.
+    let internal readRebaseRecovery dbPath =
+        use connection = openConnection dbPath
+        readRecovery connection
+
+    /// A later Save must wait until the merged Save succeeds, even if the files have already committed.
+    let internal rebaseSavePending dbPath =
+        if File.Exists dbPath then
+            use connection = openReadOnlyConnection dbPath (shouldUseImmutableReadOnlySnapshot dbPath)
+
+            readRecovery connection
+            |> Option.exists (fun pending -> not pending.Applied || not pending.Saved)
+        else
+            false
+
+    /// Only the committed file application allows later local work while an acknowledgement is outstanding.
+    let internal rebaseRevisionMatches (pending: RebaseRecovery) revision = revision = pending.Revision || (pending.Applied && revision > pending.Revision)
+
+    /// Change only the exact operation and step whose request returned. Never replace a later status.
+    let private changeRebase dbPath (expected: RebaseRecovery) change =
+        use connection = openConnection dbPath
+        executeNonQuery connection "BEGIN IMMEDIATE;"
+
+        try
+            match readRecovery connection with
+            | Some actual when
+                actual.ReferenceId = expected.ReferenceId
+                && actual.OperationId = expected.OperationId
+                && actual.Applied = expected.Applied
+                && actual.Saved = expected.Saved
+                && actual.Revision = expected.Revision
+                && rebaseRevisionMatches actual (readLocalStatusRevisionInternal connection)
+                ->
+                change connection actual
+                executeNonQuery connection "COMMIT;"
+            | _ -> invalidOp "Local status or the unfinished Rebase changed during the request."
+        with _ ->
+            rollbackAfterFailure connection
+            reraise ()
+
+    /// Remove the local plan only after completion or a refusal before any working file changed.
+    let private clearRebase connection =
+        executeNonQueryWithParams connection "DELETE FROM meta WHERE key = $key;" (fun p -> p.AddWithValue("$key", rebaseKey) |> ignore)
+
+    /// Invalidate any concurrent preparation that still holds the refused operation's revision.
+    let internal cancelUnstartedRebase dbPath expected =
+        changeRebase dbPath expected (fun connection actual ->
+            if actual.Applied then
+                invalidOp "Cannot cancel an applied Rebase."
+
+            incrementLocalStatusRevision connection |> ignore
+            clearRebase connection)
+
+    /// A verified replay of an already committed root has no new status transaction.
+    let internal confirmUnchangedRebase dbPath expected =
+        changeRebase dbPath expected (fun connection actual ->
+            if actual.Accepted.RootDirectoryId <> actual.Merged.RootDirectoryId then
+                invalidOp "The unchanged Rebase does not match its saved root."
+
+            writeRecovery connection { actual with Applied = true })
+
+    /// Remember an acknowledged Save until the Rebase request also succeeds.
+    let internal advanceRebase dbPath expected =
+        changeRebase dbPath expected (fun connection actual ->
+            if not actual.Applied then
+                invalidOp "Cannot record a Rebase before applying its files."
+
+            if actual.Saved then
+                clearRebase connection
+            else
+                writeRecovery connection { actual with Saved = true })
+
     /// Parses Watch journal recovery metadata only when it preserves the nonnegative sequence invariant.
     let private tryParseWatchJournalAppliedThroughSequence (value: string) =
         match Int64.TryParse(value) with
@@ -3493,9 +3606,22 @@ module LocalStateDb =
                                     invalidOp "The existing Working Directory Update completion does not match the requested finalization state."
                             | None -> ()
 
+                            let committedRevision = incrementLocalStatusRevision connection
+
+                            // Roll back the status and the Rebase step together if the commit fails.
+                            match completion with
+                            | Some(_, operation, _) ->
+                                match readRecovery connection with
+                                | Some pending when pending.OperationId = WorkingDirectoryUpdate.Operation.value operation ->
+                                    if pending.Revision <> committedRevision - 1L || pending.Applied then
+                                        invalidOp "The local Rebase revision changed before commit."
+
+                                    writeRecovery connection { pending with Applied = true; Revision = committedRevision }
+                                | _ -> ()
+                            | None -> ()
+
                             beforeCommit ()
                             cancellationToken.ThrowIfCancellationRequested()
-                            let committedRevision = incrementLocalStatusRevision connection
                             executeNonQuery connection "COMMIT;"
                             return committedRevision
                         with ex ->
@@ -4167,6 +4293,7 @@ module LocalStateDb =
     let private applyStatusIncrementalCore
         (dbPath: string)
         (expectedRevision: int64 option)
+        (recovery: RebaseRecovery option)
         (newGraceStatus: GraceStatus)
         (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
         (differences: IEnumerable<FileSystemDifference>)
@@ -4305,6 +4432,15 @@ module LocalStateDb =
                                             directoryDeleteCommand.ExecuteNonQuery() |> ignore)
 
                                 let committedRevision = incrementLocalStatusRevision connection
+
+                                match recovery with
+                                | Some pending ->
+                                    if (readRecovery connection).IsSome then
+                                        invalidOp "Another Rebase is unfinished."
+
+                                    writeRecovery connection { pending with Revision = committedRevision }
+                                | None -> ()
+
                                 executeNonQuery connection "COMMIT;"
                                 return committedRevision
                             with ex ->
@@ -4315,6 +4451,10 @@ module LocalStateDb =
                     })
         }
 
+    /// Persist the saved child status and the exact plan before WorkingDirectoryUpdate can touch a file.
+    let internal beginRebase dbPath (recovery: RebaseRecovery) directories differences =
+        applyStatusIncrementalCore dbPath (Some recovery.Revision) (Some recovery) recovery.Accepted directories differences
+
     /// Applies an incremental local status mutation and returns the revision it committed.
     let applyStatusIncrementalWithRevision
         (dbPath: string)
@@ -4322,7 +4462,7 @@ module LocalStateDb =
         (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
         (differences: IEnumerable<FileSystemDifference>)
         =
-        applyStatusIncrementalCore dbPath None newGraceStatus newDirectoryVersions differences
+        applyStatusIncrementalCore dbPath None None newGraceStatus newDirectoryVersions differences
 
     /// Applies an incremental local status mutation only if the committed revision is still `expectedRevision`, in the
     /// same transaction as the write. Returns the committed revision, or Error with the revision another writer committed.
@@ -4335,7 +4475,7 @@ module LocalStateDb =
         =
         task {
             try
-                let! committed = applyStatusIncrementalCore dbPath (Some expectedRevision) newGraceStatus newDirectoryVersions differences
+                let! committed = applyStatusIncrementalCore dbPath (Some expectedRevision) None newGraceStatus newDirectoryVersions differences
                 return Ok committed
             with LocalStatusRevisionMovedException(_, actual) ->
                 return Error actual

@@ -5591,6 +5591,29 @@ module Watch =
         else
             Option.None
 
+    let private rebaseAndFileProcessing = new SemaphoreSlim(1, 1)
+
+    /// Serialize Watch's own Rebase and file processing, including the initial status read on either path.
+    let private withRebaseExclusion (work: unit -> Task<'a>) =
+        task {
+            do! rebaseAndFileProcessing.WaitAsync()
+
+            try
+                return! work ()
+            finally
+                rebaseAndFileProcessing.Release() |> ignore
+        }
+
+    /// A stopped Rebase leaves pending file events for a later pass. Do not scan or drain them yet.
+    let internal withWorkingTreeCapture deferred (work: unit -> Task<'a>) =
+        task {
+            match! Branch.tryAcquireWorkingTreeCapture () with
+            | None -> return deferred
+            | Some lease ->
+                use _capture = lease
+                return! work ()
+        }
+
     /// Runs the auto-rebase for a promotion of the trusted parent, unless Watch's branch identity changed first.
     let private rebaseAfterParentPromotion
         readStatus
@@ -5637,7 +5660,7 @@ module Watch =
                         tryParseAutomationEventGuidProperty "terminalPromotionReferenceId" envelope.DataJson
                         |> Option.filter (fun referenceId -> referenceId <> ReferenceId.Empty)
 
-                    do! rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription
+                    do! withRebaseExclusion (fun () -> rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription)
                 | None -> ()
             with ex ->
                 logToAnsiConsole Colors.Error $"Failed to process automation event payload for {envelope.EventType}: {Markup.Escape(ex.Message)}."
@@ -7065,17 +7088,28 @@ module Watch =
         (payload: CurrentBranchReferenceNotification)
         =
         task {
-            let! localSelfEchoConsumed = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+            let! completedLocalSave = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+            do! currentBranchMaterializationCoordinatorLane.WaitAsync()
 
-            if localSelfEchoConsumed then
-                retireCurrentBranchWaitTransition payload
+            try
+                // An earlier replay event may have replaced the root since this process completed the Save.
+                let localStatus = graceStatus
 
-                return
-                    { ReferenceId = payload.ReferenceId; Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed; Decision = None }
-            else
-                do! currentBranchMaterializationCoordinatorLane.WaitAsync()
+                if
+                    completedLocalSave
+                    && localStatus.RootDirectoryId = payload.DirectoryId
+                    && localStatus.RootDirectorySha256Hash = payload.Sha256Hash
+                    && localStatus.RootDirectoryBlake3Hash = payload.Blake3Hash
+                then
+                    retireCurrentBranchWaitTransition payload
 
-                try
+                    return
+                        {
+                            ReferenceId = payload.ReferenceId
+                            Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed
+                            Decision = None
+                        }
+                else
                     let! outcome = processCurrentBranchMaterializationNotification clients payload
 
                     match outcome.Reason with
@@ -7084,8 +7118,8 @@ module Watch =
                     | _ -> retireCurrentBranchWaitTransition payload
 
                     return outcome
-                finally
-                    currentBranchMaterializationCoordinatorLane.Release() |> ignore
+            finally
+                currentBranchMaterializationCoordinatorLane.Release() |> ignore
         }
 
     /// Names the terminal result of one cursor-backed replay wake.
@@ -9724,8 +9758,8 @@ module Watch =
             applyGraceStatusIncrementalClient
             updateGraceWatchInterprocessFileClient
 
-    /// Coordinates process changed files behavior for this CLI command path.
-    let processChangedFiles () =
+    /// Drain local file work while the working tree is available for capture.
+    let private processAvailableFiles () =
         processChangedFilesWithGuardedClients
             readGraceStatusMeta
             readGraceStatusFile
@@ -9735,6 +9769,9 @@ module Watch =
             updateGraceStatusFromDifferences
             applyGraceStatusIncrementalAndRecordRevision
             updateGraceWatchInterprocessFile
+
+    /// Keep the working-directory lease through the final status write, then release it before replay.
+    let processChangedFiles () = withWorkingTreeCapture () processAvailableFiles
 
     /// Coordinates queue startup difference for watch behavior for this CLI command path.
     let internal queueStartupDifferenceForWatch (difference: FileSystemDifference) =
@@ -9968,7 +10005,7 @@ module Watch =
 
                 if startupRecovery.CompatibleReplayRows.Length > 0 then
                     graceStatus <- GraceStatus.Default
-                    do! processChangedFilesClient ()
+                    do! withRebaseExclusion processChangedFilesClient
 
             if attemptedStartupCompletion && not (hasPendingWatchWorkExceptManual ()) then
                 promoteStartupModeIfRecoverySucceeded ()
@@ -10034,8 +10071,13 @@ module Watch =
             let localWorkWasPending = hasPendingWork ()
             let resyncWasPending = isResyncPending ()
 
-            do! refreshGraceStatusIfChanged ()
-            do! processChangedFilesClient ()
+            do!
+                withRebaseExclusion (fun () ->
+                    task {
+                        do! refreshGraceStatusIfChanged ()
+                        do! processChangedFilesClient ()
+                    })
+
             do! completeStartupRecovery ()
 
             if
@@ -10363,9 +10405,12 @@ module Watch =
                                         task {
                                             let referenceId = ReferenceId.NewGuid()
 
-                                            let! _ = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
+                                            let! result = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
 
-                                            ()
+                                            if result <> 0 then
+                                                logToAnsiConsole
+                                                    Colors.Error
+                                                    "Automatic rebase failed. Watch will continue without retrying this notification."
                                         })
                                     envelope)
                                 :> Task
@@ -10469,7 +10514,9 @@ module Watch =
 
                     let! startupScan =
                         if isGraceWatchScanLegal (currentGraceWatchRuntimeMode ()) then
-                            tryScanForDifferencesWithWatchIgnoreSnapshot graceStatus
+                            withRebaseExclusion (fun () ->
+                                withWorkingTreeCapture (Error "Rebase has not finished updating the working directory.") (fun () ->
+                                    tryScanForDifferencesWithWatchIgnoreSnapshot graceStatus))
                         else
                             logToAnsiConsole Colors.Verbose $"Grace Watch skipped startup scan while runtime mode is {currentGraceWatchRuntimeMode ()}."
 
@@ -10507,7 +10554,7 @@ module Watch =
                         task {
                             adoptSavedConfigurationVersion ()
                             use _ = holdConfigurationVersionForWatchStatus ()
-                            do! processChangedFiles ()
+                            do! withRebaseExclusion processChangedFiles
 
                             do!
                                 completeStartupRecoveryIfPendingWorkDrainedWithReplay

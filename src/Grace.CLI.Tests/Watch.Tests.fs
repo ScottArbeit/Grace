@@ -20787,15 +20787,26 @@ module WatchTests =
 
         handles |> should haveLength 3
 
-    /// Verifies that an exact local self-reference echo is consumed before active cursor replay reaches coordinator clients.
+    /// Suppress a completed local Save only while Watch still has its exact root.
     [<Test; Category("CurrentBranchSelfReferenceEcho"); Category("CurrentBranchReferenceReplay")>]
-    let ``exact replay self-reference echo is consumed before coordinator work`` () =
+    let ``replay consumes a local Save only while its root is current`` () =
         withTempRepo (fun root ->
             Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ()
+
+            let originalStatus = Watch.graceStatusForWatchTests ()
 
             try
                 let repositoryId, branchId = configureCurrentWatchIdentity root "current-repo" "current-branch"
                 let payload = localSelfReferenceNotification repositoryId branchId "replay-self-reference"
+
+                let savedStatus =
+                    { GraceStatus.Default with
+                        RootDirectoryId = payload.DirectoryId
+                        RootDirectorySha256Hash = payload.Sha256Hash
+                        RootDirectoryBlake3Hash = payload.Blake3Hash
+                    }
+
+                Watch.setGraceStatusForWatchTests savedStatus
                 let intent = Watch.recordLocalCurrentBranchReferenceIntentForWatchTests payload
                 Watch.completeLocalCurrentBranchReferenceIntentForWatchTests intent payload.ReferenceId
                 let mutable coordinatorCalls = 0
@@ -20817,7 +20828,46 @@ module WatchTests =
                 |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed
 
                 coordinatorCalls |> should equal 0
+
+                // An earlier event has since replaced the root, but the same Save is still in the ledger.
+                let previous = liveWatchStatus (Guid.NewGuid())
+
+                Watch.setGraceStatusForWatchTests
+                    { savedStatus with
+                        RootDirectoryId = previous.RootDirectoryId
+                        RootDirectorySha256Hash = previous.RootDirectorySha256Hash
+                        RootDirectoryBlake3Hash = previous.RootDirectoryBlake3Hash
+                    }
+
+                // The retained echo must now respect unsaved work instead of acknowledging the event.
+                let dirty = { previous with IsWorkingTreeClean = false; HasPendingWatchWork = true }
+
+                let inspection: Services.GraceWatchStatusInspection =
+                    {
+                        Exists = true
+                        Status = Some dirty
+                        PersistedMode = Some dirty.Mode
+                        SafetyFlags = dirty.SafetyFlags
+                        ReadError = None
+                        WatchIsRunning = true
+                    }
+
+                let replayed =
+                    (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests
+                        (fun () -> Task.FromResult(inspection))
+                        (fun _ -> Assert.Fail("Dirty status must not request resync."))
+                        (fun _ _ -> unexpected "materialization while dirty")
+                        payload)
+                        .GetAwaiter()
+                        .GetResult()
+
+                replayed.Value.Reason
+                |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
+
+                replayed.Value.Decision.Value.Reason
+                |> should equal Services.LatestCurrentBranchReferenceDecisionReason.RemoteMaterializationRequired
             finally
+                Watch.setGraceStatusForWatchTests originalStatus
                 Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ())
 
     /// Verifies that timer recovery samples pending work before clearing it and requests one replay wake after the work drains.
