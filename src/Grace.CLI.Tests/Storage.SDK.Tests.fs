@@ -16,6 +16,7 @@ open System.Threading.Tasks
 open System.Security.Cryptography
 open System.Text
 open System.Threading
+open Microsoft.Extensions.Time.Testing
 
 /// Exercises storage sdk behavior.
 [<Parallelizable(ParallelScope.All)>]
@@ -382,11 +383,127 @@ type WholeFileUploadSdkTests() =
 /// Exercises the Blob pipeline without opening a network connection.
 type BlobTransferTimeoutTests() =
 
+    /// Accept a buffered PUT slowly enough to require multiple renewals of the idle deadline.
+    [<Test>]
+    member _.WholeFilePutKeepsMovingPastTheIdleInterval() =
+        task {
+            let clock = FakeTimeProvider()
+            let bytes = Array.init (4 * 65536) byte
+            use received = new MemoryStream()
+
+            use sink =
+                { new MemoryStream() with
+                    override _.WriteAsync(chunk: ReadOnlyMemory<byte>, token) =
+                        clock.Advance(TimeSpan.FromSeconds 25.)
+                        received.WriteAsync(chunk, token)
+                }
+
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(request, token) =
+                        task {
+                            do! request.Content.CopyToAsync(sink, token)
+                            token.ThrowIfCancellationRequested()
+                            return new HttpResponseMessage(HttpStatusCode.Created)
+                        }
+                }
+
+            use client = BlobTransfer.createClientWithClock clock handler BlobTransfer.idleTimeout "upload"
+            use content = new ByteArrayContent(bytes)
+            let start = clock.GetUtcNow()
+            use! response = client.PutAsync("https://example.invalid/file", content)
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.Created)
+            Assert.That(clock.GetUtcNow() - start, Is.GreaterThan BlobTransfer.idleTimeout)
+            Assert.That(received.ToArray(), Is.EqualTo bytes)
+        }
+
+    /// A ContentBlock has time to send its bytes and a finite deadline across retries.
+    [<Test>]
+    member _.ContentBlockUploadCanOutlastAnOrdinaryRequest() =
+        task {
+            let clock = FakeTimeProvider()
+            let bytes = Array.init 131072 byte
+            use received = new MemoryStream()
+
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(request, token) =
+                        task {
+                            use! payload = request.Content.ReadAsStreamAsync(token)
+                            let chunk = Array.zeroCreate<byte> 65536
+
+                            for _ in 1..2 do
+                                clock.Advance(TimeSpan.FromSeconds 8.)
+                                do! payload.ReadExactlyAsync(chunk.AsMemory(), token)
+                                do! received.WriteAsync(chunk.AsMemory(), token)
+
+                            return new HttpResponseMessage(HttpStatusCode.Created)
+                        }
+                }
+
+            use ordinary = getHttpClient "block"
+            use client = new HttpClient(handler, false, Timeout = ordinary.Timeout)
+            use deadline = Storage.contentBlockUploadDeadline clock client bytes.Length
+            use content = new ByteArrayContent(bytes)
+            let start = clock.GetUtcNow()
+            use! response = client.PutAsync("https://example.invalid/block", content, deadline.Token)
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.Created)
+            Assert.That(received.ToArray(), Is.EqualTo bytes)
+            // HttpClient uses wall time, so compare its actual budget with the simulated duration.
+            Assert.That(client.Timeout, Is.GreaterThan(clock.GetUtcNow() - start))
+            clock.Advance(ordinary.Timeout)
+            Assert.That(deadline.IsCancellationRequested, Is.False)
+            clock.Advance(TimeSpan.FromSeconds 60.)
+            Assert.That(deadline.IsCancellationRequested, Is.True)
+        }
+
+    /// The first read shares the header wait. Each completed byte then renews the idle interval.
+    [<TestCase(20, true)>]
+    [<TestCase(45, false)>]
+    member _.DownloadProgressAfterDelayedHeaders(headerSeconds: int, succeeds: bool) =
+        task {
+            let clock = FakeTimeProvider()
+
+            use body =
+                { new MemoryStream([| 1uy; 2uy; 3uy |]) with
+                    override this.ReadAsync(buffer: Memory<byte>, token) =
+                        clock.Advance(TimeSpan.FromSeconds 25.)
+                        token.ThrowIfCancellationRequested()
+                        base.ReadAsync(buffer.Slice(0, 1), token)
+                }
+
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(_, token) =
+                        clock.Advance(TimeSpan.FromSeconds(float headerSeconds))
+                        token.ThrowIfCancellationRequested()
+                        Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = new StreamContent(body)))
+                }
+
+            use client = BlobTransfer.createClientWithClock clock handler BlobTransfer.idleTimeout "download"
+            use! response = client.GetAsync("https://example.invalid/block", HttpCompletionOption.ResponseHeadersRead)
+            use! stream = response.Content.ReadAsStreamAsync()
+            let bytes = Array.zeroCreate<byte> 3
+
+            try
+                for i in 0..2 do
+                    let! count = stream.ReadAsync(bytes.AsMemory(i))
+                    Assert.That(count, Is.EqualTo 1)
+
+                Assert.That(succeeds, Is.True)
+                Assert.That(bytes, Is.EqualTo([| 1uy; 2uy; 3uy |]))
+            with :? IOException as ex ->
+                Assert.That(succeeds, Is.False)
+                Assert.That(ex.InnerException, Is.TypeOf<TimeoutException>())
+                Assert.That(body.Position, Is.Zero)
+        }
+
     /// A slow request should outlive the Release Grace timeout and still honor caller cancellation.
     [<Test>]
     member _.SlowTransferCanBeCancelledAfterFifteenSeconds() =
         task {
-            use ordinary = getHttpClient "ordinary"
+            let clock = FakeTimeProvider()
+            use ordinary = ClientIdentity.getHttpClient "ordinary"
 #if !DEBUG
             Assert.That(ordinary.Timeout, Is.EqualTo(TimeSpan.FromSeconds 15.0))
 #endif
@@ -403,7 +520,8 @@ type BlobTransferTimeoutTests() =
                         }
                 }
 
-            use client = BlobTransfer.createClient handler (TimeSpan.FromSeconds 60.) "slow"
+            use client = BlobTransfer.createClientWithClock clock handler BlobTransfer.idleTimeout "slow"
+            Assert.That(client.Timeout, Is.EqualTo(Timeout.InfiniteTimeSpan))
             use transport = new Azure.Core.Pipeline.HttpClientTransport(client)
             use caller = new CancellationTokenSource()
             let options = Azure.Storage.Blobs.BlobClientOptions(Transport = transport)
@@ -411,7 +529,7 @@ type BlobTransferTimeoutTests() =
             let blob = Azure.Storage.Blobs.BlobClient(Uri "https://example.invalid/container/blob", options)
             let pending = blob.ExistsAsync(caller.Token)
             let! token = entered.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
-            do! Task.Delay(TimeSpan.FromSeconds 16.0)
+            clock.Advance(TimeSpan.FromSeconds 16.)
             Assert.That(token.IsCancellationRequested, Is.False)
             caller.Cancel()
             Assert.That(token.IsCancellationRequested, Is.True)
@@ -428,12 +546,14 @@ type BlobTransferTimeoutTests() =
     [<Test>]
     member _.IdleDeadlineEndsStalledTransfers() =
         task {
+            let clock = FakeTimeProvider()
             let mutable attempts = 0
 
             use handler =
                 { new HttpMessageHandler() with
                     override _.SendAsync(_, token) =
                         Interlocked.Increment(&attempts) |> ignore
+                        clock.Advance(BlobTransfer.idleTimeout)
 
                         task {
                             do! Task.Delay(Timeout.Infinite, token)
@@ -441,7 +561,7 @@ type BlobTransferTimeoutTests() =
                         }
                 }
 
-            use client = BlobTransfer.createClient handler (TimeSpan.FromMilliseconds 200.) "retry"
+            use client = BlobTransfer.createClientWithClock clock handler BlobTransfer.idleTimeout "retry"
             use transport = new Azure.Core.Pipeline.HttpClientTransport(client)
             let options = Azure.Storage.Blobs.BlobClientOptions(Transport = transport)
             options.Retry.NetworkTimeout <- Timeout.InfiniteTimeSpan
@@ -523,7 +643,8 @@ type BlobIdleTests() =
     [<Test>]
     member _.BufferedWriteAndReadOverloads() =
         task {
-            use deadline = new BlobTransfer.Deadline(TimeSpan.FromSeconds 1., CancellationToken.None)
+            let clock = FakeTimeProvider()
+            use deadline = new BlobTransfer.Deadline(clock, BlobTransfer.idleTimeout, CancellationToken.None)
             use buffer = new MemoryStream()
 
             use sink =
@@ -531,7 +652,7 @@ type BlobIdleTests() =
                     override _.WriteAsync(bytes: ReadOnlyMemory<byte>, token) =
                         ValueTask(
                             task {
-                                do! Task.Delay(400, token)
+                                clock.Advance(TimeSpan.FromSeconds 25.)
                                 do! buffer.WriteAsync(bytes, token)
                             }
                             :> Task

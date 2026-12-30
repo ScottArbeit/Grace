@@ -495,22 +495,24 @@ module Storage =
     /// a connection that drops near the end of a large block can still run out of time.
     let private contentBlockRetryAllowance = TimeSpan.FromSeconds 60.0
 
+    /// Allow one payload per attempt and bound the time shared by all attempts.
+    let internal contentBlockUploadDeadline clock (client: HttpClient) (length: int) =
+        client.Timeout <-
+            client.Timeout
+            + TimeSpan.FromSeconds(float length / SlowestContentBlockUploadRate)
+
+        new CancellationTokenSource(client.Timeout + contentBlockRetryAllowance, clock)
+
     /// Uploads an encoded ContentBlock payload directly to object storage and returns its placement metadata.
     let SaveContentBlockToObjectStorage (contentBlockAddress: ContentBlockAddress) (payload: byte array) (blobUriWithSasToken: Uri) correlationId =
         task {
-            use deadline = new CancellationTokenSource()
-
             try
                 match Current().ObjectStorageProvider with
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.AzureBlobStorage ->
                     // This client talks directly to Azure Blob Storage, not the Grace API, so it intentionally omits Grace client identity headers.
-                    let httpClient = getHttpClient correlationId
-
-                    // HttpClient's timeout covers sending the payload. Allow for its size, and still end a dead connection.
-                    httpClient.Timeout <-
-                        httpClient.Timeout
-                        + TimeSpan.FromSeconds(float payload.Length / SlowestContentBlockUploadRate)
+                    use httpClient = getHttpClient correlationId
+                    use deadline = contentBlockUploadDeadline TimeProvider.System httpClient payload.Length
 
                     use transport = new HttpClientTransport(httpClient)
 
@@ -519,24 +521,26 @@ module Storage =
 
                     let blockBlobClient = BlockBlobClient(blobUriWithSasToken, blobClientOptions)
                     use payloadStream = new MemoryStream(payload, writable = false)
-                    deadline.CancelAfter(httpClient.Timeout + contentBlockRetryAllowance)
-                    let! response = blockBlobClient.UploadAsync(payloadStream, cancellationToken = deadline.Token)
 
-                    return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken (Some(response.Value.ETag.ToString()))) correlationId)
+                    try
+                        let! response = blockBlobClient.UploadAsync(payloadStream, cancellationToken = deadline.Token)
+
+                        return
+                            Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken (Some(response.Value.ETag.ToString()))) correlationId)
+                    with
+                    | :? RequestFailedException as ex when isExistingContentBlockUploadConflict ex ->
+                        return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken None) correlationId)
+                    // Azure may wrap a cancelled retry in an exception about its retry settings.
+                    | _ when deadline.IsCancellationRequested ->
+                        return
+                            Error(
+                                GraceError.Create
+                                    $"Object storage did not confirm ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) in time. Save again to retry."
+                                    correlationId
+                            )
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
-            with
-            | :? RequestFailedException as ex when isExistingContentBlockUploadConflict ex ->
-                return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken None) correlationId)
-            // The Azure client wraps a cancelled retry in an exception about its retry settings, so check the deadline instead of the type.
-            | _ when deadline.IsCancellationRequested ->
-                return
-                    Error(
-                        GraceError.Create
-                            $"Object storage did not confirm ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) in time. Save again to retry."
-                            correlationId
-                    )
-            | ex ->
+            with ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
         }

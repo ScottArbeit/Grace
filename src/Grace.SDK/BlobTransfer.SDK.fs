@@ -11,10 +11,10 @@ open Grace.Shared.Utilities
 /// Tracks inactivity separately for each Blob request, including Azure retries and range recovery.
 module internal BlobTransfer =
     /// Only completed body I/O extends the time available for this attempt.
-    type Deadline(interval: TimeSpan, caller: CancellationToken) =
-        let source = CancellationTokenSource.CreateLinkedTokenSource(caller)
+    type Deadline(clock: TimeProvider, interval: TimeSpan, caller: CancellationToken) =
+        let source = new CancellationTokenSource(interval, clock)
+        let registration = caller.Register(fun () -> source.Cancel())
         let token = source.Token
-        do source.CancelAfter(interval)
         /// Cancel pending I/O on idle expiry or caller cancellation.
         member _.Token = token
 
@@ -27,8 +27,11 @@ module internal BlobTransfer =
         member _.Expired = token.IsCancellationRequested && not caller.IsCancellationRequested
         /// Report idle time separately from a caller cancellation.
         member _.Timeout = TimeoutException($"No Blob transfer progress for {interval}.")
+
         /// Release the timer at EOF even when Azure retains the response.
-        member _.Stop() = source.Dispose()
+        member _.Stop() =
+            registration.Dispose()
+            source.Dispose()
 
         interface IDisposable with
             member this.Dispose() = this.Stop()
@@ -121,7 +124,7 @@ module internal BlobTransfer =
             :> Task
 
     /// The shared handler owns the connection pool. Azure owns retry delays between calls to SendAsync.
-    type private Handler(inner: HttpMessageHandler, interval) =
+    type private Handler(clock, inner: HttpMessageHandler, interval) =
         inherit HttpMessageHandler()
         let sender = new HttpMessageInvoker(inner, false)
 
@@ -133,7 +136,7 @@ module internal BlobTransfer =
 
         override _.SendAsync(request, caller) =
             task {
-                let deadline = new Deadline(interval, caller)
+                let deadline = new Deadline(clock, interval, caller)
                 let mutable reading = false
 
                 try
@@ -183,12 +186,17 @@ module internal BlobTransfer =
     let idleTimeout = TimeSpan.FromSeconds 60.
 
     /// Reuse Grace's tracing and correlation headers without changing ordinary Grace requests.
-    let createClient handler interval correlationId =
+    let createClientWithClock clock handler interval correlationId =
         use defaults = getHttpClient correlationId
-        let client = new HttpClient(new Handler(handler, interval), Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = defaults.DefaultRequestVersion)
+
+        let client =
+            new HttpClient(new Handler(clock, handler, interval), Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = defaults.DefaultRequestVersion)
 
         for header in defaults.DefaultRequestHeaders do
             client.DefaultRequestHeaders.TryAddWithoutValidation(header.Key, header.Value)
             |> ignore
 
         client
+
+    /// Measure Blob inactivity with the system clock outside tests.
+    let createClient handler interval correlationId = createClientWithClock TimeProvider.System handler interval correlationId
