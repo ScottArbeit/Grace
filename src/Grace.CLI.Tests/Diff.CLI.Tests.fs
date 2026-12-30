@@ -327,7 +327,7 @@ type DiffWithReferenceCommandTests() =
 
     /// Gives `action` a temporary working directory whose one file is already in local status, and the requests the
     /// server received. `respond` can replace the status code and body for a route.
-    let withServer (respond: string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
+    let withRequestHandler (respond: string -> string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-diff-reference-tests-{Guid.NewGuid():N}")
         let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
         let configurationPath = Path.Combine(graceDirectory, Constants.GraceConfigFileName)
@@ -393,7 +393,7 @@ type DiffWithReferenceCommandTests() =
                         requests.Enqueue(route.ToLowerInvariant(), body)
 
                         let status, answer =
-                            respond (route.ToLowerInvariant())
+                            respond (route.ToLowerInvariant()) body
                             |> Option.defaultWith (fun () -> success route body)
 
                         response.StatusCode <- status
@@ -442,6 +442,9 @@ type DiffWithReferenceCommandTests() =
             resetConfiguration ()
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
             Directory.Delete(root, true)
+
+    /// Most tests only need the route to choose a reply.
+    let withServer respond action = withRequestHandler (fun route _ -> respond route) action
 
     /// Runs one diff command with JSON output.
     let runJson (verb: string) = run [| "diff"; verb; "--output"; "Json" |]
@@ -568,6 +571,70 @@ type DiffWithReferenceCommandTests() =
                 runJson "commit" |> assertJsonError "tracked.txt"
                 Assert.That(routes requests, Does.Not.Contain "/branch/save")
                 Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// With Watch stopped, the first comparison shows the edit and the next one uses the new Save.
+    [<Test>]
+    member _.``diff save displays a tracked edit once and leaves clean files alone``() =
+        let mutable latestRoot = Guid.Empty
+
+        /// Remember each successful Save and compare the roots the CLI actually requested.
+        let respond route body =
+            match route with
+            | "/branch/getsaves" ->
+                let reference = { ReferenceDto.Default with ReferenceType = Save; DirectoryId = latestRoot }
+                Some(200, serialize (GraceReturnValue.Create [| reference |] "server"))
+            | "/branch/save" ->
+                latestRoot <- (deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters> body).DirectoryVersionId
+                None
+            | "/diff/getdiff" ->
+                let request = deserialize<GetDiffParameters> body
+
+                let diff =
+                    if request.DirectoryVersionId1 = request.DirectoryVersionId2 then
+                        DiffDto.Default
+                    else
+                        { DiffDto.Default with
+                            HasDifferences = true
+                            Differences =
+                                List
+                                    [
+                                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "tracked.txt"
+                                    ]
+                        }
+
+                Some(200, serialize (GraceReturnValue.Create diff "server"))
+            | _ -> None
+
+        withRequestHandler respond (fun root requests ->
+            let original = (Services.readGraceStatusFile ()).GetAwaiter().GetResult().RootDirectoryId
+            Assert.That(original, Is.Not.EqualTo Guid.Empty)
+            latestRoot <- original
+
+            /// Check the displayed result, the exact pair of roots and the number of new Saves for this invocation.
+            let compareFiles (expectedRoot: Guid) (expectedSaves: int) (expectedText: string) =
+                requests.Clear()
+                let code, output, error = run [| "diff"; "save" |]
+                Assert.That(code, Is.Zero, output + error)
+                Assert.That(output, Does.Contain expectedText)
+                let saves = routes requests |> Array.filter ((=) "/branch/save")
+                Assert.That(saves.Length, Is.EqualTo expectedSaves)
+
+                let request =
+                    requests
+                    |> Seq.filter (fun (route, _) -> route = "/diff/getdiff")
+                    |> Seq.exactlyOne
+                    |> snd
+                    |> deserialize<GetDiffParameters>
+
+                Assert.That(request.DirectoryVersionId1, Is.EqualTo expectedRoot)
+                Assert.That(request.DirectoryVersionId2, Is.EqualTo latestRoot)
+
+            compareFiles original 0 "No differences found."
+            File.WriteAllText(Path.Combine(root, "tracked.txt"), "edited tracked content")
+            compareFiles original 1 "Change tracked.txt"
+            Assert.That(latestRoot, Is.Not.EqualTo original)
+            Assert.That(latestRoot, Is.Not.EqualTo Guid.Empty)
+            compareFiles latestRoot 0 "No differences found.")
 
     /// Normal output still prints the diff as text.
     [<Test>]
