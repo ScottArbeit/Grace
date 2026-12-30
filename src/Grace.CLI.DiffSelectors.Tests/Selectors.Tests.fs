@@ -301,6 +301,7 @@ module Selectors =
                 [| "tag"; "--tag"; "V1" |], ById(v1.DirectoryId, rootId)
                 [| "sha"; "--sha256-hash-1"; firstHash |], BySha(firstHash, rootHash)
                 twoHashes, BySha(firstHash, secondHash)
+                twoBlake3Hashes, ByBlake3(firstHash, secondHash)
                 oneId, ById(firstId, rootId)
                 twoIds, ById(firstId, secondId)
             |]
@@ -313,7 +314,7 @@ module Selectors =
             if arguments[0] = "tag" then
                 Assert.That(tagRequests.ToArray(), Is.EqualTo [| ("V1", 1) |])
 
-            if arguments = twoIds then
+            if arguments = twoIds || arguments = twoBlake3Hashes then
                 Assert.That(workingTreeAccesses, Is.Zero)
 
             if mode = "Silent" then Assert.That(output, Is.Empty)

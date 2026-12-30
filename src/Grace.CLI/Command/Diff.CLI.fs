@@ -1043,7 +1043,7 @@ module Diff =
                     return 1
             }
 
-    /// Executes the blake3 handler command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Compare both explicit BLAKE3 hashes even when the caller suppresses output.
     type Blake3Handler() =
         inherit AsynchronousCommandLineAction()
 
@@ -1059,7 +1059,7 @@ module Diff =
                 | Ok _ ->
                     let graceIds = getNormalizedIdsAndNames parseResult
 
-                    if (parseResult |> hasOutput) || (parseResult |> json) then
+                    if hasOutput parseResult || json parseResult || quietComparison parseResult then
                         let blake3Hash1 = parseResult.GetValue(Options.blake3Hash1)
                         let blake3Hash2 = parseResult.GetValue(Options.blake3Hash2)
 
@@ -1081,12 +1081,16 @@ module Diff =
                             if parseResult |> json then
                                 return Ok returnValue |> renderOutput parseResult
                             else
-                                printDiffResults returnValue.ReturnValue
+                                if not (silent parseResult) then
+                                    printDiffResults returnValue.ReturnValue
 
                                 return 0
                         | Error error ->
                             if parseResult |> json then
                                 return Error error |> renderOutput parseResult
+                            elif quietComparison parseResult then
+                                reportComparisonError parseResult error.Error
+                                return 1
                             else
                                 logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {Markup.Escape(error.Error)}"
 

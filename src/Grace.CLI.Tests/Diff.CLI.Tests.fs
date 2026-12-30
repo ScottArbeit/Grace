@@ -459,6 +459,75 @@ type DiffWithReferenceCommandTests() =
     /// Lists the routes that the server received.
     let routes (requests: ConcurrentQueue<string * string>) = requests |> Seq.map fst |> Seq.toArray
 
+    /// Check what the CLI prints and what the loopback server receives for the same clean root.
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    member _.``positive selector display through the CLI``(mode: string) =
+        let firstHash = String.replicate 64 "a"
+        let secondHash = String.replicate 64 "b"
+        let secondId = Guid.NewGuid()
+
+        /// Reply with the same fabricated change for both hash algorithms.
+        let respond route =
+            if route = "/diff/getdiffbysha256hash" || route = "/diff/getdiffbyblake3hash" then
+                Some(200, serialize (GraceReturnValue.Create expectedDiff "server"))
+            else
+                None
+
+        withServer respond (fun _ requests ->
+            let root = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
+            Assert.That(root.RootDirectoryId, Is.Not.EqualTo Guid.Empty)
+            Assert.That(root.RootDirectorySha256Hash, Is.Not.Empty)
+
+            /// Require exactly one comparison even when no text is expected.
+            let compare (arguments: string array) (route: string) =
+                requests.Clear()
+                let exitCode, output, error = run (Array.concat [ [| "diff" |]; arguments; [| "--output"; mode |] ])
+                Assert.That(exitCode, Is.Zero, output + error)
+                Assert.That(error, Is.Empty)
+
+                if mode = "Silent" then
+                    Assert.That(output, Is.Empty)
+                else
+                    Assert.That(output.Trim().ReplaceLineEndings("\n"), Is.EqualTo "Differences found.\nChange from-server.txt")
+
+                let actual, body =
+                    requests
+                    |> Seq.filter (fun (path, _) -> path.StartsWith("/diff/"))
+                    |> Seq.exactlyOne
+
+                Assert.That(actual, Is.EqualTo route)
+                body
+
+            let oneId = [| "directoryid"; "--directory-version-id-1"; string referenceDirectoryId |]
+            let twoIds = Array.append oneId [| "--directory-version-id-2"; string secondId |]
+            let tag = [| "tag"; "--tag"; "v1" |]
+
+            for arguments, expected in [ tag, root.RootDirectoryId; oneId, root.RootDirectoryId; twoIds, secondId ] do
+                let request = compare arguments "/diff/getdiff" |> deserialize<GetDiffParameters>
+                Assert.That(request.DirectoryVersionId1, Is.EqualTo referenceDirectoryId)
+                Assert.That(request.DirectoryVersionId2, Is.EqualTo expected)
+
+            let oneHash = [| "sha"; "--sha256-hash-1"; firstHash |]
+            let twoHashes = Array.append oneHash [| "--sha256-hash-2"; secondHash |]
+
+            for arguments, expected in [ oneHash, root.RootDirectorySha256Hash; twoHashes, secondHash ] do
+                let request =
+                    compare arguments "/diff/getdiffbysha256hash"
+                    |> deserialize<GetDiffBySha256HashParameters>
+
+                Assert.That(request.Sha256Hash1, Is.EqualTo firstHash)
+                Assert.That(request.Sha256Hash2, Is.EqualTo expected)
+
+            let hashes = [| "blake3"; "--blake3-hash-1"; firstHash; "--blake3-hash-2"; secondHash |]
+
+            let request =
+                compare hashes "/diff/getdiffbyblake3hash"
+                |> deserialize<GetDiffByBlake3HashParameters>
+
+            Assert.That(request.Blake3Hash1, Is.EqualTo firstHash)
+            Assert.That(request.Blake3Hash2, Is.EqualTo secondHash))
+
     /// Every command that compares with a Reference prints the server's diff between that Reference and the working directory.
     [<TestCase("save")>]
     [<TestCase("checkpoint")>]
