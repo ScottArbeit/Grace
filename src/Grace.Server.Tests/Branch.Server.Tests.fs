@@ -4402,7 +4402,14 @@ type BranchServer() =
 
                             let initArgs =
                                 if useRepositoryName then
-                                    [| "repository"; "init"; "--repository-name"; newRepositoryName; "--output"; outputMode |]
+                                    [|
+                                        "repository"
+                                        "init"
+                                        "--repository-name"
+                                        newRepositoryName
+                                        "--output"
+                                        outputMode
+                                    |]
                                 else
                                     [| "repository"; "init"; "--output"; outputMode |]
 
@@ -4499,7 +4506,12 @@ type BranchServer() =
 
                                 let expectedPath = RelativePath $"{nestedDirectoryPath}/existing.txt"
                                 let expectedHash = BranchServerTestHelpers.sha256Hex payload
-                                let localFile = initializedStatus.Index.Values |> Seq.collect (fun d -> d.Files) |> Seq.exactlyOne
+
+                                let localFile =
+                                    initializedStatus.Index.Values
+                                    |> Seq.collect (fun d -> d.Files)
+                                    |> Seq.exactlyOne
+
                                 let savedFile = closure |> Seq.collect (fun d -> d.DirectoryVersion.Files) |> Seq.exactlyOne
 
                                 Assert.That(localFile.RelativePath, Is.EqualTo(expectedPath))
