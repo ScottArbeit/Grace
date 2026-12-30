@@ -17,6 +17,45 @@ open System.Threading.Tasks
 /// Exercises Promote with in-memory status and SDK replies, without dispatching a command.
 [<NonParallelizable>]
 module PromoteOutputTests =
+    /// A missing message must produce a plain error before any status read or SDK request.
+    [<Test>]
+    let ``promote without a message prints the required message error and skips the handler`` () =
+        task {
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "branch"
+                        "promote"
+                        "--output"
+                        "Normal"
+                        "--correlation-id"
+                        "missing-message"
+                    |]
+                )
+
+            Assert.That(parsed.Errors, Is.Empty)
+            let mutable calls = 0
+
+            /// Records any attempt to enter the handler without performing its work.
+            let handler _ _ =
+                calls <- calls + 1
+                Task.FromResult(Ok(GraceReturnValue.Create "unexpected" "missing-message"))
+
+            use output = new StringWriter()
+            let original = AnsiConsole.Console
+            let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(output))
+            settings.Enrichment <- ProfileEnrichment(UseDefaultEnrichers = false)
+
+            try
+                AnsiConsole.Console <- AnsiConsole.Create(settings)
+                let! exitCode = Branch.runPromoteWith handler parsed
+                Assert.That(calls, Is.Zero)
+                Assert.That(exitCode, Is.Not.Zero)
+                Assert.That(output.ToString().Trim(), Is.EqualTo("A message is required for this reference."))
+            finally
+                AnsiConsole.Console <- original
+        }
+
     /// Checks the order of the requests, where they stop and which reply reaches the renderer.
     [<Test>]
     let ``promote performs the same work in each output format``

@@ -2103,6 +2103,19 @@ module Branch =
             parseResult
             message
 
+    /// Validates the message before entering the Promote handler and renders either outcome.
+    let internal runPromoteWith (handler: ParseResult -> string -> Task<GraceResult<string>>) (parseResult: ParseResult) =
+        task {
+            let message = parseResult.GetValue(Options.message) |> valueOrEmpty
+
+            let! result =
+                match requireMessage parseResult with
+                | Ok _ -> handler parseResult message
+                | Error error -> Task.FromResult(Error error)
+
+            return result |> renderOutput parseResult
+        }
+
     /// Executes the promote command by binding ParseResult values to the SDK request and CLI output contract.
     type Promote() =
         inherit AsynchronousCommandLineAction()
@@ -2116,14 +2129,7 @@ module Branch =
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let message = parseResult.GetValue(Options.message) |> valueOrEmpty
-
-                    let! result =
-                        match requireMessage parseResult with
-                        | Ok _ -> promotionHandler parseResult message
-                        | Error error -> Task.FromResult(Error error)
-
-                    return result |> renderOutput parseResult
+                    return! runPromoteWith promotionHandler parseResult
                 with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)

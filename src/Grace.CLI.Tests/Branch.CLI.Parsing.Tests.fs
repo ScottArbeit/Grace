@@ -312,6 +312,19 @@ module BranchCommandParsingTests =
             parameters.Blake3Hash |> should equal blake3Hash
             parameters.Message |> should equal message
 
+    /// Checks that a SHA-256 hash alone selects the version when Assign has no message.
+    [<Test>]
+    let ``branch assign keeps the SHA-256 hash and sends empty text without a message`` () =
+        let parseResult = assertParses [| "branch"; "assign"; "--sha256-hash"; sha256Hash |]
+
+        match Branch.buildAssignParameters parseResult with
+        | Error error -> Assert.Fail(error.Error)
+        | Ok parameters ->
+            parameters.Sha256Hash |> should equal sha256Hash
+            parameters.Blake3Hash |> should equal String.Empty
+            parameters.DirectoryVersionId |> should equal Guid.Empty
+            parameters.Message |> should equal String.Empty
+
     /// Parses one Branch command with a message, without running the command.
     let private parseWithMessage commandName message =
         assertParses [| "branch"
