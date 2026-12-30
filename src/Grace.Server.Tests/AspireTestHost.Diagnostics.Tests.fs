@@ -14,6 +14,63 @@ open System.IO
 open System.Linq
 open System.Threading.Tasks
 
+/// Exercise startup deadlines without running Aspire or Docker.
+[<TestFixture>]
+type StartupDeadlineTests() =
+    /// A late start must finish before disposal, even after the caller has received the failure.
+    [<Test>]
+    member _.LateStart() =
+        task {
+            let lifetime = AspireTestHost.StartupLifetime()
+            let starting = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let disposed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let start = lifetime.StartAsync(starting.Task, TimeSpan.Zero)
+            Assert.That(start.IsFaulted, Is.True)
+            let failure = start.Exception.InnerException
+            Assert.That(failure.Message, Does.Contain("Aspire AppHost StartAsync"))
+
+            let cleanup () =
+                disposed.SetResult()
+                Task.FromException<int>(failure)
+
+            let result = lifetime.FailAsync(cleanup, TimeSpan.Zero, failure)
+            Assert.That(result.IsFaulted, Is.True)
+            Assert.That(result.Exception.InnerException, Is.SameAs(failure))
+            Assert.That(disposed.Task.IsCompleted, Is.False)
+            starting.SetResult()
+            do! disposed.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+        }
+
+    /// A stuck cleanup must prevent the caller from treating a startup failure as retryable.
+    [<Test>]
+    member _.StalledCleanup() =
+        task {
+            let lifetime = AspireTestHost.StartupLifetime()
+            let cleanup = TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let failure = InvalidOperationException("start failed")
+            let result = lifetime.FailAsync((fun () -> cleanup.Task), TimeSpan.Zero, failure)
+            Assert.That(result.IsFaulted, Is.True)
+            Assert.That(result.Exception.InnerException.Message, Does.Contain("cleanup"))
+            Assert.That(result.Exception.InnerException.InnerException, Is.SameAs(failure))
+            cleanup.SetResult(0)
+            do! lifetime.Cleanup.WaitAsync(TimeSpan.FromSeconds 5.)
+        }
+
+    /// A completed start wins even when the timer is due.
+    [<Test>]
+    member _.CompletedStart() = AspireTestHost.StartupLifetime().StartAsync(Task.CompletedTask, TimeSpan.Zero)
+
+    /// A diagnostic reader can outlive the start and must release the app before disposal.
+    [<Test>]
+    member _.LateDiagnostics() =
+        task {
+            let reader = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let start = AspireTestHost.finishStartAsync Task.CompletedTask reader.Task
+            Assert.That(start.IsCompleted, Is.False)
+            reader.SetException(InvalidOperationException("diagnostics unavailable"))
+            do! start.WaitAsync(TimeSpan.FromSeconds 5.)
+        }
+
 /// What a hosted test run's silo should advertise, read from Grace.Server's launch settings the way Grace.Server reads
 /// them.
 module OrleansPortExpectations =

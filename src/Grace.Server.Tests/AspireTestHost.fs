@@ -1890,7 +1890,19 @@ module AspireTestHost =
                 |> FixtureDiagnostics.redactSecrets secrets
         }
 
-    /// Reports a slow start once and still awaits Aspire. The dependency waits have their own deadline.
+    /// Keep the application alive while a timed-out diagnostic reader still uses it.
+    let internal finishStartAsync (start: Task) (reader: Task) =
+        task {
+            try
+                do! reader
+            with _ ->
+                // The report already handled the failure or reported its deadline.
+                ()
+
+            do! start
+        }
+
+    /// Reports a slow start once and still awaits Aspire and any diagnostic reader.
     let internal startApplicationAsync
         operations
         (readLogsAsync: DistributedApplication -> string -> Task<string list>)
@@ -1904,6 +1916,7 @@ module AspireTestHost =
         task {
             // On another thread, so a start that blocks its caller is reported too.
             let start = Task.Run(fun () -> app.StartAsync())
+            let mutable reader = Task.CompletedTask
             use finished = new CancellationTokenSource()
             let! first = Task.WhenAny(start, Task.Delay(reportAfter, finished.Token))
             finished.Cancel()
@@ -1936,16 +1949,15 @@ module AspireTestHost =
                     |> FixtureDiagnostics.redactSecrets (Map.ofList [ "service-bus", serviceBusConnection ])
                     |> report
 
-                    let! details =
-                        Task
-                            .Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
-                            .WaitAsync(startReportTimeout)
+                    let reading = Task.Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
+                    reader <- reading
+                    let! details = reading.WaitAsync(startReportTimeout)
 
                     report details
                 with ex ->
                     report $"The unfinished start could not be described completely ({ex.GetType().Name})."
 
-            do! start
+            do! finishStartAsync start reader
         }
 
     /// Wait for the peer using its own Aspire state and logs, including on restart.
@@ -1965,10 +1977,75 @@ module AspireTestHost =
                     })
         }
 
+    /// Keep ownership of late startup work until it is safe to dispose the application.
+    type internal StartupLifetime() =
+        let mutable pending = Task.CompletedTask
+        let mutable cleanup = Task.CompletedTask
+
+        /// Completes when the failed run no longer has work in flight.
+        member _.Cleanup = cleanup
+
+        /// Bound the caller's wait without cancelling resource creation.
+        member _.StartAsync(start: Task, timeout: TimeSpan) =
+            task {
+                pending <- start
+
+                use timer = new CancellationTokenSource()
+                let! first = Task.WhenAny(start, Task.Delay(timeout, timer.Token))
+                timer.Cancel()
+
+                if not (obj.ReferenceEquals(first, start)) then
+                    raise (TimeoutException("Timed out waiting for Aspire AppHost StartAsync or its startup report. Cleanup will wait for both to finish."))
+
+                do! start
+            }
+
+        /// Dispose once, after startup settles. Only a completed cleanup may allow a SQL retry.
+        member _.FailAsync(fail: unit -> Task<'T>, timeout: TimeSpan, failure: exn) =
+            task {
+                let deferred = not pending.IsCompleted
+
+                let work =
+                    Task.Run<'T>(fun () ->
+                        task {
+                            try
+                                do! pending
+                            with _ ->
+                                ()
+
+                            return! fail ()
+                        })
+
+                cleanup <- work
+
+                work.ContinueWith(fun (finished: Task<'T>) -> finished.Exception |> ignore)
+                |> ignore
+
+                if deferred then
+                    return raise failure
+                else
+                    use timer = new CancellationTokenSource()
+                    let! first = Task.WhenAny(work :> Task, Task.Delay(timeout, timer.Token))
+                    timer.Cancel()
+
+                    if not (obj.ReferenceEquals(first, work)) then
+                        return raise (TimeoutException("Timed out waiting for failed Aspire AppHost cleanup.", failure))
+                    else
+                        return! work
+            }
+
+    /// Prevent another attempt from changing the run environment during deferred cleanup.
+    let private unfinishedRuns = System.Collections.Concurrent.ConcurrentDictionary<Task, unit>()
+
     /// Starts one new test host, and cleans up everything it created if it fails to start. Each call owns a new run, with
     /// its own cleanup choice, application and topic.
     let private startHostOnceAsync (operations: RunOperations) withPeer (bootstrapUserId: string) =
         Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
+
+        if not unfinishedRuns.IsEmpty then
+            invalidOp "A previous Aspire AppHost startup or cleanup is still pending."
+
+        let lifetime = StartupLifetime()
         let run = TestRunResources.startRun ()
         let runId = run.Id
         let mutable appToCleanup: DistributedApplication option = None
@@ -2049,7 +2126,8 @@ module AspireTestHost =
             logProgress "starting Aspire AppHost resources."
 
             try
-                do! startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
+                let start = startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
+                do! lifetime.StartAsync(start, dependencyWaitTimeout + startReportTimeout)
             finally
                 checkTimeout ()
 
@@ -2233,7 +2311,18 @@ module AspireTestHost =
                 with startupFailure ->
                     resetDescriptionClearPreAppendTestGate ()
 
-                    return! failStartupAsync operations run appToCleanup topicToCleanup startupFailure
+                    let fail () = failStartupAsync operations run appToCleanup topicToCleanup startupFailure
+
+                    try
+                        return! lifetime.FailAsync(fail, startReportTimeout, startupFailure)
+                    finally
+                        let cleanup = lifetime.Cleanup
+
+                        if not cleanup.IsCompleted then
+                            unfinishedRuns.TryAdd(cleanup, ()) |> ignore
+
+                            cleanup.ContinueWith(fun (finished: Task) -> unfinishedRuns.TryRemove finished |> ignore)
+                            |> ignore
             }
 
     /// Starts a host, and once more when SQL Server exited during startup. SQL Server 2025 sometimes crashes while its
