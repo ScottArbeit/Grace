@@ -677,16 +677,6 @@ module Services =
                 return Ok blobContainerClient
         }
 
-    /// Returns azure content block client data from Services storage or actor state.
-    let getAzureContentBlockClient (route: StoragePoolRouting.StoragePoolRoute) (contentBlockAddress: ContentBlockAddress) correlationId =
-        task {
-            let objectKey = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey contentBlockAddress)
-
-            match! getCasContainerClient route.Shard correlationId with
-            | Error error -> return Error error
-            | Ok containerClient -> return Ok(containerClient.GetBlockBlobClient objectKey)
-        }
-
     /// Returns azure content block client for placement data from Services storage or actor state.
     let getAzureContentBlockClientForPlacement (placement: Grace.Types.ContentBlockMetadata.ContentBlockStoragePlacement) correlationId =
         task {
@@ -1036,15 +1026,6 @@ module Services =
                     return Ok(UriWithSharedAccessSignature($"{sasUri}"))
         }
 
-    let createAzureContentBlockSasUri
-        (route: StoragePoolRouting.StoragePoolRoute)
-        (contentBlockAddress: ContentBlockAddress)
-        (permission: BlobSasPermissions)
-        (correlationId: CorrelationId)
-        =
-        let objectKey = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey contentBlockAddress)
-        createAzureContentBlockSasUriForObjectKey route objectKey permission correlationId
-
     let azureBlobReadPermissions = BlobSasPermissions.Read
 
     /// Gets a full Uri, including shared access signature, for reading from the object storage provider.
@@ -1082,18 +1063,6 @@ module Services =
             | AWSS3 -> return UriWithSharedAccessSignature(String.Empty)
             | AzureBlobStorage ->
                 let! sas = createAzureBlobSasUri repositoryDto blobName azureBlobWritePermissions correlationId
-                return sas
-            | GoogleCloudStorage -> return UriWithSharedAccessSignature(String.Empty)
-            | ObjectStorageProvider.Unknown -> return UriWithSharedAccessSignature(String.Empty)
-        }
-
-    /// Gets a full Uri, including shared access signature, for creating a new blob without granting overwrite permission.
-    let getUriWithCreateSharedAccessSignature (repositoryDto: RepositoryDto) (blobName: string) (correlationId: CorrelationId) =
-        task {
-            match repositoryDto.ObjectStorageProvider with
-            | AWSS3 -> return UriWithSharedAccessSignature(String.Empty)
-            | AzureBlobStorage ->
-                let! sas = createAzureBlobSasUri repositoryDto blobName azureBlobCreatePermissions correlationId
                 return sas
             | GoogleCloudStorage -> return UriWithSharedAccessSignature(String.Empty)
             | ObjectStorageProvider.Unknown -> return UriWithSharedAccessSignature(String.Empty)
@@ -5365,18 +5334,6 @@ module Services =
     /// Gets the CorrelationId from an Orleans grain's RequestContext.
     let getCorrelationId () =
         match RequestContext.Get(Constants.CorrelationId) with
-        | :? string as s -> s
-        | _ -> String.Empty
-
-    /// Gets the ActorName from an Orleans grain's RequestContext.
-    let getActorName () =
-        match RequestContext.Get(Constants.ActorNameProperty) with
-        | :? string as s -> s
-        | _ -> String.Empty
-
-    /// Gets the CurrentCommand from an Orleans grain's RequestContext.
-    let getCurrentCommand () =
-        match RequestContext.Get(Constants.CurrentCommandProperty) with
         | :? string as s -> s
         | _ -> String.Empty
 

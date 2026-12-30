@@ -14010,6 +14010,46 @@ module WatchTests =
             uploadCalls |> should equal 2
             updateCalls |> should equal 1)
 
+    /// Exercises Watch path admission without creating the synthetic drive or enumerating its contents.
+    [<TestCase("/")>]
+    [<TestCase("/Repo")>]
+    [<TestCase(@"D:\", IncludePlatform = "Win")>]
+    let ``Watch root paths retain tracked deletes and nested additions`` (root: string) =
+        withTempRepo (fun _ ->
+            let root = Path.GetFullPath(root)
+            use _scope = Watch.usePathRootForWatchTests root
+            let status = graceStatusTracking [| "ReadMe.md" |] Array.empty<string>
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForWatchTests (fun () -> Task.FromResult(status))
+
+            use assertions = Assert.EnterMultipleScope()
+
+            Watch.enqueueStatusUpdateTriggerFrom root (Path.Combine(root, "ReadMe.md"))
+            |> should equal true
+
+            Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests().StatusUpdateTriggers
+            |> should equal [| "ReadMe.md" |]
+
+            let nested = Path.Combine(root, "Src", "New")
+
+            Watch.directoryAndAncestorsShouldNotBeIgnoredFrom root nested
+            |> should equal true
+
+            Watch.repositoryRelativePathFrom root nested |> should equal (Some "Src/New")
+
+            Watch.repositoryRelativePathFrom root root
+            |> should equal (Some Constants.RootDirectoryPath)
+
+            if not (Path.EndsInDirectorySeparator(root)) then
+                let outside = Path.Combine(root + "-other", "ReadMe.md")
+                Watch.enqueueStatusUpdateTriggerFrom root outside |> should equal false
+
+                Watch.directoryAndAncestorsShouldNotBeIgnoredFrom root (Path.GetDirectoryName(outside))
+                |> should equal false
+
+                Watch.repositoryRelativePathFrom root outside
+                |> should equal (None: string option))
+
     /// Verifies that one new file is uploaded once however Watch finds it, and that deleting it cancels that upload.
     [<Test>]
     let ``file in a new nested directory is queued once from its event, its directory and startup`` () =
@@ -21454,7 +21494,7 @@ module WatchTests =
             appliedReferences.ToArray()
             |> should equal [| referenceA.ReferenceId; referenceB.ReferenceId |])
 
-    /// Verifies that local Watch work arriving after dirty publication blocks change at the final pre-apply inspection.
+    /// Verifies that a late local edit delays the Reference until local work finishes and reports the wait once.
     [<Test; Category("CurrentBranchMaterializationCoordinator"); Category("BranchSwitchSerialization")>]
     let ``current branch materialization coordinator rechecks clean gate after pending publication`` () =
         withTempRepo (fun root ->
@@ -21472,17 +21512,24 @@ module WatchTests =
                     (Blake3Hash "post-pending-root-blake3")
 
             let mutable inspectionCount = 0
+            let mutable localWorkFinished = false
 
             let inspectStatus () =
                 inspectionCount <- inspectionCount + 1
 
-                if inspectionCount < 4 then
+                if inspectionCount < 4 || localWorkFinished then
                     Task.FromResult(watchStatusInspection cleanStatus)
                 else
                     Task.FromResult(watchStatusInspection dirtyStatus)
 
             let requestDegradedResync _ = Assert.Fail("New local work must wait for a safe point rather than request degraded resync.")
-            let applyReference _ _ = Task.FromException<unit>(InvalidOperationException("post-pending local work must not apply"))
+            let appliedReferences = ResizeArray<ReferenceId>()
+
+            /// Records which Reference reached the fake client.
+            let applyReference (payload: CurrentBranchReferenceNotification) _ =
+                appliedReferences.Add(payload.ReferenceId)
+                Task.FromResult(())
+
             let diagnostics = ResizeArray<string>()
 
             /// Processes the same notification and checks that it is still waiting.
@@ -21507,6 +21554,17 @@ module WatchTests =
 
                 processAndExpectWaiting ()
 
+                appliedReferences.Count |> should equal 0
+                localWorkFinished <- true
+
+                let resumed =
+                    (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference notification).Result
+
+                resumed.Value.Reason
+                |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied
+
+                appliedReferences.ToArray() |> should equal [| notification.ReferenceId |]
+
                 diagnostics.ToArray()
                 |> should equal [| "safe local Watch point: local Watch status has dirty or pending work" |]
             finally
@@ -21518,7 +21576,7 @@ module WatchTests =
         let error = InvalidOperationException("synthetic connection error")
 
         Watch.signalRConnectionClosedMessage null
-        |> should contain "Live notifications have stopped"
+        |> should equal "SignalR connection closed. Live notifications have stopped."
 
         Watch.signalRConnectionClosedMessage error |> should contain error.Message
 

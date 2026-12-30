@@ -29,12 +29,11 @@ module SelectProjectionParsingTests =
     [<TestCase("CorrelationId")>]
     [<TestCase("EventTime")>]
     [<TestCase("ReturnValue.Value")>]
+    [<TestCase("Container.eRrOr")>]
     let ``metadata paths are rejected`` selector =
         match parse selector with
         | Ok _ -> Assert.Fail($"Expected selector '{selector}' to be rejected.")
-        | Error error ->
-            error.Error
-            |> should contain "cannot read envelope metadata"
+        | Error error -> error.Error |> should contain "cannot read envelope metadata"
 
     /// Verifies that malformed expression selectors are rejected.
     [<TestCase("")>]
@@ -50,9 +49,7 @@ module SelectProjectionParsingTests =
     let ``malformed expression selectors are rejected`` selector =
         match parse selector with
         | Ok _ -> Assert.Fail($"Expected selector '{selector}' to be rejected.")
-        | Error error ->
-            error.CorrelationId
-            |> should equal "corr-select-parse"
+        | Error error -> error.CorrelationId |> should equal "corr-select-parse"
 
     /// Verifies that comma separated multi path selectors are rejected in v1.
     [<Test>]
@@ -63,16 +60,26 @@ module SelectProjectionParsingTests =
             error.Error
             |> should contain "supports only dot-separated ReturnValue property names"
 
-    /// Verifies that project returns selected nested property.
+    /// Verifies that projection refuses a collision even if the declared schema lacked property names.
     [<Test>]
-    let ``project returns selected nested property`` () =
-        match parse "Container.Value" with
+    let ``projection refuses ambiguous JSON properties`` () =
+        match parse "NAME" with
+        | Error error -> Assert.Fail(error.Error)
+        | Ok selector ->
+            match SelectProjection.project "corr-project" selector (dict [ "Name", 1; "name", 2 ]) with
+            | Error error -> error.Error |> should contain "ambiguous"
+            | Ok _ -> Assert.Fail("Neither property matches exactly.")
+
+    /// Verifies that project returns selected nested property.
+    [<TestCase("Container.Value")>]
+    [<TestCase("cOnTaInEr.VALUE")>]
+    let ``project returns selected nested property`` path =
+        match parse path with
         | Error error -> Assert.Fail(error.Error)
         | Ok selector ->
             match SelectProjection.project "corr-project" selector (box {| Container = {| Value = 42 |} |}) with
             | Error error -> Assert.Fail(error.Error)
             | Ok selected ->
-                selected.ValueKind
-                |> should equal JsonValueKind.Number
+                selected.ValueKind |> should equal JsonValueKind.Number
 
                 selected.GetInt32() |> should equal 42

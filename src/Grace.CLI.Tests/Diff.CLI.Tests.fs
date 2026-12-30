@@ -130,6 +130,72 @@ type DiffCommandTests() =
                     ]
         }
 
+    /// Compare fresh text through the shared diff builder and the registered command's loopback response.
+    [<TestCase(2); TestCase(3)>]
+    member _.DiffPrintsContextAndSectionBreaks(firstEdit: int) =
+        /// Leave the last line unterminated and exactly two unchanged lines between edits 12 and 15.
+        let version edited =
+            let lines =
+                [ 1..15 ]
+                |> List.map (fun n ->
+                    if edited && List.contains n [ firstEdit; 10; 12; 15 ] then
+                        $"edited {n}"
+                    else
+                        $"line {n}")
+
+            new MemoryStream(Encoding.UTF8.GetBytes(String.concat "\n" lines))
+
+        let sections = (Grace.Shared.Diff.diffTwoFiles (version false) (version true)).GetAwaiter().GetResult()
+
+        let diff = oneFile "context.txt" [||]
+        let file = diff.FileDiffs[0]
+        diff.FileDiffs[0] <- { file with InlineDiff = sections.InlineDiff }
+        let exitCode, output = runDiff diff
+        Assert.That(exitCode, Is.Zero, output)
+
+        // Keep the change marker and text, ignoring the line number column.
+        let rows =
+            output.ReplaceLineEndings("\n").Split('\n')
+            |> Array.choose (fun row ->
+                if row = "-------" then
+                    Some row
+                elif
+                    row.Length >= 9
+                    && (row.Substring(9).StartsWith("line ") || row.Substring(9).StartsWith("edited "))
+                then
+                    Some(string row[0] + row.Substring(9))
+                else
+                    None)
+            |> Array.toList
+
+        let expected =
+            [
+                " line 1"
+                if firstEdit = 3 then
+                    " line 2"
+                $"-line {firstEdit}"
+                $"+edited {firstEdit}"
+                $" line {firstEdit + 1}"
+                $" line {firstEdit + 2}"
+                "-------"
+                " line 8"
+                " line 9"
+                "-line 10"
+                "+edited 10"
+                " line 11"
+                "-line 12"
+                "+edited 12"
+                " line 13"
+                " line 14"
+                "-------"
+                " line 13"
+                " line 14"
+                "-line 15"
+                "+edited 15"
+            ]
+
+        Assert.That(rows, Is.EqualTo(expected), output)
+
     /// Other people write the files in a diff, so nothing in their text or paths may reach the terminal as a command.
     [<Test>]
     member _.``control characters in a file and its path are printed as visible text``() =

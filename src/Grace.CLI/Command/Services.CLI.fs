@@ -2751,10 +2751,25 @@ module Services =
                     directoryInfo.LastWriteTimeUtc
             )
 
-    /// Processes file additions to a directory
+    /// The indexed paths stay fixed during the file loop. Grouping preserves the snapshot's order for duplicate paths.
+    let private fileParentCandidates (index: GraceIndex) =
+        let snapshot = lazy index.Values
+        let byPath = lazy (snapshot.Value.ToLookup((fun dv -> dv.RelativePath), StringComparer.Ordinal))
+
+        // Grouping 10,000 parents costs about 15 Values snapshots. Reuse one snapshot directly for small batches.
+        let mutable directSearchesLeft = 16
+
+        fun (path: RelativePath) ->
+            if directSearchesLeft = 0 then
+                byPath.Value[path]
+            else
+                directSearchesLeft <- directSearchesLeft - 1
+                snapshot.Value :> IEnumerable<LocalDirectoryVersion>
+
+    /// Adds a file to the changed parent or the first matching indexed parent.
     let private processFileAddition
         (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
-        (newGraceStatus: GraceStatus)
+        (parentCandidates: RelativePath -> IEnumerable<LocalDirectoryVersion>)
         (difference: FileSystemDifference)
         =
         task {
@@ -2768,7 +2783,7 @@ module Services =
                 if changedDirectoryVersions.TryGetValue(relativeDirectoryPath, &changedDirectoryVersion) then
                     changedDirectoryVersion
                 else
-                    newGraceStatus.Index.Values.FirstOrDefault((fun dv -> dv.RelativePath = relativeDirectoryPath), LocalDirectoryVersion.Default)
+                    (parentCandidates relativeDirectoryPath).FirstOrDefault((fun dv -> dv.RelativePath = relativeDirectoryPath), LocalDirectoryVersion.Default)
 
             match! createLocalFileVersion fileInfo with
             | Some fileVersion ->
@@ -2781,10 +2796,10 @@ module Services =
             | None -> ()
         }
 
-    /// Processes file changes (updates)
+    /// Checks changed values before looking for the first matching indexed parent.
     let private processFileChange
         (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
-        (newGraceStatus: GraceStatus)
+        (parentCandidates: RelativePath -> IEnumerable<LocalDirectoryVersion>)
         (difference: FileSystemDifference)
         =
         task {
@@ -2799,7 +2814,7 @@ module Services =
                 if alreadyChanged.DirectoryVersionId <> Guid.Empty then
                     alreadyChanged
                 else
-                    newGraceStatus.Index.Values.First(fun dv -> dv.RelativePath = relativeDirectoryPath)
+                    (parentCandidates relativeDirectoryPath).First(fun dv -> dv.RelativePath = relativeDirectoryPath)
 
             let existingFileIndex = directoryVersion.Files.FindIndex(fun file -> file.RelativePath = difference.RelativePath)
             let existingFileVersion = directoryVersion.Files[existingFileIndex]
@@ -2820,17 +2835,17 @@ module Services =
             | None -> ()
         }
 
-    /// Processes file deletions
+    /// Removes the file only when exactly one indexed parent matches.
     let private processFileDeletion
         (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
-        (newGraceStatus: GraceStatus)
+        (parentCandidates: RelativePath -> IEnumerable<LocalDirectoryVersion>)
         (difference: FileSystemDifference)
         =
 
         let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, difference.RelativePath))
         let relativeDirectoryPath = normalizeFilePath (getLocalRelativeDirectory fileInfo.DirectoryName (Current().RootDirectory))
 
-        let directoryVersion = newGraceStatus.Index.Values.Where(fun dv -> dv.RelativePath = relativeDirectoryPath).ToList()
+        let directoryVersion = (parentCandidates relativeDirectoryPath).Where(fun dv -> dv.RelativePath = relativeDirectoryPath).ToList()
 
         match directoryVersion.Count with
         | 0 -> ()
@@ -3127,11 +3142,13 @@ module Services =
                 processDirectoryDeletion changedDirectoryVersions newGraceStatus deletedDirectory
 
             // Process file changes (Add/Change/Delete)
+            let parentCandidates = fileParentCandidates newGraceStatus.Index
+
             for difference in differences.Where(fun d -> isFileChange d) do
                 match difference.DifferenceType with
-                | Add -> do! processFileAddition changedDirectoryVersions newGraceStatus difference
-                | Change -> do! processFileChange changedDirectoryVersions newGraceStatus difference
-                | Delete -> processFileDeletion changedDirectoryVersions newGraceStatus difference
+                | Add -> do! processFileAddition changedDirectoryVersions parentCandidates difference
+                | Change -> do! processFileChange changedDirectoryVersions parentCandidates difference
+                | Delete -> processFileDeletion changedDirectoryVersions parentCandidates difference
 
             // Recursively process changed directories from leaf to root
             let newDirectoryVersions = List<LocalDirectoryVersion>()

@@ -28,7 +28,7 @@ fn reject<T: DeserializeOwned>(mut body: Value, path: &str, wrong: &str) {
     assert!(error.to_string().contains(wrong), "{path}: {error}");
 }
 
-/// Check both providers and the status. Issue #1757 leaves RepositoryType unmapped.
+/// Check both storage providers, repository status, and the case of the RepositoryType token.
 #[test]
 fn repository() {
     let bodies = vectors();
