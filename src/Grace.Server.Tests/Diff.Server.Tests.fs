@@ -135,11 +135,7 @@ type DiffServer() =
                     Assert.That(error.CorrelationId, Is.Not.Empty)
                 }
 
-            for id in
-                [
-                    Guid.NewGuid()
-                    upload.DirectoryVersionId
-                ] do
+            for id in [ Guid.NewGuid(); upload.DirectoryVersionId ] do
                 do! compareAsync visible.DirectoryVersionId id
                 do! compareAsync id visible.DirectoryVersionId
 
@@ -324,6 +320,63 @@ type DiffServer() =
             Assert.That((deserialize<GraceError> scopedBody).Error, Does.Contain("No DirectoryVersion matched Blake3Hash1 prefix"))
         }
 
+    /// Check ordered sections in both panes after the server compares two newly saved versions.
+    [<TestCase(2); TestCase(3)>]
+    member _.DiffReturnsContextInBothPanes(firstEdit: int) =
+        task {
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffContext"
+            let path = "notes/context.txt"
+            let changes = [ firstEdit; 10; 12; 15 ]
+
+            /// Save a new root without a newline after the last edit.
+            let save edited =
+                task {
+                    let text =
+                        [ 1..15 ]
+                        |> List.map (fun n -> if edited && List.contains n changes then $"edited {n}" else $"line {n}")
+                        |> String.concat "\n"
+
+                    let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId path text
+                    let child = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId "notes" file
+                    let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ child ]
+                    do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ child; root ]
+                    return root.DirectoryVersionId
+                }
+
+            let! first = save false
+            let! second = save true
+            let parameters = DiffServerTestHelpers.getDiffParameters repositoryId first second
+            use! response = Client.PostAsync("/diff/getDiff", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            let diff = (deserialize<GraceReturnValue<DiffDto>> body).ReturnValue
+
+            let file = diff.FileDiffs |> Seq.find (fun entry -> entry.RelativePath = path)
+
+            /// Keep the section boundaries so flattening the overlapping context fails the assertion.
+            let checkPane name edited (sections: seq<DiffPlex.DiffBuilder.Model.DiffPiece[]>) =
+                let actual =
+                    sections
+                    |> Seq.map (fun section -> [ for row in section -> row.Type, row.Text ])
+                    |> Seq.toList
+
+                let expected =
+                    [ [ 1 .. firstEdit + 2 ]; [ 8..14 ]; [ 13..15 ] ]
+                    |> List.map (
+                        List.map (fun n ->
+                            if List.contains n changes then
+                                DiffPlex.DiffBuilder.Model.ChangeType.Modified, (if edited then $"edited {n}" else $"line {n}")
+                            else
+                                DiffPlex.DiffBuilder.Model.ChangeType.Unchanged, $"line {n}")
+                    )
+
+                Assert.That(actual, Is.EqualTo(expected), $"Unexpected sections in {name}")
+
+            checkPane "SideBySideOld" false file.SideBySideOld
+            checkPane "SideBySideNew" true file.SideBySideNew
+        }
+
     /// A file that became binary is stored as ContentBlocks, so no whole-file blob exists for the Diff to read. The Diff must
     /// still report that file as binary, with its hashes and no text, and still show the changed lines of the text file beside it.
     [<Test>]
@@ -406,29 +459,19 @@ type DiffServer() =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-            let diff =
-                (deserialize<GraceReturnValue<DiffDto>> body)
-                    .ReturnValue
+            let diff = (deserialize<GraceReturnValue<DiffDto>> body).ReturnValue
 
-            let binary =
-                diff.FileDiffs
-                |> Seq.find (fun fileDiff -> fileDiff.RelativePath = imagePath)
+            let binary = diff.FileDiffs |> Seq.find (fun fileDiff -> fileDiff.RelativePath = imagePath)
 
             Assert.That(binary.IsBinary, Is.True)
 
-            Assert.That(
-                [| binary.FileSha1; binary.FileSha2 |],
-                Is.EquivalentTo [| placeholder.Sha256Hash
-                                   picture.Sha256Hash |]
-            )
+            Assert.That([| binary.FileSha1; binary.FileSha2 |], Is.EquivalentTo [| placeholder.Sha256Hash; picture.Sha256Hash |])
 
             Assert.That(binary.InlineDiff, Is.Empty)
             Assert.That(binary.SideBySideOld, Is.Empty)
             Assert.That(binary.SideBySideNew, Is.Empty)
 
-            let notes =
-                diff.FileDiffs
-                |> Seq.find (fun fileDiff -> fileDiff.RelativePath = notesPath)
+            let notes = diff.FileDiffs |> Seq.find (fun fileDiff -> fileDiff.RelativePath = notesPath)
 
             let changedLines =
                 notes.InlineDiff
@@ -440,9 +483,5 @@ type DiffServer() =
 
             Assert.That(notes.IsBinary, Is.False)
 
-            Assert.That(
-                changedLines,
-                Is.EquivalentTo [| "old line"
-                                   "new line" |]
-            )
+            Assert.That(changedLines, Is.EquivalentTo [| "old line"; "new line" |])
         }

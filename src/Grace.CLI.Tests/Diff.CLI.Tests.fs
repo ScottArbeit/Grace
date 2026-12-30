@@ -130,6 +130,72 @@ type DiffCommandTests() =
                     ]
         }
 
+    /// Compare fresh text through the shared diff builder and the registered command's loopback response.
+    [<TestCase(2); TestCase(3)>]
+    member _.DiffPrintsContextAndSectionBreaks(firstEdit: int) =
+        /// Leave the last line unterminated and exactly two unchanged lines between edits 12 and 15.
+        let version edited =
+            let lines =
+                [ 1..15 ]
+                |> List.map (fun n ->
+                    if edited && List.contains n [ firstEdit; 10; 12; 15 ] then
+                        $"edited {n}"
+                    else
+                        $"line {n}")
+
+            new MemoryStream(Encoding.UTF8.GetBytes(String.concat "\n" lines))
+
+        let sections = (Grace.Shared.Diff.diffTwoFiles (version false) (version true)).GetAwaiter().GetResult()
+
+        let diff = oneFile "context.txt" [||]
+        let file = diff.FileDiffs[0]
+        diff.FileDiffs[0] <- { file with InlineDiff = sections.InlineDiff }
+        let exitCode, output = runDiff diff
+        Assert.That(exitCode, Is.Zero, output)
+
+        // Keep the change marker and text, ignoring the line number column.
+        let rows =
+            output.ReplaceLineEndings("\n").Split('\n')
+            |> Array.choose (fun row ->
+                if row = "-------" then
+                    Some row
+                elif
+                    row.Length >= 9
+                    && (row.Substring(9).StartsWith("line ") || row.Substring(9).StartsWith("edited "))
+                then
+                    Some(string row[0] + row.Substring(9))
+                else
+                    None)
+            |> Array.toList
+
+        let expected =
+            [
+                " line 1"
+                if firstEdit = 3 then
+                    " line 2"
+                $"-line {firstEdit}"
+                $"+edited {firstEdit}"
+                $" line {firstEdit + 1}"
+                $" line {firstEdit + 2}"
+                "-------"
+                " line 8"
+                " line 9"
+                "-line 10"
+                "+edited 10"
+                " line 11"
+                "-line 12"
+                "+edited 12"
+                " line 13"
+                " line 14"
+                "-------"
+                " line 13"
+                " line 14"
+                "-line 15"
+                "+edited 15"
+            ]
+
+        Assert.That(rows, Is.EqualTo(expected), output)
+
     /// Other people write the files in a diff, so nothing in their text or paths may reach the terminal as a command.
     [<Test>]
     member _.``control characters in a file and its path are printed as visible text``() =
@@ -261,7 +327,7 @@ type DiffWithReferenceCommandTests() =
 
     /// Gives `action` a temporary working directory whose one file is already in local status, and the requests the
     /// server received. `respond` can replace the status code and body for a route.
-    let withServer (respond: string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
+    let withRequestHandler (respond: string -> string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-diff-reference-tests-{Guid.NewGuid():N}")
         let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
         let configurationPath = Path.Combine(graceDirectory, Constants.GraceConfigFileName)
@@ -327,7 +393,7 @@ type DiffWithReferenceCommandTests() =
                         requests.Enqueue(route.ToLowerInvariant(), body)
 
                         let status, answer =
-                            respond (route.ToLowerInvariant())
+                            respond (route.ToLowerInvariant()) body
                             |> Option.defaultWith (fun () -> success route body)
 
                         response.StatusCode <- status
@@ -376,6 +442,9 @@ type DiffWithReferenceCommandTests() =
             resetConfiguration ()
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
             Directory.Delete(root, true)
+
+    /// Most tests only need the route to choose a reply.
+    let withServer respond action = withRequestHandler (fun route _ -> respond route) action
 
     /// Runs one diff command with JSON output.
     let runJson (verb: string) = run [| "diff"; verb; "--output"; "Json" |]
@@ -502,6 +571,70 @@ type DiffWithReferenceCommandTests() =
                 runJson "commit" |> assertJsonError "tracked.txt"
                 Assert.That(routes requests, Does.Not.Contain "/branch/save")
                 Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// With Watch stopped, the first comparison shows the edit and the next one uses the new Save.
+    [<Test>]
+    member _.``diff save displays a tracked edit once and leaves clean files alone``() =
+        let mutable latestRoot = Guid.Empty
+
+        /// Remember each successful Save and compare the roots the CLI actually requested.
+        let respond route body =
+            match route with
+            | "/branch/getsaves" ->
+                let reference = { ReferenceDto.Default with ReferenceType = Save; DirectoryId = latestRoot }
+                Some(200, serialize (GraceReturnValue.Create [| reference |] "server"))
+            | "/branch/save" ->
+                latestRoot <- (deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters> body).DirectoryVersionId
+                None
+            | "/diff/getdiff" ->
+                let request = deserialize<GetDiffParameters> body
+
+                let diff =
+                    if request.DirectoryVersionId1 = request.DirectoryVersionId2 then
+                        DiffDto.Default
+                    else
+                        { DiffDto.Default with
+                            HasDifferences = true
+                            Differences =
+                                List
+                                    [
+                                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "tracked.txt"
+                                    ]
+                        }
+
+                Some(200, serialize (GraceReturnValue.Create diff "server"))
+            | _ -> None
+
+        withRequestHandler respond (fun root requests ->
+            let original = (Services.readGraceStatusFile ()).GetAwaiter().GetResult().RootDirectoryId
+            Assert.That(original, Is.Not.EqualTo Guid.Empty)
+            latestRoot <- original
+
+            /// Check the displayed result, the exact pair of roots and the number of new Saves for this invocation.
+            let compareFiles (expectedRoot: Guid) (expectedSaves: int) (expectedText: string) =
+                requests.Clear()
+                let code, output, error = run [| "diff"; "save" |]
+                Assert.That(code, Is.Zero, output + error)
+                Assert.That(output, Does.Contain expectedText)
+                let saves = routes requests |> Array.filter ((=) "/branch/save")
+                Assert.That(saves.Length, Is.EqualTo expectedSaves)
+
+                let request =
+                    requests
+                    |> Seq.filter (fun (route, _) -> route = "/diff/getdiff")
+                    |> Seq.exactlyOne
+                    |> snd
+                    |> deserialize<GetDiffParameters>
+
+                Assert.That(request.DirectoryVersionId1, Is.EqualTo expectedRoot)
+                Assert.That(request.DirectoryVersionId2, Is.EqualTo latestRoot)
+
+            compareFiles original 0 "No differences found."
+            File.WriteAllText(Path.Combine(root, "tracked.txt"), "edited tracked content")
+            compareFiles original 1 "Change tracked.txt"
+            Assert.That(latestRoot, Is.Not.EqualTo original)
+            Assert.That(latestRoot, Is.Not.EqualTo Guid.Empty)
+            compareFiles latestRoot 0 "No differences found.")
 
     /// Normal output still prints the diff as text.
     [<Test>]
