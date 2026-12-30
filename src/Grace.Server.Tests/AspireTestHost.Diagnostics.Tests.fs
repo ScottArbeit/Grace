@@ -920,6 +920,74 @@ type DependencyExitDuringStartTests() =
                 Assert.That(attempts, Is.EqualTo 1)
             })
 
+    /// The SQL-only host has no Grace.Server wait. A crashed parent may fail the database before the sweep,
+    /// a database failure alone must surface, and a second exit must stop after disposing both attempts.
+    [<TestCase(true, false)>]
+    [<TestCase(true, true)>]
+    [<TestCase(false, false)>]
+    member _.DirectOperationsStartRetriesOnlyAnExitedSqlServer(crash: bool, repeat: bool) =
+        task {
+            let mutable attempts = 0
+            let mutable disposed = 0
+            let mutable sweeps = 0
+            let failed = snapshot KnownResourceStates.FailedToStart Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+
+            let attempt () =
+                task {
+                    Assert.That(disposed, Is.EqualTo attempts)
+                    attempts <- attempts + 1
+                    let failing = attempts = 1 || repeat
+                    let parent = if crash && failing then exited else healthy
+                    let database = if failing then failed else healthy
+
+                    try
+                        do!
+                            duringStartWithTimeoutAsync (TimeSpan.FromMinutes 1.0) false parent database (fun start _ _ _ notifications ->
+                                task {
+                                    use deadline = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 10.0)
+                                    do! AspireTestHost.startOperationsAsync notifications (fun () -> start) deadline.Token
+                                    sweeps <- sweeps + 1
+                                })
+                    finally
+                        disposed <- disposed + 1
+                }
+
+            let mutable failure = None
+
+            try
+                do! AspireTestHost.retryOnceAfterSqlServerExitAsync attempt
+            with ex ->
+                failure <- Some ex
+
+            Assert.That(attempts, Is.EqualTo(if crash then 2 else 1))
+            Assert.That(disposed, Is.EqualTo attempts)
+            Assert.That(sweeps, Is.EqualTo(if crash && not repeat then 1 else 0))
+
+            if repeat then
+                Assert.That(failure.Value, Is.TypeOf<AspireTestHost.SqlServerExitedException>())
+                Assert.That(failure.Value.InnerException, Is.TypeOf<DistributedApplicationException>())
+            elif not crash then
+                Assert.That(failure.Value, Is.TypeOf<DistributedApplicationException>())
+            else
+                Assert.That(failure.IsNone, Is.True)
+        }
+
+    /// A startup error reported after cancellation must survive even if SQL Server has already exited.
+    [<Test>]
+    member _.DirectOperationsStartPreservesFailureAfterCancellation() =
+        duringStartWithTimeoutAsync (TimeSpan.FromMinutes 1.0) false exited unhealthy (fun start _ _ _ notifications ->
+            task {
+                do! start
+                let failure = DistributedApplicationException("Startup failed after cancellation.")
+                let cancelled = Threading.CancellationToken(true)
+
+                let! reported =
+                    Assert.ThrowsAsync<DistributedApplicationException>(fun () ->
+                        AspireTestHost.startOperationsAsync notifications (fun () -> Task.FromException failure) cancelled :> Task)
+
+                Assert.That(reported, Is.SameAs failure)
+            })
+
     /// An observed exit during the wait still reaches the existing retry. Each attempt gets a fresh guard.
     [<Test>]
     member _.AnExitBeforeTheDeadlineStillRetriesOnce() =
