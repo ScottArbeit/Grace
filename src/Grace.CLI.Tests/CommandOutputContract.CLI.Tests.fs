@@ -198,6 +198,8 @@ module CommandOutputContractRegistryTests =
 
     /// Reading a Diff contract does not require a version or Tag to compare.
     [<SetUICulture("es-ES")>]
+    [<TestCase("blake3", "schema")>]
+    [<TestCase("blake3", "examples")>]
     [<TestCase("directoryid", "schema")>]
     [<TestCase("directoryid", "examples")>]
     [<TestCase("sha", "schema")>]
@@ -211,6 +213,14 @@ module CommandOutputContractRegistryTests =
         let root = document.RootElement
         Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
         Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo($"diff.{command}"))
+
+    /// Ordinary comparisons still require both BLAKE3 hashes.
+    [<Test>]
+    let ``diff blake3 requires both hashes for execution`` () =
+        let result = GraceCommand.fullRootCommand.Value.Parse([| "diff"; "blake3" |])
+        let messages = result.Errors |> Seq.map (fun error -> error.Message) |> String.concat "\n"
+        Assert.That(messages, Does.Contain("--blake3-hash-1"))
+        Assert.That(messages, Does.Contain("--blake3-hash-2"))
 
     /// These commands must describe their current support without running a Branch operation or replaying history.
     [<TestCase("branch", "rebase")>]
@@ -232,6 +242,8 @@ module CommandOutputContractRegistryTests =
                 Assert.That(root.GetProperty("Examples").GetArrayLength(), Is.Positive)
 
     /// Bad input and unrelated required options still block introspection.
+    [<TestCase("diff", "blake3", "--schema", "--blake3-hash-1=invalid", "--blake3-hash-1")>]
+    [<TestCase("diff", "blake3", "--examples", "--blake3-hash-2", "--blake3-hash-2")>]
     [<TestCase("diff", "directoryid", "--schema", "--directory-version-id-1=invalid", "invalid")>]
     [<TestCase("diff", "sha", "--examples", "--sha256-hash-1", "--sha256-hash-1")>]
     [<TestCase("diff", "tag", "--schema", "--tag", "--tag")>]

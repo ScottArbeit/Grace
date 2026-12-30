@@ -5368,18 +5368,6 @@ module Services =
         | :? string as s -> s
         | _ -> String.Empty
 
-    /// Gets the ActorName from an Orleans grain's RequestContext.
-    let getActorName () =
-        match RequestContext.Get(Constants.ActorNameProperty) with
-        | :? string as s -> s
-        | _ -> String.Empty
-
-    /// Gets the CurrentCommand from an Orleans grain's RequestContext.
-    let getCurrentCommand () =
-        match RequestContext.Get(Constants.CurrentCommandProperty) with
-        | :? string as s -> s
-        | _ -> String.Empty
-
     /// Gets the RepositoryId that the caller's actor proxy set in the Orleans RequestContext. A missing value raises,
     ///   because an empty RepositoryId would silently read and write state in the wrong partition.
     let getRepositoryId () =

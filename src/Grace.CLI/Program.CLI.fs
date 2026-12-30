@@ -281,6 +281,8 @@ module GraceCommand =
             | "branch.enable-tag", OptionName.Enabled
             | "branch.enable-external", OptionName.Enabled
             | "branch.enable-auto-rebase", OptionName.Enabled
+            | "diff.blake3", OptionName.Blake3Hash1
+            | "diff.blake3", OptionName.Blake3Hash2
             | "diff.directoryid", OptionName.DirectoryVersionId1
             | "diff.sha", OptionName.Sha256Hash1
             | "diff.tag", OptionName.Tag
