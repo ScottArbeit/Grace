@@ -2486,6 +2486,81 @@ module HelpDoesNotReadConfigTests =
                 standardOut |> should equal String.Empty
                 standardError |> should contain message)
 
+    /// Every way to write the output option picks the same error output, whether it is typed or read from a response file.
+    [<Test>]
+    let ``each output form controls parse errors and handler exceptions``
+        ([<Values("--output {0}", "--output={0}", "--output:{0}", "-o {0}", "-o={0}", "-o:{0}", "-o{0}")>] form: string)
+        ([<Values("Json", "Normal")>] value: string)
+        ([<Values>] response: bool)
+        =
+        withTempDir (fun root ->
+            let output = form.Replace("{0}", value).Split(' ')
+
+            let outputArgs =
+                if response then
+                    let responseFile = Path.Combine(root, "output.rsp")
+                    File.WriteAllLines(responseFile, output)
+                    [| $"@{responseFile}" |]
+                else
+                    output
+
+            let args = [| "alias"; "list"; yield! outputArgs; "--correlation-id"; "corr-output-form" |]
+            let message = "Synthetic list failure"
+            let invalidOption = "--unknown-display-option"
+
+            /// Runs the arguments with a handler that always fails.
+            let run = runWithCountingHandler (fun _ -> invalidOp message)
+
+            /// Reads the only JSON error on stdout, and checks its correlation ID.
+            let readOnlyError standardOut standardError =
+                standardError |> should equal String.Empty
+                use document = parseJsonOutput standardOut
+
+                document.RootElement.GetProperty("CorrelationId").GetString()
+                |> should equal "corr-output-form"
+
+                document.RootElement.GetProperty("Error").GetString()
+
+            let parseExit, parseOut, parseError, parseCalls = run [| yield! args; invalidOption |]
+            let handlerExit, handlerOut, handlerError, handlerCalls = run args
+            parseCalls |> should equal 0
+            handlerCalls |> should equal 1
+
+            if value = "Json" then
+                parseExit |> should equal -1
+                readOnlyError parseOut parseError |> should contain invalidOption
+                handlerExit |> should equal -1
+
+                readOnlyError handlerOut handlerError |> should equal "The command failed."
+            else
+                parseExit |> should equal 1
+                parseError |> should contain invalidOption
+                parseOut |> should contain "alias list [options]"
+                handlerExit |> should equal 1
+                handlerOut |> should equal String.Empty
+                handlerError |> should contain message)
+
+    /// Text given to an option reaches the handler exactly as typed. `--source` is an ordinary text option on every command.
+    [<TestCase("--source|--Force now works on Windows", "--Force now works on Windows")>]
+    [<TestCase("--source|--Force", "--Force")>]
+    [<TestCase("--source:Fix Login", "Fix Login")>]
+    [<TestCase("--source:Fix=Login", "Fix=Login")>]
+    [<TestCase("--source=Fix:Login", "Fix:Login")>]
+    let ``option text reaches the handler as typed`` (option: string) (expected: string) =
+        withTempDir (fun _ ->
+            let mutable received = None
+
+            /// Keeps the text the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(parseResult.GetValue(Common.Options.source))
+                0
+
+            let exitCode, _, standardError, handlerCalls = runWithCountingHandler handler [| "alias"; "list"; yield! option.Split('|') |]
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            received |> should equal (Some expected))
+
     /// System.CommandLine returns 1 without a diagnostic when the handler observes cancellation.
     [<TestCase("Json")>]
     [<TestCase("Normal")>]
