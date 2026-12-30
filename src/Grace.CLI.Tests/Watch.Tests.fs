@@ -15730,6 +15730,30 @@ module WatchTests =
             updateCalls |> should equal 1
             uploadCalls |> should equal 0)
 
+    /// Starting in src must upload only the edited README even when the repository root has one too.
+    [<Test>]
+    let ``startup from src uploads only the edited src README`` () =
+        withTempRepo (fun root ->
+            let src = Directory.CreateDirectory(Path.Combine(root, "src")).FullName
+            let edited = Path.Combine(src, "README.md")
+            File.WriteAllText(Path.Combine(root, "README.md"), "unchanged")
+            File.WriteAllText(edited, "edited")
+            Environment.CurrentDirectory <- src
+
+            let uploads = List<string>()
+
+            /// Record each upload attempt before reading the file so a failed first attempt is visible.
+            let upload _ filePath =
+                let fullPath = $"{filePath}"
+                uploads.Add(fullPath)
+                recordUploadedFileVersion fullPath
+                Task.FromResult(())
+
+            Watch.queueStartupDifferenceForWatch (FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "src/README.md")
+            processPendingWatchWorkWithUploadForTest upload
+
+            uploads |> Seq.toArray |> should equal [| edited |])
+
     /// Verifies that startup-derived file differences use the shared apply seam without rescanning.
     [<Test>]
     let ``startup file difference applies pre-derived differences without scan-oriented update`` () =
