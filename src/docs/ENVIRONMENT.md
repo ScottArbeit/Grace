@@ -401,9 +401,10 @@ counter/workflow snapshots remain responsible for correctness.
 
 ### Pub/Sub Routing
 
-- `grace__pubsub__system`: Pub/sub provider selector (for example, `AzureServiceBus`). If it is unset, blank, or not a
-  provider name Grace recognizes, `Grace.Server` starts with event publishing off and logs
-  `Grace pub-sub: provider UnknownPubSubProvider.`
+- `grace__pubsub__system`: Pub/sub provider selector. Set it to `AzureServiceBus` for a working server. If it is unset,
+  blank, or not a provider name Grace recognizes, `Grace.Server` still starts and logs
+  `Grace pub-sub: provider UnknownPubSubProvider.` Event publishing is then off, and ordinary Repository work, such as
+  creating a Repository or saving changes, doesn't work.
 
 ### Auth (OIDC / Auth0)
 
