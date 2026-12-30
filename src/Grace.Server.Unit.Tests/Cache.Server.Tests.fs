@@ -36,9 +36,9 @@ type CachePermitTests() =
             String.replicate 64 "a"
         )
 
-    /// A read failure after successful binding must not be reported as a permit rejection.
-    [<Test>]
-    member _.``redeem reports a failed repository read without disclosing its details``() =
+    /// Only a storage failure changes the response after successful binding.
+    [<TestCase(true, 500); TestCase(false, 403)>]
+    member _.``redeem distinguishes repository reads from later failures``(failRead: bool, expectedStatus: int) =
         task {
             use key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
             let permit = Cache.createPermitForTest "user-1" (publicJwk key) artifact (DateTimeOffset.UtcNow.AddMinutes(1.0))
@@ -67,8 +67,13 @@ type CachePermitTests() =
                     member _.Dispose() = ()
                 }
 
+            let mutable evaluatorRequests = 0
+
             use services =
                 ServiceCollection()
+                    .AddSingleton<IGracePermissionEvaluator>(fun _ ->
+                        evaluatorRequests <- evaluatorRequests + 1
+                        raise (InvalidOperationException("private evaluator detail")))
                     .AddSingleton<ILoggerProvider>(provider)
                     .AddLogging()
                     .AddGiraffe()
@@ -86,21 +91,32 @@ type CachePermitTests() =
             context.Response.Body <- response
             let mutable reads = 0
 
-            let failRead _ _ _ =
+            let readRepository _ _ _ =
                 reads <- reads + 1
-                raise (IOException("private read detail"))
 
-            let! _ = Cache.redeemWith failRead earlyReturn context
+                if failRead then
+                    raise (IOException("private read detail"))
+
+                System.Threading.Tasks.Task.FromResult(Ok Grace.Types.Repository.RepositoryDto.Default)
+
+            let! _ = Cache.redeemWith readRepository earlyReturn context
             Assert.That(reads, Is.EqualTo(1))
-            Assert.That(context.Response.StatusCode, Is.EqualTo(500))
+            Assert.That(evaluatorRequests, Is.EqualTo(if failRead then 0 else 1))
+            Assert.That(context.Response.StatusCode, Is.EqualTo(expectedStatus))
             let message = Encoding.UTF8.GetString(response.ToArray())
-            Assert.That(message, Does.Contain("Cache redemption failed."))
+            Assert.That(message, Does.Not.Contain("private evaluator detail"))
             Assert.That(message, Does.Not.Contain("private read detail"))
             Assert.That(message, Does.Not.Contain(permit))
-            Assert.That(errors.Count, Is.EqualTo(1))
-            Assert.That(errors[0], Does.Contain("IOException"))
-            Assert.That(errors[0], Does.Not.Contain("private read detail"))
-            Assert.That(errors[0], Does.Not.Contain(permit))
+
+            if failRead then
+                Assert.That(message, Does.Contain("Cache redemption failed."))
+                Assert.That(errors.Count, Is.EqualTo(1))
+                Assert.That(errors[0], Does.Contain("IOException"))
+                Assert.That(errors[0], Does.Not.Contain("private read detail"))
+                Assert.That(errors[0], Does.Not.Contain(permit))
+            else
+                Assert.That(message, Does.Contain("Permit validation failed."))
+                Assert.That(errors, Is.Empty)
         }
 
     /// Confirms only the bound process key can redeem the unaltered permit before Server-clock expiry.

@@ -349,7 +349,8 @@ module Cache =
     let internal redeemWith (loadArtifact: Guid -> Guid -> string -> Threading.Tasks.Task<Result<RepositoryDto, string>>) : HttpHandler =
         fun next context ->
             task {
-                let mutable permitVerified = false
+                // Only exceptions during repository and ZIP reads change the existing refusal response.
+                let mutable readingStorage = false
 
                 try
                     let! parameters = context |> parse<RedeemDirectoryVersionZipFillParameters>
@@ -374,18 +375,24 @@ module Cache =
                             else
                                 let repositoryId = Guid.Parse(payload.Artifact.RepositoryId)
                                 let directoryVersionId = Guid.Parse(payload.Artifact.DirectoryVersionId)
-                                permitVerified <- true
+                                let correlationId = getCorrelationId context
+                                readingStorage <- true
+                                let! loaded = loadArtifact repositoryId directoryVersionId correlationId
+                                readingStorage <- false
 
-                                match! loadArtifact repositoryId directoryVersionId (getCorrelationId context) with
+                                match loaded with
                                 | Error _ -> return! forbidden "Permit binding failed." next context
                                 | Ok repository ->
                                     match! revalidateUserAccess context payload repository directoryVersionId with
                                     | Error refusal -> return! refusal next context
                                     | Ok() ->
-                                        let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId (getCorrelationId context)
-                                        let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
+                                        let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
+                                        readingStorage <- true
+                                        let! sourceUri = directoryProxy.GetZipFileUri(correlationId)
+                                        let! descriptor = readArtifact repositoryId directoryVersionId sourceUri
+                                        readingStorage <- false
 
-                                        match! readArtifact repositoryId directoryVersionId sourceUri with
+                                        match descriptor with
                                         | Ok current when current = payload.Artifact ->
                                             do! enterPostDescriptorTestGate context
 
@@ -408,7 +415,7 @@ module Cache =
                 with ex ->
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
                     | Some unavailable -> return! unavailable next context
-                    | None when permitVerified -> return! redemptionFailure context (ex.GetType().Name)
+                    | None when readingStorage -> return! redemptionFailure context (ex.GetType().Name)
                     | None -> return! forbidden "Permit validation failed." next context
             }
 
