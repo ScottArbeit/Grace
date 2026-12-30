@@ -25,14 +25,10 @@ open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
-open System.Runtime.Serialization
 open System.Text
 open System.Threading.Tasks
-open System.Text.Json
-open FSharpPlus.Data.MultiMap
 open System.Threading
 
 /// Groups Orleans actor helpers for branch keys, proxies, state, or workflow transitions.
@@ -971,8 +967,6 @@ module Branch =
                     else
                         RequestContext.Set(forwardingKey, previous)
             }
-
-        let mutable currentCommand = String.Empty
 
         /// Set by MarkForRecompute, which may run while another request is suspended. Refresh consumes it, so a mark
         /// never changes the DTO, command or correlation of a request in flight, and survives any rebuild that started
@@ -2259,7 +2253,6 @@ module Branch =
                 }
 
             task {
-                currentCommand <- getDiscriminatedUnionCaseName command
                 this.correlationId <- metadata.CorrelationId
 
                 match command with
