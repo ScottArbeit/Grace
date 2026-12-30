@@ -124,12 +124,7 @@ type PromotionSetCommandValidationTests() =
         let hiddenNotBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError false hiddenNotBlocked correlationId
         let missingError = PromotionSet.tryGetConflictResolutionPrecheckError false PromotionSetDto.Default correlationId
 
-        for error in
-            [
-                hiddenBlockedError
-                hiddenNotBlockedError
-                missingError
-            ] do
+        for error in [ hiddenBlockedError; hiddenNotBlockedError; missingError ] do
             match error with
             | Option.Some graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet does not exist."))
             | Option.None -> Assert.Fail("Expected hidden or missing conflict resolution to return the missing-equivalent error.")
@@ -165,6 +160,45 @@ type PromotionSetCommandValidationTests() =
         match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply([], Option.None)) metadata with
         | Ok _ -> Assert.Fail("Expected apply validation to fail for running PromotionSet.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is already running."))
+
+    /// Only Apply can reuse the unfinished attempt's correlation. An interrupted computation cannot resume as Apply.
+    [<Test>]
+    member _.ResumeRequiresTheCurrentComputedApply() =
+        let root = Guid.NewGuid()
+
+        let step: PromotionSetStep =
+            {
+                StepId = Guid.NewGuid()
+                Order = 0
+                OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = root }
+                OriginalBasePromotionReferenceId = Guid.NewGuid()
+                OriginalBaseDirectoryVersionId = Guid.NewGuid()
+                ComputedAgainstBaseDirectoryVersionId = Guid.NewGuid()
+                AppliedDirectoryVersionId = root
+                ConflictSummaryArtifactId = Option.None
+                ConflictStatus = StepConflictStatus.NoConflicts
+            }
+
+        let dto = { existingPromotionSet PromotionSetStatus.Running StepsComputationStatus.Computed with Steps = [ step ] }
+
+        let started: PromotionSet.StoredPromotionSetEvent =
+            { Event = ApplyStarted; Metadata = createMetadata "apply"; BlockedDetails = System.Text.Json.Serialization.Skippable.Skip }
+
+        let computing = { started with Event = RecomputeStarted root; Metadata = createMetadata "compute" }
+        let apply = PromotionSetCommand.Apply([], Option.None)
+
+        let check events state command correlation =
+            PromotionSet.validateCommandForState events state command (createMetadata correlation)
+            |> Result.isOk
+
+        Assert.That(check [ computing; started ] dto apply "compute", Is.False)
+        let other = { started with Metadata = { started.Metadata with Principal = "other" } }
+        Assert.That(check [ other ] dto apply "apply", Is.False)
+        Assert.That(check [ started ] dto (PromotionSetCommand.UpdateInputPromotions []) "apply", Is.False)
+        Assert.That(check [ started ] { dto with Steps = [] } apply "fresh", Is.False)
+        Assert.That(check [ started; computing ] { dto with StepsComputationStatus = StepsComputationStatus.Computing } apply "fresh", Is.False)
+        Assert.That(check [ started ] dto apply "apply", Is.True)
+        Assert.That(check [ started ] dto apply "fresh", Is.True)
 
     /// Verifies that recompute Rejected When Steps Already Computing.
     [<Test>]
@@ -221,16 +255,7 @@ type PromotionSetCommandValidationTests() =
 
         let wrongScopePolicy = { approvalPolicyFor dto (Guid.Parse("00000000-0000-0000-0000-000000000002")) 1 with RepositoryId = Guid.NewGuid() }
 
-        match
-            PromotionSet.selectApprovalPolicy
-                dto
-                [
-                    laterPolicy
-                    wrongScopePolicy
-                    nonPromotionPolicy
-                    earlierPolicy
-                ]
-            with
+        match PromotionSet.selectApprovalPolicy dto [ laterPolicy; wrongScopePolicy; nonPromotionPolicy; earlierPolicy ] with
         | Option.Some selected -> Assert.That(selected.ApprovalPolicyId, Is.EqualTo(earlierPolicy.ApprovalPolicyId))
         | Option.None -> Assert.Fail("Expected a matching approval policy.")
 
@@ -242,7 +267,7 @@ type PromotionSetCommandValidationTests() =
         let validPolicy = approvalPolicyFor dto (Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")) 1
 
         match PromotionSet.selectApprovalPolicyOrInvalid dto [ validPolicy; invalidPolicy ] with
-        | Error (PromotionSet.InvalidMatchingApprovalPolicy selected) -> Assert.That(selected.ApprovalPolicyId, Is.EqualTo(invalidPolicy.ApprovalPolicyId))
+        | Error(PromotionSet.InvalidMatchingApprovalPolicy selected) -> Assert.That(selected.ApprovalPolicyId, Is.EqualTo(invalidPolicy.ApprovalPolicyId))
         | Ok _ -> Assert.Fail("Expected invalid matching approval policy to block apply gate selection.")
         | Error _ -> Assert.Fail("Expected the invalid matching approval policy to be reported.")
 
@@ -254,7 +279,7 @@ type PromotionSetCommandValidationTests() =
         let secondPolicy = approvalPolicyFor dto (Guid.Parse("22222222-2222-2222-2222-222222222222")) 1
 
         match PromotionSet.selectApprovalPolicyOrInvalid dto [ secondPolicy; firstPolicy ] with
-        | Error (PromotionSet.MultipleMatchingApprovalPolicies matchingPolicies) ->
+        | Error(PromotionSet.MultipleMatchingApprovalPolicies matchingPolicies) ->
             Assert.That(matchingPolicies.Length, Is.EqualTo(2))
             Assert.That(matchingPolicies[0].ApprovalPolicyId, Is.EqualTo(firstPolicy.ApprovalPolicyId))
         | Ok _ -> Assert.Fail("Expected multiple matching approval policies to block apply gate selection.")
@@ -471,7 +496,7 @@ type PromotionSetCommandValidationTests() =
         let parameters = CreatePromotionSetParameters()
 
         match Grace.Server.PromotionSet.resolvePromotionSetVisibility parameters with
-        | Ok (visibility, ownership) ->
+        | Ok(visibility, ownership) ->
             Assert.That(visibility, Is.EqualTo(ResourceVisibility.Public))
             Assert.That(ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
         | Error errorMessage -> Assert.Fail($"Expected default visibility resolution, got {errorMessage}.")
@@ -483,7 +508,7 @@ type PromotionSetCommandValidationTests() =
         parameters.Visibility <- "Private"
 
         match Grace.Server.PromotionSet.resolvePromotionSetVisibility parameters with
-        | Ok (visibility, ownership) ->
+        | Ok(visibility, ownership) ->
             Assert.That(visibility, Is.EqualTo(ResourceVisibility.Private))
             Assert.That(ownership, Is.EqualTo(ResourceOwnership.ContributorOwned))
         | Error errorMessage -> Assert.Fail($"Expected private visibility resolution, got {errorMessage}.")
@@ -504,7 +529,7 @@ type PromotionSetCommandValidationTests() =
     member _.HiddenDuplicateCreateReturnValueMatchesCreateSuccessEnvelopeShape() =
         let promotionSetId: PromotionSetId = Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee")
         let context = DefaultHttpContext()
-        context.Items[ Constants.CorrelationId ] <- "corr-hidden-duplicate-create"
+        context.Items[Constants.CorrelationId] <- "corr-hidden-duplicate-create"
         context.Request.Path <- PathString("/promotionSet/create")
 
         let parameters = CreatePromotionSetParameters()

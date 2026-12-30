@@ -8,6 +8,7 @@ open Grace.Types.Common
 open Grace.Types.PromotionSet
 open Grace.Types.Queue
 open Grace.Types.Reference
+open Grace.Types.Validation
 open Grace.Types.Visibility
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
@@ -626,6 +627,13 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member _.Stored = references.ToArray()
     member _.Roots = roots
 
+    /// Start the next activation with ApplyStarted and, for a three-step chain, its first saved Reference.
+    member val Interrupted = false with get, set
+
+    /// Supply the current validation result and approval policy when Apply rereads them.
+    member val FailedValidation: ValidationResultDto option = Option.None with get, set
+    member val PendingApproval: (PromotionSetApprovalPolicySnapshot * Grace.Types.Webhooks.ApprovalRequest) option = Option.None with get, set
+
     /// Recreate the queue actor from its serialized document between completed turns.
     member val ReactivateQueue: unit -> Task = (fun () -> failwith "Queue not attached.") with get, set
 
@@ -966,6 +974,28 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             }
                         ]
 
+                let interrupted = this.Interrupted && setId = appliedSetId
+
+                if interrupted && threeSteps then
+                    let first = steps.Head
+                    let root = trees[1].DirectoryVersion
+                    let id = Grace.Actors.PromotionSet.buildPromotionReferenceId setId terminalId first false
+
+                    references.Enqueue
+                        { (promotion
+                              12L
+                              [
+                                  ReferenceLinkType.IncludedInPromotionSet setId
+                                  ReferenceLinkType.BasedOn terminalId
+                              ]) with
+                            ReferenceId = id
+                            DirectoryId = first.AppliedDirectoryVersionId
+                            Sha256Hash = root.Sha256Hash
+                            Blake3Hash = root.Blake3Hash
+                            ReferenceText = ReferenceText $"PromotionSet {setId} Step {first.Order}"
+                            UpdatedAt = Some(start.Plus(Duration.FromSeconds 12L))
+                        }
+
                 silo.Storage.Seed(
                     grainId,
                     List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>(
@@ -983,6 +1013,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                 )
                             )
                             setEvent (PromotionSetEventType.StepsUpdated(steps, terminalId))
+                            if interrupted then
+                                { setEvent ApplyStarted with Metadata = EventMetadata.New "interrupted" "apply-reviewer" }
                         ]
                     )
                 )
@@ -1179,8 +1211,15 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                     UpdatedAt = Some metadata.Timestamp
                                 }
 
-                            // The Reference grain stores the Created event and publishes it before replying.
-                            references.Enqueue stored
+                            // A matching retry publishes the saved Created event without storing a second Reference.
+                            let saved =
+                                match references |> Seq.tryFind (fun r -> r.ReferenceId = id) with
+                                | Some existing ->
+                                    Assert.That(Grace.Actors.Reference.createCommandMatchesReference existing (arguments[0] :?> ReferenceCommand), Is.True)
+                                    existing
+                                | Option.None ->
+                                    references.Enqueue stored
+                                    stored
 
                             task {
                                 if this.Overlap then
@@ -1196,7 +1235,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                     this.TerminalMetadata.Enqueue metadata
                                     do! this.OnTerminalStored()
 
-                                return (Ok(GraceReturnValue.Create stored metadata.CorrelationId): GraceResult<ReferenceDto>)
+                                return (Ok(GraceReturnValue.Create saved metadata.CorrelationId): GraceResult<ReferenceDto>)
                             }
                             |> box
                         | other -> failwith $"Unexpected Reference command {other}."
@@ -1305,6 +1344,44 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             (grainId "promotionset" key)
                             earlierSetGrain
                     )
+                elif grainInterface = typeof<IValidationSetActor> then
+                    let result = this.FailedValidation.Value
+
+                    let requirement =
+                        { ValidationSetDto.Default with
+                            ValidationSetId = key
+                            RepositoryId = repositoryId
+                            TargetBranchId = branchId
+                            Validations =
+                                [
+                                    {
+                                        Name = result.ValidationName
+                                        Version = result.ValidationVersion
+                                        ExecutionMode = ValidationExecutionMode.Synchronous
+                                        RequiredForApply = true
+                                    }
+                                ]
+                        }
+
+                    box (
+                        ActorTestHarness.dispatchProxy<IValidationSetActor>(fun methodInfo _ ->
+                            Assert.That(methodInfo.Name, Is.EqualTo("Get"))
+                            box (Task.FromResult(Some requirement)))
+                    )
+                elif grainInterface = typeof<IValidationResultActor> then
+                    box (
+                        ActorTestHarness.dispatchProxy<IValidationResultActor>(fun methodInfo _ ->
+                            Assert.That(methodInfo.Name, Is.EqualTo("Get"))
+                            box (Task.FromResult(this.FailedValidation)))
+                    )
+                elif grainInterface = typeof<IApprovalRequestActor> then
+                    let _, request = this.PendingApproval.Value
+
+                    box (
+                        ActorTestHarness.dispatchProxy<IApprovalRequestActor>(fun methodInfo _ ->
+                            Assert.That(methodInfo.Name, Is.EqualTo("GetJson"))
+                            box (Task.FromResult(Some(serialize { request with ApprovalRequestId = key }))))
+                    )
                 elif
                     grainInterface = typeof<IReferenceActor>
                     && this.PersistPrivateReferences
@@ -1393,7 +1470,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             let resolver =
                 { new Grace.Actors.IApprovalPolicySnapshotResolver with
-                    member _.GetCurrentApprovalPoliciesForPromotionApply(_, _, _, _, _) = Task.FromResult([]: PromotionSetApprovalPolicySnapshot list)
+                    member _.GetCurrentApprovalPoliciesForPromotionApply(_, _, _, _, _) =
+                        Task.FromResult(this.PendingApproval |> Option.map fst |> Option.toList)
                 }
 
             use services =
@@ -1411,7 +1489,21 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                         this.ProjectionFailed <- true
                         invalidOp "Receiving Branch projection unavailable"
 
-                    if threeSteps && query.QueryText.Contains("created.DirectoryId IN") then
+                    let validationRow =
+                        this.FailedValidation
+                        |> Option.bind (fun result ->
+                            query.GetQueryParameters()
+                            |> Seq.tryPick (fun struct (name, value) ->
+                                match name, string value with
+                                | "@grainType", Grace.Actors.Constants.StateName.ValidationSet -> result.ValidationSetId
+                                | "@grainType", Grace.Actors.Constants.StateName.ValidationResult -> Some result.ValidationResultId
+                                | _ -> Option.None))
+
+                    if validationRow.IsSome then
+                        [
+                            [| box (Grace.Actors.Services.ActorIdValue(id = string validationRow.Value)) |]
+                        ]
+                    elif threeSteps && query.QueryText.Contains("created.DirectoryId IN") then
                         let ids =
                             query.GetQueryParameters()
                             |> Seq.choose (fun struct (name, value) -> if name.StartsWith("@directory") then Some(string value) else Option.None)
@@ -2012,8 +2104,140 @@ type BranchMarkForRecomputeSiloTests() =
             twoSilos = true
         )
 
+    /// Activate from saved ApplyStarted and check the receiving Branch and each remaining step on retry.
+    [<TestCase("validation");
+      TestCase("approval");
+      TestCase("advanced");
+      TestCase("partial");
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ResumeInterruptedApply(change: string) =
+        let fixture = Fixture.Create(ownerId, organizationId, start, threeSteps = (change <> "advanced"))
+        fixture.Overlap <- (change = "advanced")
+        fixture.Interrupted <- true
+
+        fixture.Run(
+            responseTimeout,
+            gateLimit,
+            applyCorrelation,
+            fun fixture ->
+                task {
+                    let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "resume"
+                    let! before = actor.Get "before"
+                    Assert.That(before.Status, Is.EqualTo(PromotionSetStatus.Running))
+                    let saved = fixture.Stored
+                    let branch = fixture.Branch "resume"
+                    let mutable parent = fixture.Earlier.ReferenceId
+
+                    match change with
+                    | "validation" ->
+                        fixture.FailedValidation <-
+                            Some
+                                { ValidationResultDto.Default with
+                                    ValidationResultId = Guid.NewGuid()
+                                    ValidationSetId = Some(Guid.NewGuid())
+                                    RepositoryId = before.RepositoryId
+                                    PromotionSetId = Some before.PromotionSetId
+                                    StepsComputationAttempt = Some before.StepsComputationAttempt
+                                    ValidationName = "build"
+                                    ValidationVersion = "1"
+                                    Output = { Status = ValidationStatus.Fail; Summary = "Build failed"; ArtifactIds = [] }
+                                }
+                    | "approval" ->
+                        let policy =
+                            { PromotionSetApprovalPolicySnapshot.Default with
+                                ApprovalPolicyId = Guid.NewGuid()
+                                Version = 1
+                                Subject = "promotion"
+                                OwnerId = ownerId
+                                OrganizationId = organizationId
+                                RepositoryId = before.RepositoryId
+                                TargetBranchId = before.TargetBranchId
+                                RequiredResponder = "role:ApprovalResponder"
+                            }
+
+                        let request =
+                            { Grace.Types.Webhooks.ApprovalRequest.Default with
+                                ApprovalPolicyId = policy.ApprovalPolicyId
+                                ApprovalPolicyVersion = policy.Version
+                                Subject = policy.Subject
+                                Scope = Grace.Actors.PromotionSet.approvalScope before policy
+                                RequiredResponder = policy.RequiredResponder
+                                Status = Grace.Types.Webhooks.ApprovalRequestStatus.Pending
+                            }
+
+                        fixture.PendingApproval <- Some(policy, request)
+                    | "advanced" ->
+                        let root = fixture.Versions[fixture.Roots[2]].DirectoryVersion
+
+                        let! promoted =
+                            branch.Handle
+                                (BranchCommand.Promote(
+                                    Guid.NewGuid(),
+                                    root.DirectoryVersionId,
+                                    root.Sha256Hash,
+                                    root.Blake3Hash,
+                                    ReferenceText "bob",
+                                    Option.None,
+                                    parent
+                                ))
+                                (EventMetadata.New "direct" "bob")
+
+                        value promoted |> ignore
+                        let! moved = branch.Get "moved"
+                        parent <- moved.LatestPromotion.ReferenceId
+                        Assert.That(parent, Is.Not.EqualTo(fixture.Earlier.ReferenceId))
+                    | _ -> Assert.That(saved, Has.Length.EqualTo(2))
+
+                    let! retry = fixture.Apply()
+                    let! after = actor.Get "after"
+                    let! current = branch.Get "current"
+
+                    match change with
+                    | "validation"
+                    | "approval" ->
+                        match retry with
+                        | Ok _ -> Assert.Fail("Apply published without the required validation or approval.")
+                        | Error error -> Assert.That(error.Error, Does.Contain(if change = "validation" then "build:1" else "Approval is required"))
+
+                        Assert.That(fixture.Stored, Is.EqualTo(saved))
+                        Assert.That(fixture.AppliedEvents(), Is.Empty)
+                        Assert.That(current.LatestPromotion.ReferenceId, Is.EqualTo(parent))
+                        Assert.That(after.Status, Is.EqualTo(PromotionSetStatus.Running))
+                    | _ ->
+                        value retry |> ignore
+                        Assert.That(after.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                        let terminal = fixture.AppliedTerminal()
+                        Assert.That(current.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                        Assert.That((fixture.AppliedEvents() |> Array.exactlyOne).Event, Is.EqualTo(Applied terminal.ReferenceId))
+
+                        if change = "advanced" then
+                            Assert.That(after.StepsComputationAttempt, Is.EqualTo(before.StepsComputationAttempt + 1))
+                            Assert.That(after.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some parent))
+                            Assert.That(after.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(fixture.Roots[2]))
+                            Assert.That(terminal.Links, Does.Contain(ReferenceLinkType.BasedOn parent))
+                        else
+                            let chain = fixture.Stored
+                            Assert.That(chain |> Array.map _.DirectoryId, Is.EqualTo(fixture.Roots))
+                            Assert.That(chain[1], Is.EqualTo(saved[1]))
+                            Assert.That(chain[3].ReferenceId, Is.EqualTo(terminal.ReferenceId))
+
+                            for previous, next in Array.pairwise chain do
+                                Assert.That(next.Links, Does.Contain(ReferenceLinkType.BasedOn previous.ReferenceId))
+
+                            Assert.That(after.StepsComputationAttempt, Is.EqualTo(before.StepsComputationAttempt))
+                            Assert.That(fixture.StoredEvents |> Array.filter ((=) ApplyStarted), Has.Length.EqualTo(1))
+                }
+        )
+
     /// Exercise the command paths without a Branch.Get that would reconcile the failed publication for us.
-    [<TestCase("projection"); TestCase("rejected"); TestCase("lost"); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    [<TestCase("projection");
+      TestCase("rejected");
+      TestCase("resume");
+      TestCase("sameCorrelation");
+      TestCase("lost");
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.PublicationRetry(fault: string) =
         let fixture = Fixture.Create(ownerId, organizationId, start)
         fixture.Overlap <- true
@@ -2082,12 +2306,28 @@ type BranchMarkForRecomputeSiloTests() =
                             let! ready = actor.Get "ready"
                             Assert.That(ready.Status, Is.EqualTo(PromotionSetStatus.Ready))
 
-                    let! retry = actor.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "retry" "writer")
+                    let resume = fault = "resume" || fault = "sameCorrelation"
+                    let terminal = fixture.AppliedTerminal().ReferenceId
+
+                    let! retry =
+                        if fault = "sameCorrelation" then
+                            fixture.Apply()
+                        else
+                            actor.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "retry" "writer")
+
                     TestContext.Out.WriteLine($"retry={Result.isOk retry} attempts={fixture.Attempts.Count} callbacks={fixture.Commits.Count}")
                     let message = value retry
                     let! final = actor.Get "final"
                     Assert.That(final.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
                     Assert.That(fixture.AppliedEvents().Length, Is.EqualTo(1))
+
+                    if resume then
+                        Assert.That(current.Status, Is.EqualTo(PromotionSetStatus.Running))
+                        Assert.That(final.Steps, Is.EqualTo(current.Steps))
+                        Assert.That(fixture.TerminalCount, Is.EqualTo(1))
+                        Assert.That(fixture.TerminalMetadata.Count, Is.EqualTo(2))
+                        Assert.That((fixture.AppliedEvents() |> Array.exactlyOne).Event, Is.EqualTo(PromotionSetEventType.Applied terminal))
+                        Assert.That(fixture.StoredEvents |> Array.filter ((=) ApplyStarted), Has.Length.EqualTo(1))
 
                     if fault = "lost" then
                         Assert.That(message, Does.Contain("already applied"))
