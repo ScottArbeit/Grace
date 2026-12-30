@@ -9798,24 +9798,29 @@ module Watch =
     /// Keep the working-directory lease through the final status write, then release it before replay.
     let processChangedFiles () = withWorkingTreeCapture () processAvailableFiles
 
-    /// Coordinates queue startup difference for watch behavior for this CLI command path.
+    /// Resolve a startup directory against the repository root so its queue key matches live events.
+    let internal startupDirectoryPath (root: string) (relativePath: RelativePath) = Path.GetFullPath(relativePath, root)
+
+    /// Keep status differences repository-relative and queue directory work by full path.
     let internal queueStartupDifferenceForWatch (difference: FileSystemDifference) =
         addPendingStatusDifference difference
 
         match difference.FileSystemEntryType, difference.DifferenceType with
         | Directory, _ ->
+            let root = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
+            let fullPath = startupDirectoryPath root difference.RelativePath
             let generation = Interlocked.Increment(&directoryWorkGeneration)
 
             directoriesToProcess.TryAdd(
-                difference.RelativePath,
+                fullPath,
                 {
-                    FullPath = difference.RelativePath
+                    FullPath = fullPath
                     Generation = generation
                     RepositoryId = Current().RepositoryId
                     RepositoryName = Current().RepositoryName
                     BranchId = Current().BranchId
                     BranchName = Current().BranchName
-                    RootDirectory = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
+                    RootDirectory = root
                 }
             )
             |> ignore
