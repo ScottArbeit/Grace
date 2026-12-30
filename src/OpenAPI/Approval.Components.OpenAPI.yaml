@@ -153,15 +153,6 @@ ApprovalDecision:
   enum:
     - approve
     - reject
-PromotionSetApprovalState:
-  type: string
-  enum:
-    - notRequired
-    - pending
-    - approved
-    - rejected
-    - expired
-    - stale
 ScopedOutboundUrl:
   type: object
   properties:
@@ -285,41 +276,6 @@ ApprovalRequest:
     SupersededByApprovalRequestId:
       type: string
       format: uuid
-      nullable: true
-PromotionSetApprovalSummary:
-  type: object
-  properties:
-    Class:
-      type: string
-    PromotionSetId:
-      type: string
-      format: uuid
-    TargetBranchId:
-      type: string
-      format: uuid
-    StepsComputationAttempt:
-      type: integer
-    State:
-      $ref: '#/PromotionSetApprovalState'
-    ApprovalRequestId:
-      type: string
-      format: uuid
-      nullable: true
-    ApprovalPolicyId:
-      type: string
-      format: uuid
-      nullable: true
-    RequiredResponder:
-      type: string
-      nullable: true
-    LastDecisionAt:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-      nullable: true
-    ExpiresAt:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-      nullable: true
-    Reason:
-      type: string
       nullable: true
 ApprovalPolicyResponse:
   description: OK

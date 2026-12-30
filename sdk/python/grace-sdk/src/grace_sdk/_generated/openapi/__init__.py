@@ -118,7 +118,6 @@ __all__ = [
     "DeleteRepositoryParameters",
     "DeleteWorkItemAttachmentParameters",
     "DiffApiDto",
-    "DiffDto",
     "DiffParameters",
     "DiffPiece",
     "DiffPopulateReturnValue",
@@ -163,7 +162,6 @@ __all__ = [
     "GetContentBlockDownloadUriParameters",
     "GetContentBlockUploadUriParameters",
     "GetDiffByBlake3HashParameters",
-    "GetDiffByReferenceTypeParameters",
     "GetDiffBySha256HashParameters",
     "GetDiffParameters",
     "GetDiffsForReferenceTypeParameters",
@@ -262,10 +260,7 @@ __all__ = [
     "PrepareDirectoryVersionZipParameters",
     "PrepareLibraryContentParameters",
     "PrepareLibraryContentReadParameters",
-    "ProblemDetails",
     "PromoteParameters",
-    "PromotionSetApprovalState",
-    "PromotionSetApprovalSummary",
     "RebaseParameters",
     "RecordSavesParameters",
     "RedeemDirectoryVersionZipFillParameters",
@@ -471,7 +466,6 @@ from grace_sdk._generated.openapi.models.delete_owner_parameters import DeleteOw
 from grace_sdk._generated.openapi.models.delete_repository_parameters import DeleteRepositoryParameters as DeleteRepositoryParameters
 from grace_sdk._generated.openapi.models.delete_work_item_attachment_parameters import DeleteWorkItemAttachmentParameters as DeleteWorkItemAttachmentParameters
 from grace_sdk._generated.openapi.models.diff_api_dto import DiffApiDto as DiffApiDto
-from grace_sdk._generated.openapi.models.diff_dto import DiffDto as DiffDto
 from grace_sdk._generated.openapi.models.diff_parameters import DiffParameters as DiffParameters
 from grace_sdk._generated.openapi.models.diff_piece import DiffPiece as DiffPiece
 from grace_sdk._generated.openapi.models.diff_populate_return_value import DiffPopulateReturnValue as DiffPopulateReturnValue
@@ -516,7 +510,6 @@ from grace_sdk._generated.openapi.models.get_by_sha256_hash_parameters import Ge
 from grace_sdk._generated.openapi.models.get_content_block_download_uri_parameters import GetContentBlockDownloadUriParameters as GetContentBlockDownloadUriParameters
 from grace_sdk._generated.openapi.models.get_content_block_upload_uri_parameters import GetContentBlockUploadUriParameters as GetContentBlockUploadUriParameters
 from grace_sdk._generated.openapi.models.get_diff_by_blake3_hash_parameters import GetDiffByBlake3HashParameters as GetDiffByBlake3HashParameters
-from grace_sdk._generated.openapi.models.get_diff_by_reference_type_parameters import GetDiffByReferenceTypeParameters as GetDiffByReferenceTypeParameters
 from grace_sdk._generated.openapi.models.get_diff_by_sha256_hash_parameters import GetDiffBySha256HashParameters as GetDiffBySha256HashParameters
 from grace_sdk._generated.openapi.models.get_diff_parameters import GetDiffParameters as GetDiffParameters
 from grace_sdk._generated.openapi.models.get_diffs_for_reference_type_parameters import GetDiffsForReferenceTypeParameters as GetDiffsForReferenceTypeParameters
@@ -615,10 +608,7 @@ from grace_sdk._generated.openapi.models.prepare_directory_version_zip403_respon
 from grace_sdk._generated.openapi.models.prepare_directory_version_zip_parameters import PrepareDirectoryVersionZipParameters as PrepareDirectoryVersionZipParameters
 from grace_sdk._generated.openapi.models.prepare_library_content_parameters import PrepareLibraryContentParameters as PrepareLibraryContentParameters
 from grace_sdk._generated.openapi.models.prepare_library_content_read_parameters import PrepareLibraryContentReadParameters as PrepareLibraryContentReadParameters
-from grace_sdk._generated.openapi.models.problem_details import ProblemDetails as ProblemDetails
 from grace_sdk._generated.openapi.models.promote_parameters import PromoteParameters as PromoteParameters
-from grace_sdk._generated.openapi.models.promotion_set_approval_state import PromotionSetApprovalState as PromotionSetApprovalState
-from grace_sdk._generated.openapi.models.promotion_set_approval_summary import PromotionSetApprovalSummary as PromotionSetApprovalSummary
 from grace_sdk._generated.openapi.models.rebase_parameters import RebaseParameters as RebaseParameters
 from grace_sdk._generated.openapi.models.record_saves_parameters import RecordSavesParameters as RecordSavesParameters
 from grace_sdk._generated.openapi.models.redeem_directory_version_zip_fill_parameters import RedeemDirectoryVersionZipFillParameters as RedeemDirectoryVersionZipFillParameters
