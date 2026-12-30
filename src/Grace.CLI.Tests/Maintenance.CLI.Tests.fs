@@ -396,7 +396,8 @@ module MaintenanceCliTests =
     /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
     /// Status 0 loses the connection partway through the answer.
-    let private withLoopbackServer
+    let private withRecordedDirectories
+        (record: DirectoryVersion -> unit)
         (trace: string -> unit)
         (refuse: string -> (int * string) option)
         (action: string -> (string list -> int * string * string) -> unit)
@@ -525,6 +526,14 @@ module MaintenanceCliTests =
                                     serialize (GraceReturnValue.Create decision "loopback")
                                 | None when route.EndsWith("/getDirectoryVersionsRecursive", StringComparison.OrdinalIgnoreCase) ->
                                     serialize (GraceReturnValue.Create Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto> "loopback")
+                                | None when route.EndsWith("/saveDirectoryVersions", StringComparison.OrdinalIgnoreCase) ->
+                                    let request =
+                                        deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters>(
+                                            Encoding.UTF8.GetString(content.ToArray())
+                                        )
+
+                                    request.DirectoryVersions |> Seq.iter record
+                                    serialize (GraceReturnValue.Create "Saved." "loopback")
                                 | None -> serialize (GraceReturnValue.Create "Saved." "loopback")
 
                             if isNull body then
@@ -582,6 +591,65 @@ module MaintenanceCliTests =
                     server.GetAwaiter().GetResult()
                 finally
                     trace $"listener task {server.Status}")
+
+    /// Run a command without retaining the DirectoryVersions sent to the server.
+    let private withLoopbackServer trace refuse action = withRecordedDirectories ignore trace refuse action
+
+    /// Compare the saved root and the uploaded content with one new file on disk.
+    [<TestCase("Normal", false)>]
+    [<TestCase("Verbose", false)>]
+    [<TestCase("Minimal", false)>]
+    [<TestCase("Silent", false)>]
+    [<TestCase("Json", false)>]
+    [<TestCase("Json", true)>]
+    let ``update-index saves and uploads one new file`` (mode: string) (retry: bool) =
+        let saved = ConcurrentQueue<DirectoryVersion>()
+        let mutable unavailable = retry
+
+        /// Refuse only the first run's blob.
+        let refuse route =
+            if unavailable && route = "/blobs/tracked.txt" then
+                Some(403, "refused")
+            else
+                None
+
+        withRecordedDirectories saved.Enqueue ignore refuse (fun root run ->
+            File.Delete(Path.Combine(root, "second.txt"))
+            File.Delete(Path.Combine(root, "third.txt"))
+            let args = [ "maintenance"; "update-index"; "--output"; mode ]
+            let blob = Current().ServerUri + "/blobs/tracked.txt"
+            receivedBlobs.TryRemove blob |> ignore
+
+            if retry then
+                let code, output, error = run args
+                Assert.That(code, Is.Not.Zero, output + error)
+                Assert.That(error, Is.Empty)
+                use failure = JsonDocument.Parse(output)
+                Assert.That(failure.RootElement.GetProperty("Error").GetString(), Does.Contain("Files that failed to upload: 1."))
+                Assert.That(receivedBlobs.ContainsKey blob, Is.False)
+                saved.Clear()
+                unavailable <- false
+
+            let code, output, error = run args
+            Assert.That(code, Is.Zero, output + error)
+            let status = Services.readGraceStatusFile().GetAwaiter().GetResult()
+            let local = status.Index.Values |> Seq.exactlyOne
+            let file = local.Files |> Seq.exactlyOne
+            Assert.That(string file.RelativePath, Is.EqualTo("tracked.txt"))
+            let indexed = LocalStateDb.isDirectoryVersionInObjectCache (Current().GraceStatusFile) status.RootDirectoryId
+            Assert.That(indexed.GetAwaiter().GetResult(), Is.True)
+
+            let cached =
+                Directory.GetFiles(Path.Combine(Current().ObjectDirectory, "tracked.txt"))
+                |> Array.exactlyOne
+
+            Assert.That(File.ReadAllText cached, Is.EqualTo("tracked content"))
+            use uploaded = new GZipStream(new MemoryStream(receivedBlobs[blob]), CompressionMode.Decompress)
+            use reader = new StreamReader(uploaded)
+            Assert.That(reader.ReadToEnd(), Is.EqualTo("tracked content"))
+            let remote = saved |> Seq.exactlyOne
+            Assert.That(remote.DirectoryVersionId, Is.EqualTo(status.RootDirectoryId))
+            Assert.That((remote.Files |> Seq.exactlyOne).Sha256Hash, Is.EqualTo(file.Sha256Hash)))
 
     /// Keep the listener's ordered history in the test process and attach it only to a failed NUnit result.
     let private withLoopbackHistory refuse action =
