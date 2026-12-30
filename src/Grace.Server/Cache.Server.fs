@@ -40,25 +40,18 @@ module Cache =
         provider.CreateProtector("Grace.Cache.DirectoryVersionZipFill")
 
     /// Encodes bytes without padding using the URL-safe alphabet.
-    let private base64UrlEncode (bytes: byte array) =
-        Convert
-            .ToBase64String(bytes)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_')
+    let private base64UrlEncode (bytes: byte array) = Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 
     /// Decodes one unpadded base64url value.
     let private tryBase64UrlDecode (value: string) =
         try
             let padded = value.Replace('-', '+').Replace('_', '/')
 
-            let padded =
-                padded
-                + String.replicate ((4 - padded.Length % 4) % 4) "="
+            let padded = padded + String.replicate ((4 - padded.Length % 4) % 4) "="
 
             Some(Convert.FromBase64String(padded))
-        with
-        | :? FormatException -> None
+        with :? FormatException ->
+            None
 
     /// Encrypts and authenticates one stateless 60-second permit.
     let private createPermit (payload: PermitPayload) =
@@ -88,18 +81,15 @@ module Cache =
                 try
                     let parameters = ECParameters(Curve = ECCurve.NamedCurves.nistP256, Q = ECPoint(X = x, Y = y))
                     Some(ECDsa.Create(parameters))
-                with
-                | :? CryptographicException -> None
+                with :? CryptographicException ->
+                    None
             | _ -> None
 
     /// Creates a permit through the production permit protector for focused binding tests.
     let internal createPermitForTest userId publicKey artifact (expiresAt: DateTimeOffset) =
         createPermit
             {
-                Principals =
-                    [
-                        { PrincipalType = PrincipalType.User; PrincipalId = userId }
-                    ]
+                Principals = [ { PrincipalType = PrincipalType.User; PrincipalId = userId } ]
                 Claims = []
                 PublicKey = publicKey
                 Artifact = artifact
@@ -109,10 +99,7 @@ module Cache =
     /// Verifies production permit authentication, expiry, and P-256 process binding without performing authority reads.
     let internal verifyPermitBindingForTest permit signature (now: DateTimeOffset) =
         match tryReadPermit permit, tryBase64UrlDecode signature with
-        | Some payload, Some signatureBytes when
-            payload.ExpiresAtUnixSeconds
-            >= now.ToUnixTimeSeconds()
-            ->
+        | Some payload, Some signatureBytes when payload.ExpiresAtUnixSeconds >= now.ToUnixTimeSeconds() ->
             match tryCreatePublicKey payload.PublicKey with
             | Some publicKey ->
                 use publicKey = publicKey
@@ -178,8 +165,8 @@ module Cache =
 
             match evaluation with
             | CouldNotEvaluate ex -> return Error(permissionUnavailable context repository ex)
-            | Decided (Denied _) -> return Error(forbidden "Repository access changed.")
-            | Decided (Allowed _) ->
+            | Decided(Denied _) -> return Error(forbidden "Repository access changed.")
+            | Decided(Allowed _) ->
                 let! visible = visibleRoot context repository directoryVersionId payload.Principals claims
                 return if visible then Ok() else Error(forbidden "Permit binding failed.")
         }
@@ -195,11 +182,11 @@ module Cache =
 
             match evaluation with
             | CouldNotEvaluate ex -> return Error(permissionUnavailable context repository ex)
-            | Decided (Denied reason) ->
+            | Decided(Denied reason) ->
                 match DenialAnswer.decide visibility reason with
                 | DenialAnswer.Forbidden _ -> return Error(forbidden "Repository access is required.")
                 | DenialAnswer.NotFound -> return Error(fun _ context -> EntityNotFound.respond context)
-            | Decided (Allowed _) -> return Ok(principals, claims)
+            | Decided(Allowed _) -> return Ok(principals, claims)
         }
 
     /// Reads what a preparation needs in an order that can't tell a hidden repository from a missing one (#1117): the
@@ -216,7 +203,7 @@ module Cache =
             | Some repository ->
                 match! checkPreparationAccess context repository with
                 | Error refusal -> return Error refusal
-                | Ok (principals, claims) ->
+                | Ok(principals, claims) ->
                     match! Validations.DirectoryVersion.isZipRoot repositoryId directoryVersionId correlationId with
                     | false -> return Error missingPreparationRoot
                     | true ->
@@ -234,7 +221,7 @@ module Cache =
         task {
             match! checkPreparationAccess context repository with
             | Error refusal -> return Error refusal
-            | Ok (principals, claims) ->
+            | Ok(principals, claims) ->
                 let! visible = visibleRoot context repository directoryVersionId principals claims
                 return if visible then Ok() else Error missingPreparationRoot
         }
@@ -260,8 +247,8 @@ module Cache =
             else
                 try
                     return Ok(DirectoryVersionZipCacheArtifact.Create(repositoryId, directoryVersionId, blake3))
-                with
-                | :? ArgumentException -> return Error "DirectoryVersion ZIP artifact metadata is invalid."
+                with :? ArgumentException ->
+                    return Error "DirectoryVersion ZIP artifact metadata is invalid."
         }
 
     /// Returns the current process public key used by Cache for local grant validation.
@@ -275,24 +262,23 @@ module Cache =
         fun next context ->
             task {
                 try
-                    let! parameters =
-                        context
-                        |> parse<PrepareDirectoryVersionZipParameters>
+                    let! parameters = context |> parse<PrepareDirectoryVersionZipParameters>
 
                     let mutable repositoryId = Guid.Empty
                     let mutable directoryVersionId = Guid.Empty
 
-                    match PrincipalMapper.tryGetUserId context.User,
-                          Guid.TryParse(parameters.RepositoryId, &repositoryId),
-                          Guid.TryParse(parameters.DirectoryVersionId, &directoryVersionId),
-                          tryCreatePublicKey parameters.CachePublicKey
-                        with
+                    match
+                        PrincipalMapper.tryGetUserId context.User,
+                        Guid.TryParse(parameters.RepositoryId, &repositoryId),
+                        Guid.TryParse(parameters.DirectoryVersionId, &directoryVersionId),
+                        tryCreatePublicKey parameters.CachePublicKey
+                    with
                     | Some _, true, true, Some publicKey ->
                         use _publicKey = publicKey
 
                         match! loadPreparation context repositoryId directoryVersionId with
                         | Error refusal -> return! refusal next context
-                        | Ok (repository, principals, claims) ->
+                        | Ok(repository, principals, claims) ->
                             let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId (getCorrelationId context)
                             let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
 
@@ -323,10 +309,7 @@ module Cache =
 
                                     let permit = createPermit payload
 
-                                    let issuedGrant =
-                                        CacheArtifactGrantSigning
-                                            .signer()
-                                            .Issue(artifact, issuedAt)
+                                    let issuedGrant = CacheArtifactGrantSigning.signer().Issue(artifact, issuedAt)
 
                                     let prepared =
                                         {
@@ -335,10 +318,7 @@ module Cache =
                                             ArtifactGrantExpiresAt = issuedGrant.ExpiresAt
                                             Permit = permit
                                             PermitExpiresAt = expiresAt
-                                            RedemptionBytes =
-                                                permit
-                                                |> Encoding.UTF8.GetBytes
-                                                |> base64UrlEncode
+                                            RedemptionBytes = permit |> Encoding.UTF8.GetBytes |> base64UrlEncode
                                         }
 
                                     return!
@@ -350,29 +330,32 @@ module Cache =
                             |> result400BadRequest (
                                 GraceError.Create "Repository, directory version, and valid P-256 public JWK are required." (getCorrelationId context)
                             )
-                with
-                | ex ->
-                    return!
-                        context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.Create "Cache preparation failed." (getCorrelationId context))
+                with ex ->
+                    match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        do! logRequestFailure context "/cache/prepareDirectoryVersionZip" (ex.GetType().Name)
+                        return! result500ServerError (GraceError.Create "Cache preparation failed." (getCorrelationId context)) context
             }
 
+    /// Keep storage details out of the response and raw exception messages out of the log.
+    let private redemptionFailure context reason =
+        task {
+            do! logRequestFailure context "/cache/redeemDirectoryVersionZipFill" reason
+            return! result500ServerError (GraceError.Create "Cache redemption failed." (getCorrelationId context)) context
+        }
+
     /// Redeems one permit only after signature, expiry, artifact binding, and current access all revalidate.
-    let RedeemDirectoryVersionZipFill: HttpHandler =
+    let internal redeemWith (loadArtifact: Guid -> Guid -> string -> Threading.Tasks.Task<Result<RepositoryDto, string>>) : HttpHandler =
         fun next context ->
             task {
+                let mutable permitVerified = false
+
                 try
-                    let! parameters =
-                        context
-                        |> parse<RedeemDirectoryVersionZipFillParameters>
+                    let! parameters = context |> parse<RedeemDirectoryVersionZipFillParameters>
 
                     match tryReadPermit parameters.Permit, tryBase64UrlDecode parameters.Signature with
-                    | Some payload, Some signature when
-                        payload.ExpiresAtUnixSeconds
-                        >= DateTimeOffset.UtcNow.ToUnixTimeSeconds()
-                        ->
+                    | Some payload, Some signature when payload.ExpiresAtUnixSeconds >= DateTimeOffset.UtcNow.ToUnixTimeSeconds() ->
                         match tryCreatePublicKey payload.PublicKey with
                         | None -> return! forbidden "Permit binding failed." next context
                         | Some publicKey ->
@@ -391,13 +374,14 @@ module Cache =
                             else
                                 let repositoryId = Guid.Parse(payload.Artifact.RepositoryId)
                                 let directoryVersionId = Guid.Parse(payload.Artifact.DirectoryVersionId)
+                                permitVerified <- true
 
                                 match! loadArtifact repositoryId directoryVersionId (getCorrelationId context) with
                                 | Error _ -> return! forbidden "Permit binding failed." next context
                                 | Ok repository ->
                                     match! revalidateUserAccess context payload repository directoryVersionId with
                                     | Error refusal -> return! refusal next context
-                                    | Ok () ->
+                                    | Ok() ->
                                         let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId (getCorrelationId context)
                                         let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
 
@@ -407,7 +391,7 @@ module Cache =
 
                                             match! revalidateUserAccess context payload repository directoryVersionId with
                                             | Error refusal -> return! refusal next context
-                                            | Ok () ->
+                                            | Ok() ->
                                                 let source =
                                                     {
                                                         Artifact = current
@@ -418,11 +402,15 @@ module Cache =
                                                 return!
                                                     context
                                                     |> result200Ok (GraceReturnValue.Create source (getCorrelationId context))
-                                        | _ -> return! forbidden "Artifact binding changed." next context
+                                        | Error reason -> return! redemptionFailure context reason
+                                        | Ok _ -> return! forbidden "Artifact binding changed." next context
                     | _ -> return! forbidden "Permit validation failed." next context
-                with
-                | ex ->
+                with ex ->
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
                     | Some unavailable -> return! unavailable next context
+                    | None when permitVerified -> return! redemptionFailure context (ex.GetType().Name)
                     | None -> return! forbidden "Permit validation failed." next context
             }
+
+    /// Loads the repository and immutable root from the Server after permit verification.
+    let RedeemDirectoryVersionZipFill: HttpHandler = redeemWith loadArtifact
