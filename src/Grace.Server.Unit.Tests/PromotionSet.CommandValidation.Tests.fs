@@ -179,7 +179,12 @@ type PromotionSetCommandValidationTests() =
 
         let resolutions =
             [
-                { FilePath = "src/app.fs"; Accepted = true; OverrideContentArtifactId = Option.None; SelectedVersion = Option.None }
+                {
+                    FilePath = "src/app.fs"
+                    Accepted = true
+                    OverrideContentArtifactId = Option.None
+                    SelectedVersion = System.Text.Json.Serialization.Skippable.Skip
+                }
             ]
 
         match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.ResolveConflicts(Guid.NewGuid(), "blocked", resolutions)) metadata with

@@ -194,7 +194,7 @@ module PromotionSet =
             [<Id(2u)>]
             OverrideContentArtifactId: ArtifactId option
             [<Id(3u)>]
-            SelectedVersion: ConflictVersion option
+            SelectedVersion: System.Text.Json.Serialization.Skippable<ConflictVersion>
         }
 
     // PromotionPointer, PromotionSetStep and PromotionSetDto use Grace's Orleans JSON fallback.

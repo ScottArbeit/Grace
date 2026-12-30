@@ -467,7 +467,7 @@ module PromotionSetCommandTests =
                     IsBinary = Some true
                     BaseSha256 = Option.None
                     AccumulatedPath = Some "src/b.fs"
-                    IncomingPath = Some "Src/b.fs"
+                    IncomingPath = if request.Offset = 0 then Some "Src/b.fs" else Option.None
                     AccumulatedSha256 = Option.None
                     IncomingSha256 = Option.None
                     Proposed = Option.None
@@ -537,6 +537,31 @@ module PromotionSetCommandTests =
             let first = page.GetProperty("Entries")[0]
             Assert.That(first.GetProperty("AccumulatedPath").GetString(), Is.EqualTo "src/b.fs")
             Assert.That(first.GetProperty("IncomingPath").GetString(), Is.EqualTo "Src/b.fs")
+
+            let textRequest =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    withIds
+                        [|
+                            "promotion-set"
+                            "conflicts"
+                            "show"
+                            "--promotion-set"
+                            string id
+                            "--all"
+                        |]
+                )
+
+            writer.GetStringBuilder().Clear() |> ignore
+
+            let textCode =
+                PromotionSetCommand.showConflictsWith read (fun _ _ -> failwith "unexpected Artifact lookup") textRequest
+                |> Async.AwaitTask
+                |> Async.RunSynchronously
+
+            Assert.That(textCode, Is.Zero)
+            Assert.That(writer.ToString(), Does.Contain("Accumulated  src/b.fs"))
+            Assert.That(writer.ToString(), Does.Contain("Incoming     Src/b.fs"))
+            Assert.That(writer.ToString(), Does.Contain("Incoming     (absent)"))
         finally
             Console.SetOut original
             setAnsiConsoleOutput original

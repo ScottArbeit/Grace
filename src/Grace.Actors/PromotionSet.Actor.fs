@@ -299,6 +299,8 @@ module PromotionSet =
             RelativePath = file.FilePath
             Kind =
                 match file.BaseFile, file.OursFile, file.TheirsFile with
+                | Option.None, Option.None, Some _ -> "incoming addition"
+                | Option.None, Some _, Option.None -> "accumulated addition"
                 | Option.None, _, _ -> "add/add"
                 | _, Option.None, _ -> "delete/modify"
                 | _, _, Option.None -> "modify/delete"
@@ -323,6 +325,20 @@ module PromotionSet =
 
     /// Visit all parent slots, including ancestors with no files of their own.
     let private parents (file: FileVersion) = Seq.unfold (fun path -> getParentPath path |> Option.map (fun parent -> parent, parent)) file.RelativePath
+
+    /// A choice for one file can also decide the spelling of its siblings' parent.
+    let private mixedParents (files: seq<FileVersion>) =
+        let names = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        let mixed = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        for file in files do
+            for parent in parents file do
+                match names.TryGetValue parent with
+                | true, name when name <> parent -> mixed.Add parent |> ignore
+                | false, _ -> names.Add(parent, parent)
+                | _ -> ()
+
+        mixed
 
     /// Compute and inspect the same three-way plan before any content resolution or creation.
     let internal planFiles
@@ -349,7 +365,11 @@ module PromotionSet =
 
             {
                 ParentConflict = false
-                FilePath = path
+                FilePath =
+                    (ours
+                     |> Option.orElse theirs
+                     |> Option.map (fun f -> f.RelativePath)
+                     |> Option.defaultValue path)
                 BaseFile = lookup b path
                 OursFile = ours
                 TheirsFile = theirs
@@ -370,20 +390,6 @@ module PromotionSet =
 
             result |> Option.iter (fun file -> selected.Add(path, file))
 
-        // A choice for one file can also decide the spelling of its siblings' parent.
-        let mixedParents (files: seq<FileVersion>) =
-            let names = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            let mixed = HashSet<string>(StringComparer.OrdinalIgnoreCase)
-
-            for file in files do
-                for parent in parents file do
-                    match names.TryGetValue parent with
-                    | true, name when name <> parent -> mixed.Add parent |> ignore
-                    | false, _ -> names.Add(parent, parent)
-                    | _ -> ()
-
-            mixed
-
         let mixed =
             mixedParents (
                 seq {
@@ -396,6 +402,15 @@ module PromotionSet =
             )
 
         if mixed.Count > 0 then
+            for path in conflicts.Keys |> Seq.toArray do
+                let file = conflicts[path]
+
+                if
+                    [ file.OursFile; file.TheirsFile ]
+                    |> List.exists (Option.exists (fun version -> parents version |> Seq.exists mixed.Contains))
+                then
+                    conflicts[path] <- { file with ParentConflict = true }
+
             for path in selected.Keys |> Seq.toArray do
                 if parents selected[path] |> Seq.exists mixed.Contains then
                     conflicts.Add(path, { conflict path with ParentConflict = true })
@@ -415,7 +430,7 @@ module PromotionSet =
             if not (seen.Add key) then
                 invalid <- true
 
-            match decision.SelectedVersion, conflicts.TryGetValue key with
+            match System.Text.Json.Serialization.Skippable.toOption decision.SelectedVersion, conflicts.TryGetValue key with
             | Some side, (true, file) when decision.Accepted && decision.OverrideContentArtifactId.IsNone ->
                 let version =
                     match side with
@@ -439,7 +454,8 @@ module PromotionSet =
             || (chose
                 && (remaining |> Seq.exists needsVersion || (mixedParents selected.Values).Count > 0))
         then
-            Error "Choose an existing version for each conflicting spelling, with one spelling per parent and no replacement content."
+            Error
+                "Choose an existing version for each conflict with consistent parent spelling and no replacement content. If no combination works, align the spelling on the source Branch and submit a new Promotion."
         else
             Ok(selected, remaining)
 
@@ -1758,7 +1774,14 @@ module PromotionSet =
                     }
 
                 let! materializationError =
-                    createForCheckedTree this.correlationId orderedDirectoryPaths (mergedFileValues |> Seq.map (fun file -> file.RelativePath)) createVersions
+                    if (mixedParents mergedFileValues).Count > 0 then
+                        Task.FromResult(Some(GraceError.Create "The merged files disagree on parent spelling." this.correlationId))
+                    else
+                        createForCheckedTree
+                            this.correlationId
+                            orderedDirectoryPaths
+                            (mergedFileValues |> Seq.map (fun file -> file.RelativePath))
+                            createVersions
 
                 match materializationError with
                 | Option.Some graceError -> return Error graceError
@@ -1862,7 +1885,22 @@ module PromotionSet =
                                         metadata
                                     )
                                 with
-                                | Ok appliedDirectoryVersionId -> return Ok(appliedDirectoryVersionId, StepConflictStatus.NoConflicts, Option.None)
+                                | Ok appliedDirectoryVersionId ->
+                                    let choseVersion =
+                                        manualDecisionsForStep
+                                        |> Option.exists (
+                                            List.exists (fun d ->
+                                                System.Text.Json.Serialization.Skippable.toOption d.SelectedVersion
+                                                |> Option.isSome)
+                                        )
+
+                                    let status =
+                                        if choseVersion then
+                                            StepConflictStatus.AutoResolved
+                                        else
+                                            StepConflictStatus.NoConflicts
+
+                                    return Ok(appliedDirectoryVersionId, status, Option.None)
                                 | Error graceError -> return Error(Failed graceError.Error)
                             | Ok(mergedFilesByPath, conflicts) ->
                                 let acceptedDecisionsByPath = Dictionary<RelativePath, ConflictResolutionDecision>(StringComparer.OrdinalIgnoreCase)
@@ -2382,7 +2420,7 @@ module PromotionSet =
             =
             task {
                 match inputs with
-                | Option.None -> return Error "The conflict inputs changed. Inspect conflicts again."
+                | Option.None -> return Error "The conflict inputs changed. Recompute the PromotionSet before inspecting conflicts again."
                 | Some roots ->
                     let mutable failure = Option.None
 
@@ -2440,7 +2478,10 @@ module PromotionSet =
                                     let! validation =
                                         match manualResolution with
                                         | Some(_, decisions) when
-                                            (decisions |> List.exists (fun d -> d.SelectedVersion.IsSome))
+                                            (decisions
+                                             |> List.exists (fun d ->
+                                                 System.Text.Json.Serialization.Skippable.toOption d.SelectedVersion
+                                                 |> Option.isSome))
                                             || (latestBlock state.State
                                                 |> Option.exists (function
                                                     | _, StoredVersionRequired _, _ -> true

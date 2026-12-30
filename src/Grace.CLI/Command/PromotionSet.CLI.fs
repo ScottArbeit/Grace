@@ -483,11 +483,11 @@ module PromotionSetCommand =
                 for entry in page.Entries do
                     AnsiConsole.WriteLine($"{entry.RelativePath}  {entry.Kind}")
 
-                    match entry.AccumulatedPath, entry.IncomingPath with
-                    | Some accumulated, Some incoming when accumulated <> incoming ->
+                    if entry.AccumulatedPath <> entry.IncomingPath then
+                        let accumulated = Option.defaultValue "(absent)" entry.AccumulatedPath
+                        let incoming = Option.defaultValue "(absent)" entry.IncomingPath
                         AnsiConsole.WriteLine($"  Accumulated  {accumulated}")
                         AnsiConsole.WriteLine($"  Incoming     {incoming}")
-                    | _ -> ()
 
                     if not (String.IsNullOrEmpty(parseResult.GetValue Options.conflictPath)) then
                         AnsiConsole.WriteLine(serialize entry)

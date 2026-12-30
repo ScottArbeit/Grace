@@ -128,6 +128,9 @@ type PromotionSetDirectoryHashTests() =
       TestCase("duplicate");
       TestCase("unknown");
       TestCase("partial");
+      TestCase("deleteEdit");
+      TestCase("bothRenamed");
+      TestCase("oneSidedAdds");
       TestCase("rejected");
       TestCase("rename")>]
     member _.ChooseStoredSpelling(scenario: string) =
@@ -151,12 +154,23 @@ type PromotionSetDirectoryHashTests() =
                 snapshot [ file "Src/a.fs" "a"; file "Src/b.fs" "edited" ]
 
         let choice path side : Grace.Types.PromotionSet.ConflictResolutionDecision =
-            { FilePath = path; Accepted = true; OverrideContentArtifactId = None; SelectedVersion = Some side }
+            { FilePath = path; Accepted = true; OverrideContentArtifactId = None; SelectedVersion = System.Text.Json.Serialization.Skippable.Include side }
 
         let ours = Grace.Types.PromotionSet.ConflictVersion.Accumulated
         let theirs = Grace.Types.PromotionSet.ConflictVersion.Incoming
         let a = choice "Src/a.fs" ours
         let b = choice "Src/b.fs" ours
+
+        match scenario with
+        | "deleteEdit" -> accumulated.Remove "src/b.fs" |> ignore
+        | "bothRenamed" ->
+            accumulated["src/b.fs"] <- file "src/b.fs" "other"
+            incoming["Src/a.fs"] <- file "src/a.fs" "a"
+            incoming["Src/b.fs"] <- file "src/b.fs" "edited"
+        | "oneSidedAdds" ->
+            accumulated.Add("src/c.fs", file "src/c.fs" "c")
+            incoming.Add("Src/d.fs", file "Src/d.fs" "d")
+        | _ -> ()
 
         let decisions =
             match scenario with
@@ -164,6 +178,12 @@ type PromotionSetDirectoryHashTests() =
             | "Incoming" -> [ choice a.FilePath theirs; choice b.FilePath theirs ]
             | "mixed" -> [ a; choice b.FilePath theirs ]
             | "partial" -> [ b ]
+            | "deleteEdit" ->
+                [
+                    a
+                    { b with SelectedVersion = System.Text.Json.Serialization.Skippable.Skip; OverrideContentArtifactId = Some(Guid.NewGuid()) }
+                ]
+            | "oneSidedAdds" -> [ a; b; choice "src/c.fs" ours; choice "Src/d.fs" theirs ]
             | "duplicate" -> [ a; b; choice "SRC/B.fs" theirs ]
             | "override" -> [ a; { b with OverrideContentArtifactId = Some(Guid.NewGuid()) } ]
             | "rejected" -> [ a; { b with Accepted = false } ]
@@ -171,9 +191,13 @@ type PromotionSetDirectoryHashTests() =
             | _ -> []
 
         match PromotionSet.planFiles original accumulated incoming decisions with
-        | Error _ -> Assert.That(scenario, Is.AnyOf("mixed", "partial", "duplicate", "override", "unknown", "rejected"))
+        | Error message when scenario = "oneSidedAdds" -> Assert.That(message, Does.Contain("Branch"))
+        | Error _ -> Assert.That(scenario, Is.AnyOf("mixed", "partial", "duplicate", "override", "unknown", "rejected", "deleteEdit"))
         | Ok(files, conflicts) ->
             match scenario with
+            | "bothRenamed" ->
+                Assert.That(conflicts, Has.Count.EqualTo 1)
+                Assert.That(conflicts[0].FilePath, Is.EqualTo "src/b.fs")
             | "blocked" ->
                 let entries = conflicts |> Seq.map PromotionSet.entryFor |> Seq.toArray
                 Assert.That(entries, Has.Length.EqualTo 2)

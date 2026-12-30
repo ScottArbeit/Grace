@@ -188,7 +188,12 @@ module private PromotionSetIntegrationHelpers =
 
         parameters.Decisions <-
             [
-                { FilePath = "src/app.fs"; Accepted = true; OverrideContentArtifactId = Option.None; SelectedVersion = Option.None }
+                {
+                    FilePath = "src/app.fs"
+                    Accepted = true
+                    OverrideContentArtifactId = Option.None
+                    SelectedVersion = System.Text.Json.Serialization.Skippable.Skip
+                }
             ]
 
         postBadRequestContainsAsync $"/promotion-set/{promotionSetId}/resolve-conflicts" parameters "PromotionSet is not blocked for conflict resolution."

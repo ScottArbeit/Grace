@@ -933,7 +933,13 @@ type PromotionSetSerializationTests() =
 
                         let! resolver = activate ()
                         // Only an accepted decision can trigger the missing override reason.
-                        let decision = { FilePath = paths.Head; Accepted = true; OverrideContentArtifactId = Option.None; SelectedVersion = Option.None }
+                        let decision =
+                            {
+                                FilePath = paths.Head
+                                Accepted = true
+                                OverrideContentArtifactId = Option.None
+                                SelectedVersion = System.Text.Json.Serialization.Skippable.Skip
+                            }
 
                         let! response =
                             resolver.Handle
@@ -993,7 +999,12 @@ type PromotionSetSerializationTests() =
 
                         let decisions =
                             [
-                                { FilePath = paths.Head; Accepted = false; OverrideContentArtifactId = Option.None; SelectedVersion = Option.None }
+                                {
+                                    FilePath = paths.Head
+                                    Accepted = false
+                                    OverrideContentArtifactId = Option.None
+                                    SelectedVersion = System.Text.Json.Serialization.Skippable.Skip
+                                }
                             ]
 
                         let submit step blockedId commandId =
