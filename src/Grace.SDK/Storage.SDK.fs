@@ -145,17 +145,12 @@ module Storage =
         && not (isNull fileVersion.Blake3Hash)
         && Constants.Blake3FullHashRegex.IsMatch fileVersion.Blake3Hash
 
-    /// Builds the current cache name only for a FileVersion with a full BLAKE3 digest.
+    /// Names local cache files by recorded BLAKE3 alone.
     let internal getLocalObjectCacheFileName (fileVersion: FileVersion) =
         if not (hasValidFileBlake3 fileVersion) then
             invalidArg (nameof fileVersion) "Expected a BLAKE3 hash of 64 lowercase hexadecimal characters."
 
-        let file = FileInfo($"{fileVersion.RelativePath}")
-
-        if file.Extension = String.Empty then
-            $"{file.Name}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}"
-        else
-            $"{file.Name.Replace(file.Extension, String.Empty)}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}{file.Extension}"
+        getObjectFileName fileVersion.RelativePath fileVersion.Blake3Hash
 
     /// Reads a string response and attaches SDK lifecycle diagnostics to either success or error results.
     let internal readStringResponseWithLifecycle (response: HttpResponseMessage) correlationId errorPrefix =
