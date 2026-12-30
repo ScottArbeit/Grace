@@ -432,6 +432,8 @@ type PromotionSetSerializationTests() =
         let mutable unavailable = false
         let mutable inspectOnly = false
         let mutable recursiveReads = 0
+        // Both read paths must see the same nested snapshot, including the later collision.
+        let mutable nestedPaths = paths
 
         let childIds =
             [ original; receiving; input ]
@@ -506,7 +508,10 @@ type PromotionSetSerializationTests() =
                             directory.Directories.Add childIds[key]
                         else
                             directory.RelativePath <- "nested"
-                            add "NESTED/PRIVATE.BIN" true
+                            directory.Files.Clear()
+
+                            for path in nestedPaths do
+                                add path true
 
                     let entries =
                         directory.Files
@@ -540,7 +545,7 @@ type PromotionSetSerializationTests() =
                                 if scenario = "nested" then
                                     let child = DirectoryVersion(RepositoryId = repo, DirectoryVersionId = childIds[key], RelativePath = "nested")
 
-                                    for path in [ "nested/private.bin"; "NESTED/PRIVATE.BIN" ] do
+                                    for path in nestedPaths do
                                         child.Files.Add(FileVersion(RelativePath = path, IsBinary = true, Sha256Hash = hash, Blake3Hash = hash, Size = 1L))
 
                                     box (Task.FromResult(Orleans.Concurrency.Immutable [| dto; { dto with DirectoryVersion = child } |]))
@@ -902,6 +907,21 @@ type PromotionSetSerializationTests() =
                     let! stale = restarted.InspectConflicts request "stale"
                     Assert.That(stale.IsNone, Is.True)
                     Assert.That((readDetails 5).GetRawText(), Is.EqualTo(saved.GetRawText()))
+
+                    if scenario = "nested" then
+                        // Neither inspection nor recomputation may pick a winner from colliding siblings.
+                        nestedPaths <- "nested/PRIVATE.BIN" :: paths
+                        let before = document.Document.Value
+                        let priorReports = reports
+                        let! partial = restarted.InspectConflicts { request with BlockedCorrelationId = "retry" } "ambiguous"
+                        Assert.That(partial.Value.Complete, Is.False)
+                        Assert.That(partial.Value.Recovery.Value, Does.Contain("colliding"))
+                        Assert.That(document.Document.Value, Is.EqualTo before)
+                        let! refused = restarted.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "collision" "tester")
+                        let! failed = restarted.Get "after-collision"
+                        Assert.That(Result.isError refused, Is.True)
+                        Assert.That(failed.Status, Is.EqualTo PromotionSetStatus.Failed)
+                        Assert.That(reports, Is.EqualTo priorReports)
 
                     if
                         List.contains
