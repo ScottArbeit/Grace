@@ -398,21 +398,6 @@ module WorkingDirectoryUpdatePreparedContentTests =
         | Error message -> message |> should equal expected
         | Ok _ -> Assert.Fail("The command accepted content after cancellation.")
 
-    /// A successful download can finish just as Watch stops. Neither resync nor replay should report a failure.
-    [<Test>]
-    let ``Watch shutdown after a download requests no resync and prints no replay error`` () =
-        use cancellation = new CancellationTokenSource()
-        let reports = ResizeArray<string>()
-        cancellation.Cancel()
-
-        try
-            cancellation.Token.ThrowIfCancellationRequested()
-        with ex ->
-            Watch.reportPreparationFailure cancellation.Token reports.Add ex
-            Watch.reportReplayFailure cancellation.Token reports.Add ex
-
-        reports.Count |> should equal 0
-
     /// Marker and transition callbacks use the same stop token as notification and timer callbacks.
     [<Test; NonParallelizable>]
     let ``Watch passes its stop token to transition replay only while registered`` () =

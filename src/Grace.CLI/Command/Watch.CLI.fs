@@ -6523,12 +6523,6 @@ module Watch =
             })
         |> WorkingDirectoryUpdateContracts.PreparedManifest.create
 
-    /// A stop before or after a download does not invalidate the working copy.
-    let internal reportPreparationFailure (token: CancellationToken) requestResync (ex: exn) =
-        match ex with
-        | :? OperationCanceledException when token.IsCancellationRequested -> ()
-        | _ -> requestResync $"Watch WDU preparation validation failed: {ex.Message}"
-
     /// Report a failed replay unless Watch was asked to stop.
     let internal reportReplayFailure (token: CancellationToken) report (ex: exn) =
         match ex with
@@ -6650,8 +6644,11 @@ module Watch =
                     | Ok() -> cancellationToken.ThrowIfCancellationRequested()
 
                 do! verifyCurrentBranchMaterializationBinaryClassifications plan
-            with ex ->
-                reportPreparationFailure cancellationToken requestGraceWatchExplicitResync ex
+            with
+            // Stopping before or after a download does not invalidate the working copy.
+            | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+            | ex ->
+                requestGraceWatchExplicitResync $"Watch WDU preparation validation failed: {ex.Message}"
                 return raise ex
 
             let manifest =
