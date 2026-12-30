@@ -1217,6 +1217,13 @@ module Notification =
                     return ()
             }
 
+        /// Prepare only consecutive Saves. GetDiff computes Commit and Checkpoint comparisons on first request.
+        let internal prepareSaveDiff (compareVersions: DirectoryVersionId -> DirectoryVersionId -> Task<unit>) (saves: ReferenceDto array) =
+            if saves.Length = 2 then
+                compareVersions saves[0].DirectoryId saves[1].DirectoryId
+            else
+                Task.FromResult(())
+
         /// An Apply can give every step the same timestamp. Only this Promotion's BasedOn link identifies its predecessor.
         /// The initial Promotion and Assign have no BasedOn link, even when Assign follows another Promotion.
         /// Skip preparation for both. GetDiff computes the requested comparison on first access.
@@ -2349,29 +2356,9 @@ module Notification =
                         | ReferenceType.Save ->
                             let! branchDto = getBranchDto branchId repositoryId correlationId
 
-                            // Create the diff between the new save and the previous save.
                             let! latestTwoSaves = getSaves branchDto.RepositoryId branchId 2 correlationId
 
-                            if latestTwoSaves.Length = 2 then
-                                do! diffTwoDirectoryVersions latestTwoSaves[0].DirectoryId latestTwoSaves[1].DirectoryId branchDto.RepositoryId correlationId
-
-                            // Create the diff between the new save and the most recent commit.
-                            let mutable latestCommit = Reference.ReferenceDto.Default
-
-                            match! getLatestCommit branchDto.RepositoryId branchDto.BranchId with
-                            | Some latest ->
-                                latestCommit <- latest
-
-                                do! diffTwoDirectoryVersions latestCommit.DirectoryId directoryId branchDto.RepositoryId correlationId
-                            | None -> ()
-
-                            // Create the diff between the new save and the most recent checkpoint,
-                            //   if the checkpoint is newer than the most recent commit.
-                            match! getLatestCheckpoint branchDto.RepositoryId branchDto.BranchId with
-                            | Some latestCheckpoint ->
-                                if latestCheckpoint.CreatedAt > latestCommit.CreatedAt then
-                                    do! diffTwoDirectoryVersions latestCheckpoint.DirectoryId directoryId branchDto.RepositoryId correlationId
-                            | None -> ()
+                            do! prepareSaveDiff (fun first second -> diffTwoDirectoryVersions first second branchDto.RepositoryId correlationId) latestTwoSaves
 
                             do! emitCurrentBranchReference branchDto
 
