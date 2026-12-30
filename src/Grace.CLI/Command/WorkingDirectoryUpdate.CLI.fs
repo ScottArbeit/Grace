@@ -2524,27 +2524,6 @@ module internal WorkingDirectoryUpdate =
                         |> Option.orElse (Some "This filtered working directory is read-only. Use grace status or connect in a new directory.")
             }
 
-        /// Requires prepared content to describe every selected directory and file exactly once.
-        let private manifestMatchesTargetStatus (targetStatus: GraceStatus) manifest =
-            let expected =
-                targetStatus.Index
-                |> Seq.collect (fun pair ->
-                    seq {
-                        let directory = pair.Value
-
-                        if directory.DirectoryVersionId <> targetStatus.RootDirectoryId then
-                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
-
-                        for file in directory.Files do
-                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(file.RelativePath, file.Sha256Hash, file.Blake3Hash)
-                    })
-                |> Seq.toArray
-
-            let actual = WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest |> Seq.toArray
-
-            expected.Length = actual.Length
-            && expected |> Array.forall (fun entry -> actual |> Array.exists ((=) entry))
-
         /// Routes one exact Connect target through WDU using only the current configured local repository context.
         let run target currentStatus targetStatus preparedContent initialCursor force correlationId cancellationToken (failureInjection: FailureInjection) =
             task {
@@ -2573,7 +2552,7 @@ module internal WorkingDirectoryUpdate =
                 else
                     match LocalStateDb.validateCompleteStatusTree targetStatus with
                     | Error error -> return reject error
-                    | Ok() when not (manifestMatchesTargetStatus targetStatus manifest) ->
+                    | Ok() when not (WorkingDirectoryUpdateContracts.PreparedManifest.matchesStatus targetStatus manifest) ->
                         return reject "Prepared Connect content does not exactly match the selected status."
                     | Ok() ->
                         match WorkingDirectoryUpdateContracts.LocalRootScope.create current.RootDirectory with
@@ -2638,27 +2617,6 @@ module internal WorkingDirectoryUpdate =
                 WorkingDirectoryUpdateContracts.Outcome.Updated receipt
             else
                 WorkingDirectoryUpdateContracts.Outcome.Unchanged receipt
-
-        /// Requires prepared content to describe every target directory and file exactly once.
-        let private manifestMatchesTargetStatus (targetStatus: GraceStatus) manifest =
-            let expected =
-                targetStatus.Index
-                |> Seq.collect (fun pair ->
-                    seq {
-                        let directory = pair.Value
-
-                        if directory.DirectoryVersionId <> targetStatus.RootDirectoryId then
-                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
-
-                        for file in directory.Files do
-                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(file.RelativePath, file.Sha256Hash, file.Blake3Hash)
-                    })
-                |> Seq.toArray
-
-            let actual = WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest |> Seq.toArray
-
-            expected.Length = actual.Length
-            && expected |> Array.forall (fun entry -> actual |> Array.exists ((=) entry))
 
         /// Requires caller-resolved object metadata to reproduce the complete target status fingerprint.
         let private objectMetadataMatchesTargetStatus (targetStatus: GraceStatus) (objectMetadata: LocalDirectoryVersion array) =
@@ -2871,7 +2829,7 @@ module internal WorkingDirectoryUpdate =
 
                 if targetStatus.RootDirectoryId = Guid.Empty then
                     return reject "Watch replay requires a complete target root."
-                elif not (manifestMatchesTargetStatus targetStatus manifest) then
+                elif not (WorkingDirectoryUpdateContracts.PreparedManifest.matchesStatus targetStatus manifest) then
                     return reject "Prepared Watch content does not exactly match the target status."
                 elif not (objectMetadataMatchesTargetStatus targetStatus objectMetadata) then
                     return reject "Watch object metadata does not exactly match the target status."
