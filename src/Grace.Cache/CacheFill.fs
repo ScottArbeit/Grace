@@ -21,12 +21,7 @@ open Grace.Types.Common
 module internal Base64Url =
 
     /// Encodes bytes without padding using the URL-safe alphabet.
-    let encode (bytes: byte array) =
-        Convert
-            .ToBase64String(bytes)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_')
+    let encode (bytes: byte array) = Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 
 /// Owns the one ephemeral Cache process key and its public JWK projection.
 type CacheProcessKey private (key: ECDsa, publicJwk: P256PublicJwk) =
@@ -60,16 +55,15 @@ type CacheFillError =
     | TupleConflict
     | RecoveryRequired
 
-/// Shares verified artifact work between callers whose own permits the Server redeemed, and limits how many ZIPs download at once.
-type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey, serverUri: Uri, httpClient: HttpClient, maxConcurrentFills: int) =
+[<assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Grace.Cache.Tests")>]
+do ()
 
-    let capacity = new SemaphoreSlim(maxConcurrentFills, maxConcurrentFills)
-    let fills = ConcurrentDictionary<string, Lazy<Task<Result<DirectoryVersionZipCacheArtifact, CacheFillError>>>>(StringComparer.Ordinal)
-
-    let downloads = ConcurrentDictionary<CacheArtifactTuple, Lazy<Task<Result<DirectoryVersionZipCacheArtifact, CacheFillError>>>>()
+/// Shares one in-flight task per key. The caller decides whether to retry after it finishes.
+type internal SharedOperations<'key, 'result>() =
+    let operations = ConcurrentDictionary<'key, Lazy<Task<'result>>>()
 
     /// The winning operation removes itself even when every waiter has disconnected.
-    let join (operations: ConcurrentDictionary<'key, Lazy<Task<'result>>>) key start =
+    member _.Join(key: 'key, start: Func<Task<'result>>, waiterCancellation: CancellationToken) =
         let operation =
             operations.GetOrAdd(
                 key,
@@ -79,14 +73,21 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                             let owner = operations[key]
 
                             try
-                                return! start ()
+                                return! start.Invoke()
                             finally
                                 operations.TryRemove(System.Collections.Generic.KeyValuePair(key, owner))
                                 |> ignore
                         })
             )
 
-        operation.Value
+        operation.Value.WaitAsync(waiterCancellation)
+
+/// Shares verified artifact work between callers whose own permits the Server redeemed, and limits how many ZIPs download at once.
+type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey, serverUri: Uri, httpClient: HttpClient, maxConcurrentFills: int) =
+
+    let capacity = new SemaphoreSlim(maxConcurrentFills, maxConcurrentFills)
+    let fills = SharedOperations<string, Result<DirectoryVersionZipCacheArtifact, CacheFillError>>()
+    let downloads = SharedOperations<CacheArtifactTuple, Result<DirectoryVersionZipCacheArtifact, CacheFillError>>()
 
     /// Only transient source statuses warrant preparing a new permit and trying the download again.
     let sourceError status =
@@ -108,11 +109,7 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
             try
                 let! response = httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                 return Some response
-            with
-            | :? OperationCanceledException as ex when
-                timeout.IsCancellationRequested
-                || (ex.InnerException :? TimeoutException)
-                ->
+            with :? OperationCanceledException as ex when timeout.IsCancellationRequested || (ex.InnerException :? TimeoutException) ->
                 return None
         }
 
@@ -191,8 +188,10 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                     let source = envelope.ReturnValue
                     let artifact = source.Artifact
 
-                    if artifact.RepositoryId <> repositoryId
-                       || artifact.DirectoryVersionId <> directoryVersionId then
+                    if
+                        artifact.RepositoryId <> repositoryId
+                        || artifact.DirectoryVersionId <> directoryVersionId
+                    then
                         return Error RedemptionFailed
                     else
                         let tuple =
@@ -204,21 +203,17 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                                 ExpectedBlake3 = artifact.Blake3Hash
                             }
 
-                        return! join downloads tuple (fun () -> retrieve source tuple)
+                        return! downloads.Join(tuple, (fun () -> retrieve source tuple), CancellationToken.None)
         }
 
     /// Fills one ZIP for a permit. Requests that carry the same permit share one redemption and its result.
     member _.Fill(repositoryId: string, directoryVersionId: string, permit: string, waiterCancellation: CancellationToken) =
         task {
-            let permitIdentity =
-                permit
-                |> Encoding.UTF8.GetBytes
-                |> ContentAddress.computeBlake3Hex
+            let permitIdentity = permit |> Encoding.UTF8.GetBytes |> ContentAddress.computeBlake3Hex
 
             let key = $"{repositoryId}/{directoryVersionId}/{permitIdentity}"
 
-            let fill = join fills key (fun () -> execute repositoryId directoryVersionId permit)
-            return! fill.WaitAsync(waiterCancellation)
+            return! fills.Join(key, (fun () -> execute repositoryId directoryVersionId permit), waiterCancellation)
         }
 
     /// Fills one ZIP for a permit without a detachable waiter token.
