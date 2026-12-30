@@ -91,11 +91,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
     <PackageReference Include="Aspire.Hosting.Testing" Version="17.0.1" />
-    <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
-    <PackageReference Include="FsCheck" Version="3.6.0" />
-    <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
     <PackageReference Include="FsUnit" Version="8.0.0" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="11.0.0" />
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.1" />

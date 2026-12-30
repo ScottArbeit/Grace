@@ -77,9 +77,6 @@ module ApprovalStore =
         else
             Some request
 
-    /// Coordinates clear for tests processing for Grace Server.
-    let clearForTests () = policies.Clear()
-
     /// Coordinates upsert policy processing for Grace Server.
     let upsertPolicy (policy: ApprovalPolicyDto) =
         policies[policy.ApprovalPolicyId] <- policy

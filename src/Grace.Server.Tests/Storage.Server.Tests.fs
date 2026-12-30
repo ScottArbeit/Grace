@@ -98,22 +98,9 @@ module internal LibraryActorSnapshots =
     /// Reads snapshots for one actor state name from the shared actor container.
     let read<'T> (state: TestHostState) grainType = readFrom<'T> state state.CosmosContainerName grainType
 
-    /// Counts observations across scans without retaining documents or exception details.
-    type RewriteObservations() =
-        member val Scans = 0 with get, set
-        member val Pages = 0 with get, set
-        member val Typed = 0 with get, set
-        member val Matches = 0 with get, set
-        member val JsonErrors = 0 with get, set
-        member val Conflicts = 0 with get, set
-
-        override this.ToString() =
-            $"scans={this.Scans} pages={this.Pages} typed={this.Typed} matches={this.Matches} jsonErrors={this.JsonErrors} conflicts412={this.Conflicts}"
-
     /// Replaces the first matching persisted state with an exact transformed value and returns both snapshots.
-    let tryRewriteFrom<'T> (state: TestHostState) (counts: RewriteObservations) containerName grainType (matches: 'T -> bool) (rewrite: 'T -> 'T) =
+    let tryRewriteFrom<'T> (state: TestHostState) containerName grainType (matches: 'T -> bool) (rewrite: 'T -> 'T) =
         task {
-            counts.Scans <- counts.Scans + 1
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, containerName)
             use iterator = container.GetItemQueryIterator<Dictionary<string, JsonElement>>(QueryDefinition("SELECT * FROM c"))
@@ -121,8 +108,6 @@ module internal LibraryActorSnapshots =
 
             while iterator.HasMoreResults && result.IsNone do
                 let! page = iterator.ReadNextAsync()
-
-                counts.Pages <- counts.Pages + 1
 
                 for document in page do
                     if result.IsNone then
@@ -133,13 +118,10 @@ module internal LibraryActorSnapshots =
                                 .GetString()
                                 .Equals(grainType, StringComparison.Ordinal)
                             ->
-                            counts.Typed <- counts.Typed + 1
-
                             try
                                 let current = JsonSerializer.Deserialize<'T>(storedState.GetRawText(), Constants.JsonSerializerOptions)
 
                                 if matches current then
-                                    counts.Matches <- counts.Matches + 1
                                     let replacement = rewrite current
                                     let writable = writableDocument document
                                     writable["State"] <- JsonSerializer.SerializeToElement(replacement, Constants.JsonSerializerOptions)
@@ -151,22 +133,22 @@ module internal LibraryActorSnapshots =
                                         result <- Some(current, replacement)
                                     with
                                     | :? CosmosException as error when error.StatusCode = HttpStatusCode.PreconditionFailed ->
-                                        counts.Conflicts <- counts.Conflicts + 1
+                                        ()
                             with
-                            | :? JsonException -> counts.JsonErrors <- counts.JsonErrors + 1
+                            | :? JsonException -> ()
                         | _ -> ()
 
             return result
         }
 
     /// Waits for an exact persisted state and changes only that document through optimistic concurrency.
-    let rewriteObserved<'T> state counts containerName grainType matches rewrite description =
+    let rewriteFrom<'T> state containerName grainType matches rewrite description =
         task {
             let timeoutAt = DateTime.UtcNow.AddSeconds(20.0)
             let mutable result = None
 
             while result.IsNone && DateTime.UtcNow < timeoutAt do
-                let! candidate = tryRewriteFrom<'T> state counts containerName grainType matches rewrite
+                let! candidate = tryRewriteFrom<'T> state containerName grainType matches rewrite
                 result <- candidate
 
                 if result.IsNone then do! System.Threading.Tasks.Task.Delay 10
@@ -175,10 +157,6 @@ module internal LibraryActorSnapshots =
                 result
                 |> Option.defaultWith (fun () -> invalidOp $"Timed out while waiting to rewrite {description}.")
         }
-
-    /// Rewrites a snapshot when the caller needs only the before and after values.
-    let rewriteFrom<'T> state containerName grainType matches rewrite description =
-        rewriteObserved<'T> state (RewriteObservations()) containerName grainType matches rewrite description
 
     /// Reads every document in one exact Library partition without scanning other repositories.
     let private readPartition (container: Container) (components: string list) =
@@ -5674,7 +5652,6 @@ module LibraryRestartScenarios =
                         (deserialize<GraceReturnValue<LibraryRepositoryStatusDto>> statusBody)
                             .ReturnValue
 
-                    let state = HostState.Value
                     let! before = LibraryActorSnapshots.read<RepositoryContentCounterDto> state "RepoContentCounter"
                     let! workflowsBefore = LibraryActorSnapshots.read<ManifestContributionWorkflowDto> state "ManifestContributionWorkflow"
 

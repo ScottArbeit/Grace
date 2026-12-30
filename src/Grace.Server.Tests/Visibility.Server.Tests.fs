@@ -918,7 +918,6 @@ module private VisibilityBaseline =
 
             use! response = Client.PostAsync("/policy/_seedSnapshot", createJsonContent seed)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Seed policy for main")
-            return seed.PolicySnapshotId
         }
 
     /// Read the fresh set's checkpoints independently of the public projection.
@@ -996,7 +995,7 @@ module private VisibilityBaseline =
                     match existing with
                     | Some _ -> return existing
                     | None ->
-                        let! _ = seedPolicyAsync (string main.RepositoryId) main
+                        do! seedPolicyAsync (string main.RepositoryId) main
                         return! currentAsync ()
                 }
 

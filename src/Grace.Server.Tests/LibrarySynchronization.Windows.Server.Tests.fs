@@ -146,7 +146,6 @@ module LibrarySynchronizationWindowsServerTests =
 
                     if singleChangePages then
                         request.PageSize <- 1
-                        forward.Content <- createJsonContent request
 
                     let replacement =
                         lock manifestCallbackLock (fun () ->
@@ -1233,8 +1232,6 @@ module LibrarySynchronizationWindowsServerTests =
                 |> Array.find (fun item -> item.ItemKind = ItemKind.File)
 
             let beforeState = (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value
-
-            let catalog = (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.Catalog.Version
 
             let beforeUploads = proxy.ManifestUploadCount
 
@@ -3003,8 +3000,6 @@ module LibrarySynchronizationWindowsServerTests =
             let directory = items |> Array.find (fun item -> item.ItemKind = ItemKind.Directory)
 
             let child = items |> Array.find (fun item -> item.ItemKind = ItemKind.File)
-
-            let catalog = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.Catalog
 
             let rename = Parameters.Library.SubmitLibraryChangeParameters()
             rename.OwnerId <- ownerId

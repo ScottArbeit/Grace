@@ -167,10 +167,6 @@ module private WebhookTestHelpers =
 [<Parallelizable(ParallelScope.Self)>]
 type WebhookApiIntegrationTests() =
 
-    /// Resets shared test state before each integration test.
-    [<SetUp>]
-    member _.SetUp() = WebhookStore.clearForTests ()
-
     /// Verifies the rule lifecycle and delivery query happy path scenario.
     [<Test>]
     member _.RuleLifecycleAndDeliveryQueryHappyPath() =
