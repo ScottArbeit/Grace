@@ -827,21 +827,35 @@ module UploadSession =
                            && matchingClaimedMetadataRange candidate claimedRange
                               |> Option.isSome))
 
-    /// Attempts to find claimed manifest block and returns no value when the required invariant is not met.
-    let private tryFindClaimedManifestBlock (session: UploadSessionDto) (manifest: FileManifest) contentBlockAddress =
-        manifestBlocksRequiringClaimedMetadata session manifest
-        |> Array.tryFind (fun block -> block.Address = contentBlockAddress)
+    /// Keep the first claimed position for each address for this operation only.
+    let internal createClaimedBlockLookup (session: UploadSessionDto) (manifest: FileManifest) =
+        let claimed = manifestBlocksRequiringClaimedMetadata session manifest
 
+        if claimed.Length = 0 then
+            fun _ -> None
+        else
+            // A struct key preserves the old equality check even for a null address in malformed metadata.
+            let blocks = Dictionary<ContentBlockAddress voption, ContentBlock>()
+
+            for block in claimed do
+                blocks.TryAdd(ValueSome block.Address, block) |> ignore
+
+            fun address ->
+                match blocks.TryGetValue(ValueSome address) with
+                | true, block -> Some block
+                | _ -> None
+
+    /// Recheck the block selected by the current metadata record before constructing its merge.
     let internal createRevalidatedClaimedMetadataMergeCommand
         correlationId
         storagePoolId
         finalizeOperationId
         (session: UploadSessionDto)
-        (manifest: FileManifest)
+        (findClaimedBlock: ContentBlockAddress -> ContentBlock option)
         claimedMetadata
         (authoritativeMetadata: ContentBlockMetadata)
         =
-        match tryFindClaimedManifestBlock session manifest authoritativeMetadata.ContentBlockAddress with
+        match findClaimedBlock authoritativeMetadata.ContentBlockAddress with
         | None -> Ok None
         | Some block ->
             let metadata = claimedMetadataByContentBlockAddress claimedMetadata
@@ -1901,6 +1915,8 @@ module UploadSession =
                 match metadataCommandsResult with
                 | Error error -> return Error error
                 | Ok metadataCommands ->
+                    let findClaimedBlock = createClaimedBlockLookup decision.Session finalize.Manifest
+
                     while metadataIndex < metadataCommands.Length
                           && metadataError.IsNone do
                         match metadataCommands[metadataIndex] with
@@ -1909,7 +1925,7 @@ module UploadSession =
 
                             let metadataActor = orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(actorKey, metadata.CorrelationId)
 
-                            let claimedBlock = tryFindClaimedManifestBlock decision.Session finalize.Manifest merge.ContentBlockAddress
+                            let claimedBlock = findClaimedBlock merge.ContentBlockAddress
 
                             let! currentMetadata = metadataActor.Get metadata.CorrelationId
 
@@ -1930,7 +1946,7 @@ module UploadSession =
                                                 storagePoolId
                                                 finalize.OperationId
                                                 decision.Session
-                                                finalize.Manifest
+                                                findClaimedBlock
                                                 finalize.ClaimedMetadata
                                                 authoritativeMetadata
                                             with
@@ -2128,6 +2144,8 @@ module UploadSession =
                                  | _ -> None)
                              |> dict)
 
+                    let claimedBlocks = lazy (createClaimedBlockLookup session manifest)
+
                     for address in included do
                         if Result.isOk result then
                             let actor = block address
@@ -2151,7 +2169,7 @@ module UploadSession =
                                                 session.StoragePoolId
                                                 operationId
                                                 session
-                                                manifest
+                                                claimedBlocks.Value
                                                 [| evidence |]
                                                 evidence
                                             with

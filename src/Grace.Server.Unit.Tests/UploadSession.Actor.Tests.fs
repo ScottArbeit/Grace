@@ -2465,7 +2465,7 @@ type UploadSessionActorTests() =
                     sessionStoragePoolId
                     "op-finalize"
                     secondSession
-                    manifest
+                    (UploadSessionActor.createClaimedBlockLookup secondSession manifest)
                     [| authoritativeMetadata |]
                     firstDecision.Metadata
                 with
@@ -2758,6 +2758,22 @@ type UploadSessionActorTests() =
         Assert.That(rebasedMerge.ExpectedRanges, Is.Empty)
         Assert.That(rebasedMerge.IsFinalizeContribution, Is.True)
 
+    /// A confirmation covers only the position with a matching intent. Later occurrences still require claimed metadata.
+    [<Test>]
+    member _.FirstClaimedPositionSkipsOnlyTheUploadedOccurrence() =
+        let block, manifest, recorded = startedWithBlockIntentAt timestamp
+        let command = UploadSessionCommand.ConfirmBlockUploaded(confirm "op-confirm" block.Address block.Payload)
+        let session, _ = recordAt recorded command timestamp
+        let uploaded = manifest.Blocks[0]
+        let first = { uploaded with Offset = uploaded.Size }
+        let last = { uploaded with Offset = 2L * uploaded.Size }
+        let repeated = { manifest with Blocks = ResizeArray [ uploaded; first; last ]; Size = 3L * uploaded.Size }
+        let find = UploadSessionActor.createClaimedBlockLookup session repeated
+
+        Assert.That(find block.Address, Is.EqualTo(Some first))
+        Assert.That(find "missing", Is.EqualTo(None: ContentBlock option))
+        Assert.That(UploadSessionActor.createClaimedBlockLookup session manifest block.Address, Is.EqualTo(None: ContentBlock option))
+
     /// Verifies that revalidated Claimed Metadata Merge Rejects Removed Range Before Side Effect.
     [<Test>]
     member _.RevalidatedClaimedMetadataMergeRejectsRemovedRangeBeforeSideEffect() =
@@ -2790,7 +2806,7 @@ type UploadSessionActorTests() =
                 storagePoolId
                 "op-finalize"
                 session
-                manifest
+                (UploadSessionActor.createClaimedBlockLookup session manifest)
                 [| hydratedMetadata |]
                 advancedCurrentMetadata
 
@@ -2813,7 +2829,7 @@ type UploadSessionActorTests() =
                 storagePoolId
                 "op-finalize"
                 session
-                manifest
+                (UploadSessionActor.createClaimedBlockLookup session manifest)
                 [| hydratedMetadata |]
                 activeRelocatedMetadata
 
@@ -2836,7 +2852,7 @@ type UploadSessionActorTests() =
                 storagePoolId
                 "op-finalize"
                 session
-                manifest
+                (UploadSessionActor.createClaimedBlockLookup session manifest)
                 [| hydratedMetadata |]
                 relocatedMetadata
 
