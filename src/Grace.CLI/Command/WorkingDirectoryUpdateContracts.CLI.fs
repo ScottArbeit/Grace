@@ -443,21 +443,27 @@ module internal WorkingDirectoryUpdateContracts =
                 match error with
                 | Some error -> Error error
                 | None ->
-                    let keys = paths.Keys |> Seq.toArray
+                    // Check every ancestor against the validated Windows keys without copying path prefixes.
+                    let lookup = paths.GetAlternateLookup<ReadOnlySpan<char>>()
+                    let filesWithChildren = HashSet<string>(StringComparer.Ordinal)
 
-                    let conflict =
-                        keys
-                        |> Array.tryPick (fun path ->
-                            match paths[path] with
-                            | File _ when
-                                keys
-                                |> Array.exists (fun candidate -> candidate.StartsWith(path + "/", StringComparison.Ordinal))
-                                ->
-                                Some $"Prepared-content file '{path}' conflicts with a contained path."
-                            | _ -> None)
+                    for path in paths.Keys do
+                        let mutable slash = path.IndexOf('/')
 
-                    match conflict with
-                    | Some error -> Error error
+                        while slash > 0 do
+                            let mutable parent = String.Empty
+                            let mutable entry = Unchecked.defaultof<PreparedManifestEntry>
+
+                            if lookup.TryGetValue(path.AsSpan(0, slash), &parent, &entry) then
+                                match entry with
+                                | File _ -> filesWithChildren.Add(parent) |> ignore
+                                | Directory _ -> ()
+
+                            slash <- path.IndexOf('/', slash + 1)
+
+                    // Preserve the first conflicting file in declaration order, regardless of child order.
+                    match paths.Keys |> Seq.tryFind filesWithChildren.Contains with
+                    | Some path -> Error $"Prepared-content file '{path}' conflicts with a contained path."
                     | None -> Ok(PreparedManifest(canonicalEntries.ToArray(), files.ToArray()))
 
         /// Returns the canonical file paths that must have readable bytes.
@@ -465,6 +471,26 @@ module internal WorkingDirectoryUpdateContracts =
 
         /// Returns the immutable canonical manifest entries.
         let entries (PreparedManifest(entries, _)) = entries :> seq<PreparedManifestEntry>
+
+        /// Checks the entry counts and requires an exact match for each status entry, including repeats.
+        let matchesStatus (targetStatus: GraceStatus) (PreparedManifest(actual, _)) =
+            let declared = HashSet<PreparedManifestEntry>(actual)
+            let mutable count = 0
+            let mutable matches = true
+
+            /// Count each occurrence but allow repeated status entries to match the same declaration.
+            let check entry =
+                count <- count + 1
+                matches <- matches && declared.Contains(entry)
+
+            for KeyValue(_, directory) in targetStatus.Index do
+                if directory.DirectoryVersionId <> targetStatus.RootDirectoryId then
+                    check (Directory directory.RelativePath)
+
+                for file in directory.Files do
+                    check (File(file.RelativePath, file.Sha256Hash, file.Blake3Hash))
+
+            matches && count = actual.Length
 
     /// Supplies actual-byte validation and lifetime functions for prepared content.
     module PreparedContent =
@@ -600,28 +626,20 @@ module internal WorkingDirectoryUpdateContracts =
             && expected.CreatedAt = actual.CreatedAt
             && expected.LastWriteTimeUtc = actual.LastWriteTimeUtc
 
-        /// Produces the complete manifest that the selected target status requires, excluding only its synthetic root directory.
-        let private requiredManifestEntries (targetStatus: GraceStatus) =
+        /// Compare every candidate with the same DirectoryVersionId, including repeated IDs with different metadata.
+        let private metadataMatchesStatus (targetStatus: GraceStatus) (objectMetadata: LocalDirectoryVersion array) =
+            let candidates =
+                if objectMetadata |> Array.exists (fun directory -> isNull (box directory)) then
+                    // Preserve the original search order when a null entry might never be reached.
+                    fun _ -> objectMetadata :> seq<LocalDirectoryVersion>
+                else
+                    let byId = System.Linq.Enumerable.ToLookup(objectMetadata, fun directory -> directory.DirectoryVersionId)
+                    fun directoryVersionId -> byId[directoryVersionId]
+
             targetStatus.Index
-            |> Seq.collect (fun pair ->
-                seq {
-                    let directory = pair.Value
-
-                    if directory.DirectoryVersionId <> targetStatus.RootDirectoryId then
-                        yield Directory directory.RelativePath
-
-                    for file in directory.Files do
-                        yield File(file.RelativePath, file.Sha256Hash, file.Blake3Hash)
-                })
-            |> Seq.toArray
-
-        /// Requires a manifest to contain exactly the selected status directories and dual-hashed files.
-        let private manifestMatchesStatus targetStatus manifest =
-            let expected = requiredManifestEntries targetStatus
-            let actual = PreparedManifest.entries manifest |> Seq.toArray
-
-            expected.Length = actual.Length
-            && expected |> Array.forall (fun entry -> actual |> Array.exists ((=) entry))
+            |> Seq.forall (fun pair ->
+                candidates pair.Value.DirectoryVersionId
+                |> Seq.exists (directoryMatches pair.Value))
 
         /// Creates a graph only when its target root, selection, metadata, and sealed admission agree.
         let create acceptedPhase selection target targetStatus (objectMetadata: LocalDirectoryVersion array) manifest =
@@ -642,15 +660,9 @@ module internal WorkingDirectoryUpdateContracts =
                 Error "Resolved target graph does not match the accepted Branch selection."
             elif objectMetadata.Length <> targetStatus.Index.Count then
                 Error "Resolved target graph does not contain complete object metadata."
-            elif
-                targetStatus.Index
-                |> Seq.exists (fun pair ->
-                    objectMetadata
-                    |> Array.exists (fun directory -> directoryMatches pair.Value directory)
-                    |> not)
-            then
+            elif not (metadataMatchesStatus targetStatus objectMetadata) then
                 Error "Resolved target graph object metadata does not match the selected status."
-            elif not (manifestMatchesStatus targetStatus manifest) then
+            elif not (PreparedManifest.matchesStatus targetStatus manifest) then
                 Error "Resolved target graph manifest does not exactly match the selected status."
             else
                 Ok
