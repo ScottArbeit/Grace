@@ -22,6 +22,7 @@ __all__ = [
     "ApprovalsApi",
     "BranchesApi",
     "CacheApi",
+    "DefaultApi",
     "DiffsApi",
     "DirectoriesApi",
     "LibrariesApi",
@@ -31,7 +32,6 @@ __all__ = [
     "UsageApi",
     "WebhooksApi",
     "WorkItemsApi",
-    "DefaultApi",
     "ApiResponse",
     "ApiClient",
     "Configuration",
@@ -367,6 +367,7 @@ __all__ = [
 from grace_sdk._generated.openapi.api.approvals_api import ApprovalsApi as ApprovalsApi
 from grace_sdk._generated.openapi.api.branches_api import BranchesApi as BranchesApi
 from grace_sdk._generated.openapi.api.cache_api import CacheApi as CacheApi
+from grace_sdk._generated.openapi.api.default_api import DefaultApi as DefaultApi
 from grace_sdk._generated.openapi.api.diffs_api import DiffsApi as DiffsApi
 from grace_sdk._generated.openapi.api.directories_api import DirectoriesApi as DirectoriesApi
 from grace_sdk._generated.openapi.api.libraries_api import LibrariesApi as LibrariesApi
@@ -376,7 +377,6 @@ from grace_sdk._generated.openapi.api.repositories_api import RepositoriesApi as
 from grace_sdk._generated.openapi.api.usage_api import UsageApi as UsageApi
 from grace_sdk._generated.openapi.api.webhooks_api import WebhooksApi as WebhooksApi
 from grace_sdk._generated.openapi.api.work_items_api import WorkItemsApi as WorkItemsApi
-from grace_sdk._generated.openapi.api.default_api import DefaultApi as DefaultApi
 
 # import ApiClient
 from grace_sdk._generated.openapi.api_response import ApiResponse as ApiResponse
