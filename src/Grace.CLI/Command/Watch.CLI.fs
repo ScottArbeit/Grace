@@ -5098,12 +5098,34 @@ module Watch =
     /// Combines status differences without applying the same filesystem observation twice.
     let private mergeStatusDifferences (first: List<FileSystemDifference>) (second: List<FileSystemDifference>) =
         let merged = List<FileSystemDifference>()
+        let mutable index: HashSet<FileSystemDifference> option = None
 
-        let addIfMissing (difference: FileSystemDifference) =
-            if
-                not
-                <| merged.Exists(fun existing -> statusDifferenceMatches existing difference)
-            then
+        /// Avoid building a set for small batches or repeated deliveries of a few changes.
+        let inline addIfMissing (difference: FileSystemDifference) =
+            let isNew =
+                match index with
+                | Some seen -> seen.Add(difference)
+                | None when merged.Count < 10 ->
+                    let mutable i = 0
+
+                    while i < merged.Count && not (statusDifferenceMatches merged[i] difference) do
+                        i <- i + 1
+
+                    i = merged.Count
+                | None ->
+                    let comparer = StringComparer.FromComparison watchPathComparison
+
+                    /// Hash the same kinds and normalized path that statusDifferenceMatches compares.
+                    let hash (item: FileSystemDifference) =
+                        HashCode.Combine(item.DifferenceType, item.FileSystemEntryType, comparer.GetHashCode(normalizeRelativePath item.RelativePath))
+
+                    // The second batch may replay the first, so reserve space for the larger input.
+                    let seen = HashSet<FileSystemDifference>(max first.Count second.Count, HashIdentity.FromFunctions hash statusDifferenceMatches)
+                    seen.UnionWith(merged)
+                    index <- Some seen
+                    seen.Add(difference)
+
+            if isNew then
                 merged.Add(difference)
 
         for difference in first do
