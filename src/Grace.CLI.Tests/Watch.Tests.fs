@@ -21496,6 +21496,11 @@ module WatchTests =
             appliedReferences.ToArray()
             |> should equal [| referenceA.ReferenceId; referenceB.ReferenceId |])
 
+    /// Spectre resets and reapplies ANSI colors at line wraps. Compare the visible words across terminal widths.
+    let private watchOutput action =
+        let visible = System.Text.RegularExpressions.Regex.Replace(captureAnsiConsoleOutput action, @"\x1B\[[0-9;]*m", "")
+        System.Text.RegularExpressions.Regex.Replace(visible, @"\s+", " ")
+
     /// Verifies that a late local edit delays the Reference until local work finishes and reports the wait once.
     [<Test; Category("CurrentBranchMaterializationCoordinator"); Category("BranchSwitchSerialization")>]
     let ``current branch materialization coordinator rechecks clean gate after pending publication`` () =
@@ -21548,14 +21553,13 @@ module WatchTests =
                 Watch.resetCurrentBranchWaitDiagnosticForWatchTests ()
 
                 // Capture the production diagnostic before the retry to check when it first appears.
-                let first = captureAnsiConsoleOutput processAndExpectWaiting
+                let first = watchOutput processAndExpectWaiting
 
                 let message =
                     $"Current-branch reference notification {notification.ReferenceId} is waiting for safe local Watch point: local Watch status has dirty or pending work."
 
-                let normalized = System.Text.RegularExpressions.Regex.Replace(first, @"\s+", " ")
-                Assert.That(normalized, Does.Contain(message))
-                Assert.That(normalized.Split(message, StringSplitOptions.None).Length, Is.EqualTo(2))
+                Assert.That(first, Does.Contain(message))
+                Assert.That(first.Split(message, StringSplitOptions.None).Length, Is.EqualTo(2))
 
                 inspectionCount |> should be (greaterThanOrEqualTo 4)
 
@@ -21576,9 +21580,6 @@ module WatchTests =
                 diagnostics.Count |> should equal 0
             finally
                 Watch.resetCurrentBranchWaitDiagnosticForWatchTests ())
-
-    /// Removes console wrapping so the checks do not depend on the terminal width.
-    let private watchOutput action = System.Text.RegularExpressions.Regex.Replace(captureAnsiConsoleOutput action, @"\s+", " ")
 
     /// Drives the real SignalR client through a handshake and a normal server close using only in-memory pipes.
     [<Test>]
