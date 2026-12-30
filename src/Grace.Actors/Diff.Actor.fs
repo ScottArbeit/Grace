@@ -2,8 +2,6 @@ namespace Grace.Actors
 
 open Azure.Storage.Blobs
 open Azure.Storage.Blobs.Specialized
-open DiffPlex
-open DiffPlex.DiffBuilder.Model
 open FSharpPlus
 open Grace.Actors
 open Grace.Actors.Constants
@@ -100,35 +98,6 @@ module Diff =
 
             return differences
         }
-
-    /// Creates the FileDiff for a file that changed between two DirectoryVersions, with the older DirectoryVersion's file first.
-    /// The DirectoryVersions' own creation times decide the order, as they do for the line diff.
-    let internal createFileDiff
-        (createdAt1: Instant)
-        (fileVersion1: FileVersion)
-        (createdAt2: Instant)
-        (fileVersion2: FileVersion)
-        isBinary
-        inlineDiff
-        sideBySideOld
-        sideBySideNew
-        =
-        let olderFile, newerFile =
-            if createdAt1.CompareTo(createdAt2) < 0 then
-                fileVersion1, fileVersion2
-            else
-                fileVersion2, fileVersion1
-
-        FileDiff.Create
-            olderFile.RelativePath
-            olderFile.Sha256Hash
-            olderFile.CreatedAt
-            newerFile.Sha256Hash
-            newerFile.CreatedAt
-            isBinary
-            inlineDiff
-            sideBySideOld
-            sideBySideNew
 
     /// Implements the Orleans grain for diff actor.
     type DiffActor([<PersistentState(StateName.Diff, Constants.GraceDiffStorage)>] state: IPersistentState<DiffDto>) =
@@ -333,38 +302,9 @@ module Diff =
                                                             | File ->
                                                                 let fileVersion1 = getFileVersion graceIndex1 difference.RelativePath
                                                                 let fileVersion2 = getFileVersion graceIndex2 difference.RelativePath
-                                                                let isBinary = fileVersion1.IsBinary || fileVersion2.IsBinary
 
-                                                                let! inlineDiff, sideBySideOld, sideBySideNew =
-                                                                    task {
-                                                                        if isBinary then
-                                                                            // A line diff of a binary file is slow, huge, and never shown. Large ones have no whole-file blob to read.
-                                                                            return List<DiffPiece[]>(), List<DiffPiece[]>(), List<DiffPiece[]>()
-                                                                        else
-                                                                            use! fileStream1 = getFileStream fileVersion1
-                                                                            use! fileStream2 = getFileStream fileVersion2
-
-                                                                            // Compare the streams using DiffPlex, and get the Inline and Side-by-Side diffs.
-                                                                            let! diffResults =
-                                                                                if createdAt1.CompareTo(createdAt2) < 0 then
-                                                                                    diffTwoFiles fileStream1 fileStream2
-                                                                                else
-                                                                                    diffTwoFiles fileStream2 fileStream1
-
-                                                                            return diffResults.InlineDiff, diffResults.SideBySideOld, diffResults.SideBySideNew
-                                                                    }
-
-                                                                // Create a FileDiff with the DiffPlex results and corresponding Sha256Hash values.
-                                                                let fileDiff =
-                                                                    createFileDiff
-                                                                        createdAt1
-                                                                        fileVersion1
-                                                                        createdAt2
-                                                                        fileVersion2
-                                                                        isBinary
-                                                                        inlineDiff
-                                                                        sideBySideOld
-                                                                        sideBySideNew
+                                                                let! fileDiff =
+                                                                    compareFileVersions getFileStream createdAt1 fileVersion1 createdAt2 fileVersion2
 
                                                                 fileDiffs.Add(fileDiff)
                                                         | Add -> ()

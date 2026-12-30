@@ -37,10 +37,11 @@ class FileDiff(BaseModel):
     file_sha2: Annotated[str, Field(strict=True)] = Field(description="Lowercase 64-character SHA-256 version hash persisted on version DTOs.", alias="FileSha2")
     created_at2: datetime = Field(alias="CreatedAt2")
     is_binary: StrictBool = Field(alias="IsBinary")
+    is_line_diff_deferred: StrictBool = Field(description="True when either text version uses a FileManifest. Use grace diff file to compare lines locally.", alias="IsLineDiffDeferred")
     inline_diff: List[List[DiffPiece]] = Field(alias="InlineDiff")
     side_by_side_old: List[List[DiffPiece]] = Field(alias="SideBySideOld")
     side_by_side_new: List[List[DiffPiece]] = Field(alias="SideBySideNew")
-    __properties: ClassVar[List[str]] = ["RelativePath", "FileSha1", "CreatedAt1", "FileSha2", "CreatedAt2", "IsBinary", "InlineDiff", "SideBySideOld", "SideBySideNew"]
+    __properties: ClassVar[List[str]] = ["RelativePath", "FileSha1", "CreatedAt1", "FileSha2", "CreatedAt2", "IsBinary", "IsLineDiffDeferred", "InlineDiff", "SideBySideOld", "SideBySideNew"]
 
     @field_validator('file_sha1')
     def file_sha1_validate_regular_expression(cls, value):
@@ -146,6 +147,7 @@ class FileDiff(BaseModel):
             "FileSha2": obj.get("FileSha2"),
             "CreatedAt2": obj.get("CreatedAt2"),
             "IsBinary": obj.get("IsBinary"),
+            "IsLineDiffDeferred": obj.get("IsLineDiffDeferred"),
             "InlineDiff": [
                     [DiffPiece.from_dict(_inner_item) for _inner_item in _item]
                     for _item in obj["InlineDiff"]

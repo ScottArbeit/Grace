@@ -281,7 +281,10 @@ type DiffActorTests() =
         let olderFile = createFile "older-hash" olderFileDate
         let newerFile = createFile "newer-hash" newerFileDate
 
-        let create root1 file1 root2 file2 = DiffActorImplementation.createFileDiff root1 file1 root2 file2 false (List()) (List()) (List())
+        /// Use ordinary text so the comparison exercises the same ordering as the actor.
+        let create root1 file1 root2 file2 =
+            let read _ = Threading.Tasks.Task.FromResult(new IO.MemoryStream() :> IO.Stream)
+            (Grace.Shared.Diff.compareFileVersions read root1 file1 root2 file2).GetAwaiter().GetResult()
 
         let fileDiff =
             if newerFirst then

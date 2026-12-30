@@ -586,7 +586,7 @@ module Connect =
         Ok result |> renderOutput parseResult
 
     /// Builds the exact target status selected by the server without retaining predecessor descendants.
-    let private createTargetStatus
+    let internal createTargetStatus
         (previousStatus: GraceStatus)
         (boundary: ReferenceMaterializationBoundaryDto)
         (directoryVersionDtos: DirectoryVersionDto seq)
@@ -818,6 +818,76 @@ module Connect =
         createTargetStatus GraceStatus.Default boundary nodes
         |> Result.map (fun status -> boundary, status)
 
+    /// Stream one permitted FileVersion into caller-owned staging. The caller verifies both hashes before use.
+    let internal downloadSelectedFile
+        (repo: RepositoryDto)
+        referenceId
+        (file: FileVersion)
+        correlationId
+        downloadFailed
+        (output: Stream)
+        (ct: CancellationToken)
+        =
+        task {
+            let request: ManifestDownload.ManifestDownloadRequest =
+                {
+                    OwnerId = string repo.OwnerId
+                    OwnerName = ""
+                    OrganizationId = string repo.OrganizationId
+                    OrganizationName = ""
+                    RepositoryId = string repo.RepositoryId
+                    RepositoryName = repo.RepositoryName
+                    ReferenceId = referenceId
+                    FileVersion = file
+                    OutputStream = Some output
+                    CorrelationId = correlationId
+                    ExpectedChunkingSuiteId = ChunkingSuiteId RabinChunking.SuiteName
+                }
+
+            if file.ContentReference.ReferenceType = FileContentReferenceType.FileManifest then
+                let client = ManifestDownload.serverClient correlationId
+
+                let cancellable =
+                    { client with
+                        GetContentBlockDownloadUri =
+                            fun parameters ->
+                                ct.ThrowIfCancellationRequested()
+                                client.GetContentBlockDownloadUri parameters
+                        DownloadContentBlock =
+                            fun address uri ->
+                                ct.ThrowIfCancellationRequested()
+                                client.DownloadContentBlock address uri
+                    }
+
+                match! ManifestDownload.downloadFileWithClient cancellable request with
+                | Ok result when result.ReturnValue.UsedManifestDownload -> ()
+                | Error error -> downloadFailed error
+                | Ok _ -> invalidOp "The permitted file could not be downloaded. Check access and retry."
+            else
+                let parameters =
+                    Parameters.Storage.GetDownloadUriParameters(
+                        OwnerId = request.OwnerId,
+                        OrganizationId = request.OrganizationId,
+                        RepositoryId = request.RepositoryId,
+                        ReferenceId = referenceId,
+                        RelativePath = file.RelativePath,
+                        Sha256Hash = file.Sha256Hash,
+                        Blake3Hash = file.Blake3Hash,
+                        CorrelationId = correlationId
+                    )
+
+                match! Storage.GetDownloadUri parameters with
+                | Error error -> downloadFailed error
+                | Ok uri ->
+                    use! stream = BlobClient(Uri(uri.ReturnValue)).OpenReadAsync(cancellationToken = ct)
+
+                    if file.IsBinary then
+                        do! stream.CopyToAsync(output, ct)
+                    else
+                        use gzip = new Compression.GZipStream(stream, Compression.CompressionMode.Decompress)
+                        do! gzip.CopyToAsync(output, ct)
+        }
+
     /// Keep downloaded objects in preparation until both file hashes and the final access check succeed.
     let private filteredReader (repo: RepositoryDto) (read: ConnectReadDto) correlationId downloadFailed =
         let files = read.Files |> Seq.map (fun f -> f.RelativePath, f) |> dict
@@ -831,49 +901,7 @@ module Connect =
                     let file = files[path]
                     use output = new MemoryStream()
 
-                    let request: ManifestDownload.ManifestDownloadRequest =
-                        {
-                            OwnerId = string repo.OwnerId
-                            OwnerName = ""
-                            OrganizationId = string repo.OrganizationId
-                            OrganizationName = ""
-                            RepositoryId = string repo.RepositoryId
-                            RepositoryName = repo.RepositoryName
-                            ReferenceId = read.ReferenceId
-                            FileVersion = file
-                            OutputStream = Some output
-                            CorrelationId = correlationId
-                            ExpectedChunkingSuiteId = ChunkingSuiteId RabinChunking.SuiteName
-                        }
-
-                    if file.ContentReference.ReferenceType = FileContentReferenceType.FileManifest then
-                        match! ManifestDownload.downloadFile request with
-                        | Ok result when result.ReturnValue.UsedManifestDownload -> ()
-                        | Error error -> downloadFailed error
-                        | Ok _ -> invalidOp "The permitted file could not be downloaded. Check access and retry."
-                    else
-                        let parameters =
-                            Parameters.Storage.GetDownloadUriParameters(
-                                OwnerId = request.OwnerId,
-                                OrganizationId = request.OrganizationId,
-                                RepositoryId = request.RepositoryId,
-                                ReferenceId = read.ReferenceId,
-                                RelativePath = file.RelativePath,
-                                Sha256Hash = file.Sha256Hash,
-                                Blake3Hash = file.Blake3Hash,
-                                CorrelationId = correlationId
-                            )
-
-                        match! Storage.GetDownloadUri parameters with
-                        | Error error -> downloadFailed error
-                        | Ok uri ->
-                            use! stream = BlobClient(Uri(uri.ReturnValue)).OpenReadAsync(cancellationToken = ct)
-
-                            if file.IsBinary then
-                                do! stream.CopyToAsync(output, ct)
-                            else
-                                use gzip = new Compression.GZipStream(stream, Compression.CompressionMode.Decompress)
-                                do! gzip.CopyToAsync(output, ct)
+                    do! downloadSelectedFile repo read.ReferenceId file correlationId downloadFailed output ct
 
                     let bytes = output.ToArray()
 

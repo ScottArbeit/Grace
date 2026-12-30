@@ -289,6 +289,9 @@ module Diff =
                     if fileDiff.IsBinary then
                         append important "Binary file."
                         endLine ()
+                    elif fileDiff.IsLineDiffDeferred then
+                        append important "Text stored as ContentBlocks. Use grace diff file to compare lines locally."
+                        endLine ()
                     else
                         for i = 0 to fileDiff.InlineDiff.Count - 1 do
                             for diffLine in fileDiff.InlineDiff[i] do
@@ -1118,6 +1121,7 @@ module Diff =
         let addBranchOptions (command: Command) = command |> addOption Options.branchName |> addOption Options.branchId
 
         let diffCommand = new Command("diff", Description = "Displays the difference between two versions of your repository.")
+        diffCommand.Subcommands.Add(LocalFileDiff.build showControlCharacters)
 
         let promotionCommand =
             new Command("promotion", Description = "Displays the difference between the promotion that this branch is based on and your current version.")

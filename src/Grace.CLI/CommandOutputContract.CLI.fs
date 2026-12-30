@@ -581,6 +581,7 @@ module CommandOutputContract =
             "config.write", typeof<unit>
             "connect", typeof<Grace.CLI.Common.LocalOutputDto.ConnectDto>
             "diff.blake3", typeof<Grace.Types.Diff.DiffDto>
+            "diff.file", typeof<Grace.CLI.Command.LocalFileDiff.Comparison>
             "diff.checkpoint", typeof<Grace.Types.Diff.DiffDto>
             "diff.commit", typeof<Grace.Types.Diff.DiffDto>
             "diff.promotion", typeof<Grace.Types.Diff.DiffDto>

@@ -4,6 +4,7 @@ open DiffPlex
 open DiffPlex.DiffBuilder.Model
 open System.Collections.Generic
 open System.IO
+open Grace.Types.Common
 
 /// Contains diff helpers.
 module Diff =
@@ -94,4 +95,32 @@ module Diff =
                     List<DiffPiece[]>()
 
             return {| InlineDiff = inlineDiffSections; SideBySideOld = sideBySideOldSections; SideBySideNew = sideBySideNewSections |}
+        }
+
+    /// Compare changed files in DirectoryVersion order, keeping each hash paired with its file timestamp.
+    let compareFileVersions
+        (openContent: FileVersion -> System.Threading.Tasks.Task<Stream>)
+        (createdAt1: NodaTime.Instant)
+        (file1: FileVersion)
+        (createdAt2: NodaTime.Instant)
+        (file2: FileVersion)
+        =
+        task {
+            let older, newer = if createdAt1 < createdAt2 then file1, file2 else file2, file1
+            let binary = older.IsBinary || newer.IsBinary
+            let create = FileDiff.Create older.RelativePath older.Sha256Hash older.CreatedAt newer.Sha256Hash newer.CreatedAt binary
+
+            if binary then
+                return create (List()) (List()) (List())
+            elif
+                older.ContentReference.ReferenceType = FileContentReferenceType.FileManifest
+                || newer.ContentReference.ReferenceType = FileContentReferenceType.FileManifest
+            then
+                // A manifest has no whole-file blob. Defer both sides before requesting either stream.
+                return { create (List()) (List()) (List()) with IsLineDiffDeferred = true }
+            else
+                use! first = openContent older
+                use! second = openContent newer
+                let! panes = diffTwoFiles first second
+                return create panes.InlineDiff panes.SideBySideOld panes.SideBySideNew
         }
