@@ -17,9 +17,12 @@ open System.Threading.Tasks
 /// Exercises Promote with in-memory status and SDK replies, without dispatching a command.
 [<NonParallelizable>]
 module PromoteOutputTests =
-    /// A missing message must produce a plain error before any status read or SDK request.
+    /// Missing and blank messages must skip the handler and honor the selected output format.
     [<Test>]
-    let ``promote without a message prints the required message error and skips the handler`` () =
+    let ``promote refuses missing and blank messages before entering the handler``
+        ([<Values("Normal", "Json", "Silent")>] format: string)
+        ([<Values(null, "", "   ")>] message: string)
+        =
         task {
             let parsed =
                 GraceCommand.fullRootCommand.Value.Parse(
@@ -27,9 +30,12 @@ module PromoteOutputTests =
                         "branch"
                         "promote"
                         "--output"
-                        "Normal"
+                        format
                         "--correlation-id"
                         "missing-message"
+                        if not (isNull message) then
+                            "-m"
+                            message
                     |]
                 )
 
@@ -42,18 +48,28 @@ module PromoteOutputTests =
                 Task.FromResult(Ok(GraceReturnValue.Create "unexpected" "missing-message"))
 
             use output = new StringWriter()
-            let original = AnsiConsole.Console
+            let originalOut, original = Console.Out, AnsiConsole.Console
             let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(output))
             settings.Enrichment <- ProfileEnrichment(UseDefaultEnrichers = false)
 
             try
+                Console.SetOut(output)
                 AnsiConsole.Console <- AnsiConsole.Create(settings)
                 let! exitCode = Branch.runPromoteWith handler parsed
                 Assert.That(calls, Is.Zero)
-                Assert.That(exitCode, Is.Not.Zero)
-                Assert.That(output.ToString().Trim(), Is.EqualTo("A message is required for this reference."))
+                Assert.That(exitCode, Is.EqualTo(-1))
+                let expected = "A message is required for this reference."
+
+                match format with
+                | "Normal" -> Assert.That(output.ToString().Trim(), Is.EqualTo(expected))
+                | "Json" ->
+                    use json = JsonDocument.Parse(output.ToString())
+                    Assert.That(json.RootElement.GetProperty("Error").GetString(), Is.EqualTo(expected))
+                    Assert.That(json.RootElement.GetProperty("CorrelationId").GetString(), Is.EqualTo("missing-message"))
+                | _ -> Assert.That(output.ToString(), Is.Empty)
             finally
                 AnsiConsole.Console <- original
+                Console.SetOut(originalOut)
         }
 
     /// Checks the order of the requests, where they stop and which reply reaches the renderer.
@@ -135,7 +151,7 @@ module PromoteOutputTests =
                 Console.SetOut(output)
                 AnsiConsole.Console <- AnsiConsole.Create(settings)
 
-                let! result =
+                let promote =
                     Branch.promotionHandlerWith
                         (fun () ->
                             calls.Add("status")
@@ -150,10 +166,21 @@ module PromoteOutputTests =
                         (fun request ->
                             rebase <- Some request
                             write "rebase" (GraceReturnValue.Create "rebased" correlationId))
-                        parsed
-                        (parsed.GetValue<string>("--message"))
 
-                let exitCode = Common.renderOutput parsed result
+                let mutable replyFromHandler = None
+
+                /// Capture the reply before the command renders it, preserving the existing SDK assertions.
+                let handler (request: System.CommandLine.ParseResult) (message: string) =
+                    task {
+                        Assert.That(request, Is.SameAs(parsed))
+                        Assert.That(message, Is.EqualTo("  text  "))
+                        let! result = promote request message
+                        replyFromHandler <- Some result
+                        return result
+                    }
+
+                let! exitCode = Branch.runPromoteWith handler parsed
+                let result = replyFromHandler.Value
 
                 let expectedSteps, expectedError =
                     match scenario with
