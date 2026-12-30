@@ -154,6 +154,8 @@
           type: string
         StorageContainerName:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/StorageContainerName
+        RepositoryType:
+          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility
         RepositoryVisibility:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility
         RepositoryStatus:
