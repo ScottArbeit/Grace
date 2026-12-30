@@ -344,7 +344,7 @@ module Common =
             | Sha256Compatibility
 
         /// Defines structured data exchanged by CLI helpers.
-        type VersionHashDisplayMode = { FullHashes: bool; ShowSha256: bool; UsedDeprecatedFullSha: bool }
+        type VersionHashDisplayMode = { FullHashes: bool; ShowSha256: bool }
 
         [<Literal>]
         let MissingVersionHashText = "unavailable"
@@ -462,11 +462,7 @@ module Common =
                 hasOption OptionName.ShowSha256
                 && getValueByName<bool> parseResult OptionName.ShowSha256
 
-            let deprecatedFullSha =
-                hasOption OptionName.FullSha
-                && getValueByName<bool> parseResult OptionName.FullSha
-
-            { FullHashes = fullHashes || deprecatedFullSha; ShowSha256 = showSha256 || deprecatedFullSha; UsedDeprecatedFullSha = deprecatedFullSha }
+            { FullHashes = fullHashes; ShowSha256 = showSha256 }
 
         let fullHashes =
             new Option<bool>(
@@ -482,15 +478,6 @@ module Common =
                 OptionName.ShowSha256,
                 Required = false,
                 Description = "Include SHA-256 compatibility hash values in human output.",
-                Arity = ArgumentArity.ZeroOrOne,
-                DefaultValueFactory = (fun _ -> false)
-            )
-
-        let deprecatedFullSha =
-            new Option<bool>(
-                OptionName.FullSha,
-                Required = false,
-                Description = "Deprecated compatibility option. Use --full-hashes with --show-sha256 instead.",
                 Arity = ArgumentArity.ZeroOrOne,
                 DefaultValueFactory = (fun _ -> false)
             )

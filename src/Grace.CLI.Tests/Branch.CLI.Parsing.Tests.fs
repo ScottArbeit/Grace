@@ -186,12 +186,19 @@ module BranchCommandParsingTests =
         displayMode.FullHashes |> should equal true
         displayMode.ShowSha256 |> should equal true
 
-        displayMode.UsedDeprecatedFullSha |> should equal false
-
-    /// Verifies that branch version locator commands bind deprecated full sha as compatibility display mode.
+    /// Verifies that branch version locator commands bind SHA-256 lookup with both display options.
     [<Test>]
-    let ``branch version locator commands bind deprecated full sha as compatibility display mode`` () =
-        let parseResult = assertParses [| "branch"; "list-contents"; "--sha256-hash"; sha256Hash; "--full-sha" |]
+    let ``branch version locator commands bind SHA-256 lookup with both display options`` () =
+        let parseResult =
+            assertParses
+                [|
+                    "branch"
+                    "list-contents"
+                    "--sha256-hash"
+                    sha256Hash
+                    "--full-hashes"
+                    "--show-sha256"
+                |]
 
         Common.HashOptions.getSha256CompatibilityHashPrefix parseResult
         |> should equal sha256Hash
@@ -201,8 +208,6 @@ module BranchCommandParsingTests =
         let displayMode = Common.HashOptions.bindVersionHashDisplayMode parseResult
         displayMode.FullHashes |> should equal true
         displayMode.ShowSha256 |> should equal true
-
-        displayMode.UsedDeprecatedFullSha |> should equal true
 
     /// Verifies that branch version hash lookup accepts shortest prefix and exact full hash with normalization.
     [<Test>]

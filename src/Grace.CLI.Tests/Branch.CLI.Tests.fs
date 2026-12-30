@@ -3411,10 +3411,10 @@ module BranchCommandTests =
         Branch.formatListContentsVersionHash displayMode directoryBlake3Hash directorySha256Hash
         |> should equal "99998888 (SHA-256 11112222)"
 
-    /// Verifies that list contents formatter honors deprecated full sha display option.
+    /// Verifies that list contents formatter shows both full hashes when requested.
     [<Test>]
-    let ``list contents formatter honors deprecated full sha display option`` () =
-        let parseResult = parse [| "branch"; "list-contents"; "--full-sha" |]
+    let ``list contents formatter shows both full hashes when requested`` () =
+        let parseResult = parse [| "branch"; "list-contents"; "--full-hashes"; "--show-sha256" |]
 
         let displayMode = Common.HashOptions.bindVersionHashDisplayMode parseResult
 
@@ -3945,10 +3945,6 @@ module BranchCommandTests =
                 |]
 
         assertJsonContainsFullDualHashes fullHashesParseResult
-
-        let deprecatedFullShaParseResult = parse [| "--output"; "Json"; "branch"; "list-contents"; "--full-sha" |]
-
-        assertJsonContainsFullDualHashes deprecatedFullShaParseResult
 
     /// Captures plain console text at a width that keeps every row on one line.
     let private captureWideText (action: unit -> unit) =
