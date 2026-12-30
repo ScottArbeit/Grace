@@ -3820,54 +3820,54 @@ module Branch =
                         match! Branch.GetVersion versionParameters with
                         | Error error -> return renderOutput parseResult (GraceResult.Error error)
                         | Ok versionResult ->
-                            let directoryIds = versionResult.ReturnValue |> Seq.distinct |> Seq.toArray
-
-                            // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
-                            // could not read, so the checks below are what prove the tree is complete.
-                            let getDirectoriesParameters =
-                                Parameters.DirectoryVersion.GetParameters(
-                                    OwnerId = graceIds.OwnerIdString,
-                                    OwnerName = graceIds.OwnerName,
-                                    OrganizationId = graceIds.OrganizationIdString,
-                                    OrganizationName = graceIds.OrganizationName,
-                                    RepositoryId = graceIds.RepositoryIdString,
-                                    RepositoryName = graceIds.RepositoryName,
-                                    DirectoryVersionId = $"{directoryIds[0]}",
-                                    CorrelationId = graceIds.CorrelationId
-                                )
-
-                            match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
+                            match hashSwitchReferenceId versionResult with
                             | Error error -> return renderOutput parseResult (GraceResult.Error error)
-                            | Ok directoryResult ->
-                                let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
+                            | Ok referenceId ->
+                                let directoryIds = versionResult.ReturnValue |> Seq.distinct |> Seq.toArray
 
-                                let returnedIds =
-                                    directoryDtos
-                                    |> Seq.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
-                                    |> HashSet
+                                // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
+                                // could not read, so the checks below are what prove the tree is complete.
+                                let getDirectoriesParameters =
+                                    Parameters.DirectoryVersion.GetParameters(
+                                        OwnerId = graceIds.OwnerIdString,
+                                        OwnerName = graceIds.OwnerName,
+                                        OrganizationId = graceIds.OrganizationIdString,
+                                        OrganizationName = graceIds.OrganizationName,
+                                        RepositoryId = graceIds.RepositoryIdString,
+                                        RepositoryName = graceIds.RepositoryName,
+                                        DirectoryVersionId = $"{directoryIds[0]}",
+                                        CorrelationId = graceIds.CorrelationId
+                                    )
 
-                                if directoryIds |> Array.exists (returnedIds.Contains >> not) then
-                                    let error =
-                                        GraceError.Create
-                                            "The server did not return the complete selected DirectoryVersion graph."
-                                            (getCorrelationId parseResult)
+                                match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
+                                | Error error -> return renderOutput parseResult (GraceResult.Error error)
+                                | Ok directoryResult ->
+                                    let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
 
-                                    return renderOutput parseResult (GraceResult.Error error)
-                                else
-                                    match validatedSelectedTreeStatus currentStatus directoryDtos with
-                                    | Error validationError ->
+                                    let returnedIds =
+                                        directoryDtos
+                                        |> Seq.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
+                                        |> HashSet
+
+                                    if directoryIds |> Array.exists (returnedIds.Contains >> not) then
                                         let error =
                                             GraceError.Create
-                                                $"The selected DirectoryVersion graph is incomplete: {validationError}"
+                                                "The server did not return the complete selected DirectoryVersion graph."
                                                 (getCorrelationId parseResult)
 
                                         return renderOutput parseResult (GraceResult.Error error)
-                                    | Ok targetStatus ->
-                                        let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+                                    else
+                                        match validatedSelectedTreeStatus currentStatus directoryDtos with
+                                        | Error validationError ->
+                                            let error =
+                                                GraceError.Create
+                                                    $"The selected DirectoryVersion graph is incomplete: {validationError}"
+                                                    (getCorrelationId parseResult)
 
-                                        match hashSwitchReferenceId versionResult with
-                                        | Error error -> return renderOutput parseResult (GraceResult.Error error)
-                                        | Ok referenceId ->
+                                            return renderOutput parseResult (GraceResult.Error error)
+                                        | Ok targetStatus ->
+                                            let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+
                                             let getDownloadUriParameters = buildHashSwitchDownloadUriParameters graceIds referenceId
 
                                             let targetFiles =
