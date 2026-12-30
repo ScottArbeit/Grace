@@ -517,10 +517,6 @@ module Constants =
     [<Literal>]
     let CurrentCommandProperty = "currentCommand"
 
-    /// The property name for the ActorName being handled by a grain.
-    [<Literal>]
-    let ActorNameProperty = "actorName"
-
     /// The header name for a W3C trace.
     [<Literal>]
     let Traceparent = "traceparent"
