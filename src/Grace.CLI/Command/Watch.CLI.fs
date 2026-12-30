@@ -2909,7 +2909,7 @@ module Watch =
             with ex ->
                 logToAnsiConsole
                     Colors.Error
-                    $"Unable to enumerate renamed directory {directoryPath}; status update will retry after file uploads can be queued. {Markup.Escape(ex.Message)}"
+                    $"Unable to enumerate renamed directory {directoryPath}; status update will retry after file uploads can be queued. {ex.Message}"
 
                 false
         else

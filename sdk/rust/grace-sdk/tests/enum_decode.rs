@@ -103,6 +103,6 @@ fn upload_session() {
         session.lifecycle_state,
         UploadSessionLifecycleState::Finalized
     );
-    assert_eq!(session.finalized_manifest_address, "c".repeat(64));
+    assert_eq!(session.finalized_manifest_address, Some("c".repeat(64)));
     reject::<UploadSessionDto>(body.clone(), "/LifecycleState", "Finalized");
 }
