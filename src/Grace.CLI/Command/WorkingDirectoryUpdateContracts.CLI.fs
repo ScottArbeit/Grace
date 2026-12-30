@@ -77,7 +77,7 @@ module internal WorkingDirectoryUpdateContracts =
         private { SealedIdentity: Guid; Target: Target; TargetStatus: GraceStatus; ObjectMetadata: LocalDirectoryVersion array; Manifest: PreparedManifest }
 
     /// Holds validated update inputs without exposing a mutation plan, writer, or transaction callback.
-    type Request = private Request of Target * Operation * PreparedContent * CorrelationId
+    type Request = private Request of Target * Operation * PreparedContent
 
     /// Holds the target and operation facts proven by a completed update attempt.
     type Receipt = private Receipt of Target * Operation * bytesChanged: bool
@@ -693,25 +693,22 @@ module internal WorkingDirectoryUpdateContracts =
     /// Supplies construction and access functions for private update requests.
     module Request =
         /// Creates a request only when its deterministic operation belongs to the selected target scope.
-        let create target operation preparedContent correlationId =
+        let create target operation preparedContent =
             if isNull (box preparedContent) then
                 Error "Working Directory Update requires prepared content."
             elif Operation.matchesTarget target operation then
-                Ok(Request(target, operation, preparedContent, correlationId))
+                Ok(Request(target, operation, preparedContent))
             else
                 Error "Working Directory Update operation does not match the selected target."
 
         /// Returns the logical operation independently of diagnostic correlation.
-        let operation (Request(_, operation, _, _)) = operation
+        let operation (Request(_, operation, _)) = operation
 
         /// Returns the exact selected target admitted by this request.
-        let target (Request(target, _, _, _)) = target
+        let target (Request(target, _, _)) = target
 
         /// Returns the BLAKE3-verified prepared bytes owned by this request.
-        let preparedContent (Request(_, _, preparedContent, _)) = preparedContent
-
-        /// Returns the diagnostic correlation without making it part of replay identity.
-        let correlationId (Request(_, _, _, correlationId)) = correlationId
+        let preparedContent (Request(_, _, preparedContent)) = preparedContent
 
     /// Supplies construction and access functions for completed update receipts.
     module Receipt =

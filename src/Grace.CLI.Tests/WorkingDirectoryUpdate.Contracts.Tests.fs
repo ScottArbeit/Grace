@@ -52,9 +52,7 @@ module WorkingDirectoryUpdateContractsTests =
     let private selectedTarget () = target repositoryId branchId rootDirectoryVersionId sha256Hash blake3Hash
 
     /// Asserts a one-field tuple variation cannot retain the baseline operation identity.
-    let private shouldChange baseline operation =
-        WorkingDirectoryUpdate.Operation.value operation
-        |> should not' (equal baseline)
+    let private shouldChange baseline operation = WorkingDirectoryUpdate.Operation.value operation |> should not' (equal baseline)
 
     /// Supplies deterministic bytes to the private request constructor without a filesystem dependency.
     type private BindingReader(bytes: byte array) =
@@ -80,11 +78,10 @@ module WorkingDirectoryUpdateContractsTests =
         let blake3Hash = Blake3Hash(ContentAddress.computeBlake3Hex bytes)
 
         let preparedManifest =
-            WorkingDirectoryUpdate.PreparedManifest.create [ WorkingDirectoryUpdate.PreparedManifestEntry.File(
-                                                                 RelativePath "binding.txt",
-                                                                 sha256Hash,
-                                                                 blake3Hash
-                                                             ) ]
+            WorkingDirectoryUpdate.PreparedManifest.create
+                [
+                    WorkingDirectoryUpdate.PreparedManifestEntry.File(RelativePath "binding.txt", sha256Hash, blake3Hash)
+                ]
             |> required
 
         WorkingDirectoryUpdate.PreparedContent.create preparedManifest (new BindingReader(bytes)) CancellationToken.None
@@ -190,9 +187,7 @@ module WorkingDirectoryUpdateContractsTests =
         let previousBranchId = Guid.Parse("2c461ab1-72a0-42c3-9c2e-ea9c0c3b83de")
         let selectedReferenceId = Guid.Parse("d9622ad2-552d-4ab1-996e-2d756af82047")
 
-        let localRootScope =
-            WorkingDirectoryUpdate.LocalRootScope.create localRootPath
-            |> required
+        let localRootScope = WorkingDirectoryUpdate.LocalRootScope.create localRootPath |> required
 
         let watch =
             WorkingDirectoryUpdate.Operation.watchReplay repositoryId branchId "cursor-001"
@@ -307,8 +302,7 @@ module WorkingDirectoryUpdateContractsTests =
             WorkingDirectoryUpdate.Operation.connectBootstrap
                 selectedTarget
                 "initial-cursor"
-                (WorkingDirectoryUpdate.LocalRootScope.create otherLocalRootPath
-                 |> required)
+                (WorkingDirectoryUpdate.LocalRootScope.create otherLocalRootPath |> required)
         ]
         |> List.map required
         |> List.iter (shouldChange connectValue)
@@ -341,8 +335,7 @@ module WorkingDirectoryUpdateContractsTests =
             WorkingDirectoryUpdate.Operation.connectBootstrap
                 selectedTarget
                 "initial-cursor"
-                (WorkingDirectoryUpdate.LocalRootScope.create localRootPath
-                 |> required)
+                (WorkingDirectoryUpdate.LocalRootScope.create localRootPath |> required)
             |> required
 
         let mismatchedTargets =
@@ -353,7 +346,7 @@ module WorkingDirectoryUpdateContractsTests =
             ]
 
         let assertCompleteBinding operation =
-            WorkingDirectoryUpdate.Request.create selectedTarget operation preparedContent "target-binding"
+            WorkingDirectoryUpdate.Request.create selectedTarget operation preparedContent
             |> Result.isOk
             |> should equal true
 
@@ -363,7 +356,7 @@ module WorkingDirectoryUpdateContractsTests =
 
             mismatchedTargets
             |> List.iter (fun mismatchedTarget ->
-                WorkingDirectoryUpdate.Request.create mismatchedTarget operation preparedContent "target-binding"
+                WorkingDirectoryUpdate.Request.create mismatchedTarget operation preparedContent
                 |> Result.isError
                 |> should equal true
 

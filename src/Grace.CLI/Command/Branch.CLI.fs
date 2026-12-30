@@ -3939,11 +3939,7 @@ module Branch =
                                                             |> Result.defaultWith invalidOp
 
                                                         let request =
-                                                            WorkingDirectoryUpdateContracts.Request.create
-                                                                target
-                                                                operation
-                                                                preparedContent
-                                                                (getCorrelationId parseResult)
+                                                            WorkingDirectoryUpdateContracts.Request.create target operation preparedContent
                                                             |> Result.defaultWith invalidOp
 
                                                         let! outcome =
@@ -4206,13 +4202,9 @@ module Branch =
                                                             manifest
                                                         |> Result.defaultWith invalidOp
 
-                                                    let request =
-                                                        WorkingDirectoryUpdateContracts.Request.create
-                                                            target
-                                                            operation
-                                                            preparedContent
-                                                            (getCorrelationId parseResult)
-                                                        |> Result.defaultWith invalidOp
+                                                    WorkingDirectoryUpdateContracts.Request.create target operation preparedContent
+                                                    |> Result.defaultWith invalidOp
+                                                    |> ignore
 
                                                     let! libraries =
                                                         getCurrentLibraries
@@ -4232,7 +4224,6 @@ module Branch =
                                                             selection
                                                             resolvedTargetGraph
                                                             preparedContent
-                                                            (getCorrelationId parseResult)
                                                             cancellationToken
                                                             WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
@@ -5132,7 +5123,6 @@ module Branch =
                                                                     selection
                                                                     resolvedTargetGraph
                                                                     preparedContent
-                                                                    (getCorrelationId parseResult)
                                                                     cancellationToken
                                                                     WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
@@ -5914,7 +5904,7 @@ module Branch =
                     match prepared with
                     | Error error -> return Wdu.Outcome.Rejected(Wdu.Failure.create error |> Result.defaultWith invalidOp)
                     | Ok content ->
-                        let! result = WorkingDirectoryUpdate.run phase selection graph content correlationId CancellationToken.None injection
+                        let! result = WorkingDirectoryUpdate.run phase selection graph content CancellationToken.None injection
                         return WorkingDirectoryUpdate.projectRunOutcome result
                 }
 

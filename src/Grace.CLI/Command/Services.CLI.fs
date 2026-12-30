@@ -1708,8 +1708,6 @@ module Services =
         }
 
     //let processedThings = ConcurrentQueue<string>()
-    let mutable newDirectoryVersionCount = 0
-    let mutable existingDirectoryVersionCount = 0
 
     /// Gathers all of the LocalDirectoryVersions and LocalFileVersions for the requested directory and its subdirectories, and returns them along with the Sha256Hash of the requested directory.
     let rec collectDirectoriesAndFiles
@@ -1797,15 +1795,11 @@ module Services =
                                                 newGraceStatus.Index.TryAdd(subdirectoryVersion.DirectoryVersionId, subdirectoryVersion)
                                                 |> ignore
 
-                                                Interlocked.Increment(&newDirectoryVersionCount) |> ignore
-
                                                 directories.Enqueue(subdirectoryVersion)
                                             else
                                                 //processedThings.Enqueue($"Existing {existingSubdirectoryVersion.RelativePath}")
                                                 newGraceStatus.Index.TryAdd(existingSubdirectoryVersion.DirectoryVersionId, existingSubdirectoryVersion)
                                                 |> ignore
-
-                                                Interlocked.Increment(&existingDirectoryVersionCount) |> ignore
 
                                                 directories.Enqueue(existingSubdirectoryVersion)
                                         with ex ->
@@ -1836,12 +1830,8 @@ module Services =
                 return (List<LocalDirectoryVersion>(), List<LocalFileVersion>(), Sha256Hash.Empty, Blake3Hash String.Empty)
         }
 
-    /// Scans the working directory while optionally preserving a server-selected root identity for materialization.
-    let private createNewGraceStatusFileCore
-        (selectedRootDirectoryId: DirectoryVersionId option)
-        (previousGraceStatus: GraceStatus)
-        (parseResult: ParseResult)
-        =
+    /// Scans the repository working directory and assigns local identity to a changed root.
+    let createNewGraceStatusFile (previousGraceStatus: GraceStatus) (parseResult: ParseResult) =
         task {
             try
                 // Start with a new GraceStatus instance.
@@ -1872,21 +1862,15 @@ module Services =
                             .Value
 
                     if
-                        selectedRootDirectoryId.IsNone
-                        && previousRootDirectoryVersion.Sha256Hash = rootSha256Hash
+                        previousRootDirectoryVersion.Sha256Hash = rootSha256Hash
                         && previousRootDirectoryVersion.Blake3Hash = rootBlake3Hash
                     then
                         previousRootDirectoryVersion
                     else
                         let subdirectoryIds = subdirectoriesInRootDirectory.OrderBy(fun d -> d.RelativePath).Select(fun d -> d.DirectoryVersionId).ToList()
 
-                        let rootDirectoryId =
-                            match selectedRootDirectoryId with
-                            | Some directoryVersionId -> directoryVersionId
-                            | None -> DirectoryVersionId.NewGuid()
-
                         LocalDirectoryVersion.CreateWithHashes
-                            rootDirectoryId
+                            (DirectoryVersionId.NewGuid())
                             (Current().OwnerId)
                             (Current().OrganizationId)
                             (Current().RepositoryId)
@@ -1922,13 +1906,6 @@ module Services =
                 logToAnsiConsole Colors.Error $"Exception in createNewGraceStatusFile: {ExceptionResponse.Create ex}"
                 return GraceStatus.Default
         }
-
-    /// Scans the repository working directory and assigns local identity to a changed root.
-    let createNewGraceStatusFile previousGraceStatus parseResult = createNewGraceStatusFileCore None previousGraceStatus parseResult
-
-    /// Scans a materialized working directory using the exact root identity selected by the server boundary.
-    let createNewGraceStatusFileForRoot rootDirectoryId previousGraceStatus parseResult =
-        createNewGraceStatusFileCore (Some rootDirectoryId) previousGraceStatus parseResult
 
     /// Defines structured data exchanged by CLI helpers.
     type internal ObjectStorageDownloadFile = { LocalFileVersion: LocalFileVersion; SourceFileVersion: FileVersion option }
@@ -4257,12 +4234,6 @@ module Services =
 
     /// Checks if the Grace Watch status is within the past 5m.
     let private isGraceWatchStatusFresh (graceWatchStatus: GraceWatchStatus) = graceWatchStatus.UpdatedAt > getCurrentInstant().Minus(Duration.FromMinutes(5.0))
-
-    /// Checks if the Grace Watch status is valid and has data.
-    let private isGraceWatchStatusUsable (graceWatchStatus: GraceWatchStatus) =
-        isGraceWatchStatusFresh graceWatchStatus
-        && not graceWatchStatus.IsStartupClaim
-        && graceWatchStatus.Mode = GraceWatchRuntimeMode.HealthyIncremental
 
     /// Writes Grace Watch IPC JSON to disk after the caller has acquired the status write gate.
     let private writeGraceWatchStatusWithPersistedModeCore persistedModeOverride fileMode graceWatchStatus =

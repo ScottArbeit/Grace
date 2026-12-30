@@ -2276,8 +2276,8 @@ module internal WorkingDirectoryUpdate =
             | ex -> return Rejected(transactionFailure ex.Message)
         }
 
-    /// Executes the five semantic Branch inputs while retaining cancellation and failure injection as invocation controls.
-    let run acceptedPhase selection resolvedTargetGraph preparedContent correlationId cancellationToken (failureInjection: BranchTransaction.FailureInjection) =
+    /// Applies the accepted Branch phase, selection, resolved graph and prepared content while retaining cancellation and failure injection as invocation controls.
+    let run acceptedPhase selection resolvedTargetGraph preparedContent cancellationToken (failureInjection: BranchTransaction.FailureInjection) =
         task {
             let reject reason =
                 WorkingDirectoryUpdateContracts.PreparedContent.dispose preparedContent
@@ -2308,7 +2308,7 @@ module internal WorkingDirectoryUpdate =
                     match operationResult with
                     | Error error -> return reject error
                     | Ok operation ->
-                        match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent correlationId with
+                        match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent with
                         | Error error -> return reject error
                         | Ok request ->
                             match selection with
@@ -2396,7 +2396,6 @@ module internal WorkingDirectoryUpdate =
             task {
                 let target = WorkingDirectoryUpdateContracts.Request.target request
                 let preparedContent = WorkingDirectoryUpdateContracts.Request.preparedContent request
-                let correlationId = WorkingDirectoryUpdateContracts.Request.correlationId request
 
                 match
                     WorkingDirectoryUpdateContracts.AcceptedBranchPhase.noSave
@@ -2448,7 +2447,6 @@ module internal WorkingDirectoryUpdate =
                                     WorkingDirectoryUpdateContracts.BranchSelection.DirectoryVersion
                                     resolvedTargetGraph
                                     preparedContent
-                                    correlationId
                                     cancellationToken
                                     failureInjection
 
@@ -2525,7 +2523,7 @@ module internal WorkingDirectoryUpdate =
             }
 
         /// Routes one exact Connect target through WDU using only the current configured local repository context.
-        let run target currentStatus targetStatus preparedContent initialCursor force correlationId cancellationToken (failureInjection: FailureInjection) =
+        let run target currentStatus targetStatus preparedContent initialCursor force cancellationToken (failureInjection: FailureInjection) =
             task {
                 let reject reason =
                     WorkingDirectoryUpdateContracts.PreparedContent.dispose preparedContent
@@ -2561,7 +2559,7 @@ module internal WorkingDirectoryUpdate =
                             match WorkingDirectoryUpdateContracts.Operation.connectBootstrap target initialCursor localRootScope with
                             | Error error -> return reject error
                             | Ok operation ->
-                                match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent correlationId with
+                                match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent with
                                 | Error error -> return reject error
                                 | Ok request ->
                                     let objectMetadata = targetStatus.Index.Values |> Seq.toArray
@@ -2815,7 +2813,6 @@ module internal WorkingDirectoryUpdate =
             (objectMetadata: LocalDirectoryVersion array)
             (preparedContent: WorkingDirectoryUpdateContracts.PreparedContent)
             eventCursor
-            correlationId
             acceptedRevision
             (cancellationToken: CancellationToken)
             (failureInjection: FailureInjection)
@@ -2848,7 +2845,7 @@ module internal WorkingDirectoryUpdate =
                     | Error error, _
                     | _, Error error -> return reject error
                     | Ok target, Ok operation ->
-                        match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent correlationId with
+                        match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent with
                         | Error error -> return reject error
                         | Ok request ->
                             use _preparedContentScope =

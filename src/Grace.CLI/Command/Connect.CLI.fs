@@ -959,7 +959,6 @@ module Connect =
                                                 content
                                                 boundary.EventCursor
                                                 (parseResult.GetValue Options.force)
-                                                correlationId
                                                 ct
                                                 WorkingDirectoryUpdate.Connect.none
 
@@ -1074,7 +1073,6 @@ module Connect =
                                                         preparedContent
                                                         eventCursor
                                                         force
-                                                        correlationId
                                                         cancellationToken
                                                         WorkingDirectoryUpdate.Connect.none
 
