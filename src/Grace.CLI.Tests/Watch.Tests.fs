@@ -15770,6 +15770,20 @@ module WatchTests =
             updateCalls |> should equal 1
             uploadCalls |> should equal 0)
 
+    /// Startup must identify the same directory as a live event with an absolute path.
+    [<Test>]
+    let ``startup directories resolve from the repository root`` () =
+        let root = if OperatingSystem.IsWindows() then @"D:\Repo" else "/Repo"
+
+        Watch.startupDirectoryPath root "docs"
+        |> should equal (Path.Combine(root, "docs"))
+
+        Watch.startupDirectoryPath root "src/new"
+        |> should equal (Path.Combine(root, "src", "new"))
+
+        Watch.startupDirectoryPath root "src/Release Notes/images"
+        |> should equal (Path.Combine(root, "src", "Release Notes", "images"))
+
     /// Starting in src must upload only the edited README even when the repository root has one too.
     [<Test>]
     let ``startup from src uploads only the edited src README`` () =
