@@ -19,23 +19,23 @@ pub struct LibraryOperationReceiptDto {
     pub request_hash: String,
     #[serde(rename = "Outcome")]
     pub outcome: models::LibraryOutcomeKind,
-    #[serde(rename = "Change")]
-    pub change: Box<models::LibraryChangeDto>,
-    #[serde(rename = "ReasonCode")]
-    pub reason_code: String,
-    #[serde(rename = "CurrentLibraryCatalog")]
-    pub current_library_catalog: Box<models::LibraryCatalogDto>,
+    #[serde(rename = "Change", deserialize_with = "Option::deserialize")]
+    pub change: Option<Box<models::LibraryChangeDto>>,
+    #[serde(rename = "ReasonCode", deserialize_with = "Option::deserialize")]
+    pub reason_code: Option<String>,
+    #[serde(rename = "CurrentLibraryCatalog", deserialize_with = "Option::deserialize")]
+    pub current_library_catalog: Option<Box<models::LibraryCatalogDto>>,
 }
 
 impl LibraryOperationReceiptDto {
-    pub fn new(operation_id: uuid::Uuid, request_hash: String, outcome: models::LibraryOutcomeKind, change: models::LibraryChangeDto, reason_code: String, current_library_catalog: models::LibraryCatalogDto) -> LibraryOperationReceiptDto {
+    pub fn new(operation_id: uuid::Uuid, request_hash: String, outcome: models::LibraryOutcomeKind, change: Option<models::LibraryChangeDto>, reason_code: Option<String>, current_library_catalog: Option<models::LibraryCatalogDto>) -> LibraryOperationReceiptDto {
         LibraryOperationReceiptDto {
             operation_id,
             request_hash,
             outcome,
-            change: Box::new(change),
+            change: if let Some(x) = change {Some(Box::new(x))} else {None},
             reason_code,
-            current_library_catalog: Box::new(current_library_catalog),
+            current_library_catalog: if let Some(x) = current_library_catalog {Some(Box::new(x))} else {None},
         }
     }
 }

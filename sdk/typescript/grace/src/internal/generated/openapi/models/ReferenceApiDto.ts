@@ -110,13 +110,13 @@ export interface ReferenceApiDto {
      * @type {Date}
      * @memberof ReferenceApiDto
      */
-    UpdatedAt?: Date;
+    UpdatedAt?: Date | null;
     /**
      *
      * @type {Date}
      * @memberof ReferenceApiDto
      */
-    DeletedAt?: Date;
+    DeletedAt?: Date | null;
     /**
      *
      * @type {string}

@@ -445,7 +445,7 @@ function Write-Outcome {
         if ($testsOnly -and $result -eq "ready") { "Every changed file is a test, so this doesn't need Scott's approval." }
         if (-not $testsOnly) {
             if ($problems.Count -gt 0) { "" }
-            if ($questions.Count -gt 0) { "**Questions for Scott**" } else { "The rules found nothing for Scott to decide. Scott still approves this merge during the trial." }
+            if ($questions.Count -gt 0) { "**Questions for Scott**" } else { "The rules found nothing for Scott to decide. If all applicable checks and reviews pass, the designated Explain thread's clear no-comment recommendation to merge this exact head is sufficient under Scott's standing approval. Explicit decisions, conditions, holds, changed heads, and separate permissions still require the applicable approval." }
             ""
             foreach ($question in $questions) {
                 "- $($question.Text)"

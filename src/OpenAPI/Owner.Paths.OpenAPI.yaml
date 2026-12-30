@@ -76,6 +76,8 @@
           description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -101,6 +103,8 @@
           description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -126,6 +130,8 @@
           description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -156,6 +162,8 @@
                     e35d64a9-b990-44f5-bf02-32ad7d15630c: alice-org
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 

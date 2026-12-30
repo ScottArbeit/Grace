@@ -20,7 +20,7 @@ import json
 
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
 from typing import Optional, Set
@@ -35,7 +35,7 @@ class LibraryRepositoryStatusDto(BaseModel):
     repository_id: UUID = Field(alias="RepositoryId")
     library_catalog_version: UUID = Field(alias="LibraryCatalogVersion")
     pending_operation_count: Annotated[int, Field(strict=True, ge=0)] = Field(alias="PendingOperationCount")
-    last_completed_at: datetime = Field(alias="LastCompletedAt")
+    last_completed_at: Optional[datetime] = Field(alias="LastCompletedAt")
     __properties: ClassVar[List[str]] = ["State", "RepositoryId", "LibraryCatalogVersion", "PendingOperationCount", "LastCompletedAt"]
 
     model_config = ConfigDict(
@@ -77,6 +77,11 @@ class LibraryRepositoryStatusDto(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if last_completed_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.last_completed_at is None and "last_completed_at" in self.model_fields_set:
+            _dict['LastCompletedAt'] = None
+
         return _dict
 
     @classmethod

@@ -272,11 +272,13 @@ module Repository =
                 DefaultValueFactory = (fun _ -> 0.8f)
             )
 
-        confidenceThreshold.Validators.Add(fun optionResult ->
-            let parseResult = optionResult.GetValueOrDefault<float32>()
-
-            if parseResult < 0.0f || parseResult > 1.0f then
-                optionResult.AddError("The confidence threshold must be between 0.0 and 1.0."))
+        confidenceThreshold.CustomParser <-
+            Func<ArgumentResult, float32>(fun argument ->
+                match Single.TryParse(argument.Tokens[0].Value, Globalization.NumberStyles.Float, Globalization.CultureInfo.CurrentCulture) with
+                | true, threshold when Single.IsFinite(threshold) && threshold >= 0.0f && threshold <= 1.0f -> threshold
+                | _ ->
+                    argument.AddError("The confidence threshold must be between 0.0 and 1.0.")
+                    Unchecked.defaultof<float32>)
 
     /// Builds the repository create request from the single identity resolved for verbose output and server submission.
     let internal buildCreateParameters (graceIds: GraceIds) =
@@ -387,7 +389,12 @@ module Repository =
 
                     let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
-                    match validateIncomingParameters with
+                    let switches = not (parseResult.GetValue(Options.doNotSwitch))
+
+                    let! lease, admission = WorkingDirectoryUpdateCoordination.Lease.admitCreate switches graceIds.CorrelationId validateIncomingParameters
+                    use _selection = lease
+
+                    match admission with
                     | Ok _ ->
                         let parameters = buildCreateParameters graceIds
                         let! result = create parameters

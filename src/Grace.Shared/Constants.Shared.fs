@@ -1,5 +1,6 @@
 namespace Grace.Shared
 
+open DiffPlex.DiffBuilder.Model
 open NodaTime
 open MessagePack
 open MessagePack.FSharp
@@ -15,6 +16,7 @@ open System.IO
 open System.Text.Encodings.Web
 open System.Text.Json
 open System.Text.Json.Serialization
+open System.Text.Json.Serialization.Metadata
 open System.Text.RegularExpressions
 open System.Collections.Generic
 open System.Threading.Tasks
@@ -41,8 +43,20 @@ module Constants =
             )
             .WithUnwrapOption(true)
 
+    /// Grace omits Unchanged on write. DiffPlex starts with Imaginary, so set the missing value
+    /// before the JSON reader applies any explicit Type, including Imaginary.
+    let private jsonTypeInfoResolver =
+        let resolver = DefaultJsonTypeInfoResolver()
+
+        resolver.Modifiers.Add(fun info ->
+            if info.Type = typeof<DiffPiece> then
+                info.CreateObject <- Func<obj>(fun () -> DiffPiece(Type = ChangeType.Unchanged)))
+
+        resolver
+
     /// The universal JSON serialization options for Grace.
     let public JsonSerializerOptions = JsonSerializerOptions()
+    JsonSerializerOptions.TypeInfoResolver <- jsonTypeInfoResolver
     JsonSerializerOptions.Converters.Add(JsonFSharpConverter(jsonFSharpOptions))
     JsonSerializerOptions.Converters.Add(JsonStringEnumConverter(JsonNamingPolicy.CamelCase))
     JsonSerializerOptions.AllowTrailingCommas <- true
@@ -65,8 +79,7 @@ module Constants =
 
     /// The universal MessagePack serialization options for Grace.
     let messagePackSerializerOptions =
-        MessagePackSerializerOptions
-            .Standard
+        MessagePackSerializerOptions.Standard
             .WithResolver(
                 CompositeResolver.Create(
                     [|
@@ -451,29 +464,9 @@ module Constants =
         [<Literal>]
         let AzureServiceBusSubscription = "grace__azure_service_bus__subscription"
 
-        /// AWS SQS queue URL placeholder for future support.
-        [<Literal>]
-        let AwsSqsQueueUrl = "grace__aws_sqs__queue_url"
-
-        /// AWS region for SQS (future use).
-        [<Literal>]
-        let AwsRegion = "grace__aws_sqs__region"
-
         /// The environment variable that contains the debug environment flag.
         [<Literal>]
         let DebugEnvironment = "grace__debug_environment"
-
-        /// Google Cloud Pub/Sub project identifier (future use).
-        [<Literal>]
-        let GooglePubSubProjectId = "grace__gcp__projectid"
-
-        /// Google Cloud Pub/Sub topic name (future use).
-        [<Literal>]
-        let GooglePubSubTopic = "grace__gcp__topic"
-
-        /// Google Cloud Pub/Sub subscription name (future use).
-        [<Literal>]
-        let GooglePubSubSubscription = "grace__gcp__subscription"
 
         /// The environment variable that contains the directory for Grace Server log files.
         [<Literal>]
@@ -538,10 +531,6 @@ module Constants =
     [<Literal>]
     let CurrentCommandProperty = "currentCommand"
 
-    /// The property name for the ActorName being handled by a grain.
-    [<Literal>]
-    let ActorNameProperty = "actorName"
-
     /// The header name for a W3C trace.
     [<Literal>]
     let Traceparent = "traceparent"
@@ -565,83 +554,44 @@ module Constants =
     ///
     /// See https://regexper.com for a diagram.
     /// </summary>
-    let GraceNameRegex =
-        new Regex(
-            "^[A-Za-z][A-Za-z0-9\-]{1,63}\z",
-            RegexOptions.CultureInvariant
-            ||| RegexOptions.Compiled,
-            TimeSpan.FromSeconds(1.0)
-        )
+    let GraceNameRegex = new Regex("^[A-Za-z][A-Za-z0-9\-]{1,63}\z", RegexOptions.CultureInvariant ||| RegexOptions.Compiled, TimeSpan.FromSeconds(1.0))
     // Note: The timeout value of 1s is a crazy big maximum time; matching against this should take less than 1ms.
 
     /// Validates that a string is a full or partial valid SHA-256 hash value, between 2 and 64 hexadecimal characters.
     ///
     /// Regex: ^[0-9a-fA-F]{2,64}\z
-    let Sha256Regex =
-        new Regex(
-            "^[0-9a-fA-F]{2,64}\z",
-            RegexOptions.CultureInvariant
-            ||| RegexOptions.Compiled,
-            TimeSpan.FromSeconds(1.0)
-        )
+    let Sha256Regex = new Regex("^[0-9a-fA-F]{2,64}\z", RegexOptions.CultureInvariant ||| RegexOptions.Compiled, TimeSpan.FromSeconds(1.0))
 
     /// Validates that a string is a lowercase full SHA-256 hash value.
     ///
     /// Regex: ^[0-9a-f]{64}\z
-    let Sha256FullHashRegex =
-        new Regex(
-            "^[0-9a-f]{64}\z",
-            RegexOptions.CultureInvariant
-            ||| RegexOptions.Compiled,
-            TimeSpan.FromSeconds(1.0)
-        )
+    let Sha256FullHashRegex = new Regex("^[0-9a-f]{64}\z", RegexOptions.CultureInvariant ||| RegexOptions.Compiled, TimeSpan.FromSeconds(1.0))
 
     /// Validates that a string is a full or partial valid BLAKE3 hash value, between 2 and 64 hexadecimal characters.
     ///
     /// Regex: ^[0-9a-fA-F]{2,64}\z
-    let Blake3HashPrefixRegex =
-        new Regex(
-            "^[0-9a-fA-F]{2,64}\z",
-            RegexOptions.CultureInvariant
-            ||| RegexOptions.Compiled,
-            TimeSpan.FromSeconds(1.0)
-        )
+    let Blake3HashPrefixRegex = new Regex("^[0-9a-fA-F]{2,64}\z", RegexOptions.CultureInvariant ||| RegexOptions.Compiled, TimeSpan.FromSeconds(1.0))
 
     /// Validates that a string is a lowercase full BLAKE3 hash value.
     ///
     /// Regex: ^[0-9a-f]{64}\z
-    let Blake3FullHashRegex =
-        new Regex(
-            "^[0-9a-f]{64}\z",
-            RegexOptions.CultureInvariant
-            ||| RegexOptions.Compiled,
-            TimeSpan.FromSeconds(1.0)
-        )
+    let Blake3FullHashRegex = new Regex("^[0-9a-f]{64}\z", RegexOptions.CultureInvariant ||| RegexOptions.Compiled, TimeSpan.FromSeconds(1.0))
 
     /// The backoff policy used by Grace for server requests.
     let backoffWithJitter = Backoff.DecorrelatedJitterBackoffV2(medianFirstRetryDelay = (TimeSpan.FromSeconds(0.25)), retryCount = 7, fastFirst = false)
 
     /// An exponential retry policy, with backoffs starting at 0.25s, and retrying 8 times.
-    let DefaultRetryPolicy =
-        Policy
-            .Handle<Exception>(fun ex -> ex.GetType() <> typeof<KeyNotFoundException>)
-            .WaitAndRetry(backoffWithJitter)
+    let DefaultRetryPolicy = Policy.Handle<Exception>(fun ex -> ex.GetType() <> typeof<KeyNotFoundException>).WaitAndRetry(backoffWithJitter)
 
     /// An exponential retry policy, with backoffs starting at 0.25s, and retrying 8 times.
-    let DefaultAsyncRetryPolicy =
-        Policy
-            .Handle<Exception>(fun ex -> ex.GetType() <> typeof<KeyNotFoundException>)
-            .WaitAndRetryAsync(backoffWithJitter)
+    let DefaultAsyncRetryPolicy = Policy.Handle<Exception>(fun ex -> ex.GetType() <> typeof<KeyNotFoundException>).WaitAndRetryAsync(backoffWithJitter)
 
     let private fileCopyBackoff = Backoff.LinearBackoff(initialDelay = (TimeSpan.FromSeconds(1.0)), retryCount = 16, factor = 1.5, fastFirst = false)
 
     /// A linear retry policy for copying files locally, with backoffs starting at 1s and retrying 16 times.
     // This retry policy helps with large files. `grace watch` will see that the file is arriving, but if that file takes longer to be written than the next tick,
     // we get an IOException when we try to compute the Sha256Hash and copy it to the object directory. This policy allows us to wait until the file is complete.
-    let DefaultFileCopyRetryPolicy =
-        Policy
-            .Handle<IOException>(fun ex -> ex.GetType() <> typeof<KeyNotFoundException>)
-            .WaitAndRetry(fileCopyBackoff)
+    let DefaultFileCopyRetryPolicy = Policy.Handle<IOException>(fun ex -> ex.GetType() <> typeof<KeyNotFoundException>).WaitAndRetry(fileCopyBackoff)
 
     /// Grace's global settings for Parallel.ForEach/ForEachAsync expressions; sets MaxDegreeofParallelism to maximize performance.
     // I'm choosing a higher-than-usual number here because these parallel loops are used in code where most of the time is spent on network

@@ -2888,6 +2888,8 @@ paths:
                 $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/setSearchVisibility:
@@ -2921,6 +2923,8 @@ paths:
                 $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/setDescription:
@@ -2954,6 +2958,8 @@ paths:
                 $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/listOrganizations:
@@ -2993,6 +2999,8 @@ paths:
                   type: string
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/delete:
@@ -5426,6 +5434,8 @@ components:
           type: string
         StorageContainerName:
           $ref: '#/components/schemas/StorageContainerName'
+        RepositoryType:
+          $ref: '#/components/schemas/RepositoryVisibility'
         RepositoryVisibility:
           $ref: '#/components/schemas/RepositoryVisibility'
         RepositoryStatus:
@@ -6182,12 +6192,13 @@ components:
             - root
             - item
         LibraryPath:
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
         ItemId:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryItemId'
-          nullable: true
+            - type: 'null'
       required:
         - Kind
         - LibraryPath
@@ -6238,9 +6249,9 @@ components:
         LastNamespace:
           $ref: '#/components/schemas/LibraryNamespaceDto'
         LastContentVersionId:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryContentVersionId'
-          nullable: true
+            - type: 'null'
       required:
         - DeletedAt
         - DeletedBy
@@ -6253,13 +6264,13 @@ components:
         OriginalItemId:
           $ref: '#/components/schemas/LibraryItemId'
         BaseContentVersionId:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryContentVersionId'
-          nullable: true
+            - type: 'null'
         BaseContentRevision:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryCursor'
-          nullable: true
+            - type: 'null'
       required:
         - OriginalItemId
         - BaseContentVersionId
@@ -6274,21 +6285,21 @@ components:
         LastChangeCursor:
           $ref: '#/components/schemas/LibraryCursor'
         Namespace:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryNamespaceDto'
-          nullable: true
+            - type: 'null'
         Content:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryContentVersionDto'
-          nullable: true
+            - type: 'null'
         ContentRevision:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryCursor'
-          nullable: true
+            - type: 'null'
         Tombstone:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryTombstoneDto'
-          nullable: true
+            - type: 'null'
       required:
         - ItemId
         - ItemKind
@@ -6314,9 +6325,9 @@ components:
         CreatedBy:
           type: string
         PreviousVersion:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryCatalogVersion'
-          nullable: true
+            - type: 'null'
       required:
         - RepositoryId
         - Version
@@ -6363,9 +6374,9 @@ components:
         Item:
           $ref: '#/components/schemas/LibraryItemDto'
         Conflict:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryConflictProvenanceDto'
-          nullable: true
+            - type: 'null'
       required:
         - OperationId
         - ChangeKind
@@ -6384,16 +6395,17 @@ components:
         Outcome:
           $ref: '#/components/schemas/LibraryOutcomeKind'
         Change:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryChangeDto'
-          nullable: true
+            - type: 'null'
         ReasonCode:
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
         CurrentLibraryCatalog:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryCatalogDto'
-          nullable: true
+            - type: 'null'
       required:
         - OperationId
         - RequestHash
@@ -6411,8 +6423,9 @@ components:
         LibraryCatalog:
           $ref: '#/components/schemas/LibraryCatalogDto'
         ReasonCode:
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
         RecordedAt:
           $ref: '#/components/schemas/Instant'
       required:
@@ -6435,9 +6448,9 @@ components:
           items:
             $ref: '#/components/schemas/LibraryItemDto'
         NextPageToken:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/LibraryPageToken'
-          nullable: true
+            - type: 'null'
       required:
         - BootstrapId
         - BoundaryCursor
@@ -6512,9 +6525,9 @@ components:
           format: int32
           minimum: 0
         LastCompletedAt:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/Instant'
-          nullable: true
+            - type: 'null'
       required:
         - State
         - RepositoryId
@@ -7747,11 +7760,13 @@ components:
         CreatedAt:
           $ref: '#/components/schemas/Instant'
         UpdatedAt:
-          $ref: '#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          $ref: '#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
       required:
@@ -7962,11 +7977,13 @@ components:
         CreatedAt:
           $ref: '#/components/schemas/Instant'
         UpdatedAt:
-          $ref: '#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          $ref: '#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
       required:
@@ -8948,8 +8965,9 @@ components:
           format: int64
           example: 4096
         DeletedAt:
-          $ref: '#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
           example: ''
@@ -9445,8 +9463,9 @@ components:
         ObjectKey:
           type: string
         ETag:
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
       required:
         - StorageAccountName
         - StorageContainerName
@@ -9608,11 +9627,13 @@ components:
         StartedAt:
           $ref: '#/components/schemas/Instant'
         CompletedAt:
-          nullable: true
-          $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         FinalizedManifestAddress:
-          nullable: true
-          $ref: '#/components/schemas/ManifestAddress'
+          anyOf:
+            - $ref: '#/components/schemas/ManifestAddress'
+            - type: 'null'
         BlockUploadIntents:
           type: array
           items:
@@ -9622,21 +9643,25 @@ components:
           items:
             $ref: '#/components/schemas/ConfirmedBlockUpload'
         DedupeDiscovery:
-          nullable: true
-          $ref: '#/components/schemas/DedupeDiscoverySnapshot'
+          anyOf:
+            - $ref: '#/components/schemas/DedupeDiscoverySnapshot'
+            - type: 'null'
         ClaimedReuseRanges:
           type: array
           items:
             $ref: '#/components/schemas/ClaimedReuseRange'
         CleanupReminderScheduledAt:
-          nullable: true
-          $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         CleanupReminderOperationId:
-          nullable: true
-          $ref: '#/components/schemas/UploadSessionOperationId'
+          anyOf:
+            - $ref: '#/components/schemas/UploadSessionOperationId'
+            - type: 'null'
         LastOperationId:
-          nullable: true
-          $ref: '#/components/schemas/UploadSessionOperationId'
+          anyOf:
+            - $ref: '#/components/schemas/UploadSessionOperationId'
+            - type: 'null'
       required:
         - Class
         - UploadSessionId
