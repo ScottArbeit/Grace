@@ -3001,6 +3001,8 @@ module LibrarySynchronizationWindowsServerTests =
 
             let child = items |> Array.find (fun item -> item.ItemKind = ItemKind.File)
 
+            let catalog = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.Catalog
+
             let rename = Parameters.Library.SubmitLibraryChangeParameters()
             rename.OwnerId <- ownerId
             rename.OrganizationId <- organizationId
