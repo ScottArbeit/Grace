@@ -24,10 +24,6 @@
     {
       "path": "sdk/rust/grace-sdk/src/generated.rs",
       "kind": "rust-generated-metadata"
-    },
-    {
-      "path": "sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs",
-      "kind": "dotnet-generated-metadata"
     }
   ],
   "generatedClients": [

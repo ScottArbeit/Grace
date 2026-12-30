@@ -796,25 +796,6 @@ pub(crate) const GENERATOR: &str = "$HarnessName";
 pub(crate) const GENERATOR_VERSION: &str = "$HarnessVersion";
 "@
             kind = 'rust-generated-metadata'
-        },
-        [pscustomobject]@{
-            path = Join-Path $RepoRoot 'sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs'
-            text = @"
-// $banner
-
-namespace Grace.Sdk.Harness.Internal.Generated;
-
-internal static class GraceRawClientMetadata
-{
-    public const string ApiContractVersion = "$($Metadata.apiContractVersion)";
-    public const string OpenApiVersion = "$($Metadata.openApiVersion)";
-    public const string OpenApiProjection = "$ProjectionRelativePath";
-    public const string OpenApiProjectionSha256 = "$ProjectionSha256";
-    public const string Generator = "$HarnessName";
-    public const string GeneratorVersion = "$HarnessVersion";
-}
-"@
-            kind = 'dotnet-generated-metadata'
         }
     )
 }
