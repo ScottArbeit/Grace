@@ -2276,7 +2276,7 @@ module internal WorkingDirectoryUpdate =
             | ex -> return Rejected(transactionFailure ex.Message)
         }
 
-    /// Executes the five semantic Branch inputs while retaining cancellation and failure injection as invocation controls.
+    /// Applies the accepted Branch phase, selection, resolved graph and prepared content while retaining cancellation and failure injection as invocation controls.
     let run acceptedPhase selection resolvedTargetGraph preparedContent cancellationToken (failureInjection: BranchTransaction.FailureInjection) =
         task {
             let reject reason =
