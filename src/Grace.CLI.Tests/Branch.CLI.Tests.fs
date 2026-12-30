@@ -1977,6 +1977,14 @@ module BranchCommandTests =
 
                         request.ReferenceId |> should equal String.Empty
 
+                    // Both selectors resolve to the same kind of Reference before GetVersion reads the tree.
+                    if not edited && (byName || selector = "--reference-id") then
+                        let request = firstBody "/branch/GetVersion " |> deserialize<GetBranchVersionParameters>
+                        request.BranchId |> should equal (string destinationId)
+                        request.ReferenceId |> should equal (string reference.ReferenceId)
+                        request.Sha256Hash |> should equal String.Empty
+                        request.Blake3Hash |> should equal String.Empty
+
                     if disableSave then
                         requests
                         |> Seq.filter (fun line -> line.Contains("/branch/Get "))
