@@ -346,6 +346,106 @@ module WorkingDirectoryUpdatePreparedContentTests =
         reader.Disposed |> should equal true
         outcome
 
+    /// Cancel when preparation closes the first verified stream, before it opens the second.
+    type private CancelOnCloseStream(bytes: byte array, cancellation: CancellationTokenSource) =
+        inherit MemoryStream(bytes)
+
+        override _.Dispose(disposing) =
+            base.Dispose(disposing)
+            cancellation.Cancel()
+
+    /// Switch and filtered Connect should give the same short message at a file boundary and during a copy.
+    [<TestCase(true, true, "Branch switch was cancelled.")>]
+    [<TestCase(true, false, "Branch switch was cancelled.")>]
+    [<TestCase(false, true, "Connect retrieval was cancelled.")>]
+    [<TestCase(false, false, "Connect retrieval was cancelled.")>]
+    let ``commands report cancellation between files and during a copy`` switch betweenFiles (expected: string) =
+        use cancellation = new CancellationTokenSource()
+        let bytes = [| 1uy |]
+        let paths = [ "first.txt"; "second.txt" ]
+        let preparedManifest = manifest (paths |> List.map (fun path -> fileEntry path bytes))
+        let opened = ResizeArray<string>()
+
+        let reader =
+            { new WorkingDirectoryUpdate.IPreparedContentReader with
+                member _.FilePaths = paths
+                member _.Dispose() = ()
+
+                member _.OpenReadAsync(path, _) =
+                    opened.Add(string path)
+
+                    if betweenFiles then
+                        Task.FromResult<Stream>(new CancelOnCloseStream(bytes, cancellation))
+                    else
+                        Task.FromResult<Stream>(
+                            new ScriptedCopyStream(fun token ->
+                                cancellation.Cancel()
+                                Task.FromCanceled(token))
+                        )
+            }
+
+        let prepareCommand = if switch then Branch.prepareSwitchContent else Connect.prepareFilteredContent
+
+        let result =
+            try
+                (prepareCommand preparedManifest reader cancellation.Token).GetAwaiter().GetResult()
+            with :? OperationCanceledException ->
+                failwith "The command let cancellation reach its general exception handler."
+
+        opened |> Seq.toList |> should equal [ "first.txt" ]
+
+        match result with
+        | Error message -> message |> should equal expected
+        | Ok _ -> Assert.Fail("The command accepted content after cancellation.")
+
+    /// A successful download can finish just as Watch stops. Neither resync nor replay should report a failure.
+    [<Test>]
+    let ``Watch shutdown after a download requests no resync and prints no replay error`` () =
+        use cancellation = new CancellationTokenSource()
+        let reports = ResizeArray<string>()
+        cancellation.Cancel()
+
+        try
+            cancellation.Token.ThrowIfCancellationRequested()
+        with ex ->
+            Watch.reportPreparationFailure cancellation.Token reports.Add ex
+            Watch.reportReplayFailure cancellation.Token reports.Add ex
+
+        reports.Count |> should equal 0
+
+    /// Marker and transition callbacks use the same stop token as notification and timer callbacks.
+    [<Test; NonParallelizable>]
+    let ``Watch passes its stop token to transition replay only while registered`` () =
+        use cancellation = new CancellationTokenSource()
+        let tokens = ResizeArray<CancellationToken>()
+
+        do
+            use registration = Watch.registerTransitionReplay cancellation.Token tokens.Add
+            Watch.requestCurrentBranchReplayAfterTransitionSubscriptionRefresh ()
+
+        Watch.requestCurrentBranchReplayAfterTransitionSubscriptionRefresh ()
+        tokens.Count |> should equal 1
+        tokens[0] |> should equal cancellation.Token
+
+    /// Replay handles the cancellation that escapes the reader without reporting a failed event.
+    [<Test>]
+    let ``Watch stays quiet when stopped during a file copy`` () =
+        use cancellation = new CancellationTokenSource()
+        let errors = ResizeArray<string>()
+
+        let openRead _ =
+            Task.FromResult<Stream>(
+                new ScriptedCopyStream(fun token ->
+                    cancellation.Cancel()
+                    Task.FromCanceled(token))
+            )
+
+        match prepareScripted openRead cancellation.Token with
+        | Choice2Of2 ex -> Watch.reportReplayFailure cancellation.Token errors.Add ex
+        | Choice1Of2 result -> Assert.Fail($"Expected cancellation, got %A{result}.")
+
+        errors.Count |> should equal 0
+
     /// Verifies the caller sees its own cancellation when it cancels while a file is being opened or copied.
     [<TestCase(true)>]
     [<TestCase(false)>]

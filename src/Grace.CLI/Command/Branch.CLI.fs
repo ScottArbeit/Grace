@@ -3416,6 +3416,10 @@ module Branch =
             CorrelationId = graceIds.CorrelationId
         )
 
+    /// Prepare all three switch routes before any working directory changes.
+    let internal prepareSwitchContent manifest (reader: WorkingDirectoryUpdateContracts.IPreparedContentReader) cancellationToken =
+        prepareCommandContent "Branch switch was cancelled." manifest reader cancellationToken
+
     /// Reads already downloaded object-cache files as exact prepared content before the WDU lease is acquired.
     type private BranchSwitchPreparedReader(files: IReadOnlyDictionary<string, string>) =
         interface WorkingDirectoryUpdateContracts.IPreparedContentReader with
@@ -3913,7 +3917,7 @@ module Branch =
 
                                                     let reader = new BranchSwitchPreparedReader(preparedFiles)
 
-                                                    match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken with
+                                                    match! prepareSwitchContent manifest reader cancellationToken with
                                                     | Error error ->
                                                         return
                                                             renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
@@ -4163,7 +4167,7 @@ module Branch =
 
                                                 let reader = new BranchSwitchPreparedReader(preparedFiles)
 
-                                                match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken with
+                                                match! prepareSwitchContent manifest reader cancellationToken with
                                                 | Error error ->
                                                     return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
                                                 | Ok preparedContent ->
@@ -5083,7 +5087,7 @@ module Branch =
 
                                                         let reader = new BranchSwitchPreparedReader(preparedFiles)
 
-                                                        match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken with
+                                                        match! prepareSwitchContent manifest reader cancellationToken with
                                                         | Error error -> return Error(GraceError.Create error (getCorrelationId parseResult))
                                                         | Ok preparedContent ->
                                                             let selection =

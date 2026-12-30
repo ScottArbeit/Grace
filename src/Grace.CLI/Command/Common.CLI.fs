@@ -1070,6 +1070,20 @@ module Common =
                     AnsiConsole.MarkupLine($"[{Colors.Important}]{Markup.Escape(warningText)}[/]")
             | None -> ()
 
+    /// Keep the caller's cancellation message separate from file errors and download timeouts.
+    let internal prepareCommandContent
+        cancelledMessage
+        manifest
+        (reader: Grace.CLI.Command.WorkingDirectoryUpdateContracts.IPreparedContentReader)
+        cancellationToken
+        =
+        task {
+            try
+                return! Grace.CLI.Command.WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken
+            with :? OperationCanceledException when cancellationToken.IsCancellationRequested ->
+                return Error cancelledMessage
+        }
+
     /// Prints output to the console, depending on the output format.
     let renderOutput (parseResult: ParseResult) (result: GraceResult<'T>) =
         let outputFormat = OutputFormat.TryParse(parseResult.GetValue(Options.output)).Value
