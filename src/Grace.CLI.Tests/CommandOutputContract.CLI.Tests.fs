@@ -222,6 +222,25 @@ module CommandOutputContractRegistryTests =
         Assert.That(messages, Does.Contain("--blake3-hash-1"))
         Assert.That(messages, Does.Contain("--blake3-hash-2"))
 
+    /// These commands must describe their current support without running a Branch operation or replaying history.
+    [<TestCase("branch", "rebase")>]
+    [<TestCase("branch", "status")>]
+    [<TestCase("branch", "switch")>]
+    [<TestCase("history", "run")>]
+    let ``Branch and History introspection needs no execution arguments`` (group: string, verb: string) =
+        for kind in [ "schema"; "examples" ] do
+            let code, output = introspect [| group; verb; $"--{kind}" |]
+            Assert.That(code, Is.Zero, output)
+            use document = parseJsonDocument output
+            let root = document.RootElement
+            Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
+            Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo($"{group}.{verb}"))
+
+            if kind = "schema" then
+                Assert.That(root.GetProperty("Schema").GetProperty("Status").GetString(), Is.Not.Empty)
+            else
+                Assert.That(root.GetProperty("Examples").GetArrayLength(), Is.Positive)
+
     /// Bad input and unrelated required options still block introspection.
     [<TestCase("diff", "blake3", "--schema", "--blake3-hash-1=invalid", "--blake3-hash-1")>]
     [<TestCase("diff", "blake3", "--examples", "--blake3-hash-2", "--blake3-hash-2")>]
@@ -508,32 +527,31 @@ module CommandOutputContractRegistryTests =
         use document = parseJsonDocument output
         Assert.That(document.RootElement.GetProperty("ReturnValue").GetProperty("HasDifferences").GetBoolean(), Is.True)
 
-        // Check bare Save introspection against the actual rendered payload as well as the example.
-        if verb = "save" then
-            let read (kind: string) =
-                let code, output = introspect [| "diff"; "save"; $"--{kind}" |]
-                Assert.That(code, Is.Zero, output)
-                use document = parseJsonDocument output
-                let root = document.RootElement
-                Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
-                Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo("diff.save"))
-                root.Clone()
+        /// Read the document through the CLI without supplying comparison options.
+        let read (kind: string) =
+            let code, output = introspect [| "diff"; verb; $"--{kind}" |]
+            Assert.That(code, Is.Zero, output)
+            use document = parseJsonDocument output
+            let root = document.RootElement
+            Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
+            Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo($"diff.{verb}"))
+            root.Clone()
 
-            let saveSchema = (read "schema").GetProperty("Schema")
-            let examples = (read "examples").GetProperty("Examples")
-            Assert.That(examples.GetArrayLength(), Is.EqualTo(2))
-            let saveResult = saveSchema.GetProperty("SuccessSchema").GetProperty("properties").GetProperty("ReturnValue")
-            let fields (element: JsonElement) = element.EnumerateObject() |> Seq.map _.Name |> Seq.sort |> Seq.toList
-            let properties = saveResult.GetProperty("properties")
+        let bareSchema = (read "schema").GetProperty("Schema")
+        let examples = (read "examples").GetProperty("Examples")
+        Assert.That(examples.GetArrayLength(), Is.EqualTo(2))
+        let bareResult = bareSchema.GetProperty("SuccessSchema").GetProperty("properties").GetProperty("ReturnValue")
+        let fields (element: JsonElement) = element.EnumerateObject() |> Seq.map _.Name |> Seq.sort |> Seq.toList
+        let properties = bareResult.GetProperty("properties")
 
-            for envelope in [ examples[0].GetProperty("Document"); document.RootElement ] do
-                let payload = envelope.GetProperty("ReturnValue")
-                fields payload |> should equal (fields properties)
-                payload.GetProperty("HasDifferences").GetBoolean() |> ignore
-                payload.GetProperty("Differences").GetArrayLength() |> ignore
-                payload.GetProperty("FileDiffs").GetArrayLength() |> ignore
+        for envelope in [ examples[0].GetProperty("Document"); document.RootElement ] do
+            let payload = envelope.GetProperty("ReturnValue")
+            fields payload |> should equal (fields properties)
+            payload.GetProperty("HasDifferences").GetBoolean() |> ignore
+            payload.GetProperty("Differences").GetArrayLength() |> ignore
+            payload.GetProperty("FileDiffs").GetArrayLength() |> ignore
 
-            Assert.That(examples[1].GetProperty("Document").GetProperty("Error").GetString(), Is.Not.Empty)
+        Assert.That(examples[1].GetProperty("Document").GetProperty("Error").GetString(), Is.Not.Empty)
 
         use errorSchema = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.ErrorSchema)
         Assert.That(errorSchema.RootElement.GetProperty("properties").GetProperty("Error").GetProperty("type").GetString(), Is.EqualTo("string"))
