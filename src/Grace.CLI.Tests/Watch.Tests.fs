@@ -13,6 +13,7 @@ open Grace.Shared.Validation.Errors
 open Grace.Types.Automation
 open Grace.Types.Common
 open Grace.Types.Reference
+open Microsoft.AspNetCore.Connections
 open Microsoft.AspNetCore.SignalR
 open Microsoft.AspNetCore.SignalR.Client
 open Microsoft.Data.Sqlite
@@ -25,6 +26,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
+open System.IO.Pipelines
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
@@ -21543,15 +21545,21 @@ module WatchTests =
                 |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
 
             try
-                Watch.setCurrentBranchWaitDiagnosticForWatchTests (fun _ waitKind reason -> diagnostics.Add($"{waitKind}: {reason}"))
+                Watch.resetCurrentBranchWaitDiagnosticForWatchTests ()
 
-                // The first attempt is blocked at the final inspection. The retry is blocked at the first one.
-                processAndExpectWaiting ()
+                // Capture the production diagnostic before the retry to check when it first appears.
+                let first = captureAnsiConsoleOutput processAndExpectWaiting
+
+                let message =
+                    $"Current-branch reference notification {notification.ReferenceId} is waiting for safe local Watch point: local Watch status has dirty or pending work."
+
+                let normalized = System.Text.RegularExpressions.Regex.Replace(first, @"\s+", " ")
+                Assert.That(normalized, Does.Contain(message))
+                Assert.That(normalized.Split(message, StringSplitOptions.None).Length, Is.EqualTo(2))
 
                 inspectionCount |> should be (greaterThanOrEqualTo 4)
 
-                diagnostics.Count |> should equal 1
-
+                Watch.setCurrentBranchWaitDiagnosticForWatchTests (fun _ waitKind reason -> diagnostics.Add($"{waitKind}: {reason}"))
                 processAndExpectWaiting ()
 
                 appliedReferences.Count |> should equal 0
@@ -21565,10 +21573,87 @@ module WatchTests =
 
                 appliedReferences.ToArray() |> should equal [| notification.ReferenceId |]
 
-                diagnostics.ToArray()
-                |> should equal [| "safe local Watch point: local Watch status has dirty or pending work" |]
+                diagnostics.Count |> should equal 0
             finally
                 Watch.resetCurrentBranchWaitDiagnosticForWatchTests ())
+
+    /// Removes console wrapping so the checks do not depend on the terminal width.
+    let private watchOutput action = System.Text.RegularExpressions.Regex.Replace(captureAnsiConsoleOutput action, @"\s+", " ")
+
+    /// Drives the real SignalR client through a handshake and a normal server close using only in-memory pipes.
+    [<Test>]
+    let ``Watch prints the normal close received by the SignalR client`` () =
+        let incoming = Pipe()
+        let outgoing = Pipe()
+
+        /// Connects one reader and writer as a SignalR transport.
+        let duplex reader writer =
+            { new IDuplexPipe with
+                member _.Input = reader
+                member _.Output = writer
+            }
+
+        let context = new DefaultConnectionContext("watch-test", duplex incoming.Reader outgoing.Writer, duplex outgoing.Reader incoming.Writer)
+        let builder = Watch.signalRConnectionBuilder (Uri("https://watch.invalid/")) CancellationToken.None
+
+        builder.Services.AddSingleton<IConnectionFactory>(
+            { new IConnectionFactory with
+                member _.ConnectAsync(_, _) = ValueTask<ConnectionContext>(context :> ConnectionContext)
+            }
+        )
+        |> ignore
+
+        let connection = builder.Build()
+        let closed = TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
+        Watch.registerSignalRConnectionDiagnostics connection
+
+        connection.add_Closed (fun error ->
+            closed.SetResult(error)
+            Task.CompletedTask)
+
+        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
+
+        /// Send a SignalR JSON record with the protocol's record separator.
+        let send (json: string) =
+            incoming.Writer
+                .WriteAsync(ReadOnlyMemory<byte>(System.Text.Encoding.UTF8.GetBytes(json + "\u001e")), timeout.Token)
+                .AsTask()
+                .GetAwaiter()
+                .GetResult()
+            |> ignore
+
+        try
+            let output =
+                watchOutput (fun () ->
+                    send "{}"
+                    connection.StartAsync(timeout.Token).GetAwaiter().GetResult()
+                    send """{"type":7}"""
+                    Assert.That(closed.Task.WaitAsync(timeout.Token).GetAwaiter().GetResult(), Is.Null))
+
+            Assert.That(output, Does.Contain("SignalR connection closed. Live notifications have stopped."))
+        finally
+            connection.DisposeAsync().AsTask().GetAwaiter().GetResult()
+            incoming.Writer.Complete()
+            outgoing.Reader.Complete()
+            Watch.resetSignalRSubscriptionRefreshForWatchTests ()
+
+    /// Verifies that the registered handlers print the supplied error and tolerate a missing reconnect error.
+    [<Test>]
+    let ``Watch prints connection errors and reconnecting status`` () =
+        let error = InvalidOperationException("synthetic [connection] error")
+
+        try
+            let output =
+                watchOutput (fun () ->
+                    Watch.onSignalRClosed(error).GetAwaiter().GetResult()
+                    Watch.onSignalRReconnecting(error).GetAwaiter().GetResult()
+                    Watch.onSignalRReconnecting(null).GetAwaiter().GetResult())
+
+            Assert.That(output, Does.Contain("SignalR connection closed: synthetic [connection] error."))
+            Assert.That(output, Does.Contain("SignalR connection reconnecting: synthetic [connection] error."))
+            Assert.That(output, Does.Contain("SignalR connection reconnecting."))
+        finally
+            Watch.resetSignalRSubscriptionRefreshForWatchTests ()
 
     /// Verifies that connection messages handle SignalR's null exception and keep the text of a real error.
     [<Test>]

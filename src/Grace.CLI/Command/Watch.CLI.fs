@@ -5584,6 +5584,25 @@ module Watch =
         else
             $"SignalR connection reconnecting: {ex.Message}."
 
+    /// A closed connection has lost its registrations even when SignalR supplies no exception.
+    let internal onSignalRClosed ex : Task =
+        task {
+            invalidateSignalRRegistrationForConnectionLoss () |> ignore
+            logToAnsiConsole Colors.Error (signalRConnectionClosedMessage ex)
+        }
+
+    /// End the lost connection's registration generation before reporting the reconnect attempt.
+    let internal onSignalRReconnecting ex : Task =
+        task {
+            invalidateSignalRRegistrationForConnectionLoss () |> ignore
+            logToAnsiConsole Colors.Important (signalRConnectionReconnectingMessage ex)
+        }
+
+    /// Registers the two notifications that end the current connection's registrations.
+    let internal registerSignalRConnectionDiagnostics (connection: HubConnection) =
+        connection.add_Closed (fun ex -> onSignalRClosed ex)
+        connection.add_Reconnecting (fun ex -> onSignalRReconnecting ex)
+
     /// Reads a GUID-valued property from a SignalR automation event payload without throwing on unsupported input.
     let private tryParseAutomationEventGuidProperty (propertyName: string) (dataJson: string) =
         try
@@ -6756,11 +6775,13 @@ module Watch =
     let private currentBranchWaitTransitionLock = obj ()
     let mutable private lastReportedCurrentBranchWait: (RepositoryId * BranchId * ReferenceId * string * string) option = None
 
-    let mutable private currentBranchWaitDiagnostic =
-        fun (payload: CurrentBranchReferenceNotification) waitKind reason ->
-            let color = if waitKind = "safe local Watch point" then Colors.Verbose else Colors.Important
+    /// Prints the Reference and the reason Watch cannot apply it yet.
+    let private printCurrentBranchWait (payload: CurrentBranchReferenceNotification) waitKind (reason: string) =
+        let color = if waitKind = "safe local Watch point" then Colors.Verbose else Colors.Important
 
-            logToAnsiConsole color $"Current-branch reference notification {payload.ReferenceId} is waiting for {waitKind}: {reason}."
+        logToAnsiConsole color $"Current-branch reference notification {payload.ReferenceId} is waiting for {waitKind}: {reason}."
+
+    let mutable private currentBranchWaitDiagnostic = printCurrentBranchWait
 
     /// Reports a changed event wait reason once while suppressing duplicate replay diagnostics for the same reason.
     let private reportCurrentBranchWaitTransition (payload: CurrentBranchReferenceNotification) gate =
@@ -6803,11 +6824,7 @@ module Watch =
 
     /// Restores production remote wait diagnostics after a focused Watch test.
     let internal resetCurrentBranchWaitDiagnosticForWatchTests () =
-        currentBranchWaitDiagnostic <-
-            fun payload waitKind reason ->
-                let color = if waitKind = "safe local Watch point" then Colors.Verbose else Colors.Important
-
-                logToAnsiConsole color $"Current-branch reference notification {payload.ReferenceId} is waiting for {waitKind}: {reason}."
+        currentBranchWaitDiagnostic <- printCurrentBranchWait
 
         lock currentBranchWaitTransitionLock (fun () -> lastReportedCurrentBranchWait <- None)
 
@@ -10484,20 +10501,7 @@ module Watch =
                                 :> Task
                         )
 
-                    // The registrations of a lost connection are gone, so its registration generation ends with it.
-                    signalRConnection.add_Closed (fun ex ->
-                        task {
-                            invalidateSignalRRegistrationForConnectionLoss () |> ignore
-
-                            logToAnsiConsole Colors.Error (signalRConnectionClosedMessage ex)
-                        })
-
-                    signalRConnection.add_Reconnecting (fun ex ->
-                        task {
-                            invalidateSignalRRegistrationForConnectionLoss () |> ignore
-
-                            logToAnsiConsole Colors.Important (signalRConnectionReconnectingMessage ex)
-                        })
+                    registerSignalRConnectionDiagnostics signalRConnection
 
                     signalRConnection.add_Reconnected (fun connectionId ->
                         task {
