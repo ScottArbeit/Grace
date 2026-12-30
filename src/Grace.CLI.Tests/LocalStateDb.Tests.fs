@@ -334,6 +334,57 @@ module LocalStateDbTests =
             LastSuccessfulDirectoryVersionUpload = Instant.FromUnixTimeTicks(ticks)
         }
 
+    /// Matching hashes alone cannot establish that a complete local snapshot has one entry per Repository path.
+    [<TestCase("files"); TestCase("directories"); TestCase("mixed"); TestCase("distinct")>]
+    let ``complete status refuses case collisions even with matching hashes`` (scenario: string) =
+        let index = GraceIndex()
+
+        /// Compute both hashes from the actual children, including any competing spellings.
+        let directory path (children: LocalDirectoryVersion list) (files: LocalFileVersion list) =
+            let entries =
+                [
+                    for child in children do
+                        Services.DirectoryVersionPreimageEntry.Directory child.RelativePath child.Size child.Blake3Hash child.Sha256Hash
+                    for file in files do
+                        Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+                ]
+
+            let version =
+                LocalDirectoryVersion.CreateWithHashes
+                    (Guid.NewGuid())
+                    Guid.Empty
+                    Guid.Empty
+                    Guid.Empty
+                    path
+                    (Services.computeSha256ForDirectoryEntries path entries)
+                    (Services.computeBlake3ForDirectory path entries)
+                    (List<DirectoryVersionId>(children |> List.map (fun child -> child.DirectoryVersionId)))
+                    (List<LocalFileVersion>(files))
+                    (entries |> List.sumBy (fun entry -> entry.Size))
+                    DateTime.UtcNow
+
+            index[version.DirectoryVersionId] <- version
+            version
+
+        /// Give each file its own stored spelling, even when the content matches.
+        let file path = createFileVersion path (String.replicate 64 "a") false 1L Instant.MinValue DateTime.UtcNow
+        let root = directory Constants.RootDirectoryPath
+
+        let version =
+            match scenario with
+            | "files" -> root [] [ file "Foo.fs"; file "foo.fs" ]
+            | "directories" -> root [ directory "Src" [] []; directory "src" [] [] ] []
+            | "mixed" -> root [ directory "Src" [] [] ] [ file "src" ]
+            | _ -> root [ directory "Src" [] [] ] [ file "Foo.fs"; file "Foo.fsx" ]
+
+        let status = { createTestStatus version.DirectoryVersionId version.Sha256Hash 0L with Index = index; RootDirectoryBlake3Hash = version.Blake3Hash }
+
+        match LocalStateDb.validateCompleteStatusTree status with
+        | Error error ->
+            Assert.That(scenario, Is.Not.EqualTo "distinct")
+            Assert.That(error, Does.Contain "colliding")
+        | Ok() -> Assert.That(scenario, Is.EqualTo "distinct", "Accepted colliding siblings in a complete status tree.")
+
     /// Requires a successful private Working Directory Update contract construction in local-state tests.
     let private requiredWorkingDirectoryUpdate value =
         match value with
