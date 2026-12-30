@@ -76,29 +76,29 @@ module BranchCommandParsingTests =
     /// Verifies that branch annotate parses v1 options.
     [<Test>]
     let ``branch annotate parses V1 options`` () =
-        assertParses [| "branch"
-                        "annotate"
-                        "--path"
-                        "src/App.fs"
-                        "--reference-id"
-                        referenceId.ToString()
-                        "-L"
-                        "10,12"
-                        "--reference-types"
-                        "Commit, Promotion"
-                        "--show"
-                        "both"
-                        "--max-references"
-                        "250" |]
+        assertParses
+            [|
+                "branch"
+                "annotate"
+                "--path"
+                "src/App.fs"
+                "--reference-id"
+                referenceId.ToString()
+                "-L"
+                "10,12"
+                "--reference-types"
+                "Commit, Promotion"
+                "--show"
+                "both"
+                "--max-references"
+                "250"
+            |]
         |> ignore
 
     /// Verifies that branch annotate requires path.
     [<Test>]
     let ``branch annotate requires path`` () =
-        assertDoesNotParse [| "branch"
-                              "annotate"
-                              "--reference-id"
-                              referenceId.ToString() |]
+        assertDoesNotParse [| "branch"; "annotate"; "--reference-id"; referenceId.ToString() |]
         |> ignore
 
     /// Verifies that branch annotate show accepts v1 human modes.
@@ -106,58 +106,57 @@ module BranchCommandParsingTests =
     [<TestCase("introduced")>]
     [<TestCase("both")>]
     let ``branch annotate show accepts V1 human modes`` showMode =
-        assertParses [| "branch"
-                        "annotate"
-                        "--path"
-                        "src/App.fs"
-                        "--show"
-                        showMode |]
+        assertParses [| "branch"; "annotate"; "--path"; "src/App.fs"; "--show"; showMode |]
         |> ignore
 
     /// Verifies that branch annotate rejects unsupported show mode.
     [<Test>]
     let ``branch annotate rejects unsupported show mode`` () =
-        assertDoesNotParse [| "branch"
-                              "annotate"
-                              "--path"
-                              "src/App.fs"
-                              "--show"
-                              "source" |]
+        assertDoesNotParse [| "branch"; "annotate"; "--path"; "src/App.fs"; "--show"; "source" |]
         |> ignore
 
     /// Verifies that branch create parses implemented visibility and ownership values.
     [<Test>]
     let ``branch create parses visibility and ownership options`` () =
-        assertParses [| "branch"
-                        "create"
-                        "--branch-name"
-                        "feature/private-work"
-                        "--visibility"
-                        "Private"
-                        "--ownership"
-                        "ContributorOwned" |]
+        assertParses
+            [|
+                "branch"
+                "create"
+                "--branch-name"
+                "feature/private-work"
+                "--visibility"
+                "Private"
+                "--ownership"
+                "ContributorOwned"
+            |]
         |> ignore
 
     /// Verifies that branch create rejects deferred visibility values.
     [<Test>]
     let ``branch create rejects unsupported visibility option`` () =
-        assertDoesNotParse [| "branch"
-                              "create"
-                              "--branch-name"
-                              "feature/private-work"
-                              "--visibility"
-                              "SecurityEmbargoed" |]
+        assertDoesNotParse
+            [|
+                "branch"
+                "create"
+                "--branch-name"
+                "feature/private-work"
+                "--visibility"
+                "SecurityEmbargoed"
+            |]
         |> ignore
 
     /// Verifies that branch create rejects unsupported ownership values.
     [<Test>]
     let ``branch create rejects unsupported ownership option`` () =
-        assertDoesNotParse [| "branch"
-                              "create"
-                              "--branch-name"
-                              "feature/private-work"
-                              "--ownership"
-                              "Contributor:alice" |]
+        assertDoesNotParse
+            [|
+                "branch"
+                "create"
+                "--branch-name"
+                "feature/private-work"
+                "--ownership"
+                "Contributor:alice"
+            |]
         |> ignore
 
     /// Verifies that branch version locator commands parse display hash modes independently from lookup.
@@ -166,59 +165,49 @@ module BranchCommandParsingTests =
     [<TestCase("get-recursive-size")>]
     let ``branch version locator commands parse display hash modes independently from lookup`` commandName =
         let parseResult =
-            assertParses [| "branch"
-                            commandName
-                            "--blake3-hash"
-                            blake3Hash
-                            "--full-hashes"
-                            "--show-sha256"
-                            "--output"
-                            "Json" |]
+            assertParses
+                [|
+                    "branch"
+                    commandName
+                    "--blake3-hash"
+                    blake3Hash
+                    "--full-hashes"
+                    "--show-sha256"
+                    "--output"
+                    "Json"
+                |]
 
         Common.HashOptions.getSha256CompatibilityHashPrefix parseResult
         |> should equal String.Empty
 
-        Common.HashOptions.getBlake3HashPrefix parseResult
-        |> should equal blake3Hash
+        Common.HashOptions.getBlake3HashPrefix parseResult |> should equal blake3Hash
 
         let displayMode = Common.HashOptions.bindVersionHashDisplayMode parseResult
         displayMode.FullHashes |> should equal true
         displayMode.ShowSha256 |> should equal true
 
-        displayMode.UsedDeprecatedFullSha
-        |> should equal false
+        displayMode.UsedDeprecatedFullSha |> should equal false
 
     /// Verifies that branch version locator commands bind deprecated full sha as compatibility display mode.
     [<Test>]
     let ``branch version locator commands bind deprecated full sha as compatibility display mode`` () =
-        let parseResult =
-            assertParses [| "branch"
-                            "list-contents"
-                            "--sha256-hash"
-                            sha256Hash
-                            "--full-sha" |]
+        let parseResult = assertParses [| "branch"; "list-contents"; "--sha256-hash"; sha256Hash; "--full-sha" |]
 
         Common.HashOptions.getSha256CompatibilityHashPrefix parseResult
         |> should equal sha256Hash
 
-        Common.HashOptions.getBlake3HashPrefix parseResult
-        |> should equal String.Empty
+        Common.HashOptions.getBlake3HashPrefix parseResult |> should equal String.Empty
 
         let displayMode = Common.HashOptions.bindVersionHashDisplayMode parseResult
         displayMode.FullHashes |> should equal true
         displayMode.ShowSha256 |> should equal true
 
-        displayMode.UsedDeprecatedFullSha
-        |> should equal true
+        displayMode.UsedDeprecatedFullSha |> should equal true
 
     /// Verifies that branch version hash lookup accepts shortest prefix and exact full hash with normalization.
     [<Test>]
     let ``branch version hash lookup accepts shortest prefix and exact full hash with normalization`` () =
-        let prefixResult =
-            assertParses [| "branch"
-                            "switch"
-                            "--blake3-hash"
-                            shortestHashPrefix |]
+        let prefixResult = assertParses [| "branch"; "switch"; "--blake3-hash"; shortestHashPrefix |]
 
         Common.HashOptions.getSha256CompatibilityHashPrefix prefixResult
         |> should equal String.Empty
@@ -226,68 +215,40 @@ module BranchCommandParsingTests =
         Common.HashOptions.getBlake3HashPrefix prefixResult
         |> should equal shortestHashPrefix
 
-        let fullResult =
-            assertParses [| "branch"
-                            "switch"
-                            "--sha256-hash"
-                            uppercaseSha256Hash |]
+        let fullResult = assertParses [| "branch"; "switch"; "--sha256-hash"; uppercaseSha256Hash |]
 
         Common.HashOptions.getSha256CompatibilityHashPrefix fullResult
         |> should equal sha256Hash
 
-        Common.HashOptions.getBlake3HashPrefix fullResult
-        |> should equal String.Empty
+        Common.HashOptions.getBlake3HashPrefix fullResult |> should equal String.Empty
 
     /// Verifies that branch version hash lookup accepts server valid short prefixes.
     [<TestCase("--sha256-hash", "ab", TestName = "branch version hash accepts 2-character SHA-256 prefix")>]
     [<TestCase("--sha256-hash", "abc1234", TestName = "branch version hash accepts 7-character SHA-256 prefix")>]
     [<TestCase("--blake3-hash", "ab", TestName = "branch version hash accepts 2-character BLAKE3 prefix")>]
     [<TestCase("--blake3-hash", "abc1234", TestName = "branch version hash accepts 7-character BLAKE3 prefix")>]
-    let ``branch version hash lookup accepts server-valid short prefixes`` optionName value =
-        assertParses [| "branch"
-                        "switch"
-                        optionName
-                        value |]
-        |> ignore
+    let ``branch version hash lookup accepts server-valid short prefixes`` optionName value = assertParses [| "branch"; "switch"; optionName; value |] |> ignore
 
     /// Verifies that branch version hash lookup rejects malformed values.
     [<TestCase("--sha256-hash", "a", TestName = "branch version hash rejects too short SHA-256 prefix")>]
     [<TestCase("--sha256-hash", "not-a-hex-hash", TestName = "branch version hash rejects malformed SHA-256 prefix")>]
     [<TestCase("--blake3-hash", "a", TestName = "branch version hash rejects too short BLAKE3 prefix")>]
     [<TestCase("--blake3-hash", "xyz12345", TestName = "branch version hash rejects malformed BLAKE3 prefix")>]
-    let ``branch version hash lookup rejects malformed values`` optionName value =
-        assertDoesNotParse [| "branch"
-                              "switch"
-                              optionName
-                              value |]
-        |> ignore
+    let ``branch version hash lookup rejects malformed values`` optionName value = assertDoesNotParse [| "branch"; "switch"; optionName; value |] |> ignore
 
     /// Verifies that branch version hash lookup rejects overlong values.
     [<Test>]
     let ``branch version hash lookup rejects overlong values`` () =
-        assertDoesNotParse [| "branch"
-                              "switch"
-                              "--blake3-hash"
-                              String.replicate 65 "a" |]
+        assertDoesNotParse [| "branch"; "switch"; "--blake3-hash"; String.replicate 65 "a" |]
         |> ignore
 
     /// Verifies that branch version hash lookup rejects generic hash option.
     [<Test>]
-    let ``branch version hash lookup rejects generic hash option`` () =
-        assertDoesNotParse [| "branch"
-                              "switch"
-                              "--hash"
-                              sha256Hash |]
-        |> ignore
+    let ``branch version hash lookup rejects generic hash option`` () = assertDoesNotParse [| "branch"; "switch"; "--hash"; sha256Hash |] |> ignore
 
     /// Verifies that branch assign parses blake3 hash option.
     [<Test>]
-    let ``branch assign parses BLAKE3 hash option`` () =
-        assertParses [| "branch"
-                        "assign"
-                        "--blake3-hash"
-                        blake3Hash |]
-        |> ignore
+    let ``branch assign parses BLAKE3 hash option`` () = assertParses [| "branch"; "assign"; "--blake3-hash"; blake3Hash |] |> ignore
 
     /// Checks the request sent to the SDK, including the empty default when the caller omits the message.
     [<TestCase("-m", "Release 5")>]
@@ -295,15 +256,18 @@ module BranchCommandParsingTests =
     [<TestCase("", "")>]
     let ``branch assign includes the optional message in the request`` (option: string) (message: string) =
         let parseResult =
-            assertParses [| "branch"
-                            "assign"
-                            "--blake3-hash"
-                            blake3Hash
-                            "--reference-id"
-                            referenceId.ToString()
-                            if option <> "" then
-                                option
-                                message |]
+            assertParses
+                [|
+                    "branch"
+                    "assign"
+                    "--blake3-hash"
+                    blake3Hash
+                    "--reference-id"
+                    referenceId.ToString()
+                    if option <> "" then
+                        option
+                        message
+                |]
 
         match Branch.buildAssignParameters parseResult with
         | Error error -> Assert.Fail(error.Error)
@@ -327,12 +291,15 @@ module BranchCommandParsingTests =
 
     /// Parses one Branch command with a message, without running the command.
     let private parseWithMessage commandName message =
-        assertParses [| "branch"
-                        commandName
-                        "--message"
-                        message
-                        "--correlation-id"
-                        "message-validation" |]
+        assertParses
+            [|
+                "branch"
+                commandName
+                "--message"
+                message
+                "--correlation-id"
+                "message-validation"
+            |]
 
     /// Asserts that validation refuses the parsed message with the expected text.
     let private assertMessageRefused expected parseResult =
@@ -350,24 +317,16 @@ module BranchCommandParsingTests =
     [<TestCase("save")>]
     [<TestCase("checkpoint")>]
     [<TestCase("assign")>]
-    let ``branch commands with an optional message accept leaving it out`` commandName =
-        assertParses [| "branch"; commandName |]
-        |> assertMessageAccepted
+    let ``branch commands with an optional message accept leaving it out`` commandName = assertParses [| "branch"; commandName |] |> assertMessageAccepted
 
     /// Verifies that promote refuses to run without a message.
     [<Test>]
     let ``branch promote refuses to run without a message`` () =
-        let parseResult =
-            assertParses [| "branch"
-                            "promote"
-                            "--correlation-id"
-                            "message-validation" |]
+        let parseResult = assertParses [| "branch"; "promote"; "--correlation-id"; "message-validation" |]
 
         match Branch.requireMessage parseResult with
         | Ok _ -> Assert.Fail("Expected promote to refuse a missing message.")
-        | Error error ->
-            error.Error
-            |> should equal "A message is required for this reference."
+        | Error error -> error.Error |> should equal "A message is required for this reference."
 
     /// Verifies that promote runs with a message.
     [<Test>]
@@ -379,20 +338,14 @@ module BranchCommandParsingTests =
     /// Verifies that promote's schema and examples can be requested without a message.
     [<TestCase("--schema")>]
     [<TestCase("--examples")>]
-    let ``branch promote introspection parses without a message`` introspectionOption =
-        assertParses [| "branch"
-                        "promote"
-                        introspectionOption |]
-        |> ignore
+    let ``branch promote introspection parses without a message`` introspectionOption = assertParses [| "branch"; "promote"; introspectionOption |] |> ignore
 
     /// Verifies that commands requiring a message stop at the parser when it is left out.
     [<TestCase("commit")>]
     [<TestCase("tag")>]
     [<TestCase("create-external")>]
     let ``branch commands that require a message refuse leaving it out`` commandName =
-        let parseResult =
-            assertDoesNotParse [| "branch"
-                                  commandName |]
+        let parseResult = assertDoesNotParse [| "branch"; commandName |]
 
         parseResult.Errors
         |> Seq.map (fun error -> error.Message)
@@ -418,11 +371,9 @@ module BranchCommandParsingTests =
     let ``branch commands accept 2048 message characters and refuse 2049`` commandName =
         let longest = String('a', 2048)
 
-        parseWithMessage commandName longest
-        |> assertMessageAccepted
+        parseWithMessage commandName longest |> assertMessageAccepted
 
-        parseWithMessage commandName $"  {longest}  "
-        |> assertMessageAccepted
+        parseWithMessage commandName $"  {longest}  " |> assertMessageAccepted
 
         parseWithMessage commandName $"{longest}a"
         |> assertMessageRefused "The provided string is longer than allowed."
@@ -440,58 +391,30 @@ module BranchCommandParsingTests =
     let ``branch message cleaning refuses control characters`` () =
         match Branch.validateAndCleanMessage "first\u0001second" "message-validation" with
         | Ok _ -> Assert.Fail("Expected the control character to be refused.")
-        | Error error ->
-            error.Error
-            |> should equal "Message contains disallowed control characters."
+        | Error error -> error.Error |> should equal "Message contains disallowed control characters."
 
     /// Verifies every public Branch Reference producer accepts and preserves an explicit retry identity.
     [<Test>]
     let ``branch reference producers preserve explicit reference identity`` () =
         let producerArguments =
             [|
-                [|
-                    "branch"
-                    "create"
-                    "--branch-name"
-                    "stable-reference"
-                |]
+                [| "branch"; "create"; "--branch-name"; "stable-reference" |]
                 [| "branch"; "assign" |]
                 [| "branch"; "promote" |]
-                [|
-                    "branch"
-                    "commit"
-                    "--message"
-                    "commit"
-                |]
+                [| "branch"; "commit"; "--message"; "commit" |]
                 [| "branch"; "checkpoint" |]
                 [| "branch"; "save" |]
-                [|
-                    "branch"
-                    "tag"
-                    "--message"
-                    "tag"
-                |]
-                [|
-                    "branch"
-                    "create-external"
-                    "--message"
-                    "external"
-                |]
+                [| "branch"; "tag"; "--message"; "tag" |]
+                [| "branch"; "create-external"; "--message"; "external" |]
                 [| "branch"; "rebase" |]
             |]
 
         for producerArgs in producerArguments do
             let parseResult =
-                Array.append
-                    producerArgs
-                    [|
-                        "--reference-id"
-                        referenceId.ToString()
-                    |]
+                Array.append producerArgs [| "--reference-id"; referenceId.ToString() |]
                 |> assertParses
 
-            parseResult.GetValue<Guid>("--reference-id")
-            |> should equal referenceId
+            parseResult.GetValue<Guid>("--reference-id") |> should equal referenceId
 
     /// Verifies the branch command allocates a non-empty identity when callers omit the retry option.
     [<Test>]
@@ -504,30 +427,34 @@ module BranchCommandParsingTests =
     /// Verifies that branch switch keeps branch name precedence options available beside blake3 locator.
     [<Test>]
     let ``branch switch keeps branch name precedence options available beside BLAKE3 locator`` () =
-        assertParses [| "branch"
-                        "switch"
-                        "--to-branch-name"
-                        "af1349b9"
-                        "--blake3-hash"
-                        blake3Hash |]
+        assertParses
+            [|
+                "branch"
+                "switch"
+                "--to-branch-name"
+                "af1349b9"
+                "--blake3-hash"
+                blake3Hash
+            |]
         |> ignore
 
     /// Verifies that branch switch preserves sha 256 and blake3 locator evidence.
     [<Test>]
     let ``branch switch preserves SHA-256 and BLAKE3 locator evidence`` () =
         let parseResult =
-            assertParses [| "branch"
-                            "switch"
-                            "--sha256-hash"
-                            sha256Hash
-                            "--blake3-hash"
-                            blake3Hash |]
+            assertParses
+                [|
+                    "branch"
+                    "switch"
+                    "--sha256-hash"
+                    sha256Hash
+                    "--blake3-hash"
+                    blake3Hash
+                |]
 
-        parseResult.GetValue<string>("--sha256-hash")
-        |> should equal sha256Hash
+        parseResult.GetValue<string>("--sha256-hash") |> should equal sha256Hash
 
-        parseResult.GetValue<string>("--blake3-hash")
-        |> should equal blake3Hash
+        parseResult.GetValue<string>("--blake3-hash") |> should equal blake3Hash
 
         Branch.switchHashLocatorEvidence sha256Hash blake3Hash
         |> should equal (sha256Hash, blake3Hash)
@@ -535,8 +462,7 @@ module BranchCommandParsingTests =
         Common.HashOptions.getSha256CompatibilityHashPrefix parseResult
         |> should equal sha256Hash
 
-        Common.HashOptions.getBlake3HashPrefix parseResult
-        |> should equal blake3Hash
+        Common.HashOptions.getBlake3HashPrefix parseResult |> should equal blake3Hash
 
     /// Verifies that branch switch hash locator evidence supports single hash forms.
     [<Test>]
@@ -610,51 +536,61 @@ module BranchCommandParsingTests =
                 true
                 DateTime.UtcNow
 
-        Branch.fileContentHashesMatch first second
-        |> should equal false
+        Branch.fileContentHashesMatch first second |> should equal false
 
-        Branch.fileContentHashesMatch first matching
-        |> should equal true
+        Branch.fileContentHashesMatch first matching |> should equal true
 
     /// Verifies that diff hash commands parse validated sha 256 and blake3 prefixes.
     [<Test>]
     let ``diff hash commands parse validated SHA-256 and BLAKE3 prefixes`` () =
-        assertRepositoryCommandParses [| "diff"
-                                         "sha"
-                                         "--sha256-hash-1"
-                                         shortHashPrefix
-                                         "--sha256-hash-2"
-                                         sha256Hash |]
+        assertRepositoryCommandParses
+            [|
+                "diff"
+                "sha"
+                "--sha256-hash-1"
+                shortHashPrefix
+                "--sha256-hash-2"
+                sha256Hash
+            |]
         |> ignore
 
-        assertRepositoryCommandParses [| "diff"
-                                         "blake3"
-                                         "--blake3-hash-1"
-                                         shortHashPrefix
-                                         "--blake3-hash-2"
-                                         blake3Hash |]
+        assertRepositoryCommandParses
+            [|
+                "diff"
+                "blake3"
+                "--blake3-hash-1"
+                shortHashPrefix
+                "--blake3-hash-2"
+                blake3Hash
+            |]
         |> ignore
 
     /// Verifies that diff hash commands reject malformed blake3 prefixes during parse.
     [<Test>]
     let ``diff hash commands reject malformed BLAKE3 prefixes during parse`` () =
-        assertRepositoryCommandDoesNotParse [| "diff"
-                                               "blake3"
-                                               "--blake3-hash-1"
-                                               "not-blake3"
-                                               "--blake3-hash-2"
-                                               blake3Hash |]
+        assertRepositoryCommandDoesNotParse
+            [|
+                "diff"
+                "blake3"
+                "--blake3-hash-1"
+                "not-blake3"
+                "--blake3-hash-2"
+                blake3Hash
+            |]
         |> ignore
 
     /// Verifies that directory version zip command rejects malformed sha 256 prefix during parse.
     [<Test>]
     let ``directory version zip command rejects malformed SHA-256 prefix during parse`` () =
-        assertRepositoryCommandDoesNotParse [| "directory-version"
-                                               "get-zip-file"
-                                               "--directory-version-id"
-                                               Guid.NewGuid().ToString()
-                                               "--sha256-hash"
-                                               "not-sha" |]
+        assertRepositoryCommandDoesNotParse
+            [|
+                "directory-version"
+                "get-zip-file"
+                "--directory-version-id"
+                Guid.NewGuid().ToString()
+                "--sha256-hash"
+                "not-sha"
+            |]
         |> ignore
 
     /// Verifies that forbidden branch annotate v1 options are unavailable.
@@ -667,13 +603,6 @@ module BranchCommandParsingTests =
                 "--no-save"
                 "--force-save"
             |] do
-            let parseResult =
-                GraceCommand.fullRootCommand.Value.Parse(
-                    withIds [| "branch"
-                               "annotate"
-                               "--path"
-                               "src/App.fs"
-                               forbiddenOption |]
-                )
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds [| "branch"; "annotate"; "--path"; "src/App.fs"; forbiddenOption |])
 
             Assert.That(parseResult.Errors.Count, Is.GreaterThan(0), forbiddenOption)

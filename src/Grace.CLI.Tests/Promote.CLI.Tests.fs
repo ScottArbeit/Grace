@@ -146,10 +146,7 @@ module PromoteOutputTests =
                         (fun request ->
                             promotion <- Some request
 
-                            write
-                                "promote"
-                                ((GraceReturnValue.Create "promoted" correlationId)
-                                    .enhance ("ReferenceId", returnedId)))
+                            write "promote" ((GraceReturnValue.Create "promoted" correlationId).enhance("ReferenceId", returnedId)))
                         (fun request ->
                             rebase <- Some request
                             write "rebase" (GraceReturnValue.Create "rebased" correlationId))
@@ -166,15 +163,7 @@ module PromoteOutputTests =
                     | "rebase error" -> 6, Some scenario
                     | _ -> 6, None
 
-                let steps =
-                    [|
-                        "status"
-                        "branch"
-                        "parent"
-                        "references"
-                        "promote"
-                        "rebase"
-                    |]
+                let steps = [| "status"; "branch"; "parent"; "references"; "promote"; "rebase" |]
 
                 Assert.That(calls.ToArray(), Is.EqualTo(steps[.. expectedSteps - 1]))
 
@@ -200,13 +189,7 @@ module PromoteOutputTests =
                     if format = "Json" then
                         use json = JsonDocument.Parse(output.ToString())
 
-                        Assert.That(
-                            json
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetString(),
-                            Is.EqualTo("promoted")
-                        )
+                        Assert.That(json.RootElement.GetProperty("ReturnValue").GetString(), Is.EqualTo("promoted"))
                     elif format = "Minimal" then
                         Assert.That(output.ToString(), Is.Empty)
                 | Error error, Some expected ->
@@ -215,7 +198,8 @@ module PromoteOutputTests =
                     Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
                 | _ -> Assert.Fail($"Unexpected Promote result: {result}")
 
-                if format = "Silent" then Assert.That(output.ToString(), Is.Empty)
+                if format = "Silent" then
+                    Assert.That(output.ToString(), Is.Empty)
             finally
                 AnsiConsole.Console <- originalConsole
                 Console.SetOut(originalOut)
