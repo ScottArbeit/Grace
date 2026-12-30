@@ -171,8 +171,7 @@ module Diff =
                     if directory.DirectoryVersionId = directoryId then
                         createdAt <- Some directory.CreatedAt
 
-                    // Do not discard an exact duplicate before the snapshot check sees the tree.
-                    graceIndex.Add(directory.RelativePath, directory)
+                    graceIndex.TryAdd(directory.RelativePath, directory) |> ignore
 
                 match belongsToRepository, createdAt with
                 | true, Some timestamp ->

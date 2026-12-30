@@ -50,9 +50,27 @@ type DiffActorTests() =
             Assert.That(error.Message, Does.Contain("colliding"))
         }
 
-    /// Both filesystem models must refuse a colliding plan before even the unrelated edit can be published.
+    /// A directory competes with both file and directory siblings, including an empty directory.
     [<TestCase(true); TestCase(false)>]
-    member _.DiffRefusesCollisionBeforeApplyingChanges(caseSensitive: bool) =
+    member _.DiffRejectsDirectoryCollision(fileSibling: bool) =
+        let after = snapshot second (if fileSibling then [ "src" ] else [])
+
+        for name in (if fileSibling then [ "Src" ] else [ "Src"; "src" ]) do
+            let child = DirectoryVersion.CreateWithHashes (Guid.NewGuid()) Guid.Empty Guid.Empty Guid.Empty name "child" "tree" (List()) (List()) 0L
+            after["."].Directories.Add(child.DirectoryVersionId)
+            after.Add(name, child)
+
+        task {
+            let! error =
+                Assert.ThrowsAsync<InvalidOperationException>(fun () ->
+                    DiffActorImplementation.scanForDifferences after (snapshot first []) :> System.Threading.Tasks.Task)
+
+            Assert.That(error.Message, Does.Contain("colliding"))
+        }
+
+    /// Model a caller applying Diff results. This exercises the plan, without using actor storage or a real filesystem.
+    [<TestCase(true); TestCase(false)>]
+    member _.DiffModelRefusesCollisionBeforeApplyingChanges(caseSensitive: bool) =
         task {
             let disk =
                 Dictionary<string, byte array>(
