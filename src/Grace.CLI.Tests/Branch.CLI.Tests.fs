@@ -3426,6 +3426,7 @@ module BranchCommandTests =
     [<TestCase("parent")>]
     [<TestCase("name")>]
     [<TestCase("id")>]
+    [<TestCase("both")>]
     [<TestCase("unreadable")>]
     [<TestCase("root")>]
     [<TestCase("empty")>]
@@ -3440,6 +3441,7 @@ module BranchCommandTests =
                 match scenario with
                 | "name" -> [| "--parent-branch-name"; "Release" |]
                 | "id" -> [| "--parent-branch-id"; string parentId |]
+                | "both" -> [| "--parent-branch-name"; "main"; "--parent-branch-id"; string parentId |]
                 | "parent" -> [| "--branch-id"; string newId |]
                 | _ -> [||]
 
@@ -3486,6 +3488,7 @@ module BranchCommandTests =
             | "current"
             | "parent"
             | "name"
+            | "both"
             | "id" ->
                 Assert.That(code, Is.Zero, output)
                 let request = Seq.exactlyOne creates
@@ -3495,6 +3498,7 @@ module BranchCommandTests =
                     | "current" -> string branchId, "", "topic", [ string branchId ]
                     | "parent" -> string parentId, "", "main", [ string branchId; string parentId ]
                     | "name" -> "", "Release", "Release", []
+                    | "both" -> string parentId, "main", string parentId, []
                     | _ -> string parentId, "", string parentId, []
 
                 Assert.That(request.ParentBranchId, Is.EqualTo expectedId)

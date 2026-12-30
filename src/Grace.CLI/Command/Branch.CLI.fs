@@ -940,7 +940,8 @@ module Branch =
                 let id = parseResult.GetValue(Options.parentBranchId)
                 let name = parseResult.GetValue(Options.parentBranchName) |> valueOrEmpty
                 let idText = if implicitId then String.Empty else string id
-                return Ok(idText, name, if String.IsNullOrEmpty name then idText else name)
+                // The server resolves the ID first when both selectors are supplied.
+                return Ok(idText, name, if implicitId then name else idText)
             elif
                 (configuredRepository && configured.BranchId = Guid.Empty)
                 || (not configuredRepository && String.IsNullOrWhiteSpace configured.BranchName)
