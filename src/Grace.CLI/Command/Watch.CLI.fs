@@ -6663,7 +6663,6 @@ module Watch =
                     (targetStatus.Index.Values |> Seq.toArray)
                     preparedContent
                     eventCursor
-                    (string payload.CorrelationId)
                     revisionBefore
                     cancellationToken
                     WorkingDirectoryUpdate.Watch.none
