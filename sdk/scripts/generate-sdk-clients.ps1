@@ -127,50 +127,6 @@ function Write-Utf8NoBomLfFile {
     [System.IO.File]::WriteAllText($Path, $normalizedText, $encoding)
 }
 
-function Get-CommandVersion {
-    param(
-        [string] $Command,
-        [string[]] $Arguments
-    )
-
-    $resolved = Get-Command $Command -ErrorAction SilentlyContinue
-    if ($null -eq $resolved) {
-        return [ordered]@{
-            command = $Command
-            available = $false
-            version = $null
-        }
-    }
-
-    $versionOutput = & $Command @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
-    $version = ($versionOutput | Select-Object -First 1)
-    if ($null -ne $version) {
-        $version = $version.ToString().Trim()
-    }
-
-    return [ordered]@{
-        command = $Command
-        available = $true
-        version = $version
-        exitCode = $exitCode
-    }
-}
-
-function Write-ToolVersionDiagnostics {
-    param([object[]] $ToolVersions)
-
-    Write-Host 'Observed SDK harness tool versions (diagnostic only; not part of freshness):'
-    foreach ($tool in $ToolVersions) {
-        if ($tool.available) {
-            Write-Host "  $($tool.command): $($tool.version)"
-        }
-        else {
-            Write-Host "  $($tool.command): unavailable"
-        }
-    }
-}
-
 function Get-RelativeRepoPath {
     param(
         [string] $RepoRoot,
@@ -879,29 +835,17 @@ if (-not (Test-Path -LiteralPath $projectionPath -PathType Leaf)) {
 $projectionSha256 = Get-FileSha256 $projectionPath
 $metadata = Get-OpenApiMetadata $projectionPath
 $generatedFiles = @(Get-GeneratedFiles $repoRoot $metadata $projectionRelativePath $projectionSha256)
-$toolVersions = @(
-    Get-CommandVersion 'pwsh' @('--version')
-    Get-CommandVersion 'dotnet' @('--version')
-    Get-CommandVersion 'node' @('--version')
-    Get-CommandVersion 'npm' @('--version')
-    Get-CommandVersion 'python' @('--version')
-    Get-CommandVersion 'cargo' @('--version')
-    Get-CommandVersion 'rustc' @('--version')
-)
 
 $report = [ordered]@{
     schemaVersion = $HarnessSchemaVersion
     generatedBy = $HarnessName
     generatorVersion = $HarnessVersion
-    generatorPinned = $true
     generatedClientBoundary = 'internal-behind-facades'
     sourceProjection = $projectionRelativePath
     sourceProjectionSha256 = $projectionSha256
     openApiVersion = $metadata.openApiVersion
     apiContractVersion = $metadata.apiContractVersion
     pathCount = $metadata.pathCount
-    toolVersionDiagnostics = 'console-only'
-    toolVersionCommands = @($toolVersions | ForEach-Object { $_.command })
     generatedFiles = @($generatedFiles |
         Where-Object { $_.kind -ne 'generator-report' } |
         ForEach-Object {
@@ -945,7 +889,6 @@ $report = [ordered]@{
 
 $reportJson = $report | ConvertTo-Json -Depth 10
 $generatedFiles[0].text = "$reportJson`n"
-Write-ToolVersionDiagnostics $toolVersions
 
 $typeScriptClientDirectory = Join-Path $repoRoot $TypeScriptGeneratedClientRelativePath
 $pythonClientDirectory = Join-Path $repoRoot $PythonGeneratedClientRelativePath
