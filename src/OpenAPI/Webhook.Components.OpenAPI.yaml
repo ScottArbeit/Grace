@@ -34,6 +34,15 @@ CreateWebhookRuleParameters:
           type: string
         EventName:
           type: string
+          description: >-
+            Event that the rule sends: `promotion-set.applied` or `validation.requested`. `validation.requested` sends one
+            webhook for each AsyncCallback validation of a matching ValidationSet, once the PromotionSet's steps have been
+            computed and again for each later attempt. Its JSON body has eventName, eventVersion, eventTime, correlationId,
+            ownerId, organizationId, repositoryId, targetBranchId, targetBranchName, promotionSetId, stepsComputationAttempt,
+            validationSetId, validationName, validationVersion and sourceEventType. Record the outcome with
+            `/validation-result/record`, using the same ids, attempt, name and version. A webhook can arrive more than once, so
+            ignore a repeat with the same targetBranchId, promotionSetId, stepsComputationAttempt, validationSetId,
+            validationName and validationVersion.
           example: promotion-set.applied
         EventVersion:
           type: integer

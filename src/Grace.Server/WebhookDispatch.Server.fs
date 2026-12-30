@@ -5,6 +5,7 @@ open Azure.Storage.Blobs.Models
 open Grace.Server.Security
 open Grace.Shared.Utilities
 open Grace.Types
+open Grace.Types.Automation
 open Grace.Types.Events
 open Grace.Types.Reference
 open Grace.Types.Common
@@ -143,25 +144,25 @@ module WebhookDispatch =
         | SourceSuppressed
         | SourceCheckDeferred
 
+    /// Reads one non-empty GUID property from the payload's top-level object.
+    let private tryReadGuid (root: JsonElement) (name: string) =
+        let mutable property = Unchecked.defaultof<JsonElement>
+
+        if root.ValueKind = JsonValueKind.Object
+           && root.TryGetProperty(name, &property)
+           && property.ValueKind = JsonValueKind.String then
+            match Guid.TryParse(property.GetString()) with
+            | true, value when value <> Guid.Empty -> Option.Some value
+            | _ -> Option.None
+        else
+            Option.None
+
     /// Reads the PromotionSet and terminal Reference named by a promotion-set.applied payload. Returns `None` when the
     /// payload does not name all three ids, so the recheck treats the source as unestablished.
     let internal tryReadPromotionSetAppliedDeliverySource (payloadJson: string) =
         try
             use document = JsonDocument.Parse(payloadJson)
-            let root = document.RootElement
-
-            /// Reads one non-empty GUID property from the payload's top-level object.
-            let tryReadGuid (name: string) =
-                let mutable property = Unchecked.defaultof<JsonElement>
-
-                if root.ValueKind = JsonValueKind.Object
-                   && root.TryGetProperty(name, &property)
-                   && property.ValueKind = JsonValueKind.String then
-                    match Guid.TryParse(property.GetString()) with
-                    | true, value when value <> Guid.Empty -> Option.Some value
-                    | _ -> Option.None
-                else
-                    Option.None
+            let tryReadGuid = tryReadGuid document.RootElement
 
             match tryReadGuid "repositoryId", tryReadGuid "promotionSetId", tryReadGuid "terminalPromotionReferenceId" with
             | Option.Some repositoryId, Option.Some promotionSetId, Option.Some terminalPromotionReferenceId ->
@@ -169,6 +170,25 @@ module WebhookDispatch =
             | _ -> Option.None
         with
         | :? JsonException -> Option.None
+
+    /// Reads the Repository and PromotionSet named by a validation.requested payload. Returns `None` when either is missing.
+    let private tryReadValidationRequestedSource (payloadJson: string) =
+        try
+            use document = JsonDocument.Parse(payloadJson)
+
+            Option.map2
+                (fun repositoryId promotionSetId -> repositoryId, promotionSetId)
+                (tryReadGuid document.RootElement "repositoryId")
+                (tryReadGuid document.RootElement "promotionSetId")
+        with
+        | :? JsonException -> Option.None
+
+    /// Determines whether a PromotionSet may be named outside its private audience now. A logically deleted PromotionSet
+    /// counts as hidden (Issue #638, decision 4).
+    let internal promotionSetAllowsPublicProjection (promotionSet: PromotionSet.PromotionSetDto) =
+        promotionSet.DeletedAt.IsNone
+        && (promotionSet.Visibility = ResourceVisibility.Public
+            || promotionSet.Ownership = ResourceOwnership.RepositoryOwned)
 
     /// Decides from current reads whether a promotion-set.applied source may be published now. The PromotionSet must
     /// exist and not be logically deleted, and the terminal Reference must be live, publicly projectable, in the same
@@ -219,14 +239,25 @@ module WebhookDispatch =
                     actorProxy.Get correlationId
         }
 
-    /// Reads, with `reads`, the current PromotionSet and terminal Reference behind a delivery and applies
-    /// `promotionSetAppliedSourceAllowsDelivery`. Any event other than promotion-set.applied has no established source.
-    /// The PromotionSet is read once: a missing one comes back with another id, which ends the check before the terminal
-    /// Reference is read. Each call reads again, so initial delivery and every retry see current state.
+    /// Reads, with `reads`, the current source behind a delivery. promotion-set.applied reads the PromotionSet and terminal
+    /// Reference and applies `promotionSetAppliedSourceAllowsDelivery`. validation.requested reads only the PromotionSet,
+    /// which must be public itself: a revealed terminal Reference doesn't publish a private PromotionSet's validations. Any
+    /// other event has no established source. The PromotionSet is read once: a missing one comes back with another id, which
+    /// ends the check. Each call reads again, so initial delivery and every retry see current state.
     let internal recheckDeliverySourceWith (reads: CurrentSourceReads) : DeliverySourceRecheck =
         fun eventName payloadJson ->
             task {
-                if not (String.Equals(eventName, ExternalWebhookEventRegistry.PromotionSetAppliedName, StringComparison.OrdinalIgnoreCase)) then
+                if String.Equals(eventName, ExternalWebhookEventRegistry.ValidationRequestedName, StringComparison.OrdinalIgnoreCase) then
+                    match tryReadValidationRequestedSource payloadJson with
+                    | Option.None -> return false
+                    | Option.Some (repositoryId, promotionSetId) ->
+                        let! promotionSet = reads.ReadPromotionSet repositoryId promotionSetId (generateCorrelationId ())
+
+                        return
+                            promotionSet.PromotionSetId = promotionSetId
+                            && promotionSet.RepositoryId = repositoryId
+                            && promotionSetAllowsPublicProjection promotionSet
+                elif not (String.Equals(eventName, ExternalWebhookEventRegistry.PromotionSetAppliedName, StringComparison.OrdinalIgnoreCase)) then
                     return false
                 else
                     match tryReadPromotionSetAppliedDeliverySource payloadJson with
@@ -371,6 +402,88 @@ module WebhookDispatch =
             | GraceEvent.PromotionSetEvent promotionSetEvent -> tryCreatePromotionSetAppliedDispatchEvent promotionSetEvent
             | GraceEvent.ReferenceEvent referenceEvent -> tryCreatePromotionSetAppliedDispatchEventFromReveal referenceEvent
             | _ -> Option.None
+
+    /// One AsyncCallback validation that Grace asks an external system to run for one computation of a PromotionSet's steps.
+    type ValidationRequest =
+        {
+            Scope: WebhookScope
+            TargetBranchName: BranchName
+            PromotionSetId: PromotionSetId
+            StepsComputationAttempt: int
+            ValidationSetId: ValidationSetId
+            ValidationName: string
+            ValidationVersion: string
+            SourceEventType: AutomationEventType
+            SourceEventTime: Instant
+            CorrelationId: CorrelationId
+        }
+
+    /// Creates the validation.requested payload and dedupe key. The key leaves out the source event, so two events for the
+    /// same attempt ask once. The validation's name and version can contain the separator, so they are escaped.
+    let private createValidationRequestedDispatchEvent (request: ValidationRequest) =
+        let definition = ExternalWebhookEventRegistry.validationRequested
+        let scope = request.Scope
+
+        let dedupeKey =
+            String.Join(
+                ":",
+                [|
+                    definition.Name
+                    $"{definition.Version}"
+                    $"{scope.OwnerId}"
+                    $"{scope.OrganizationId}"
+                    $"{scope.RepositoryId}"
+                    $"{scope.TargetBranchId
+                       |> Option.defaultValue BranchId.Empty}"
+                    $"{request.PromotionSetId}"
+                    $"{request.ValidationSetId}"
+                    $"{request.StepsComputationAttempt}"
+                    Uri.EscapeDataString request.ValidationName
+                    Uri.EscapeDataString request.ValidationVersion
+                |]
+            )
+
+        let payload =
+            {|
+                eventName = definition.Name
+                eventVersion = definition.Version
+                eventTime = request.SourceEventTime
+                correlationId = request.CorrelationId
+                ownerId = scope.OwnerId
+                organizationId = scope.OrganizationId
+                repositoryId = scope.RepositoryId
+                targetBranchId = scope.TargetBranchId
+                targetBranchName = request.TargetBranchName
+                promotionSetId = request.PromotionSetId
+                stepsComputationAttempt = request.StepsComputationAttempt
+                validationSetId = request.ValidationSetId
+                validationName = request.ValidationName
+                validationVersion = request.ValidationVersion
+                sourceEventType = request.SourceEventType
+            |}
+
+        definition, scope, dedupeKey, serialize payload
+
+    /// Returns the Repository of an event that can match a ValidationSet rule, or `None` for any other event.
+    let private tryGetValidationRequestRepositoryId graceEvent =
+        match graceEvent with
+        | GraceEvent.PromotionSetEvent promotionSetEvent -> tryGetGuidFromMetadata (nameof RepositoryId) promotionSetEvent.Metadata
+        | GraceEvent.QueueEvent queueEvent ->
+            match queueEvent.Event with
+            | Queue.PromotionQueueEventType.PromotionSetEnqueued _
+            | Queue.PromotionQueueEventType.PromotionSetDequeued _ -> tryGetGuidFromMetadata (nameof RepositoryId) queueEvent.Metadata
+            | _ -> Option.None
+        | GraceEvent.ReferenceEvent referenceEvent ->
+            match referenceEvent.Event with
+            | ReferenceEventType.Created (_, _, _, repositoryId, _, _, _, _, ReferenceType.Promotion, _, links, _) when
+                links
+                |> Seq.exists (function
+                    | ReferenceLinkType.PromotionSetTerminal _ -> true
+                    | _ -> false)
+                ->
+                Option.Some repositoryId
+            | _ -> Option.None
+        | _ -> Option.None
 
     /// Computes hmac sha256 hex data used by Grace Server.
     let private hmacSha256Hex (key: string) (material: byte array) =
@@ -1430,7 +1543,8 @@ module WebhookDispatch =
             return result
         }
 
-    /// Reads the saved webhook rules of the Repository an event belongs to. An event that sends no webhook reads nothing.
+    /// Reads the saved webhook rules of the Repository an event belongs to. An event that can't send a webhook, either for
+    /// itself or for a validation it requests, reads nothing.
     /// A failed read raises, so the event is retried instead of being treated as having no rules.
     let readRulesForEvent
         (readRules: RepositoryId -> CorrelationId -> Task<WebhookRule array>)
@@ -1440,27 +1554,29 @@ module WebhookDispatch =
         =
         task {
             match tryCreateDispatchEvent currentSourceAllowsProjection graceEvent with
-            | Option.None -> return Array.empty
             | Option.Some (_, scope, _, _) -> return! readRules scope.RepositoryId correlationId
+            | Option.None ->
+                match tryGetValidationRequestRepositoryId graceEvent with
+                | Option.Some repositoryId when currentSourceAllowsProjection = Option.Some true -> return! readRules repositoryId correlationId
+                | _ -> return Array.empty
         }
 
-    /// Dispatches a committed event to every enabled rule in `savedRules` that matches it. The event-level current-source
-    /// read gates the whole dispatch, and `recheckSource` runs again for each rule just before its initial delivery.
-    let dispatchCommittedEventAsyncWithCurrentVisibility
+    /// Delivers the external event that `createEvent` returns, if any, to every enabled rule in `savedRules` that matches it.
+    /// `recheckSource` runs for each rule just before its initial delivery.
+    let private dispatchToRules
         queue
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
         (transport: IOutboundWebhookTransport)
         (recheckSource: DeliverySourceRecheck)
-        currentSourceAllowsProjection
         (savedRules: WebhookRule array)
-        (graceEvent: GraceEvent)
+        (createEvent: unit -> (ExternalWebhookEventDefinition * WebhookScope * ExternalWebhookDedupeKey * string) option)
         (cancellationToken: CancellationToken)
         =
         task {
             try
-                match tryCreateDispatchEvent currentSourceAllowsProjection graceEvent with
+                match createEvent () with
                 | Option.None -> return DispatchResult.Empty
                 | Option.Some (definition, scope, dedupeKey, payloadJson) ->
                     let rules = WebhookStore.listEnabledRulesForEvent scope definition.Name definition.Version savedRules
@@ -1510,6 +1626,55 @@ module WebhookDispatch =
                 logger.LogError("Webhook dispatch failed after source event commit ({ErrorType}).", ex.GetType().Name)
                 return DispatchResult.Empty
         }
+
+    /// Dispatches a committed event to every enabled rule in `savedRules` that matches it. The event-level current-source
+    /// read gates the whole dispatch, and `recheckSource` runs again for each rule just before its initial delivery.
+    let dispatchCommittedEventAsyncWithCurrentVisibility
+        queue
+        logger
+        configuration
+        hostEnvironment
+        transport
+        recheckSource
+        currentSourceAllowsProjection
+        savedRules
+        (graceEvent: GraceEvent)
+        cancellationToken
+        =
+        dispatchToRules
+            queue
+            logger
+            configuration
+            hostEnvironment
+            transport
+            recheckSource
+            savedRules
+            (fun () -> tryCreateDispatchEvent currentSourceAllowsProjection graceEvent)
+            cancellationToken
+
+    /// Dispatches one validation.requested webhook to every enabled rule in `savedRules` that matches it. A repeated request
+    /// for the same attempt is a duplicate on this server.
+    let dispatchValidationRequestAsync
+        queue
+        logger
+        configuration
+        hostEnvironment
+        transport
+        recheckSource
+        savedRules
+        (request: ValidationRequest)
+        cancellationToken
+        =
+        dispatchToRules
+            queue
+            logger
+            configuration
+            hostEnvironment
+            transport
+            recheckSource
+            savedRules
+            (fun () -> Option.Some(createValidationRequestedDispatchEvent request))
+            cancellationToken
 
     /// Runs one pass over scheduled retries that are due now, rechecking each delivery's source first.
     let drainScheduledRetriesOnceAsync

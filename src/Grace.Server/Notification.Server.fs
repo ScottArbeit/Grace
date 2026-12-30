@@ -1542,8 +1542,7 @@ module Notification =
         /// Determines whether a persisted PromotionSet snapshot is still eligible for public projection fanout. A logically
         /// deleted PromotionSet counts as hidden (Issue #638, decision 4).
         let internal promotionSetDtoAllowsPublicProjection (promotionSet: PromotionSet.PromotionSetDto) =
-            promotionSet.DeletedAt.IsNone
-            && allowsPublicProjection promotionSet.Visibility promotionSet.Ownership
+            WebhookDispatch.promotionSetAllowsPublicProjection promotionSet
 
         /// Re-reads a PromotionSet before public projection so stale event metadata cannot publish hidden work.
         let private currentPromotionSetAllowsPublicProjection (reads: WebhookDispatch.CurrentSourceReads) repositoryId promotionSetId correlationId =
@@ -1809,16 +1808,23 @@ module Notification =
                 | _ -> return None
             }
 
-        /// Implements emit validation requested events for the server request pipeline.
-        let private emitValidationRequestedEvents
+        /// Requests the validations of every ValidationSet that matches an event. SignalR clients hear about each
+        /// AsyncCallback validation and Synchronous validations are recorded first, so a slow webhook receiver delays
+        /// neither. `sendWebhook` then gets each AsyncCallback validation once the PromotionSet's steps have been computed,
+        /// because /validation-result/record refuses a result for attempt 0.
+        let internal emitValidationRequestedEventsWith
+            resolveContext
+            readValidationSets
+            (sendWebhook: WebhookDispatch.ValidationRequest -> Task<WebhookDispatch.DispatchResult>)
             (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
             (sourceEnvelope: AutomationEventEnvelope)
             (graceEvent: GraceEvent)
             =
             task {
                 let correlationId = sourceEnvelope.CorrelationId
+                let webhookRequests = List<WebhookDispatch.ValidationRequest>()
 
-                let! context = tryResolveAutomationBranchContext graceEvent correlationId
+                let! context = resolveContext graceEvent correlationId
 
                 match context with
                 | None -> ()
@@ -1831,7 +1837,7 @@ module Notification =
                             |> List.contains sourceEnvelope.EventType
                             && matchesBranchGlob branchName rule.BranchNameGlob)
 
-                    let! matchingValidationSets = getValidationSets repositoryId eligible correlationId
+                    let! (matchingValidationSets: ValidationSetDto list) = readValidationSets repositoryId eligible correlationId
 
                     for validationSet in matchingValidationSets do
                         for validation in validationSet.Validations do
@@ -1861,6 +1867,31 @@ module Notification =
                                         (serialize payload)
 
                                 do! emitAutomationEvent hubContext validationRequestedEnvelope
+
+                                match promotionSetId, stepsComputationAttempt with
+                                | Some promotionSetId, Some attempt when attempt > 0 ->
+                                    let request: WebhookDispatch.ValidationRequest =
+                                        {
+                                            Scope =
+                                                {
+                                                    OwnerId = validationSet.OwnerId
+                                                    OrganizationId = validationSet.OrganizationId
+                                                    RepositoryId = repositoryId
+                                                    TargetBranchId = Some branchId
+                                                }
+                                            TargetBranchName = branchName
+                                            PromotionSetId = promotionSetId
+                                            StepsComputationAttempt = attempt
+                                            ValidationSetId = validationSet.ValidationSetId
+                                            ValidationName = validation.Name
+                                            ValidationVersion = validation.Version
+                                            SourceEventType = sourceEnvelope.EventType
+                                            SourceEventTime = sourceEnvelope.EventTime
+                                            CorrelationId = correlationId
+                                        }
+
+                                    webhookRequests.Add request
+                                | _ -> ()
                             | ValidationExecutionMode.Synchronous ->
                                 let validationResultId = Guid.NewGuid()
                                 let validationResultActorProxy = ValidationResult.CreateActorProxy validationResultId repositoryId correlationId
@@ -1901,7 +1932,14 @@ module Notification =
                                         graceError
                                     )
 
+                    for request in webhookRequests do
+                        let! _ = sendWebhook request
+                        ()
             }
+
+        /// Requests validations using the current actor state and the saved ValidationSets.
+        let private emitValidationRequestedEvents sendWebhook hubContext sourceEnvelope graceEvent =
+            emitValidationRequestedEventsWith tryResolveAutomationBranchContext getValidationSets sendWebhook hubContext sourceEnvelope graceEvent
 
         /// Reads a property the Branch recorded on one of its events.
         let private recordedOn (recordedEvent: Grace.Types.Branch.BranchEvent) name =
@@ -2614,11 +2652,14 @@ module Notification =
                     let hostEnvironment = serviceProvider.GetService<IHostEnvironment>()
                     use transport = new WebhookDispatch.HttpOutboundWebhookTransport(configuration, hostEnvironment)
 
+                    let retries =
+                        serviceProvider
+                            .GetRequiredService<WebhookDispatch.RetryTopicConnection>()
+                            .Retries
+
                     let! _ =
                         WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
-                            (serviceProvider
-                                .GetRequiredService<WebhookDispatch.RetryTopicConnection>()
-                                .Retries)
+                            retries
                             log
                             configuration
                             hostEnvironment
@@ -2639,7 +2680,20 @@ module Notification =
 
                         do! emitAutomationEvent hubContext recomputeSucceededEnvelope
 
-                    do! emitValidationRequestedEvents hubContext envelope graceEvent
+                    /// Sends one validation request to the rules already read for this event.
+                    let sendValidationRequest request =
+                        WebhookDispatch.dispatchValidationRequestAsync
+                            retries
+                            log
+                            configuration
+                            hostEnvironment
+                            (transport :> WebhookDispatch.IOutboundWebhookTransport)
+                            WebhookDispatch.recheckDeliverySourceAsync
+                            webhookRules
+                            request
+                            CancellationToken.None
+
+                    do! emitValidationRequestedEvents sendValidationRequest hubContext envelope graceEvent
                 | None -> ()
 
             //return! setStatusCode StatusCodes.Status204NoContent next context

@@ -96,6 +96,13 @@ type ExternalWebhookEventRegistryTests() =
             )
         | Error errorText -> Assert.Fail(errorText)
 
+    /// A webhook rule can be created for the event a CI system waits for.
+    [<Test>]
+    member _.ValidationRequestedParsesAsVersionOne() =
+        match parse "validation.requested" with
+        | Ok definition -> Assert.That(definition.Version, Is.EqualTo(1))
+        | Error errorText -> Assert.Fail(errorText)
+
     /// Verifies that event name parsing is stable and case sensitive.
     [<Test>]
     member _.EventNameParsingIsStableAndCaseSensitive() =
