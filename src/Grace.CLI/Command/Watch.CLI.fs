@@ -1515,7 +1515,7 @@ module Watch =
     let mutable private requestCurrentBranchReferenceReplayAfterTransitionCompletion = ignore
 
     /// Requests current-branch cursor replay only after transition SignalR subscriptions are current.
-    let private requestCurrentBranchReplayAfterTransitionSubscriptionRefresh () =
+    let internal requestCurrentBranchReplayAfterTransitionSubscriptionRefresh () =
         let request = lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion)
         request ()
 
@@ -6523,6 +6523,12 @@ module Watch =
             })
         |> WorkingDirectoryUpdateContracts.PreparedManifest.create
 
+    /// Report a failed replay unless Watch was asked to stop.
+    let internal reportReplayFailure (token: CancellationToken) report (ex: exn) =
+        match ex with
+        | :? OperationCanceledException when token.IsCancellationRequested -> ()
+        | _ -> report $"Watch replay stopped without acknowledging the failing event: {Markup.Escape(ex.Message)}."
+
     /// Resolves and applies one exact cursor-backed current-Reference through the shared WDU transaction.
     let internal applyCurrentBranchReferenceWithClients
         (getDirectories: GetParameters -> Task<GraceResult<IEnumerable<Grace.Types.DirectoryVersion.DirectoryVersionDto>>>)
@@ -6638,7 +6644,10 @@ module Watch =
                     | Ok() -> cancellationToken.ThrowIfCancellationRequested()
 
                 do! verifyCurrentBranchMaterializationBinaryClassifications plan
-            with ex ->
+            with
+            // Stopping before or after a download does not invalidate the working copy.
+            | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+            | ex ->
                 requestGraceWatchExplicitResync $"Watch WDU preparation validation failed: {ex.Message}"
                 return raise ex
 
@@ -7913,9 +7922,8 @@ module Watch =
                 | CurrentBranchReferenceReplayOutcomeReason.EventNotAcknowledged -> ()
                 | CurrentBranchReferenceReplayOutcomeReason.IntervalAcknowledged -> ()
                 | _ -> logToAnsiConsole Colors.Error "Watch replay returned an unsupported local outcome; the durable cursor remains unchanged."
-            with
-            | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
-            | ex -> logToAnsiConsole Colors.Error $"Watch replay stopped without acknowledging the failing event: {Markup.Escape(ex.Message)}."
+            with ex ->
+                reportReplayFailure cancellationToken (logToAnsiConsole Colors.Error) ex
         }
 
     /// Replays for a wake admitted by a completed SignalR registration, only while that registration is still current once
@@ -7923,20 +7931,29 @@ module Watch =
     let private replayCurrentBranchReferenceEvents (wake: SignalRBranchSubscriptionRefreshAuthority) (cancellationToken: CancellationToken) =
         replayCurrentBranchReferenceEventsWhile (Some wake.BranchId) (fun () -> signalRReplayWakeStillCurrent wake) cancellationToken
 
-    /// The production transition and marker replay wake, admitted by a completed SignalR registration.
-    let private requestRegisteredCurrentBranchReplay () =
-        replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake CancellationToken.None)
-        |> ignore
+    /// Keep the transition and marker callbacks registered only for the lifetime of this Watch command.
+    let internal registerTransitionReplay (token: CancellationToken) replay =
+        let request () = replay token
+        lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- request)
 
-    do lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- requestRegisteredCurrentBranchReplay)
+        { new IDisposable with
+            member _.Dispose() =
+                lock transitionReplayRequestLock (fun () ->
+                    if obj.ReferenceEquals(requestCurrentBranchReferenceReplayAfterTransitionCompletion, request) then
+                        requestCurrentBranchReferenceReplayAfterTransitionCompletion <- ignore)
+        }
+
+    /// The production transition and marker replay wake, admitted by a completed SignalR registration.
+    let private requestRegisteredCurrentBranchReplay cancellationToken =
+        replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken)
+        |> ignore
 
     /// Installs a deterministic cursor-replay wake used by marker and transition tests.
     let internal setCurrentBranchReferenceReplayRequestForWatchTests request =
         lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- request)
 
-    /// Restores the production cursor-replay wake after focused tests replace it.
-    let internal resetCurrentBranchReferenceReplayRequestForWatchTests () =
-        lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- requestRegisteredCurrentBranchReplay)
+    /// Clear the test callback when no Watch command is running.
+    let internal resetCurrentBranchReferenceReplayRequestForWatchTests () = setCurrentBranchReferenceReplayRequestForWatchTests ignore
 
     /// Exposes sequential cursor replay to deterministic Watch tests without a server or filesystem watcher.
     let internal replayCurrentBranchReferenceEventsWithClientsForWatchTests replayGate clients cancellationToken =
@@ -10251,6 +10268,8 @@ module Watch =
                     // A live watcher waits one timer interval after the most recent raw callback before it reads filesystem state.
                     configureLocalObservationCandidateScheduler liveLocalObservationQuietWindow
                     setLocalObservationCandidateSchedulingActive true
+
+                    use transitionReplay = registerTransitionReplay cancellationToken requestRegisteredCurrentBranchReplay
 
                     // Create the FileSystemWatcher, but don't enable it yet.
                     use rootDirectoryFileSystemWatcher = createFileSystemWatcher operationalConfiguration.RootDirectory

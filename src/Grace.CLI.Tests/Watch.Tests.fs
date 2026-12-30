@@ -23270,10 +23270,11 @@ module WatchTests =
 
                 File.Exists(ipcFileName) |> should equal true))
 
-    /// Replay the same Reference after a failed transfer or bad bytes. Only verified content may advance the cursor.
+    /// Replay the same Reference after cancellation, a failed transfer or bad bytes. Only verified content may advance the cursor.
     [<TestCase("missing")>]
     [<TestCase("corrupt")>]
     [<TestCase("manifest")>]
+    [<TestCase("cancel")>]
     [<TestCase("corrupt-manifest")>]
     [<TestCase("complete")>]
     [<Category("CurrentBranchCursorReplay")>]
@@ -23296,7 +23297,9 @@ module WatchTests =
 
             let manifest = FileManifest.Create("test-manifest", "test-suite", file.Blake3Hash, file.Size, [])
 
-            if scenario = "manifest" || scenario = "corrupt-manifest" then
+            use stop = new CancellationTokenSource()
+
+            if scenario = "manifest" || scenario = "corrupt-manifest" || scenario = "cancel" then
                 file.ContentReference <- FileContentReference.FileManifest manifest
 
             let remote = remoteDirectoryVersion (Guid.NewGuid()) Constants.RootDirectoryPath [||] [| file |]
@@ -23344,6 +23347,9 @@ module WatchTests =
                 let bytes = Text.Encoding.UTF8.GetBytes(content)
                 request.OutputStream.Value.Write(bytes, 0, bytes.Length)
 
+                if scenario = "cancel" then
+                    stop.Cancel()
+
                 let result: Grace.SDK.ManifestDownload.ManifestDownloadResult =
                     {
                         FileVersion = request.FileVersion
@@ -23369,6 +23375,17 @@ module WatchTests =
             let previousBoundary = boundary ()
 
             let retry = scenario = "missing" || scenario = "corrupt" || scenario = "corrupt-manifest"
+
+            if scenario = "cancel" then
+                let pending = Watch.applyCurrentBranchReferenceWithClients metadata blocks whole payload accepted "next-cursor" stop.Token
+                let cancelled = Assert.Catch<OperationCanceledException>(fun () -> pending.GetAwaiter().GetResult())
+                let errors = ResizeArray<string>()
+                Watch.reportReplayFailure stop.Token errors.Add cancelled
+                Assert.That(cancelled.CancellationToken, Is.EqualTo stop.Token)
+                Assert.That(Watch.isGraceWatchResyncPendingForWatchTests (), Is.False)
+                Assert.That(errors, Is.Empty)
+                Assert.That(File.Exists path, Is.False)
+                Assert.That(boundary (), Is.EqualTo previousBoundary)
 
             if retry then
                 let error = Assert.Throws<InvalidOperationException>(Action replay)
