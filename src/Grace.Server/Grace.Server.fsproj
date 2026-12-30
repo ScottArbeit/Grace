@@ -139,8 +139,8 @@
 		<ProjectReference Include="..\Grace.Shared\Grace.Shared.fsproj" />
 	</ItemGroup>
 	<ItemGroup>
-		<PackageReference Include="Asp.Versioning.Mvc" Version="10.2.1" />
-		<PackageReference Include="Asp.Versioning.Mvc.ApiExplorer" Version="10.2.1" />
+		<PackageReference Include="Asp.Versioning.Mvc" Version="10.2.2" />
+		<PackageReference Include="Asp.Versioning.Mvc.ApiExplorer" Version="10.2.3" />
 		<PackageReference Include="Azure.Messaging.ServiceBus" Version="7.21.0" />
 		<PackageReference Include="Azure.Monitor.OpenTelemetry.Exporter" Version="1.10.0" />
 		<PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
