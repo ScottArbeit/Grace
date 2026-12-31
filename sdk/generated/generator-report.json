@@ -111,6 +111,7 @@
         "src/lib.rs"
       ],
       "projectionTransforms": [
+        "BranchLookupResponseProperties: express string, boolean and null as oneOf",
         "TypedReferenceApiDto.oneOf: ReferenceDefaultSentinel before ReferenceApiDto"
       ]
     }
