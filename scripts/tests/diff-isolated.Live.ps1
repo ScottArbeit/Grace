@@ -121,7 +121,6 @@ try {
   if ($a -eq $b -or $a -eq [guid]::Empty -or $b -eq [guid]::Empty) { throw 'Expected two distinct saved roots.' }
   Assert-TextDiff (Invoke-DiffCli diff directoryid --directory-version-id-1 $a --directory-version-id-2 $b)
   Write-Output $diff
-  Write-Output "PASS $id compared saved roots $a and $b."
 } finally {
   try {
     if ($ownedTopic) {
@@ -137,8 +136,10 @@ try {
     $env:grace__operations__sql__local_only = $oldLocalOnly
     $env:GRACE_TOKEN = $oldToken
     $env:GRACE_SERVER_URI = $oldUri
-  }
-  if ((Resolve-Path -LiteralPath $base).Path -eq (Join-Path $root "TestResults/grace-tests-user-$nonce")) {
+    if ((Resolve-Path -LiteralPath $base).Path -ne (Join-Path $root "TestResults/grace-tests-user-$nonce")) {
+      throw 'Refusing to remove an unexpected CLI profile.'
+    }
     Remove-Item -LiteralPath $base -Recurse -Force
   }
 }
+Write-Output "PASS $id compared saved roots $a and $b."
