@@ -584,10 +584,22 @@ module DoctorCliTests =
             Assert.That(exitCode, Is.Zero, output)
             Configuration.resetConfiguration ()
 
-            let scan () =
-                let configuration = Configuration.Current()
+            let configuration = Configuration.Current()
+            let status = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
 
-                let status = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
+            let times =
+                status.Index.Values
+                |> Seq.collect (fun directory -> directory.Files)
+                |> Seq.map (fun file -> string file.RelativePath, file.LastWriteTimeUtc)
+                |> dict
+
+            for name in [ "edited.txt"; "unchanged.txt" ] do
+                let disk = File.GetLastWriteTimeUtc(Path.Combine(root, name))
+                Assert.That(disk, Is.EqualTo(exactRepairWriteTime), name)
+                Assert.That(times[name], Is.EqualTo(disk), name)
+
+            /// Compare both scans with the status reloaded immediately after repair.
+            let scan () =
 
                 let scanInput: Services.WorkingTreeScanInput =
                     {
@@ -602,7 +614,7 @@ module DoctorCliTests =
                 match (Services.scanWorkingTreeForDifferencesReadOnly scanInput status).GetAwaiter().GetResult() with
                 | Ok differences ->
                     differences
-                    |> Seq.map (fun difference -> string difference.RelativePath)
+                    |> Seq.map (fun difference -> difference.DifferenceType, string difference.RelativePath)
                     |> Seq.toArray
                 | Error error -> failwith $"The scan read a file: {error}"
 
@@ -616,7 +628,7 @@ module DoctorCliTests =
             Assert.That(whileLocked, Is.Empty)
             File.WriteAllText(edited, "later")
             File.SetLastWriteTimeUtc(edited, exactRepairWriteTime.AddSeconds 3.)
-            Assert.That(scan (), Is.EqualTo<_ array>([| "edited.txt" |])))
+            Assert.That(scan (), Is.EqualTo<_ array>([| DifferenceType.Change, "edited.txt" |])))
 
     /// Repair reads every file again just before it saves local status, so it refuses even an edit that keeps the size and the write time.
     [<Test>]
