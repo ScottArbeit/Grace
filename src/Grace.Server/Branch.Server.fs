@@ -927,6 +927,9 @@ module Branch =
         /// Whether a DirectoryVersion's normalized RelativePath leads to the path.
         let isOnPath relativePath = normalizedPath.StartsWith($"{relativePath}/", StringComparison.Ordinal)
 
+        /// One repository and path per Annotate request, shared by its sequential history reads.
+        let payloads = AnnotationMaterialization.RequestPayloads()
+
         /// Everything that decides how a FileVersion is checked and where its bytes are stored. A FileVersion without a
         /// ContentReference has no key, so its bytes are never reused.
         let contentKey (fileVersion: FileVersion) =
@@ -1110,7 +1113,7 @@ module Branch =
                 match (if key.IsSome then contents.TryGetValue key.Value else (false, null)) with
                 | true, bytes -> return Ok bytes
                 | false, _ ->
-                    match! AnnotationMaterialization.materializeTargetText repositoryDto path fileVersion correlationId cancellationToken with
+                    match! AnnotationMaterialization.materializeTargetText payloads repositoryDto path fileVersion correlationId cancellationToken with
                     | Ok materialized ->
                         if key.IsSome then
                             contents[key.Value] <- materialized.Bytes
