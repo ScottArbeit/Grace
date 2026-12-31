@@ -1671,6 +1671,132 @@ module BranchCommandTests =
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
+    /// Fill both cache entries through the normal download path, then let a separate Switch process consume them.
+    [<Test>]
+    let SwitchReusesWholeAndManifestDownloads () =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            let original = [| 1uy; 2uy; 3uy |]
+            let status, _ = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "tracked.bin" original
+            let tracked = Path.Combine(configuration.RootDirectory, "tracked.bin")
+            File.WriteAllBytes(tracked, original)
+
+            (LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile status).GetAwaiter().GetResult()
+            |> ignore
+
+            let whole = [| 7uy; 8uy; 9uy |]
+            let binary = Array.init 220000 (fun i -> byte (i % 251))
+            let child = switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) "added" Array.empty "added/data.bin" binary
+            let root = switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) Constants.RootDirectoryPath [| child |] "tracked.bin" whole
+            let policy = { ManifestEligibilityPolicy.Default with ThresholdBytes = 1024L; BinaryScanBytes = 16 }
+            let plan = Grace.SDK.LocalPlanner.analyzeBytes { Grace.SDK.LocalPlanner.Options.Default with EligibilityPolicy = policy } binary
+
+            let blocks =
+                plan.Blocks
+                |> Array.map (fun block -> ContentBlock.Create(block.Address, block.Offset, block.Size))
+                |> List.ofArray
+
+            let manifest = FileManifest.Create(plan.ManifestAddress.Value, plan.ChunkingSuiteId, plan.FileContentHash, plan.ExpectedSize, blocks)
+            let version = child.Files[0].ToFileVersion
+            version.ContentReference <- FileContentReference.FileManifest manifest
+            let wholePath = root.Files[0].FullObjectPath
+
+            /// Supply the completed whole file without contacting storage.
+            let downloadWhole _ _ id =
+                Directory.CreateDirectory(Path.GetDirectoryName wholePath) |> ignore
+                File.WriteAllBytes(wholePath, whole)
+                Task.FromResult(Ok(GraceReturnValue.Create "downloaded" id))
+
+            /// Supply the assembled manifest through the CLI's staging stream.
+            let downloadManifest (request: Grace.SDK.ManifestDownload.ManifestDownloadRequest) =
+                request.OutputStream.Value.Write(binary, 0, binary.Length)
+
+                let result: Grace.SDK.ManifestDownload.ManifestDownloadResult =
+                    {
+                        FileVersion = request.FileVersion
+                        Manifest = Some manifest
+                        BytesWritten = binary.LongLength
+                        DownloadedBlockCount = manifest.Blocks.Count
+                        UsedManifestDownload = true
+                    }
+
+                Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+            let files =
+                [|
+                    objectStorageDownloadFileFromLocal root.Files[0]
+                    objectStorageDownloadFileFromFileVersion version
+                |]
+
+            let fill =
+                downloadFilesFromObjectStorageWithClients
+                    downloadManifest
+                    downloadWhole
+                    (Grace.Shared.Parameters.Storage.GetDownloadUriParameters())
+                    files
+                    correlationId
+
+            match fill.GetAwaiter().GetResult() with
+            | Error error -> Assert.Fail error
+            | Ok() -> ()
+
+            Assert.That(File.ReadAllBytes wholePath, Is.EqualTo whole)
+            Assert.That(File.ReadAllBytes child.Files[0].FullObjectPath, Is.EqualTo binary)
+
+            let branch =
+                { BranchDto.Default with BranchId = configuration.BranchId; BranchName = configuration.BranchName; RepositoryId = configuration.RepositoryId }
+
+            let selected = { ReferenceDto.Default with ReferenceId = ReferenceId.NewGuid(); DirectoryId = root.DirectoryVersionId }
+
+            withSaveSwitchLoopback branch branch selected [| root; child |] Array.empty Array.empty whole ignore (fun uri requests _ _ ->
+                configuration.ServerUri <- uri
+                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+
+                let start =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        WorkingDirectory = configuration.RootDirectory,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                TestUserDirectory.addTo start
+                start.Environment[Constants.EnvironmentVariables.GraceServerUri] <- uri
+                start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "grace.dll"))
+
+                for arg in
+                    withIds
+                        [|
+                            "branch"
+                            "switch"
+                            "--blake3-hash"
+                            string root.Blake3Hash
+                            "--output"
+                            "Json"
+                        |] do
+                    start.ArgumentList.Add(arg)
+
+                use processHandle = Diagnostics.Process.Start(start)
+                let stdout = processHandle.StandardOutput.ReadToEndAsync()
+                let stderr = processHandle.StandardError.ReadToEndAsync()
+
+                if not (processHandle.WaitForExit(60000)) then
+                    processHandle.Kill(true)
+                    Assert.Fail("Switch timed out.")
+
+                Assert.That(processHandle.ExitCode, Is.Zero, stdout.Result + stderr.Result)
+                Assert.That(requests, Does.Contain "POST /branch/GetVersion HTTP/1.1")
+
+                for line in requests do
+                    Assert.That(line, Does.Not.Contain("/storage/").IgnoreCase)
+                    Assert.That(line, Does.Not.Contain("/fixture-container/").IgnoreCase)
+
+                Assert.That(File.ReadAllBytes tracked, Is.EqualTo whole)
+                Assert.That(File.ReadAllBytes(Path.Combine(configuration.RootDirectory, "added", "data.bin")), Is.EqualTo binary)))
+
     /// A missing hash must stop before a recursive read or any local or remote change.
     [<TestCase("--sha256-hash", "Normal")>]
     [<TestCase("--sha256-hash", "Json")>]
