@@ -745,6 +745,9 @@ public partial class Program
                         // setting of Grace.Server alone: the hosted harness adds it to Grace.Server itself, and an
                         // isolated stack's Grace.Server gets the one its launcher handed this process.
                         graceServer.WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, string.Empty);
+                        // Isolated launchers own only the run's event topic. Never inherit a shared retry subscription.
+                        graceServer.WithEnvironment(EnvironmentVariables.WebhookRetryTopic, string.Empty);
+                        graceServer.WithEnvironment(EnvironmentVariables.WebhookRetrySubscription, string.Empty);
                         AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusConnectionString, isolatedServiceBusConnectionString, null);
                         AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusTopic, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic), null);
                         AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusSubscription, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusSubscription), null);
@@ -756,6 +759,8 @@ public partial class Program
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.WebhookRetryTopic, ResolveSetting(configuration, EnvironmentVariables.WebhookRetryTopic), null);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.WebhookRetrySubscription, ResolveSetting(configuration, EnvironmentVariables.WebhookRetrySubscription), null);
                     }
                     Console.WriteLine("Grace.Server DebugLocal environment configured:");
                     var fixedPorts = HostPort(cosmosGatewayHostPort) is not null;
@@ -845,6 +850,8 @@ public partial class Program
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, serviceBusNamespace)
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, serviceBusTopic)
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
+                        .WithEnvironment(EnvironmentVariables.WebhookRetryTopic, ResolveSetting(configuration, EnvironmentVariables.WebhookRetryTopic))
+                        .WithEnvironment(EnvironmentVariables.WebhookRetrySubscription, ResolveSetting(configuration, EnvironmentVariables.WebhookRetrySubscription))
                         .WithEnvironment(EnvironmentVariables.RedisHost, redisHost ?? "127.0.0.1")
                         .WithEnvironment(EnvironmentVariables.RedisPort, redisPort ?? "6379")
                         .WithEnvironment(EnvironmentVariables.RedisTls, redisTls)
@@ -894,6 +901,10 @@ public partial class Program
                     ?? "grace-server";
                 _ = serviceBus.AddServiceBusTopic(GraceEventTopicResourceName, serviceBusTopicName)
                     .AddServiceBusSubscription(GraceEventSubscriptionResourceName, graceEventSubscriptionName);
+                const string retryTopic = "gracewebhookretries";
+                const string retrySubscription = "grace-server";
+                _ = serviceBus.AddServiceBusTopic("grace-webhook-retry-topic", retryTopic)
+                    .AddServiceBusSubscription("grace-webhook-retry-subscription", retrySubscription);
 
                 var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
                 var publishLogDirectory = configuration["grace:log_directory"] ?? "/tmp/grace-logs";
