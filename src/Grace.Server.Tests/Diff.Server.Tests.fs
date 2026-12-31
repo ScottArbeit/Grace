@@ -83,6 +83,68 @@ module DiffServerTestHelpers =
         | Some pair -> pair
         | None -> failwith "Could not generate same-prefix SHA-256 directory versions for diff route tests."
 
+/// Keep only a fixed category for the first writer. Never log frames, command arguments or captured text.
+type private DiffOutput() =
+    inherit IO.StringWriter()
+    let mutable source = "unobserved"
+
+    /// Classify the nearest recognized caller before the first write reaches the buffer.
+    member private this.Observe() =
+        if source = "unobserved" && this.GetStringBuilder().Length = 0 then
+            source <-
+                Diagnostics.StackTrace(false).GetFrames()
+                |> Array.tryPick (fun frame ->
+                    match frame.GetMethod() with
+                    | null -> None
+                    | methodInfo when isNull methodInfo.DeclaringType -> None
+                    | methodInfo ->
+                        match methodInfo.DeclaringType.Namespace, methodInfo.DeclaringType.FullName with
+                        | "Grace.Server.Tests", name when name.StartsWith("Grace.Server.Tests.AspireTestHost", StringComparison.Ordinal) -> Some "Aspire host"
+                        | "Grace.CLI", _ -> Some "CLI"
+                        | "Grace.CLI.Command", _ -> Some "CLI command"
+                        | "Spectre.Console", _ -> Some "Spectre"
+                        | _ -> None)
+                |> Option.defaultValue "other"
+
+    override this.WriteLine(value: string) =
+        if not (String.IsNullOrEmpty(value)) then
+            this.Observe()
+
+        base.WriteLine(value)
+
+    override this.Write(value: string) =
+        if not (String.IsNullOrEmpty(value)) then
+            this.Observe()
+
+        base.Write(value)
+
+    override this.Write(value: char) =
+        this.Observe()
+        base.Write(value)
+
+    override this.Write(buffer: char array, index, count) =
+        if count > 0 then
+            this.Observe()
+
+        base.Write(buffer, index, count)
+
+    /// Describe the original buffer without copying any part of it to test output.
+    member _.Summary(output: string) =
+        let category =
+            match output |> Seq.tryFind (Char.IsWhiteSpace >> not) with
+            | None -> "empty"
+            | Some '{' -> "object"
+            | Some c when Char.IsLetter(c) -> "letter"
+            | _ -> "other"
+
+        use reader = new IO.StringReader(output)
+        let mutable lines = 0
+
+        while not (isNull (reader.ReadLine())) do
+            lines <- lines + 1
+
+        $"first write nearest recognized frame={source}, category={category}, chars={output.Length}, lines={lines}"
+
 /// Covers diff server scenarios.
 [<Parallelizable(ParallelScope.Self)>]
 type DiffServer() =
@@ -356,8 +418,11 @@ type DiffServer() =
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
 
                         for hash1, hash2 in [ older, newer; newer, older ] do
+                            use writer = new DiffOutput()
+
                             let exitCode, output =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout
+                                BranchServerTestHelpers.runGraceCommandWithWriter
+                                    writer
                                     [|
                                         "diff"
                                         "blake3"
@@ -375,8 +440,15 @@ type DiffServer() =
                                         "Json"
                                     |]
 
-                            Assert.That(exitCode, Is.Zero, output)
-                            use json = Text.Json.JsonDocument.Parse(output)
+                            let summary = writer.Summary(output)
+                            Assert.That(exitCode, Is.Zero, summary)
+
+                            use json =
+                                try
+                                    Text.Json.JsonDocument.Parse(output)
+                                with :? Text.Json.JsonException ->
+                                    raise (AssertionException($"Invalid Diff JSON. {summary}"))
+
                             let diff = deserialize<DiffDto>(json.RootElement.GetProperty("ReturnValue").GetRawText())
                             let file = Seq.exactlyOne diff.FileDiffs
                             Assert.That(file.RelativePath, Is.EqualTo(path))
@@ -384,7 +456,7 @@ type DiffServer() =
                             Assert.That(
                                 [| (file.FileSha1, file.CreatedAt1); (file.FileSha2, file.CreatedAt2) |],
                                 Is.EqualTo([| olderPair; newerPair |]),
-                                output
+                                summary
                             )
                     })
         }
