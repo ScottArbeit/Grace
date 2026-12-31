@@ -2463,7 +2463,7 @@ module HelpDoesNotReadConfigTests =
             let args = [| "alias"; "list"; $"@{responseFile}" |]
             let parsed = (GraceCommand.buildRootCommand (Some "alias")).Parse(args)
             parsed.Errors.Count |> should equal 0
-            GraceCommand.requestsJsonErrors args parsed |> should equal expectJson)
+            GraceCommand.requestsJsonErrors args args parsed |> should equal expectJson)
 
     /// A failure outside dispatch must not add exception details to a response-file selection.
     [<Test>]
@@ -2471,13 +2471,36 @@ module HelpDoesNotReadConfigTests =
         withTempDir (fun root ->
             let responseFile = Path.Combine(root, "selection.rsp")
             File.WriteAllLines(responseFile, [| "--select"; "Count" |])
-            let args = [| "alias"; "list"; $"@{responseFile}"; "--correlation-id"; "corr-selection" |]
+
+            let args =
+                [|
+                    "alias"
+                    "list"
+                    $"@{responseFile}"
+                    "--source"
+                    "-oJson"
+                    "--correlation-id"
+                    "corr-selection"
+                |]
+
+            let expanded =
+                [|
+                    "alias"
+                    "list"
+                    "--select"
+                    "Count"
+                    "--source"
+                    "-oJson"
+                    "--correlation-id"
+                    "corr-selection"
+                |]
+
             let parsed = (GraceCommand.buildRootCommand (Some "alias")).Parse(args)
             parsed.Errors.Count |> should equal 0
             let failure = InvalidOperationException("Synthetic list failure")
             let mutable exitCode = 0
 
-            let standardOut, standardError = captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.reportException args parsed failure)
+            let standardOut, standardError = captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.reportException args expanded parsed failure)
 
             exitCode |> should equal -1
             standardError |> should equal String.Empty
@@ -2645,6 +2668,23 @@ module HelpDoesNotReadConfigTests =
             exitCode |> should equal 1
             standardError |> should contain "--bogus"
             standardOut |> should contain "alias list [options]")
+
+    /// An exception before the handler prints as text when the only `-oJson` is the message, even when a response file names
+    /// the command or the message option. The malformed configuration raises the exception, so no handler runs.
+    [<TestCase("branch|save", "", "-m|-oJson")>]
+    [<TestCase("-m", "branch|save", "-oJson")>]
+    let ``an exception before the handler ignores message text beside a response file`` (contents: string) (before: string) (after: string) =
+        withTempDir (fun root ->
+            writeInvalidConfig root
+            let path = Path.Combine(root, "arguments.rsp")
+            File.WriteAllLines(path, contents.Split('|'))
+            let typed = before.Split('|', StringSplitOptions.RemoveEmptyEntries)
+
+            let exitCode, standardOut, _, handlerCalls = runWithCountingHandler (fun _ -> 0) [| yield! typed; $"@{path}"; yield! after.Split('|') |]
+
+            handlerCalls |> should equal 0
+            exitCode |> should equal -1
+            standardOut |> should not' (contain "\"Error\""))
 
     /// Typed option names follow the platform's case rule when the command itself comes from a response file.
     [<Test>]

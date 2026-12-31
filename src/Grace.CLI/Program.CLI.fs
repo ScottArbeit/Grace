@@ -216,7 +216,8 @@ module GraceCommand =
     /// can't be read stays as `@file`.
     ///
     /// A command without options reads the files as the real one does, because System.CommandLine expands them before it
-    /// looks for option names. Without options it also leaves `--schema=true` whole.
+    /// looks for option names. Without options it also leaves `--schema=true` whole. Text that a file puts first on the
+    /// command line is then read as if it were typed there, so a directive such as `[suggest]` works from a file too.
     let private expandResponseFiles (args: string array) =
         let reader = RootCommand()
         reader.Options.Clear()
@@ -362,12 +363,13 @@ module GraceCommand =
             Seq.append [ option.Name ] option.Aliases
             |> Seq.exists (fun declared -> declared.Equals(name, comparison)))
 
-    /// Finds the option at the end of an argument that takes the next argument as its value, even when that argument is an
-    /// option's name. The argument can be `-m`, `--message=`, or `-fm` for `-f -m`.
-    let private tryFindAwaitingOption (tryFind: string -> Option option) (arg: string) =
-        /// Checks if an option requires a value. An `Option<bool>` never takes another option's name as its value.
-        let requiresValue (option: Option) = option.Arity.MinimumNumberOfValues > 0 && option.ValueType <> typeof<bool>
+    /// Checks if an option takes the next argument as its value even when that argument is an option's name. An
+    /// `Option<bool>` never does.
+    let private requiresValue (option: Option) = option.Arity.MinimumNumberOfValues > 0 && option.ValueType <> typeof<bool>
 
+    /// Finds the option at the end of an argument, if it takes the next argument as its value. The argument can be `-m`,
+    /// `--message=`, or `-fm` for `-f -m`.
+    let private tryFindAwaitingOption (takesNext: Option -> bool) (tryFind: string -> Option option) (arg: string) =
         let name =
             if arg.EndsWith('=') || arg.EndsWith(':') then
                 arg.Substring(0, arg.Length - 1)
@@ -375,7 +377,7 @@ module GraceCommand =
                 arg
 
         match tryFind name with
-        | Some option -> Some option |> Option.filter requiresValue
+        | Some option -> Some option |> Option.filter takesNext
         | None when
             arg.Length > 2
             && arg[0] = '-'
@@ -387,7 +389,7 @@ module GraceCommand =
                 flags
                 |> Seq.forall (fun letter -> tryFind $"-{letter}" |> Option.exists (requiresValue >> not))
             then
-                tryFind $"-{arg[arg.Length - 1]}" |> Option.filter requiresValue
+                tryFind $"-{arg[arg.Length - 1]}" |> Option.filter takesNext
             else
                 None
         | None -> None
@@ -404,7 +406,7 @@ module GraceCommand =
             else
                 let options = scopes |> List.head |> snd
 
-                match tryFindAwaitingOption (tryFindOption ignoreCase options) args[index] with
+                match tryFindAwaitingOption requiresValue (tryFindOption ignoreCase options) args[index] with
                 | Some _ -> follow command (index + 2) scopes
                 | None ->
                     let subcommand =
@@ -427,15 +429,22 @@ module GraceCommand =
 
             let tryFind = tryFindOption ignoreCase options
 
-            let isAttachedOption =
-                match args[index].IndexOfAny([| '='; ':' |]) with
-                | -1 -> false
-                | nameLength -> tryFind (args[index].Substring(0, nameLength)) |> Option.isSome
+            let arg = args[index]
+            let nameLength = arg.IndexOfAny([| '='; ':' |])
+            let isAttachedOption = nameLength >= 0 && (tryFind arg[.. nameLength - 1]).IsSome
+
+            /// Checks if an option takes this argument. One whose value is optional takes only text that isn't an option.
+            let takesArgument (option: Option) =
+                requiresValue option
+                || option.Arity.MaximumNumberOfValues > 0
+                   && option.ValueType <> typeof<bool>
+                   && (tryFind arg).IsNone
+                   && not (arg.Length > 2 && arg[0] = '-' && arg[1] <> '-' && (tryFind arg[..1]).IsSome)
 
             if isAttachedOption then
                 None
             else
-                tryFindAwaitingOption tryFind args[index - 1]
+                tryFindAwaitingOption takesArgument tryFind args[index - 1]
                 |> Option.filter (fun _ -> tryFindValueOwner ignoreCase scopes args (index - 1) |> Option.isNone)
 
     /// Removes text such as the `-oJson` in `-m -oJson`, which looks like a request for JSON but is another option's value.
@@ -475,8 +484,25 @@ module GraceCommand =
                 output.Tokens
                 |> Seq.exists (fun token -> token.Value.Equals("Json", StringComparison.OrdinalIgnoreCase))
 
+    /// Chooses how to report an error. `expandedArgs` holds the typed arguments with response files expanded. It shows which
+    /// text is an option's value, and the typed ones show whether `--select` came only from a file.
+    ///
     /// The parsed option is present even when the response file omits its value.
-    let private errorOutput args parseResult =
+    let private errorOutput (typedArgs: string array) (expandedArgs: string array) parseResult =
+        /// Checks if an argument is `--select`, with or without text attached.
+        let isSelect (arg: string) =
+            arg.Equals(OptionName.Select, StringComparison.OrdinalIgnoreCase)
+            || arg.StartsWith($"{OptionName.Select}=", StringComparison.OrdinalIgnoreCase)
+            || arg.StartsWith($"{OptionName.Select}:", StringComparison.OrdinalIgnoreCase)
+
+        let args =
+            if ArgumentText.beforeSeparator typedArgs |> Array.exists isSelect then
+                expandedArgs
+            else
+                // Keep the positions, because an option's value is found by the argument before it.
+                expandedArgs
+                |> Array.map (fun arg -> if isSelect arg then String.Empty else arg)
+
         if requestsJsonOutput args parseResult then
             RequestedJson
         elif not (isNull parseResult) && not (isNull (parseResult.GetResult(Options.select))) then
@@ -485,7 +511,7 @@ module GraceCommand =
             TextErrors
 
     /// Parse errors use the same JSON envelope for either source of the request.
-    let internal requestsJsonErrors args parseResult = errorOutput args parseResult <> TextErrors
+    let internal requestsJsonErrors typedArgs expandedArgs parseResult = errorOutput typedArgs expandedArgs parseResult <> TextErrors
 
     /// Writes json parse error data through the CLI output contract.
     let private writeJsonParseError (parseResult: ParseResult) =
@@ -527,8 +553,8 @@ module GraceCommand =
         -1
 
     /// Reports an exception raised outside the command handler.
-    let internal reportException args parseResult (ex: exn) =
-        match errorOutput args parseResult with
+    let internal reportException typedArgs expandedArgs parseResult (ex: exn) =
+        match errorOutput typedArgs expandedArgs parseResult with
         | RequestedJson -> writeJsonException parseResult ex
         | ResponseFileSelection -> writeCommandFailure parseResult
         | TextErrors ->
@@ -1574,6 +1600,8 @@ module GraceCommand =
             let mutable returnValue: int = 0
             let mutable parseSucceeded: bool = false
             let mutable isIntrospection: bool = false
+            // The arguments with response files expanded, once they have been read.
+            let mutable argvExpanded = argvNormalized
 
             try
                 try
@@ -1608,6 +1636,7 @@ module GraceCommand =
                             rootCommand.Parse(argvToParse), argvToParse
 
                     parseResult <- parsed
+                    argvExpanded <- expandedArgv
                     parseSucceeded <- parseResult.Errors.Count = 0
 
                     match introspectionRequestFromTokens expandedArgv with
@@ -1627,7 +1656,10 @@ module GraceCommand =
                         // Write the ParseResult to Services as global context for the CLI.
                         Services.parseResult <- parseResult
 
-                        if parseResult.Errors.Count > 0 && requestsJsonErrors expandedArgv parseResult then
+                        if
+                            parseResult.Errors.Count > 0
+                            && requestsJsonErrors argvNormalized expandedArgv parseResult
+                        then
                             returnValue <- writeJsonParseError parseResult
                             raise (IntrospectionExit returnValue)
 
@@ -1925,7 +1957,7 @@ module GraceCommand =
                 with
                 | IntrospectionExit exitCode -> return exitCode
                 | ex ->
-                    returnValue <- reportException argvNormalized parseResult ex
+                    returnValue <- reportException argvNormalized argvExpanded parseResult ex
                     return returnValue
             finally
                 let finishTime = getCurrentInstant ()
