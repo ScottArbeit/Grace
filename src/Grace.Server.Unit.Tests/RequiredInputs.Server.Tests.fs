@@ -47,3 +47,26 @@ type RequiredInputTests() =
         match RequiredInputs.branchIds (GetBranchesByBranchIdParameters(BranchIds = ids)) with
         | Ok branches -> Assert.That(branches, Is.EqualTo(ids))
         | Error _ -> Assert.Fail("Expected the Branch IDs in request order.")
+
+    /// The batch reads each requested ID in order, even when the single-ID selector is absent.
+    [<Test>]
+    member _.BatchReadsUseOnlyDirectoryIds() =
+        task {
+            let a, b = Guid.NewGuid(), Guid.NewGuid()
+            let ids = [| a; b; a |]
+
+            for selector in [ None; Some(string (Guid.NewGuid())) ] do
+                let parameters = Grace.Shared.Parameters.DirectoryVersion.GetByDirectoryIdsParameters()
+                parameters.DirectoryIds.AddRange(ids)
+                selector |> Option.iter (fun value -> parameters.DirectoryVersionId <- value)
+                let reads = ResizeArray<Guid>()
+
+                /// Record each lookup and distinguish successive results for the same ID.
+                let read id =
+                    reads.Add(id)
+                    System.Threading.Tasks.Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with RecursiveSize = int64 reads.Count }
+
+                let! results = Grace.Server.DirectoryVersion.readBatch parameters read
+                Assert.That(reads, Is.EqualTo(ids))
+                Assert.That(results |> Seq.map (fun result -> result.RecursiveSize) |> Seq.toArray, Is.EqualTo([| 1L; 2L; 3L |]))
+        }
