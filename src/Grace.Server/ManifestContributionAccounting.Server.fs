@@ -573,39 +573,22 @@ module ManifestContributionAccounting =
                     manifest.Size
                 )
 
-            match! counterActor.Handle counterCommand metadata with
+            let ranges: ManifestContributionWorkflowRange array =
+                manifest.Blocks
+                |> Seq.distinctBy (fun block -> block.Address)
+                |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
+                |> Seq.toArray
+
+            let workflowId =
+                Reference.workflowOperationId
+                    relationship.DirectoryVersionId
+                    relationship.StoragePoolId
+                    relationship.ManifestAddress
+                    ManifestContributionDirection.Increment
+
+            match! counterActor.AddDirectoryVersionReference counterCommand workflowId ranges metadata with
             | Error graceError -> invalidOp graceError.Error
-            | Ok counterReturnValue ->
-                let! counterEvents = counterActor.GetEvents metadata.CorrelationId
-
-                let plan: Reference.ManifestSaveContributionPlan =
-                    {
-                        RepositoryId = relationship.RepositoryId
-                        ReferenceId = relationship.DirectoryVersionId
-                        Manifest = manifest
-                        CounterCommand = counterCommand
-                        WorkflowRanges =
-                            manifest.Blocks
-                            |> Seq.distinctBy (fun block -> block.Address)
-                            |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
-                            |> Seq.toArray
-                    }
-
-                match Reference.tryCreateManifestContributionStartForCounterDecision plan counterReturnValue.ReturnValue counterEvents with
-                | None -> ()
-                | Some startCommand ->
-                    let workflowActor =
-                        grainFactory.CreateActorProxyWithCorrelationId<IManifestContributionWorkflowActor>(
-                            ManifestContributionWorkflow.primaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress,
-                            metadata.CorrelationId
-                        )
-
-                    match startCommand with
-                    | ManifestContributionWorkflowCommand.Start (operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges, counterRevision) ->
-                        match! workflowActor.Start operationId repositoryId storagePoolId manifestAddress direction ranges counterRevision metadata with
-                        | Ok _ -> ()
-                        | Error graceError -> invalidOp graceError.Error
-                    | _ -> invalidOp "Manifest contribution accounting expected a workflow start command."
+            | Ok _ -> ()
         }
         :> Task
 

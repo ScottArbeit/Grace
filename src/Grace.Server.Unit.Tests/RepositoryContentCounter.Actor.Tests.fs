@@ -1,6 +1,8 @@
 namespace Grace.Server.Tests
 
+open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.RepositoryContentCounter
+open Grace.Actors.Interfaces
 open Grace.Types.Common
 open NodaTime
 open NUnit.Framework
@@ -566,6 +568,97 @@ type RepositoryContentCounterActorTests() =
         (RepositoryContentCounterActor.decideCommand [] counter command (metadata "corr-fixture")
          |> expectDecision)
             .Counter
+
+    /// Lose the first counter reply, then retry through another activation without Redis. A failed or stale
+    /// workflow must leave the original increment recoverable and prevent the next count change.
+    [<TestCase("original")>]
+    [<TestCase("other")>]
+    [<TestCase("stale")>]
+    [<TestCase("lost-clear")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FirstFanOutSurvivesLostReply(case: string) =
+        task {
+            let document = ActorTestHarness.counterDocument ()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+
+            let ranges: ManifestContributionWorkflowRange array =
+                [|
+                    for address in [ "b"; "a" ] -> { StoragePoolId = storagePoolId; ContentBlockAddress = address }
+                |]
+
+            let starts = ResizeArray<string * int64 * ManifestContributionWorkflowRange array>()
+            let mutable stale = case = "stale"
+
+            let workflow =
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo args ->
+                    match methodInfo.Name with
+                    | "Start" ->
+                        starts.Add((unbox args[0], unbox args[6], unbox args[5]))
+                        box (Task.FromResult<GraceResult<ManifestContributionWorkflowDecision>>(Ok Unchecked.defaultof<_>))
+                    | "Get" ->
+                        let saved =
+                            { ManifestContributionWorkflowDto.Default with
+                                RepositoryId = repositoryId
+                                StoragePoolId = storagePoolId
+                                ManifestAddress = manifestAddress
+                                Ranges = ranges
+                                StartOperationId = Some "reference:A:fanout"
+                                CounterRevision = (if stale then 2L else 1L)
+                                LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
+                            }
+
+                        box (Task.FromResult saved)
+                    | name -> failwith name)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun kind _ ->
+                    if kind = typeof<IManifestContributionWorkflowActor> then
+                        box workflow
+                    else
+                        box (ActorTestHarness.acceptingStorageMeter ()))
+
+            let activate () = ActorTestHarness.activateCounter document unavailableRedis key factory
+            let save id = (activate ()).AddDirectoryVersionReference (add id) $"reference:{id}:fanout" ranges (metadata "save")
+
+            let loseReply id =
+                task {
+                    document.AfterCommit <- fun _ -> raise (TimeoutException())
+
+                    try
+                        let! _ = save id
+                        Assert.Fail("Expected the reply to be lost after the write.")
+                    with :? TimeoutException ->
+                        ()
+
+                    document.AfterCommit <- ignore
+                }
+
+            do! loseReply "A"
+            let! pending = (activate ()).Get "pending"
+            Assert.That(pending.PendingFirstFanOut.Value.Change.OperationId, Is.EqualTo "A")
+            Assert.That(pending.PendingTrackedAdd.IsNone, Is.True)
+            let next = if case = "original" then "A" else "B"
+
+            if stale then
+                let! rejected = save next
+                Assert.That(Result.isError rejected, Is.True)
+                Assert.That(document.Writes, Is.EqualTo 1)
+                stale <- false
+
+            if case = "lost-clear" then
+                do! loseReply next
+
+            let! saved = save next
+            Assert.That(Result.isOk saved, Is.True)
+            let! current = (activate ()).Get "after"
+            Assert.That(current.PendingFirstFanOut.IsNone, Is.True)
+            Assert.That(current.Count, Is.EqualTo(if next = "A" then 1L else 2L))
+            Assert.That(document.Writes, Is.EqualTo(if next = "A" then 2 else 3))
+            Assert.That(starts.Count, Is.EqualTo(if case = "stale" then 2 else 1))
+
+            for start in starts do
+                Assert.That(start, Is.EqualTo(("reference:A:fanout", 1L, ranges)))
+        }
 
     /// Verifies repeated counter changes retain only the latest bounded completion snapshot.
     [<Test>]

@@ -6,6 +6,7 @@ open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
+open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.RepositoryContentCounter
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
@@ -75,6 +76,10 @@ module RepositoryContentCounter =
     let private tryFindCompletedChange (counter: RepositoryContentCounterDto) operationId =
         counter.LastCompletedChange
         |> Option.filter (fun change -> change.OperationId = operationId)
+        |> Option.orElseWith (fun () ->
+            counter.PendingFirstFanOut
+            |> Option.map (fun pending -> pending.Change)
+            |> Option.filter (fun change -> change.OperationId = operationId))
         |> Option.orElse (
             counter.PendingRemovals
             |> List.tryFind (fun change -> change.OperationId = operationId)
@@ -132,6 +137,10 @@ module RepositoryContentCounter =
 
     /// Coordinates grace error logic for the RepositoryContentCounter actor.
     let private graceError correlationId message = GraceError.Create message correlationId
+
+    /// Tell a manifest holder to supply the ranges before retrying its count change.
+    let private requiresFirstFanOut correlationId =
+        (graceError correlationId "The manifest's first fan-out must complete before the count changes.").enhance(FirstFanOutRequired, true)
 
     /// Coordinates target mismatch logic for the RepositoryContentCounter actor.
     let private targetMismatch (counter: RepositoryContentCounterDto) repositoryId storagePoolId manifestAddress =
@@ -205,7 +214,8 @@ module RepositoryContentCounter =
                     "Repository content counter command replayed."
             | None ->
                 match command with
-                | RepositoryContentCounterCommand.AddReference (_, _, _, _, logicalSize) ->
+                | _ when counter.PendingFirstFanOut.IsSome -> Error(requiresFirstFanOut metadata.CorrelationId)
+                | RepositoryContentCounterCommand.AddReference(_, _, _, _, logicalSize) ->
                     let counterEvent =
                         {
                             Event = RepositoryContentCounterEventType.ReferenceAdded(operationId, repositoryId, storagePoolId, manifestAddress, logicalSize)
@@ -268,6 +278,7 @@ module RepositoryContentCounter =
 
         match validateCommandTarget expectedPrimaryKey counter command metadata with
         | Some error -> Error error
+        | None when counter.PendingFirstFanOut.IsSome -> Error(requiresFirstFanOut metadata.CorrelationId)
         | None ->
             match command with
             | RepositoryContentCounterCommand.RemoveReference _ ->
@@ -353,7 +364,9 @@ module RepositoryContentCounter =
                 && counter.Count = command.RebuiltCount
                 && counter.Revision = change.Revision)
 
-        if String.IsNullOrWhiteSpace command.OperationId then
+        if counter.PendingFirstFanOut.IsSome then
+            Error(requiresFirstFanOut metadata.CorrelationId)
+        elif String.IsNullOrWhiteSpace command.OperationId then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair requires a non-empty operation id.")
         elif command.OperationId <> expectedOperationId then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair operation id is not deterministic for the requested transition.")
@@ -742,6 +755,7 @@ module RepositoryContentCounter =
             | RepositoryContentCounterCommand.RemoveReference _ ->
                 match validateCommandTarget expectedPrimaryKey counter command metadata with
                 | Some error -> return Error error
+                | None when counter.PendingFirstFanOut.IsSome -> return Error(requiresFirstFanOut metadata.CorrelationId)
                 | None when removalAtCapacity counter command -> return Ok(RepositoryContentCounterRemoval.AtCapacity counter.PendingRemovals.Length)
                 | None ->
                     match! handleWithRecentResult recentResult persistSnapshot expectedPrimaryKey counter command metadata cancellationToken with
@@ -866,7 +880,83 @@ module RepositoryContentCounter =
                 previous
                 snapshot
 
+        /// Start returns the decision from before range processing. Read the saved result before clearing the increment.
+        member private this.FinishFirstFanOut(ranges: ManifestContributionWorkflowRange array, metadata: EventMetadata) : Task<GraceResult<unit>> =
+            task {
+                let completed () = Ok(GraceReturnValue.Create () metadata.CorrelationId)
+
+                match counter.PendingFirstFanOut with
+                | None -> return completed ()
+                | Some pending ->
+                    let workflow = this.GrainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
+
+                    match!
+                        workflow.Start
+                            pending.WorkflowOperationId
+                            counter.RepositoryId
+                            counter.StoragePoolId
+                            counter.ManifestAddress
+                            ManifestContributionDirection.Increment
+                            ranges
+                            pending.Change.Revision
+                            metadata
+                    with
+                    | Error error -> return Error error
+                    | Ok _ ->
+                        let! saved = workflow.Get metadata.CorrelationId
+
+                        if
+                            saved.LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
+                            && saved.CounterRevision = pending.Change.Revision
+                            && saved.StartOperationId = Some pending.WorkflowOperationId
+                            && saved.Direction = ManifestContributionDirection.Increment
+                            && saved.RepositoryId = counter.RepositoryId
+                            && saved.StoragePoolId = counter.StoragePoolId
+                            && saved.ManifestAddress = counter.ManifestAddress
+                            && saved.Ranges = ranges
+                            && counter.PendingFirstFanOut = Some pending
+                        then
+                            do! this.ApplySnapshot { counter with PendingFirstFanOut = None }
+                            return completed ()
+                        else
+                            return Error(graceError metadata.CorrelationId "The saved first fan-out has not completed at the expected revision.")
+            }
+
         interface IRepositoryContentCounterActor with
+            /// Reuse the originating workflow identity even when a different holder supplies the manifest.
+            member this.ResumeFirstFanOut ranges metadata = this.FinishFirstFanOut(ranges, metadata)
+
+            /// Only a new zero-to-one add records work. A replay or further reference writes no recovery record.
+            member this.AddDirectoryVersionReference command workflowOperationId ranges metadata =
+                task {
+                    let key = Some(this.GetPrimaryKeyString())
+
+                    match validateCommandTarget key counter command metadata, command with
+                    | Some error, _ -> return Error error
+                    | _, RepositoryContentCounterCommand.RemoveReference _ ->
+                        return Error(graceError metadata.CorrelationId "A DirectoryVersion contribution requires an add.")
+                    | _ when String.IsNullOrWhiteSpace workflowOperationId || Array.isEmpty ranges ->
+                        return Error(graceError metadata.CorrelationId "A DirectoryVersion contribution requires a workflow and blocks.")
+                    | _ ->
+                        let replay =
+                            counter.PendingFirstFanOut
+                            |> Option.exists (fun pending -> pending.Change.OperationId = operationId command)
+
+                        match! this.FinishFirstFanOut(ranges, metadata) with
+                        | Error error -> return Error error
+                        | Ok _ when replay -> return Ok(GraceReturnValue.Create () metadata.CorrelationId)
+                        | Ok _ ->
+                            let persist (next: RepositoryContentCounterDto) =
+                                match next.LastCompletedChange with
+                                | Some change when change.PreviousCount = 0L && change.CurrentCount = 1L ->
+                                    this.ApplySnapshot { next with PendingFirstFanOut = Some { Change = change; WorkflowOperationId = workflowOperationId } }
+                                | _ -> this.ApplySnapshot next
+
+                            match! handleWithRecentResult recentResult persist key counter command metadata CancellationToken.None with
+                            | Error error -> return Error error
+                            | Ok _ -> return! this.FinishFirstFanOut(ranges, metadata)
+                }
+
             /// Reports whether this RepositoryContentCounter actor has persisted state.
             member this.Exists correlationId =
                 this.correlationId <- correlationId

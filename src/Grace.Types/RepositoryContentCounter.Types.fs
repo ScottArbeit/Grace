@@ -54,6 +54,16 @@ module RepositoryContentCounter =
     /// reminder service checks for due reminders once a minute, so a shorter wait would not run any sooner.
     let CounterCapacityRetryDelay = NodaTime.Duration.FromMinutes 1.0
 
+    /// The first DirectoryVersion add and the workflow that must finish before another count change.
+    [<GenerateSerializer>]
+    type RepositoryContentCounterFirstFanOut =
+        {
+            [<Id(0u)>]
+            Change: RepositoryContentCounterCompletedChange
+            [<Id(1u)>]
+            WorkflowOperationId: ManifestContributionWorkflowOperationId
+        }
+
     /// One storage meter change committed with a zero crossing that the repository's storage meter has not released yet.
     /// The revision is the counter revision of the crossing, so (StoragePoolId, ManifestAddress, Revision) names it once.
     [<GenerateSerializer>]
@@ -189,6 +199,9 @@ module RepositoryContentCounter =
             /// field existed. It is never defaulted to zero and never backfilled, and no count decision reads it yet.
             [<Id(12u)>]
             LibraryHolderCount: int64 option
+            /// The manifest supplies the ordered blocks again on recovery.
+            [<Id(13u)>]
+            PendingFirstFanOut: RepositoryContentCounterFirstFanOut option
         }
 
         /// Preserves the established read name while the durable snapshot stores the contract's `Count` field.
@@ -217,6 +230,7 @@ module RepositoryContentCounter =
                 Revision = 0L
                 LastCompletedChange = None
                 PendingTrackedAdd = None
+                PendingFirstFanOut = None
                 LogicalSize = 0L
                 PendingMeterChanges = []
                 PendingMeterChangeCount = 0

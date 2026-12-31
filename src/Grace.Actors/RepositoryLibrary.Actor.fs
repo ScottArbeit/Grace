@@ -336,7 +336,10 @@ type RepositoryLibraryActor
                         RepositoryContentCounter.primaryKey repositoryId manifest.StoragePoolId manifest.ManifestAddress
                     )
 
-                match! counter.AddTrackedReference counterOperationId repositoryId manifest.StoragePoolId manifest.ManifestAddress manifest.Size metadata with
+                match!
+                    withFirstFanOutRecovery counter (fun () -> ranges) metadata (fun () ->
+                        counter.AddTrackedReference counterOperationId repositoryId manifest.StoragePoolId manifest.ManifestAddress manifest.Size metadata)
+                with
                 | Error error -> return invalidOp $"Library manifest counter failed: {error.Error}"
                 | Ok result ->
                     let transition =

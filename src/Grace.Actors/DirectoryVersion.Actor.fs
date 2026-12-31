@@ -1290,13 +1290,20 @@ module DirectoryVersion =
                         manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
                     )
 
+                let ranges () : ManifestContributionWorkflowRange array =
+                    manifest.Blocks
+                    |> Seq.distinctBy (fun block -> block.Address)
+                    |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
+                    |> Seq.toArray
+
                 match!
-                    counterActor.RemoveTrackedReference
-                        (manifestReleaseOperationId relationship)
-                        relationship.RepositoryId
-                        relationship.StoragePoolId
-                        relationship.ManifestAddress
-                        metadata
+                    withFirstFanOutRecovery counterActor ranges metadata (fun () ->
+                        counterActor.RemoveTrackedReference
+                            (manifestReleaseOperationId relationship)
+                            relationship.RepositoryId
+                            relationship.StoragePoolId
+                            relationship.ManifestAddress
+                            metadata)
                 with
                 | Error graceError -> return invalidOp graceError.Error
                 | Ok removal ->

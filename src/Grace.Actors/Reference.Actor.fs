@@ -152,7 +152,7 @@ module Reference =
         | RepositoryContentCounterCommand.RemoveReference _ -> ManifestContributionDirection.Decrement
 
     /// Coordinates workflow operation id logic for the Reference actor.
-    let private workflowOperationId (referenceId: ReferenceId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) direction =
+    let workflowOperationId (referenceId: ReferenceId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) direction =
         match direction with
         | ManifestContributionDirection.Increment ->
             ManifestContributionWorkflowOperationId $"reference:{referenceId:N}:{storagePoolId}:{manifestAddress}:fanout"
