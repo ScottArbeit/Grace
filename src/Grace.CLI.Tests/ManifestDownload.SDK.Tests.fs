@@ -765,6 +765,62 @@ type ManifestDownloadSdkTests() =
                 Assert.That(Path.GetExtension cached[0], Is.EqualTo ".bin")
             })
 
+    /// Return an in-memory error for block two after the SDK has written block one, then retry the same manifest.
+    [<Test>]
+    member _.SwitchReadsRetriedManifestAfterBlockError() =
+        let payload = ManifestDownloadSdkTests.PseudoRandomBytes(2 * 1024 * 1024)
+        let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+        let manifest = ManifestDownloadSdkTests.ManifestFor plan
+        Assert.That(manifest.Blocks.Count, Is.GreaterThan 1)
+        let blocks = ManifestDownloadSdkTests.EncodeBlocks plan
+        let mutable attempts = 0
+
+        /// Use the manifest-bearing version because hash Switch reconstructs a whole-file version from local metadata.
+        let fetch (file: LocalFileVersion) =
+            let version = file.ToFileVersion
+            version.ContentReference <- FileContentReference.FileManifest manifest
+            let mutable supplied = 0
+            let mutable staged = 0L
+
+            /// Only the block responses are fabricated. The SDK decodes and writes each successful block.
+            let download (request: ManifestDownload.ManifestDownloadRequest) =
+                attempts <- attempts + 1
+
+                let client: ManifestDownload.ManifestDownloadClient =
+                    {
+                        GetContentBlockDownloadUri = fun _ -> Task.FromResult(Ok(GraceReturnValue.Create "http://127.0.0.1/block" request.CorrelationId))
+                        DownloadContentBlock =
+                            fun address _ ->
+                                if attempts = 1 && supplied = 1 then
+                                    staged <- request.OutputStream.Value.Position
+                                    Task.FromResult(Error(GraceError.Create "sample block unavailable" request.CorrelationId))
+                                else
+                                    supplied <- supplied + 1
+                                    Task.FromResult(Ok(GraceReturnValue.Create blocks[address] request.CorrelationId))
+                    }
+
+                ManifestDownload.downloadFileWithClient client request
+
+            let pending =
+                Services.downloadFilesFromObjectStorageWithClients
+                    download
+                    (fun _ _ _ -> failwith "Unexpected whole-file download.")
+                    (GetDownloadUriParameters())
+                    [| Services.objectStorageDownloadFileFromFileVersion version |]
+                    "manifest-retry"
+
+            let result = pending.GetAwaiter().GetResult()
+
+            if attempts = 1 then
+                Assert.That(staged, Is.EqualTo manifest.Blocks[0].Size)
+            else
+                Assert.That(supplied, Is.EqualTo manifest.Blocks.Count)
+
+            result
+
+        BranchCommandTests.checkDownloadRetry "manifest.bin" payload (Some fetch)
+        Assert.That(attempts, Is.EqualTo 2)
+
     /// Verifies that manifest download rejects out of order manifest ranges.
     [<Test>]
     member _.ManifestDownloadRejectsOutOfOrderManifestRanges() =

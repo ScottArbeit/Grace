@@ -615,13 +615,14 @@ module BranchCommandTests =
     /// Serves the switch control-plane and direct binary Azure Blob exchanges through one loopback listener.
     /// GetVersion names the selected tree, whose first entry is its root, and `unreadableIds`; the recursive read leaves those out and still answers 200, as
     /// the server does for a directory it could not read.
-    let private withSwitchLoopback
+    let private withSwitchResponses
+        (downloadResponse: string -> int * byte array)
         (branchAtRead: int -> BranchDto)
         (selectedReference: ReferenceDto)
         (selectedDirectories: LocalDirectoryVersion array)
         (unreadableIds: DirectoryVersionId array)
         (editedBytes: byte array)
-        (targetBytes: byte array)
+        (totalBytes: int)
         (beforeTargetBlobRead: unit -> unit)
         (action: string -> ResizeArray<string> -> ResizeArray<string> -> ResizeArray<byte array> -> unit)
         =
@@ -737,8 +738,14 @@ module BranchCommandTests =
 
         /// Writes one close-delimited loopback response with the Azure headers required by direct blob clients.
         let writeResponse (stream: NetworkStream) status contentType (body: byte array) =
+            let range =
+                if status = 206 then
+                    $"Content-Range: bytes 0-{body.Length - 1}/{totalBytes}\r\n"
+                else
+                    ""
+
             let headers =
-                $"HTTP/1.1 {status}\r\nContent-Type: {contentType}\r\nx-ms-request-id: fixture\r\nx-ms-version: 2023-11-03\r\nx-ms-request-server-encrypted: true\r\nETag: \"fixture\"\r\nLast-Modified: Tue, 01 Jan 2030 00:00:00 GMT\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"
+                $"HTTP/1.1 {status}\r\n{range}Content-Type: {contentType}\r\nx-ms-request-id: fixture\r\nx-ms-version: 2023-11-03\r\nx-ms-request-server-encrypted: true\r\nETag: \"fixture\"\r\nLast-Modified: Tue, 01 Jan 2030 00:00:00 GMT\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"
 
             let headerBytes = Encoding.ASCII.GetBytes(headers)
             stream.Write(headerBytes, 0, headerBytes.Length)
@@ -774,7 +781,8 @@ module BranchCommandTests =
                                 201, "application/octet-stream", Array.empty<byte>
                             elif line.Contains(" /fixture-container/target-object?sig=fake ") then
                                 beforeTargetBlobRead ()
-                                200, "application/octet-stream", targetBytes
+                                let status, bytes = downloadResponse header
+                                status, "application/octet-stream", bytes
                             elif line.Contains("/branch/Get ") then
                                 branchGetCount <- branchGetCount + 1
                                 200, "application/json", envelope (branchAtRead branchGetCount)
@@ -845,6 +853,10 @@ module BranchCommandTests =
             cancellation.Cancel()
             listener.Stop()
             server.Wait(TimeSpan.FromSeconds(5.0)) |> ignore
+
+    /// Serve the complete file in one response for ordinary Switch tests.
+    let private withSwitchLoopback branchAtRead selectedReference directories unreadable edited (targetBytes: byte array) =
+        withSwitchResponses (fun _ -> 200, targetBytes) branchAtRead selectedReference directories unreadable edited targetBytes.Length
 
     /// Save-enabled switches read the current Branch twice before resolving the selected Branch.
     let private withSaveSwitchLoopback currentBranch selectedBranch = withSwitchLoopback (fun read -> if read < 3 then currentBranch else selectedBranch)
@@ -3379,6 +3391,156 @@ module BranchCommandTests =
 
     /// Builds reference metadata with the supplied identity for branch-switch download authority tests.
     let private referenceDto referenceId = { ReferenceDto.Default with ReferenceId = referenceId }
+
+    /// Run the built Switch in the disposable profile. Each attempt starts with the same configuration and cache.
+    let private runDownloadSwitch (configuration: GraceConfiguration) uri (destination: LocalDirectoryVersion) =
+        let start =
+            Diagnostics.ProcessStartInfo(
+                "dotnet",
+                WorkingDirectory = configuration.RootDirectory,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            )
+
+        TestUserDirectory.addTo start
+        start.Environment[Constants.EnvironmentVariables.GraceServerUri] <- uri
+        start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "grace.dll"))
+
+        for arg in
+            withIds
+                [|
+                    "branch"
+                    "switch"
+                    "--blake3-hash"
+                    string destination.Blake3Hash
+                    "--output"
+                    "Json"
+                |] do
+            start.ArgumentList.Add(arg)
+
+        use child = Diagnostics.Process.Start start
+        let stdout = child.StandardOutput.ReadToEndAsync()
+        let stderr = child.StandardError.ReadToEndAsync()
+        child.WaitForExit()
+        child.ExitCode, stdout.Result + stderr.Result
+
+    /// A block client can supply a manifest before Switch reads the completed file. Hash Switch itself requests whole files.
+    let internal checkDownloadRetry (name: string) (payload: byte array) (manifestFetch: (LocalFileVersion -> Result<unit, string>) option) =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            let original = Encoding.UTF8.GetBytes "original"
+            let status, _ = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) name original
+            let _, destination = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) name payload
+            let isText = Path.GetExtension name = ".txt"
+            destination.Files[0] <- { destination.Files[0] with IsBinary = not isText }
+            let file = destination.Files[0]
+            let path = Path.Combine(configuration.RootDirectory, name)
+            File.WriteAllBytes(path, original)
+
+            (LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile status).GetAwaiter().GetResult()
+            |> ignore
+
+            let branch =
+                { BranchDto.Default with BranchId = configuration.BranchId; BranchName = configuration.BranchName; RepositoryId = configuration.RepositoryId }
+
+            let selected = { ReferenceDto.Default with ReferenceId = ReferenceId.NewGuid(); DirectoryId = destination.DirectoryVersionId }
+
+            let wire =
+                if isText then
+                    use compressed = new MemoryStream()
+                    use gzip = new GZipStream(compressed, CompressionLevel.Fastest, true)
+                    gzip.Write(payload, 0, payload.Length)
+                    gzip.Dispose()
+                    compressed.ToArray()
+                else
+                    payload
+
+            let firstLength = 4 * 1024 * 1024
+
+            if manifestFetch.IsNone then
+                Assert.That(wire.Length, Is.GreaterThan firstLength)
+
+            let mutable retry = false
+            let mutable rangeRequests = 0
+            let mutable nextRange = false
+            let mutable unpublished = false
+
+            /// Serve a complete first range, then an ordinary canned HTTP error for the remaining bytes.
+            let response (header: string) =
+                if retry then
+                    200, wire
+                else
+                    rangeRequests <- rangeRequests + 1
+
+                    if rangeRequests = 1 then
+                        206, wire[.. firstLength - 1]
+                    else
+                        nextRange <- header.Contains($"bytes={firstLength}-", StringComparison.OrdinalIgnoreCase)
+                        unpublished <- not (File.Exists file.FullObjectPath) && File.ReadAllBytes path = original
+                        404, Array.empty
+
+            withSwitchResponses response (fun _ -> branch) selected [| destination |] Array.empty Array.empty wire.Length ignore (fun uri requests _ _ ->
+                configuration.ServerUri <- uri
+                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+                let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile).GetAwaiter().GetResult()
+                let before = revision ()
+                Assert.That(File.Exists file.FullObjectPath, Is.False)
+
+                match manifestFetch with
+                | Some fetch ->
+                    match fetch file with
+                    | Error error -> Assert.That(error, Does.Contain "sample block unavailable")
+                    | Ok() -> Assert.Fail "Expected the second block to be unavailable."
+                | None ->
+                    let code, output = runDownloadSwitch configuration uri destination
+                    Assert.That(code, Is.Not.Zero, output)
+                    Assert.That(rangeRequests, Is.EqualTo 2, output)
+                    Assert.That(nextRange && unpublished, Is.True, output)
+
+                Assert.That(File.ReadAllBytes path, Is.EqualTo original)
+                Assert.That(File.Exists file.FullObjectPath, Is.False)
+                Assert.That(revision (), Is.EqualTo before)
+                retry <- true
+                requests.Clear()
+
+                match manifestFetch with
+                | Some fetch ->
+                    match fetch file with
+                    | Ok() -> ()
+                    | Error error -> Assert.Fail error
+                | None -> ()
+
+                let code, output = runDownloadSwitch configuration uri destination
+                Assert.That(code, Is.Zero, output)
+
+                let transfers =
+                    requests
+                    |> Seq.filter (fun line -> line.Contains("/fixture-container/"))
+                    |> Seq.length
+
+                Assert.That(transfers, Is.EqualTo(if manifestFetch.IsSome then 0 else 1))
+                Assert.That(File.ReadAllBytes file.FullObjectPath = payload, Is.True)
+                Assert.That(File.ReadAllBytes path = payload, Is.True)
+                let after = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
+                Assert.That(after.RootDirectoryId, Is.EqualTo destination.DirectoryVersionId)))
+
+    /// Both the compressed text and the binary sample span two download ranges.
+    [<TestCase("sample.txt")>]
+    [<TestCase("sample.bin")>]
+    let SwitchRetriesAfterRangeError (name: string) =
+        let bytes = Array.zeroCreate<byte>(5 * 1024 * 1024)
+        Random(1681).NextBytes bytes
+
+        let payload =
+            if name = "sample.txt" then
+                Encoding.UTF8.GetBytes(Convert.ToBase64String bytes)
+            else
+                bytes
+
+        checkDownloadRetry name payload None
 
     /// Verifies that branch switch downloads use the visible reference whose root owns the selected directory version.
     [<Test>]
