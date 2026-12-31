@@ -8138,12 +8138,12 @@ module Watch =
 
     /// Exposes sequential cursor replay to deterministic Watch tests without a server or filesystem watcher.
     let internal replayCurrentBranchReferenceEventsWithClientsForWatchTests replayGate clients cancellationToken =
-        replayCurrentBranchReferenceEventsWithClients ignore replayGate (fun () -> true) clients cancellationToken
+        replayCurrentBranchReferenceEventsWithClients (fun _ _ -> ()) replayGate (fun () -> true) clients cancellationToken
 
     /// Exposes a registration-admitted replay wake to Watch tests: it replays only while the registration that admitted
     /// `wake` is still current once the wake owns `replayGate`.
     let internal replayCurrentBranchReferenceEventsForRegistrationWakeForWatchTests replayGate wake clients cancellationToken =
-        replayCurrentBranchReferenceEventsWithClients ignore replayGate (fun () -> signalRReplayWakeStillCurrent wake) clients cancellationToken
+        replayCurrentBranchReferenceEventsWithClients (fun _ _ -> ()) replayGate (fun () -> signalRReplayWakeStillCurrent wake) clients cancellationToken
 
     /// Runs the composed production missing-boundary, SDK replay, materialization, and cursor-acknowledgement path for hosted acceptance tests.
     let internal replayCurrentBranchReferenceEventsForHostedTests cancellationToken =
