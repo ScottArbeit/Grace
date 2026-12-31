@@ -184,6 +184,9 @@ module AspireTestHost =
     /// restarts the server with it off or unset (Issue #1248).
     let mutable private contributorOwnedWorkEnabledAtStart = Some true
 
+    /// Environment variables that replace Grace.Server's usual ones at its next start. None leaves a variable out.
+    let mutable private environmentChangesAtStart: (string * string option) list = []
+
     /// Stops the active test-only description-clear listener before a subsequent test creates a fresh listener for the same run port.
     let private stopDescriptionClearPreAppendTestGate () =
         match sharedDescriptionClearPreAppendTestGate with
@@ -2125,6 +2128,11 @@ module AspireTestHost =
                     Grace.Actors.LibraryTransfer.ExpiredWindowRepositoryIdVariable,
                     $"{libraryUploadExpiredRepositoryId:D};{libraryUploadSecondExpiredRepositoryId:D}@2;{libraryUploadPreparedAgainRepositoryId:D};{libraryUploadRejectedAfterExpiryRepositoryId:D}"
                 )
+                .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
+                    for name, value in environmentChangesAtStart do
+                        match value with
+                        | Some value -> context.EnvironmentVariables[name] <- value
+                        | None -> context.EnvironmentVariables.Remove(name) |> ignore)
             |> ignore
 
             configurePeer builder graceServerResource runId withPeer
@@ -2741,6 +2749,17 @@ module AspireTestHost =
             contributorOwnedWorkEnabledAtStart <- enabled
             do! restartGraceServerAsync state restartContext
         }
+
+    /// Restarts Grace.Server with these environment variables changed, until the next call. None leaves a variable out, and
+    /// an empty list restores the usual ones.
+    let restartGraceServerWithEnvironmentAsync (state: TestHostState) (changes: (string * string option) list) (restartContext: string) =
+        task {
+            environmentChangesAtStart <- changes
+            do! restartGraceServerAsync state restartContext
+        }
+
+    /// Reads the console output Aspire has kept for Grace.Server, which can include earlier starts.
+    let readGraceServerConsoleLinesAsync (state: TestHostState) = getResourceLogsAsync state.App graceServerResourceName
 
     /// Stops Grace.Server and does not return until Aspire observes a terminal non-running resource state.
     let stopGraceServerAsync (state: TestHostState) (stopContext: string) =
