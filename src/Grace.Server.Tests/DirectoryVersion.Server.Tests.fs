@@ -399,7 +399,17 @@ type DirectoryVersionServer() =
     /// Read the stored Save and Promotion by ID so a path lookup cannot hide repeated FileVersions.
     [<Test; NonParallelizable>]
     member _.RebaseAfterFirstPromotionKeepsEachFileOnceOnChildAndMain() =
-        BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+        /// Release the CLI's SQLite handles before each temporary working copy is deleted on Windows.
+        let withWorkingCopy (action: unit -> System.Threading.Tasks.Task<unit>) =
+            BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                task {
+                    try
+                        return! action ()
+                    finally
+                        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                })
+
+        withWorkingCopy (fun () ->
             task {
                 let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
@@ -475,15 +485,19 @@ type DirectoryVersionServer() =
                 let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
                 let main = Array.exactlyOne branches
                 Assert.That(main.BranchName, Is.EqualTo Constants.InitialBranchName)
+                // Keep the files in local status while the new Branch still has no Save of its own.
+                configure main
+                run [| "repository"; "init" |]
+                let! initialized = Grace.CLI.Services.readGraceStatusFile ()
+                Assert.That((Grace.CLI.Services.getRootDirectoryVersion initialized).Files, Has.Count.EqualTo 2)
                 let! child = BranchServerTestHelpers.createBranchAsync repositoryId main "young"
                 configure child
-                run [| "branch"; "save"; "-m"; "Existing files" |]
-                let! before = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
-                Assert.That(before.LatestSave.ReferenceId, Is.Not.EqualTo Guid.Empty)
+                Assert.That(child.LatestSave.ReferenceId, Is.EqualTo Guid.Empty)
+                Assert.That(child.BasedOn.ReferenceId, Is.EqualTo main.LatestPromotion.ReferenceId)
                 let! seed = BranchServerTestHelpers.createBranchAsync repositoryId main "seed"
 
                 do!
-                    BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    withWorkingCopy (fun () ->
                         task {
                             configure seed
                             writeFiles ()
@@ -496,7 +510,8 @@ type DirectoryVersionServer() =
                 run [| "branch"; "rebase" |]
                 let! rebased = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
                 Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo first.LatestPromotion.ReferenceId)
-                Assert.That(rebased.LatestSave.ReferenceId, Is.Not.EqualTo before.LatestSave.ReferenceId)
+                Assert.That(rebased.LatestSave.ReferenceId, Is.Not.EqualTo Guid.Empty)
+                Assert.That(rebased.LatestSave.ReferenceText, Does.StartWith "Save after rebase from")
                 do! checkFiles rebased.LatestSave
                 run [| "branch"; "commit"; "-m"; "Rebased files" |]
                 run [| "branch"; "promote"; "-m"; "Promote young" |]
