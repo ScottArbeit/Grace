@@ -100,9 +100,7 @@ module ValidationCommand =
             new Option<string>(
                 "--status",
                 Required = true,
-                Description =
-                    $"""The validation's result: {listCases<ValidationStatus> ()
-                                                  |> String.concat ", "}.""",
+                Description = $"""The validation's result: {listCases<ValidationStatus>() |> String.concat ", "}.""",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -170,7 +168,7 @@ module ValidationCommand =
         match discriminatedUnionFromString<'T> value with
         | Some case -> Ok case
         | None ->
-            let allowed = listCases<'T> () |> String.concat ", "
+            let allowed = listCases<'T>() |> String.concat ", "
             Error(GraceError.Create $"'{value}' is not a valid value for {optionName}. Valid values: {allowed}." correlationId)
 
     /// Refuses blank text with the given message.
@@ -191,10 +189,7 @@ module ValidationCommand =
 
     /// Writes a line of text for people, and nothing in the JSON and Silent output modes.
     let private writeForPeople parseResult (markup: string) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             AnsiConsole.MarkupLine markup
 
     /// Runs validation-set create with the given service functions, so tests can run it without a server. Every value is
@@ -206,10 +201,7 @@ module ValidationCommand =
         =
         task {
             try
-                if
-                    parseResult |> verbose
-                    && not (parseResult |> json)
-                then
+                if parseResult |> verbose && not (parseResult |> json) then
                     printParseResult parseResult
 
                 let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -224,7 +216,7 @@ module ValidationCommand =
 
                 match definition with
                 | Error error -> return Error error
-                | Ok (eventType, name, version) ->
+                | Ok(eventType, name, version) ->
                     match! PromotionSetCommand.resolveTargetBranchId getBranch Options.branch parseResult graceIds with
                     | Error error -> return Error error
                     | Ok branchId when branchId = BranchId.Empty ->
@@ -232,8 +224,7 @@ module ValidationCommand =
                     | Ok branchId ->
                         let validationSetId = Guid.NewGuid()
 
-                        // Grace Server records a Pass for a Synchronous validation without running anything (Issue #1657), so a
-                        // result recorded by a CI job needs AsyncCallback.
+                        // A CI job records the result for the requested computation attempt.
                         let parameters =
                             Parameters.Validation.CreateValidationSetParameters(
                                 ValidationSetId = validationSetId.ToString(),
@@ -274,8 +265,8 @@ module ValidationCommand =
                                         CorrelationId = returnValue.CorrelationId
                                         Properties = returnValue.Properties
                                     }
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Runs validation-result record with the given service function, so tests can run it without a server.
@@ -285,10 +276,7 @@ module ValidationCommand =
         =
         task {
             try
-                if
-                    parseResult |> verbose
-                    && not (parseResult |> json)
-                then
+                if parseResult |> verbose && not (parseResult |> json) then
                     printParseResult parseResult
 
                 let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -319,7 +307,7 @@ module ValidationCommand =
                 | _, _, _, Error error -> return Error error
                 | Ok _, Ok _, Ok _, Ok _ when attempt <= 0 ->
                     return Error(GraceError.Create (ValidationResultError.getErrorMessage ValidationResultError.InvalidStepsComputationAttempt) correlationId)
-                | Ok validationSetId, Ok promotionSetId, Ok status, Ok (name, version) ->
+                | Ok validationSetId, Ok promotionSetId, Ok status, Ok(name, version) ->
                     let parameters =
                         Parameters.Validation.RecordValidationResultParameters(
                             ValidationSetId = validationSetId,
@@ -349,8 +337,8 @@ module ValidationCommand =
                             $"[green]Recorded[/] {getDiscriminatedUnionCaseName status} [green]for validation[/] {Markup.Escape name} {Markup.Escape version} [green]of promotion set[/] {promotionSetId}"
 
                         return Ok returnValue
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes validation-set create through the Grace SDK.
