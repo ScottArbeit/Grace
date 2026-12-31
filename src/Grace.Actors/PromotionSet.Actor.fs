@@ -2566,109 +2566,121 @@ module PromotionSet =
                             match! beginRecompute with
                             | Error graceError -> return Error graceError
                             | Ok _ ->
-                                let! conflictResolutionPolicy = this.GetConflictResolutionPolicy()
-                                let! repositoryDto = this.GetRepositoryDto()
-
-                                let orderedSteps = promotionSetDto.Steps |> List.sortBy (fun step -> step.Order)
-
                                 let computedSteps = ResizeArray<PromotionSetStep>()
-                                // Lives only for this computation, so a retry or a restart loads everything again.
-                                let treesInMemory = Dictionary<DirectoryVersionId, DirectorySnapshot>()
                                 // A successful recomputation can still have discarded the caller's decisions.
                                 let mutable staleDecisions = manualResolution.IsSome && inspectedInputs.IsNone
                                 let staleMessage = "The receiving Branch or conflict inputs changed. Your decisions were not applied."
                                 let mutable recomputeFailure: RecomputeFailure option = Option.None
-                                let mutable currentHeadDirectoryVersionId = targetBaseDirectoryVersionId
-                                let mutable index = 0
-                                let recomputeStopwatch = Stopwatch.StartNew()
 
-                                if orderedSteps.Length > maxStepsPerRecompute then
-                                    recomputeFailure <-
-                                        Option.Some(Failed($"Recompute exceeded configured step budget ({orderedSteps.Length} > {maxStepsPerRecompute})."))
+                                // Only computation can become RecomputeFailed. A terminal save may already have committed.
+                                try
+                                    let! conflictResolutionPolicy = this.GetConflictResolutionPolicy()
+                                    let! repositoryDto = this.GetRepositoryDto()
 
-                                while index < orderedSteps.Length && recomputeFailure.IsNone do
-                                    if recomputeStopwatch.ElapsedMilliseconds > int64 maxTotalTimeMilliseconds then
+                                    let orderedSteps = promotionSetDto.Steps |> List.sortBy (fun step -> step.Order)
+
+                                    // Lives only for this computation, so a retry or a restart loads everything again.
+                                    let treesInMemory = Dictionary<DirectoryVersionId, DirectorySnapshot>()
+                                    let mutable currentHeadDirectoryVersionId = targetBaseDirectoryVersionId
+                                    let mutable index = 0
+                                    let recomputeStopwatch = Stopwatch.StartNew()
+
+                                    if orderedSteps.Length > maxStepsPerRecompute then
                                         recomputeFailure <-
-                                            Option.Some(
-                                                Failed(
-                                                    $"Recompute exceeded total time budget ({recomputeStopwatch.ElapsedMilliseconds} ms > {maxTotalTimeMilliseconds} ms)."
+                                            Option.Some(Failed($"Recompute exceeded configured step budget ({orderedSteps.Length} > {maxStepsPerRecompute})."))
+
+                                    while index < orderedSteps.Length && recomputeFailure.IsNone do
+                                        if recomputeStopwatch.ElapsedMilliseconds > int64 maxTotalTimeMilliseconds then
+                                            recomputeFailure <-
+                                                Option.Some(
+                                                    Failed(
+                                                        $"Recompute exceeded total time budget ({recomputeStopwatch.ElapsedMilliseconds} ms > {maxTotalTimeMilliseconds} ms)."
+                                                    )
                                                 )
-                                            )
 
-                                    let currentStep = orderedSteps[index]
-                                    let stepStopwatch = Stopwatch.StartNew()
-                                    let! hydratedStepResult = this.HydrateStepProvenance currentStep
+                                        let currentStep = orderedSteps[index]
+                                        let stepStopwatch = Stopwatch.StartNew()
+                                        let! hydratedStepResult = this.HydrateStepProvenance currentStep
 
-                                    match hydratedStepResult with
-                                    | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
-                                    | Ok hydratedStep ->
-                                        let computedAgainstBaseDirectoryVersionId = currentHeadDirectoryVersionId
-
-                                        let! manualDecisionsForStep =
-                                            match manualResolution, inspectedInputs with
-                                            | Some(resolvedStepId, decisions), Some inputs when resolvedStepId = hydratedStep.StepId ->
-                                                this.CurrentDecisions(inputs, hydratedStep, computedAgainstBaseDirectoryVersionId, decisions)
-                                            | _ -> Task.FromResult Option.None
-
-                                        match manualResolution with
-                                        | Some(stepId, _) when stepId = hydratedStep.StepId -> staleDecisions <- manualDecisionsForStep.IsNone
-                                        | _ -> ()
-
-                                        if manualDecisionsForStep.IsSome then
-                                            for pair in inspectedTrees do
-                                                treesInMemory[pair.Key] <- pair.Value
-
-                                        let hasManualOverride =
-                                            manualDecisionsForStep
-                                            |> Option.defaultValue []
-                                            |> List.exists (fun decision -> decision.Accepted && decision.OverrideContentArtifactId.IsSome)
-
-                                        let! manualOverrideValidation =
-                                            if hasManualOverride then
-                                                this.ValidateManualOverrideArtifacts(manualDecisionsForStep |> Option.defaultValue [], metadata)
-                                            else
-                                                Task.FromResult(Ok())
-
-                                        match manualOverrideValidation with
+                                        match hydratedStepResult with
                                         | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
-                                        | Ok() ->
-                                            let! stepComputationResult =
-                                                this.ComputeAppliedDirectoryVersionForStep(
-                                                    hydratedStep,
-                                                    treesInMemory,
-                                                    computedAgainstBaseDirectoryVersionId,
-                                                    conflictResolutionPolicy,
-                                                    manualDecisionsForStep,
-                                                    repositoryDto,
-                                                    metadata
+                                        | Ok hydratedStep ->
+                                            let computedAgainstBaseDirectoryVersionId = currentHeadDirectoryVersionId
+
+                                            let! manualDecisionsForStep =
+                                                match manualResolution, inspectedInputs with
+                                                | Some(resolvedStepId, decisions), Some inputs when resolvedStepId = hydratedStep.StepId ->
+                                                    this.CurrentDecisions(inputs, hydratedStep, computedAgainstBaseDirectoryVersionId, decisions)
+                                                | _ -> Task.FromResult Option.None
+
+                                            match manualResolution with
+                                            | Some(stepId, _) when stepId = hydratedStep.StepId -> staleDecisions <- manualDecisionsForStep.IsNone
+                                            | _ -> ()
+
+                                            if manualDecisionsForStep.IsSome then
+                                                for pair in inspectedTrees do
+                                                    treesInMemory[pair.Key] <- pair.Value
+
+                                            let hasManualOverride =
+                                                manualDecisionsForStep
+                                                |> Option.defaultValue []
+                                                |> List.exists (fun decision -> decision.Accepted && decision.OverrideContentArtifactId.IsSome)
+
+                                            let! manualOverrideValidation =
+                                                if hasManualOverride then
+                                                    this.ValidateManualOverrideArtifacts(manualDecisionsForStep |> Option.defaultValue [], metadata)
+                                                else
+                                                    Task.FromResult(Ok())
+
+                                            match manualOverrideValidation with
+                                            | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
+                                            | Ok() ->
+                                                let! stepComputationResult =
+                                                    this.ComputeAppliedDirectoryVersionForStep(
+                                                        hydratedStep,
+                                                        treesInMemory,
+                                                        computedAgainstBaseDirectoryVersionId,
+                                                        conflictResolutionPolicy,
+                                                        manualDecisionsForStep,
+                                                        repositoryDto,
+                                                        metadata
+                                                    )
+
+                                                match stepComputationResult with
+                                                | Ok(appliedDirectoryVersionId, conflictStatus, conflictArtifactId) ->
+                                                    let computedStep =
+                                                        { hydratedStep with
+                                                            ComputedAgainstBaseDirectoryVersionId = computedAgainstBaseDirectoryVersionId
+                                                            AppliedDirectoryVersionId = appliedDirectoryVersionId
+                                                            ConflictSummaryArtifactId = conflictArtifactId
+                                                            ConflictStatus = conflictStatus
+                                                        }
+
+                                                    computedSteps.Add(computedStep)
+                                                    currentHeadDirectoryVersionId <- computedStep.AppliedDirectoryVersionId
+                                                | Error stepFailure -> recomputeFailure <- Option.Some stepFailure
+
+                                        if
+                                            recomputeFailure.IsNone
+                                            && stepStopwatch.ElapsedMilliseconds > int64 maxStepTimeMilliseconds
+                                        then
+                                            recomputeFailure <-
+                                                Option.Some(
+                                                    Failed(
+                                                        $"Step {currentStep.StepId} exceeded step time budget ({stepStopwatch.ElapsedMilliseconds} ms > {maxStepTimeMilliseconds} ms)."
+                                                    )
                                                 )
 
-                                            match stepComputationResult with
-                                            | Ok(appliedDirectoryVersionId, conflictStatus, conflictArtifactId) ->
-                                                let computedStep =
-                                                    { hydratedStep with
-                                                        ComputedAgainstBaseDirectoryVersionId = computedAgainstBaseDirectoryVersionId
-                                                        AppliedDirectoryVersionId = appliedDirectoryVersionId
-                                                        ConflictSummaryArtifactId = conflictArtifactId
-                                                        ConflictStatus = conflictStatus
-                                                    }
+                                        index <- index + 1
+                                with ex ->
+                                    recomputeFailure <- Some(Failed "An unexpected error interrupted PromotionSet recomputation. Try again.")
 
-                                                computedSteps.Add(computedStep)
-                                                currentHeadDirectoryVersionId <- computedStep.AppliedDirectoryVersionId
-                                            | Error stepFailure -> recomputeFailure <- Option.Some stepFailure
-
-                                    if
-                                        recomputeFailure.IsNone
-                                        && stepStopwatch.ElapsedMilliseconds > int64 maxStepTimeMilliseconds
-                                    then
-                                        recomputeFailure <-
-                                            Option.Some(
-                                                Failed(
-                                                    $"Step {currentStep.StepId} exceeded step time budget ({stepStopwatch.ElapsedMilliseconds} ms > {maxStepTimeMilliseconds} ms)."
-                                                )
-                                            )
-
-                                    index <- index + 1
+                                    log.LogError(
+                                        ex,
+                                        "PromotionSet {PromotionSetId} recomputation failed. CorrelationId: {CorrelationId}",
+                                        promotionSetDto.PromotionSetId,
+                                        metadata.CorrelationId
+                                    )
 
                                 match recomputeFailure with
                                 | Option.None ->

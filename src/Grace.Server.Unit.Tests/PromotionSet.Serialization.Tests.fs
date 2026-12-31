@@ -409,6 +409,7 @@ type PromotionSetSerializationTests() =
             }
 
         let original, receiving = promotion (), promotion ()
+        let mutable failRepository = false
         let mutable terminal = receiving
         let equivalentRoot = Guid.NewGuid()
 
@@ -465,6 +466,9 @@ type PromotionSetSerializationTests() =
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedRepositoryActor> turns grainId
                         <| ActorTestHarness.dispatchProxy<IRepositoryActor>(fun _ _ ->
+                            if failRepository then
+                                failwith "private repository detail"
+
                             box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with ObjectStorageProvider = ObjectStorageProvider.Unknown }))
                     )
                 elif kind = typeof<IReferenceActor> then
@@ -641,6 +645,65 @@ type PromotionSetSerializationTests() =
                         state[3].BlockedDetails
                         |> System.Text.Json.Serialization.Skippable.toOption
                         |> Option.get
+
+                    // Replay the same saved block for each command. The first Repository read after the start fails.
+                    if scenario = "binary" then
+                        let baseline = document.Document
+                        let retry = PromotionSetCommand.RecomputeStepsIfStale Option.None
+
+                        let commands =
+                            [
+                                "recompute", retry
+                                "inputs", PromotionSetCommand.UpdateInputPromotions pointers
+                                "apply", PromotionSetCommand.Apply([], Option.None)
+                                "resolve", PromotionSetCommand.ResolveConflicts(details.StepId, "first", [])
+                            ]
+
+                        // A lost reply can follow either committed write. Never append another outcome in response.
+                        for lostAt in [ 5; 6 ] do
+                            document.Document <- baseline
+                            let! subject = activate ()
+                            let mutable attempts = 0
+                            document.BeforeCommit <- fun _ -> attempts <- attempts + 1
+
+                            document.AfterCommit <-
+                                fun events ->
+                                    if events.Count = lostAt then
+                                        raise (TimeoutException("lost reply"))
+
+                            let! answer = subject.Handle retry (EventMetadata.New "uncertain" "tester")
+                            document.BeforeCommit <- ignore
+                            document.AfterCommit <- ignore
+                            Assert.That(Result.isError answer, Is.True)
+                            Assert.That(attempts, Is.EqualTo(lostAt - 4))
+                            let saved = document.Activate().State
+                            Assert.That(saved.Count, Is.EqualTo lostAt)
+                            Assert.That(saved[lostAt - 1].Event, Is.EqualTo state[lostAt - 3].Event)
+
+                        for label, command in commands do
+                            document.Document <- baseline
+                            let! subject = activate ()
+                            failRepository <- true
+                            let! answer = subject.Handle command (EventMetadata.New label "tester")
+                            failRepository <- false
+                            let history = document.Activate().State
+                            let offset = if label = "inputs" then 5 else 4
+                            Assert.That(history.Count, Is.EqualTo(offset + 2), label)
+                            Assert.That(history[offset].Event, Is.EqualTo(RecomputeStarted Guid.Empty), label)
+
+                            match history[offset + 1].Event, answer with
+                            | RecomputeFailed(reason, terminalId), Error error ->
+                                Assert.That(terminalId, Is.EqualTo Guid.Empty)
+                                Assert.That(reason, Is.EqualTo error.Error)
+                                Assert.That(reason, Does.Contain("unexpected").And.Not.Contain("private"))
+                            | _ -> Assert.Fail($"Expected a saved computation failure for {label}.")
+
+                            let! _ = subject.Handle retry (EventMetadata.New ("retry-" + label) "tester")
+                            let saved = document.Activate().State
+                            Assert.That(saved.Count, Is.EqualTo(history.Count + 2), label)
+                            Assert.That(saved[saved.Count - 1].Event, Is.EqualTo state[3].Event, label)
+
+                        document.Document <- baseline
 
                     let readDetails index =
                         use json = JsonDocument.Parse(unbox<string> document.Document.Value)
