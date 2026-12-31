@@ -2151,6 +2151,128 @@ module Services =
     /// Coordinates local file version identity behavior for this CLI command path.
     let internal localFileVersionIdentity (fileVersion: LocalFileVersion) = fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash
 
+    /// Charge original bytes before compression. An oversized file uses the entire allowance.
+    let private uploadByteLimit = 4L * 1024L * 1024L
+
+    /// Limit concurrent operations by size. Only metadata may overlap beyond the byte allowance.
+    type internal UploadAdmission(maximumConcurrent: int, minimumConcurrent: int) =
+        let admission = new SemaphoreSlim(1, 1)
+        let syncRoot = obj ()
+        let mutable bytes = 0L
+        let mutable files = 0
+        let mutable waiting = None
+
+        /// Only the first queued file waits for space, so small files cannot starve a larger one.
+        let reserve size (ct: CancellationToken) =
+            task {
+                do! admission.WaitAsync(ct)
+
+                try
+                    let mutable reserved = false
+
+                    while not reserved do
+                        let ready =
+                            lock syncRoot (fun () ->
+                                if
+                                    files < maximumConcurrent
+                                    && (files < minimumConcurrent || bytes + size <= uploadByteLimit)
+                                then
+                                    files <- files + 1
+                                    bytes <- bytes + size
+                                    reserved <- true
+                                    Task.CompletedTask
+                                else
+                                    let changed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                                    waiting <- Some changed
+                                    changed.Task)
+
+                        do! ready.WaitAsync(ct)
+                finally
+                    admission.Release() |> ignore
+            }
+
+        /// Return space even when a metadata request or upload fails or is cancelled.
+        let release size =
+            lock syncRoot (fun () ->
+                files <- files - 1
+                bytes <- bytes - size
+
+                match waiting with
+                | Some changed ->
+                    waiting <- None
+                    changed.SetResult()
+                | None -> ())
+
+        /// Keep the reservation until the operation finishes, including any SDK retries.
+        member _.Run(size: int64, ct: CancellationToken, upload: unit -> Task<'T>) =
+            task {
+                let charge = Math.Clamp(size, 1L, uploadByteLimit)
+                do! reserve charge ct
+
+                try
+                    ct.ThrowIfCancellationRequested()
+                    return! upload ()
+                finally
+                    release charge
+            }
+
+        interface IDisposable with
+            member _.Dispose() = admission.Dispose()
+
+    /// All whole-file writes share the strict byte limit, including oversized files running alone.
+    type internal WholeFileUploadLimit(maximumFiles: int) =
+        inherit UploadAdmission(maximumFiles, 0)
+
+        /// Pass the command or parent loop's cancellation token to each parallel loop.
+        member _.Options(ct: CancellationToken) = ParallelOptions(MaxDegreeOfParallelism = maximumFiles, CancellationToken = ct)
+
+        /// Wait for capacity across all groups before checking Watch confidence or calling storage.
+        member this.UploadGroup
+            (ct: CancellationToken)
+            (metadata: List<UploadMetadata>)
+            (findFile: UploadMetadata -> FileVersion)
+            (upload: FileVersion -> UploadMetadata -> Task<unit>)
+            =
+            Parallel.ForEachAsync(
+                metadata,
+                this.Options(ct),
+                fun item token ->
+                    let file = findFile item
+                    ValueTask(this.Run(file.Size, token, (fun () -> upload file item)))
+            )
+
+        /// Reserve group bytes before fetching metadata and keep them until the last file finishes.
+        /// Allow two groups to overlap so the next metadata request can run while a large group drains.
+        static member ForEachGroup
+            (
+                groups: seq<'T array>,
+                fileSize: 'T -> int64,
+                workers: int,
+                cancellationToken: CancellationToken,
+                processGroup: WholeFileUploadLimit -> 'T array -> CancellationToken -> ValueTask
+            ) =
+            task {
+                let groupCount = min 16 workers
+                // The original nested loops ran at most workers squared files, with 32 files per group.
+                let fileCount = int (min (int64 groupCount * 32L) (int64 workers * int64 workers))
+                use files = new WholeFileUploadLimit(fileCount)
+                use metadata = new UploadAdmission(groupCount, 2)
+                let options = ParallelOptions(MaxDegreeOfParallelism = groupCount, CancellationToken = cancellationToken)
+
+                do!
+                    Parallel.ForEachAsync(
+                        groups,
+                        options,
+                        fun group token ->
+                            // Clamp before summing so even several Int64.MaxValue files cannot overflow.
+                            let size =
+                                group
+                                |> Array.sumBy (fun file -> Math.Clamp(fileSize file, 1L, uploadByteLimit))
+
+                            ValueTask(metadata.Run(size, token, fun () -> task { do! processGroup files group token }))
+                    )
+            }
+
     /// The error an upload returns when the caller stopped trusting it before a write.
     let private uploadConfidenceLostError correlationId = GraceError.Create "Watch confidence lost before file-content upload." correlationId
 
@@ -2158,50 +2280,50 @@ module Services =
     /// the CLI before each `saveFile` call; a refusal skips that call and fails the upload. `saveFile` may await a blob
     /// existence check before it writes, and is not asked again.
     let internal uploadWholeFilesToAzureBlobStorageWithClients
+        (cancellationToken: CancellationToken)
         (stillAllowed: unit -> bool)
         (getUploadMetadata: GetUploadMetadataForFilesParameters -> Task<GraceResult<List<UploadMetadata>>>)
         (saveFile: RepositoryId -> FileVersion -> Uri -> CorrelationId -> Task<GraceResult<string>>)
         (parameters: GetUploadMetadataForFilesParameters)
         =
         task {
-            //logToAnsiConsole Colors.Verbose $"Uploading {fileVersions.Count()} files to object storage."
+            cancellationToken.ThrowIfCancellationRequested()
+
             if parameters.FileVersions.Count() > 0 then
                 match! getUploadMetadata parameters with
                 | Ok graceReturnValue ->
                     let filesToUpload = graceReturnValue.ReturnValue
                     let errors = ConcurrentQueue<GraceError>()
 
+                    use limit = new WholeFileUploadLimit(Constants.ParallelOptions.MaxDegreeOfParallelism)
+
                     do!
-                        Parallel.ForEachAsync(
-                            filesToUpload,
-                            Constants.ParallelOptions,
-                            (fun uploadMetadata ct ->
-                                ValueTask(
-                                    task {
-                                        let fileVersion = findFileVersionForUploadMetadata parameters.FileVersions uploadMetadata
+                        limit.UploadGroup
+                            cancellationToken
+                            filesToUpload
+                            (findFileVersionForUploadMetadata parameters.FileVersions)
+                            (fun fileVersion uploadMetadata ->
+                                task {
+                                    if not (stillAllowed ()) then
+                                        errors.Enqueue(uploadConfidenceLostError parameters.CorrelationId)
+                                    else
+                                        match!
+                                            saveFile
+                                                (RepositoryId.Parse(parameters.RepositoryId))
+                                                fileVersion
+                                                (uploadMetadata.BlobUriWithSasToken)
+                                                parameters.CorrelationId
+                                        with
+                                        | Ok _ -> ()
+                                        | Error error ->
+                                            reportFileError
+                                                $"Error uploading {fileVersion.RelativePath} to object storage: {error.Error}"
+                                                [
+                                                    $"Error uploading {fileVersion.GetObjectFileName} to object storage: {error.Error}"
+                                                ]
 
-                                        if not (stillAllowed ()) then
-                                            errors.Enqueue(uploadConfidenceLostError parameters.CorrelationId)
-                                        else
-                                            match!
-                                                saveFile
-                                                    (RepositoryId.Parse(parameters.RepositoryId))
-                                                    fileVersion
-                                                    (uploadMetadata.BlobUriWithSasToken)
-                                                    parameters.CorrelationId
-                                            with
-                                            | Ok _ -> ()
-                                            | Error error ->
-                                                reportFileError
-                                                    $"Error uploading {fileVersion.RelativePath} to object storage: {error.Error}"
-                                                    [
-                                                        $"Error uploading {fileVersion.GetObjectFileName} to object storage: {error.Error}"
-                                                    ]
-
-                                                errors.Enqueue(error)
-                                    }
-                                ))
-                        )
+                                            errors.Enqueue(error)
+                                })
 
                     if errors |> Seq.isEmpty then
                         return Ok(GraceReturnValue.Create parameters.FileVersions parameters.CorrelationId)
@@ -2218,11 +2340,17 @@ module Services =
         }
 
     /// Uploads whole files to the configured object storage, asking `stillAllowed` before each blob write.
-    let private uploadWholeFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
+    let private uploadWholeFilesToObjectStorageWhile cancellationToken (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
         match Current().ObjectStorageProvider with
         | AzureBlobStorage ->
-            uploadWholeFilesToAzureBlobStorageWithClients stillAllowed Storage.GetUploadMetadataForFiles Storage.SaveFileToObjectStorage parameters
+            uploadWholeFilesToAzureBlobStorageWithClients
+                cancellationToken
+                stillAllowed
+                Storage.GetUploadMetadataForFiles
+                Storage.SaveFileToObjectStorage
+                parameters
         | provider -> Task.FromResult(Error(GraceError.Create (unsupportedStorageMessage provider) parameters.CorrelationId))
+
 
     /// Carries the parsed values consumed by the copy storage command handler.
     let private copyStorageParameters (source: GetUploadMetadataForFilesParameters) (fileVersions: FileVersion array) =
@@ -2374,10 +2502,23 @@ module Services =
     /// Uploads new or changed files to object storage while `stillAllowed` holds, checking it in the CLI before each
     /// SDK call that uploads a file or writes a blob or manifest step.
     let internal uploadFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
-        uploadFilesToObjectStorageWithStorageClientsWhile stillAllowed ManifestUpload.serverClient uploadWholeFilesToObjectStorageWhile parameters
+        uploadFilesToObjectStorageWithStorageClientsWhile
+            stillAllowed
+            ManifestUpload.serverClient
+            (uploadWholeFilesToObjectStorageWhile CancellationToken.None)
+            parameters
 
-    /// Uploads all new or changed files from a directory to object storage.
-    let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) = uploadFilesToObjectStorageWhile (fun () -> true) parameters
+    /// Pass command cancellation through the same provider and manifest checks as Watch.
+    let internal uploadFilesToObjectStorageWithCancellation cancellationToken (parameters: GetUploadMetadataForFilesParameters) =
+        uploadFilesToObjectStorageWithStorageClientsWhile
+            (fun () -> true)
+            ManifestUpload.serverClient
+            (uploadWholeFilesToObjectStorageWhile cancellationToken)
+            parameters
+
+    /// Uploads new or changed files for callers without a command cancellation token.
+    let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
+        uploadFilesToObjectStorageWithCancellation CancellationToken.None parameters
 
     /// Reads uploaded file version identity data needed by the command workflow without changing remote state.
     let private uploadedFileVersionIdentity (fileVersion: FileVersion) = (fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash)

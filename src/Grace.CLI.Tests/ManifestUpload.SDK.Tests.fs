@@ -49,8 +49,7 @@ type ManifestUploadSdkTests() =
         Array.init chunkCount (fun index ->
             let chunk = Array.append body ending
 
-            BitConverter.TryWriteBytes(Span<byte>(chunk), index)
-            |> ignore
+            BitConverter.TryWriteBytes(Span<byte>(chunk), index) |> ignore
 
             chunk)
         |> Array.concat
@@ -315,13 +314,7 @@ type ManifestUploadSdkTests() =
                 ContentReference = FileContentReference.WholeFileContent
             }
 
-        let matchedFileVersion =
-            Services.findFileVersionForUploadMetadata
-                [|
-                    firstFileVersion
-                    secondFileVersion
-                |]
-                uploadMetadata
+        let matchedFileVersion = Services.findFileVersionForUploadMetadata [| firstFileVersion; secondFileVersion |] uploadMetadata
 
         Assert.That(matchedFileVersion, Is.EqualTo(secondFileVersion))
 
@@ -463,11 +456,7 @@ type ManifestUploadSdkTests() =
 
                     Assert.That(uploadedBlocks.Keys, Is.EquivalentTo(confirmedBlocks.Keys))
 
-                    Assert.That(
-                        uploadedBlocks.Values
-                        |> Seq.forall (fun bytes -> bytes.Length > 0),
-                        Is.True
-                    )
+                    Assert.That(uploadedBlocks.Values |> Seq.forall (fun bytes -> bytes.Length > 0), Is.True)
 
                     Assert.That(confirmedBlocks.Values |> Seq.sumBy Array.length, Is.Zero, "Confirm must not transmit the uploaded bytes again.")
 
@@ -483,7 +472,8 @@ type ManifestUploadSdkTests() =
                         Is.True
                     )
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that small source file uses whole file content without starting manifest session.
@@ -531,18 +521,15 @@ type ManifestUploadSdkTests() =
                     Assert.That(uploadResult.Manifest, Is.EqualTo(None))
                     Assert.That(uploadResult.UploadSessionId, Is.EqualTo(None))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that large compressed text uses manifest upload by default policy.
     [<Test>]
     member _.LargeCompressedTextUsesManifestUploadByDefaultPolicy() =
         task {
-            let payload =
-                ManifestUploadSdkTests.TextLikePseudoRandomBytes(
-                    int ManifestEligibilityPolicy.Default.ThresholdBytes
-                    + 65536
-                )
+            let payload = ManifestUploadSdkTests.TextLikePseudoRandomBytes(int ManifestEligibilityPolicy.Default.ThresholdBytes + 65536)
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-large-text-{Guid.NewGuid():N}.txt")
             let correlationId = "corr-sdk-manifest-large-text"
@@ -590,7 +577,8 @@ type ManifestUploadSdkTests() =
                     Assert.That(uploadResult.Manifest, Is.Not.EqualTo(None))
                     Assert.That(uploadResult.UploadSessionId, Is.Not.EqualTo(None))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that upload files to object storage falls back only for non manifest results.
@@ -643,15 +631,7 @@ type ManifestUploadSdkTests() =
             | Ok returnValue ->
                 Assert.That(returnValue.ReturnValue, Is.EquivalentTo([| manifestFile; ineligibleFile |]))
 
-                Assert.That(
-                    manifestAttempts,
-                    Is.EquivalentTo(
-                        [|
-                            manifestFile.RelativePath
-                            ineligibleFile.RelativePath
-                        |]
-                    )
-                )
+                Assert.That(manifestAttempts, Is.EquivalentTo([| manifestFile.RelativePath; ineligibleFile.RelativePath |]))
 
                 Assert.That(wholeFileFallbacks.Count, Is.EqualTo(1))
                 Assert.That(wholeFileFallbacks[0].Length, Is.EqualTo(1))
@@ -778,7 +758,8 @@ type ManifestUploadSdkTests() =
                     Assert.That(uploadedBlocks.Count, Is.EqualTo(plan.ContentBlockUploads.Length - 1))
                     Assert.That(returnValue.ReturnValue.UploadedBlockCount, Is.EqualTo(uploadedBlocks.Count))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that manifest upload claims whole one chunk candidate when discovery policy allows it.
@@ -786,7 +767,7 @@ type ManifestUploadSdkTests() =
     member _.ManifestUploadClaimsWholeOneChunkCandidateWhenDiscoveryPolicyAllowsIt() =
         task {
             // Twelve zero-filled chunks fill the first block, so the short last chunk is a block of its own.
-            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 12 + 4096)
+            let payload = Array.zeroCreate<byte>(RabinChunking.MaximumChunkSize * 12 + 4096)
             payload[payload.Length - 1] <- 9uy
 
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-one-chunk-reuse-{Guid.NewGuid():N}.bin")
@@ -903,7 +884,8 @@ type ManifestUploadSdkTests() =
                     Assert.That(uploadedBlocks.ContainsKey claimedBlock.Address, Is.False)
                     Assert.That(uploadedBlocks.Count, Is.EqualTo(plan.ContentBlockUploads.Length - 1))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that manifest upload uploads block when reuse claim covers only partial window.
@@ -1016,7 +998,8 @@ type ManifestUploadSdkTests() =
                     Assert.That(uploadedBlocks.Count, Is.EqualTo(plan.ContentBlockUploads.Length))
                     Assert.That(returnValue.ReturnValue.UploadedBlockCount, Is.EqualTo(uploadedBlocks.Count))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that manifest upload treats discovery failure as non authoritative and uploads blocks.
@@ -1083,7 +1066,8 @@ type ManifestUploadSdkTests() =
                     Assert.That(claimedReuse, Is.False)
                     Assert.That(uploadedBlocks.Count, Is.EqualTo(plan.ContentBlockUploads.Length))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that manifest upload duplicates discovery candidates below minimum reuse run length.
@@ -1181,7 +1165,8 @@ type ManifestUploadSdkTests() =
                     Assert.That(uploadedBlocks.ContainsKey candidateBlock.Address, Is.True)
                     Assert.That(uploadedBlocks.Count, Is.EqualTo(plan.ContentBlockUploads.Length))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// A file the server already stores must send nothing, however many blocks it has. Discovery accepts a bounded number of
@@ -1220,9 +1205,7 @@ type ManifestUploadSdkTests() =
                 let plan = LocalPlanner.analyzeFile request.PlannerOptions tempPath
                 let storagePoolId = StoragePoolId $"{request.RepositoryId}"
 
-                let storedBlocks =
-                    plan.Blocks
-                    |> Array.distinctBy (fun block -> block.Address)
+                let storedBlocks = plan.Blocks |> Array.distinctBy (fun block -> block.Address)
 
                 Assert.That(storedBlocks.Length, Is.GreaterThan(MaxDiscoveryKeyChunkAddresses), "The file must need more than one discovery request.")
                 Assert.That(plan.Blocks.Length, Is.GreaterThan(storedBlocks.Length), "The file must repeat some blocks.")
@@ -1239,9 +1222,7 @@ type ManifestUploadSdkTests() =
                                 // Like the server, return every stored block that contains any requested chunk.
                                 let candidates =
                                     storedBlocks
-                                    |> Array.filter (fun block ->
-                                        block.ChunkAddresses
-                                        |> Array.exists requested.Contains)
+                                    |> Array.filter (fun block -> block.ChunkAddresses |> Array.exists requested.Contains)
                                     |> Array.map (fun block ->
                                         {
                                             StoragePoolId = storagePoolId
@@ -1279,14 +1260,12 @@ type ManifestUploadSdkTests() =
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         ClaimReuseRanges =
                             fun parameters ->
-                                let addresses =
-                                    parameters.Hints
-                                    |> Array.map (fun hint -> hint.ContentBlockAddress)
+                                let addresses = parameters.Hints |> Array.map (fun hint -> hint.ContentBlockAddress)
 
-                                if latestDiscovery.Value.OperationId
-                                   <> parameters.DiscoveryOperationId
-                                   || addresses
-                                      |> Array.exists claimedAddresses.Contains then
+                                if
+                                    latestDiscovery.Value.OperationId <> parameters.DiscoveryOperationId
+                                    || addresses |> Array.exists claimedAddresses.Contains
+                                then
                                     rejectedClaims <- rejectedClaims + 1
                                     Task.FromResult(Error(GraceError.Create "reuse claim rejected" correlationId))
                                 else
@@ -1330,24 +1309,15 @@ type ManifestUploadSdkTests() =
                     Assert.That(rejectedClaims, Is.Zero)
                     Assert.That(requestSizes, Is.All.LessThanOrEqualTo(MaxDiscoveryKeyChunkAddresses))
 
-                    Assert.That(
-                        claimedAddresses,
-                        Is.EquivalentTo(
-                            storedBlocks
-                            |> Array.map (fun block -> block.Address)
-                        )
-                    )
+                    Assert.That(claimedAddresses, Is.EquivalentTo(storedBlocks |> Array.map (fun block -> block.Address)))
 
                     Assert.That(
-                        finalized.Value.Blocks
-                        |> Seq.map (fun block -> block.Address, block.Offset),
-                        Is.EqualTo(
-                            plan.Blocks
-                            |> Array.map (fun block -> block.Address, block.Offset)
-                        )
+                        finalized.Value.Blocks |> Seq.map (fun block -> block.Address, block.Offset),
+                        Is.EqualTo(plan.Blocks |> Array.map (fun block -> block.Address, block.Offset))
                     )
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// One block fails while others are being sent. The blocks in flight finish, no new block starts, the first failure is the
@@ -1395,16 +1365,17 @@ type ManifestUploadSdkTests() =
                                     let order =
                                         lock gate (fun () ->
                                             started.Add parameters.ContentBlockAddress
-                                            if started.Count = 4 then allInFlight.TrySetResult() |> ignore
+
+                                            if started.Count = 4 then
+                                                allInFlight.TrySetResult() |> ignore
+
                                             started.Count)
 
                                     do! allInFlight.Task.WaitAsync(TimeSpan.FromSeconds 30.0)
 
                                     if order = 2 then
                                         // Let this failure reach the SDK before the other blocks finish.
-                                        Task
-                                            .Delay(200)
-                                            .ContinueWith(fun (_: Task) -> releaseOthers.TrySetResult())
+                                        Task.Delay(200).ContinueWith(fun (_: Task) -> releaseOthers.TrySetResult())
                                         |> ignore
 
                                         return Error(GraceError.Create "first failure" correlationId)
@@ -1435,7 +1406,8 @@ type ManifestUploadSdkTests() =
                 Assert.That(started, Has.Count.EqualTo(4), "No block may start after the first failure.")
                 Assert.That(confirmed, Is.EquivalentTo([| started[0] |]), "A block already in flight must finish.")
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that manifest upload falls back to uploading blocks when reuse claim is stale.
@@ -1532,7 +1504,8 @@ type ManifestUploadSdkTests() =
                     Assert.That(uploadedBlocks.ContainsKey candidateBlock.Address, Is.True)
                     Assert.That(uploadedBlocks.Count, Is.EqualTo(plan.ContentBlockUploads.Length))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that manifest upload can confirm existing content block placement without new etag.
@@ -1605,7 +1578,8 @@ type ManifestUploadSdkTests() =
                     Assert.That(confirmedBlocks.Values, Is.EquivalentTo(existingPlacements))
                     Assert.That(manifestBlockCount, Is.GreaterThanOrEqualTo(confirmedBlocks.Count))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// A Library retry learns about confirmed A from registration, even though Start only supplies the prepared session.
@@ -1614,7 +1588,7 @@ type ManifestUploadSdkTests() =
     [<TestCase(true, false)>]
     member _.ManifestUploadRetriesOnlyMissingPayloads(sameSession: bool, matchingLength: bool) =
         task {
-            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 12 + 4096)
+            let bytes = Array.zeroCreate<byte>(RabinChunking.MaximumChunkSize * 12 + 4096)
             bytes[bytes.Length - 1] <- 1uy
             let path = Path.Combine(Path.GetTempPath(), $"grace-retry-{Guid.NewGuid():N}.bin")
             let correlationId = "retry"
@@ -1684,11 +1658,7 @@ type ManifestUploadSdkTests() =
                                 decision prepared p.OperationId
                         FinalizeManifest =
                             fun p ->
-                                Assert.That(
-                                    p.Manifest.Blocks
-                                    |> Seq.map (fun block -> block.Address),
-                                    Is.EqualTo(registered)
-                                )
+                                Assert.That(p.Manifest.Blocks |> Seq.map (fun block -> block.Address), Is.EqualTo(registered))
 
                                 decision prepared p.OperationId
                     }
@@ -1710,14 +1680,15 @@ type ManifestUploadSdkTests() =
                     Assert.That(confirmed, Is.EqualTo(expected))
                     Assert.That(response.ReturnValue.UploadedBlockCount, Is.EqualTo(expected.Length))
             finally
-                if File.Exists path then File.Delete path
+                if File.Exists path then
+                    File.Delete path
         }
 
     /// Verifies that manifest upload registers every duplicate block occurrence but uploads payload once.
     [<Test>]
     member _.ManifestUploadRegistersEveryDuplicateBlockOccurrenceButUploadsPayloadOnce() =
         task {
-            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 24)
+            let payload = Array.zeroCreate<byte>(RabinChunking.MaximumChunkSize * 24)
             let tempPath = Path.Combine(Path.GetTempPath(), $"grace-manifest-upload-duplicates-{Guid.NewGuid():N}.bin")
             let correlationId = "corr-sdk-manifest-upload-duplicates"
             let registeredRanges = ResizeArray<ContentBlockAddress * int64 * int64>()
@@ -1785,8 +1756,7 @@ type ManifestUploadSdkTests() =
                     Assert.That(confirmedBlocks, Has.Count.EqualTo(1))
 
                     Assert.That(
-                        registeredRanges
-                        |> Seq.map (fun (_, offset, length) -> offset, length),
+                        registeredRanges |> Seq.map (fun (_, offset, length) -> offset, length),
                         Is.EquivalentTo(
                             [|
                                 0L, int64 RabinChunking.MaximumChunkSize * 12L
@@ -1795,7 +1765,8 @@ type ManifestUploadSdkTests() =
                         )
                     )
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// Verifies that a whole-file upload whose caller loses confidence while the upload metadata is requested starts no blob write.
@@ -1828,14 +1799,19 @@ type ManifestUploadSdkTests() =
                 }
 
             let saveFile (_: RepositoryId) (_: FileVersion) (_: Uri) (_: CorrelationId) =
-                Threading.Interlocked.Increment(&blobWrites)
-                |> ignore
+                Threading.Interlocked.Increment(&blobWrites) |> ignore
 
                 Task.FromResult(Ok(GraceReturnValue.Create "saved" correlationId))
 
             let parameters = ManifestUploadSdkTests.UploadParameters correlationId [| first; second |]
 
-            let! result = Services.uploadWholeFilesToAzureBlobStorageWithClients (fun () -> trusted) getUploadMetadata saveFile parameters
+            let! result =
+                Services.uploadWholeFilesToAzureBlobStorageWithClients
+                    Threading.CancellationToken.None
+                    (fun () -> trusted)
+                    getUploadMetadata
+                    saveFile
+                    parameters
 
             Assert.That(metadataRequests, Is.EqualTo(1))
             Assert.That(blobWrites, Is.EqualTo(0))
@@ -1960,7 +1936,8 @@ type ManifestUploadSdkTests() =
                 | Ok _ -> Assert.Fail("A manifest upload without confidence must fail.")
                 | Error error -> Assert.That(error.Error, Does.Contain("Watch confidence lost before file-content upload."))
             finally
-                if File.Exists(tempPath) then File.Delete(tempPath)
+                if File.Exists(tempPath) then
+                    File.Delete(tempPath)
         }
 
     /// A dropped completion reply must lead back to the same manifest without sending the file twice.
@@ -2022,8 +1999,8 @@ type ManifestUploadSdkTests() =
                     try
                         do! Grace.CLI.Command.LibraryManifestUpload.uploadPrepared client retry configuration operationId prepared "retry.bin" path "retry"
                         return None
-                    with
-                    | :? InvalidOperationException as error -> return Some error.Message
+                    with :? InvalidOperationException as error ->
+                        return Some error.Message
                 }
 
             try
@@ -2046,7 +2023,7 @@ type ManifestUploadSdkTests() =
     member _.LibraryRetryUploadsBlockClaimedByFailedAttempt() =
         task {
             // Twelve zero-filled chunks fill the first ContentBlock and the short last chunk is the second.
-            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 12 + 4096)
+            let bytes = Array.zeroCreate<byte>(RabinChunking.MaximumChunkSize * 12 + 4096)
             bytes[bytes.Length - 1] <- 1uy
             let configuration, operationId, prepared, initialSession = ManifestUploadSdkTests.PreparedLibraryUpload bytes
             let path = Path.GetTempFileName()
@@ -2080,8 +2057,7 @@ type ManifestUploadSdkTests() =
                 File.WriteAllBytes(path, bytes)
 
                 let blocks =
-                    (LocalPlanner.analyzeFile { LocalPlanner.Options.Default with EligibilityPolicy = ManifestUploadSdkTests.BinaryPolicy 1L } path)
-                        .Blocks
+                    (LocalPlanner.analyzeFile { LocalPlanner.Options.Default with EligibilityPolicy = ManifestUploadSdkTests.BinaryPolicy 1L } path).Blocks
 
                 Assert.That(blocks, Has.Length.EqualTo(2))
                 let block0, block1 = blocks[0], blocks[1]
@@ -2199,8 +2175,7 @@ type ManifestUploadSdkTests() =
                                 checkSession p.UploadSessionId p.AuthorizedScope
                                 sent.Add p.ContentBlockAddress
 
-                                if failBlock1
-                                   && p.ContentBlockAddress = block1.Address then
+                                if failBlock1 && p.ContentBlockAddress = block1.Address then
                                     Task.FromResult(Error(GraceError.Create "block 1 upload failed" "retry"))
                                 else
                                     Task.FromResult(Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement p.ContentBlockAddress None) "retry"))
@@ -2238,8 +2213,8 @@ type ManifestUploadSdkTests() =
                         try
                             do! Grace.CLI.Command.LibraryManifestUpload.uploadPrepared client retry configuration operationId prepared "retry.bin" path "retry"
                             return None
-                        with
-                        | :? InvalidOperationException as error -> return Some error.Message
+                        with :? InvalidOperationException as error ->
+                            return Some error.Message
                     }
 
                 let! first = attempt false
@@ -2260,14 +2235,8 @@ type ManifestUploadSdkTests() =
                 Assert.That(discoveries, Is.Unique)
 
                 Assert.That(
-                    claims
-                    |> Seq.map (fun (_, discoveryId, accepted) -> discoveryId, accepted),
-                    Is.EqualTo(
-                        [|
-                            discoveries[0], true
-                            discoveries[1], false
-                        |]
-                    ),
+                    claims |> Seq.map (fun (_, discoveryId, accepted) -> discoveryId, accepted),
+                    Is.EqualTo([| discoveries[0], true; discoveries[1], false |]),
                     "The server accepts the first claim and rejects the retry's claim."
                 )
 
@@ -2280,11 +2249,7 @@ type ManifestUploadSdkTests() =
                 let completionId, manifest = completions[0]
                 Assert.That(completionId, Is.EqualTo($"Library-finalize:{operationId:D}"))
 
-                Assert.That(
-                    manifest.Blocks
-                    |> Seq.map (fun block -> block.Address),
-                    Is.EqualTo(both)
-                )
+                Assert.That(manifest.Blocks |> Seq.map (fun block -> block.Address), Is.EqualTo(both))
 
                 Assert.That(string manifest.FileContentHash, Is.EqualTo(string prepared.Blake3Hash))
                 Assert.That(manifest.StoragePoolId, Is.EqualTo(prepared.StoragePoolId))

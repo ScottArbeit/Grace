@@ -540,7 +540,7 @@ module Repository =
         | Error error -> Error error
 
     /// Checks the configuration, refuses a Repository that is already initialized, and then uploads the working directory.
-    let internal initHandler (environment: InitEnvironment) (parseResult: ParseResult) =
+    let internal initHandler (environment: InitEnvironment) (parseResult: ParseResult) cancellationToken =
         task {
             try
                 match! buildInitParameters environment parseResult with
@@ -671,10 +671,12 @@ module Repository =
 
                                                         // Loop through the groups of file versions, and upload files that aren't already in object storage.
                                                         do!
-                                                            Parallel.ForEachAsync(
+                                                            WholeFileUploadLimit.ForEachGroup(
                                                                 fileVersionGroups,
-                                                                Constants.ParallelOptions,
-                                                                (fun fileVersions ct ->
+                                                                (fun entry -> entry.Value.Size),
+                                                                Constants.ParallelOptions.MaxDegreeOfParallelism,
+                                                                cancellationToken,
+                                                                (fun limit fileVersions ct ->
                                                                     ValueTask(
                                                                         task {
                                                                             let getUploadMetadataForFilesParameters =
@@ -711,32 +713,28 @@ module Repository =
 
                                                                                 // Upload the files in this chunk to object storage.
                                                                                 do!
-                                                                                    Parallel.ForEachAsync(
-                                                                                        uploadMetadata,
-                                                                                        Constants.ParallelOptions,
-                                                                                        (fun upload ct ->
-                                                                                            ValueTask(
-                                                                                                task {
-                                                                                                    let fileVersion =
-                                                                                                        filesIndexedByIdentity[uploadMetadataIdentity upload]
-                                                                                                            .ToFileVersion
+                                                                                    limit.UploadGroup
+                                                                                        ct
+                                                                                        uploadMetadata
+                                                                                        (fun upload ->
+                                                                                            filesIndexedByIdentity[uploadMetadataIdentity upload]
+                                                                                                .ToFileVersion)
+                                                                                        (fun fileVersion upload ->
+                                                                                            task {
+                                                                                                let! result =
+                                                                                                    Storage.SaveFileToObjectStorage
+                                                                                                        repositoryId
+                                                                                                        fileVersion
+                                                                                                        (upload.BlobUriWithSasToken)
+                                                                                                        (getCorrelationId parseResult)
 
-                                                                                                    let! result =
-                                                                                                        Storage.SaveFileToObjectStorage
-                                                                                                            repositoryId
-                                                                                                            fileVersion
-                                                                                                            (upload.BlobUriWithSasToken)
-                                                                                                            (getCorrelationId parseResult)
+                                                                                                // Increment the counter for each file that we do upload.
+                                                                                                t5.Increment(incrementAmount)
 
-                                                                                                    // Increment the counter for each file that we do upload.
-                                                                                                    t5.Increment(incrementAmount)
-
-                                                                                                    match result with
-                                                                                                    | Ok result -> succeeded.Enqueue(result)
-                                                                                                    | Error error -> errors.Enqueue(error)
-                                                                                                }
-                                                                                            ))
-                                                                                    )
+                                                                                                match result with
+                                                                                                | Ok result -> succeeded.Enqueue(result)
+                                                                                                | Error error -> errors.Enqueue(error)
+                                                                                            })
 
                                                                             | Error error ->
                                                                                 fileUploadFailed <- true
@@ -953,7 +951,7 @@ module Repository =
                         IsRepositoryEmpty = Repository.IsEmpty
                     }
 
-                let! result = initHandler environment parseResult
+                let! result = initHandler environment parseResult cancellationToken
                 return result |> renderOutput parseResult
             }
 

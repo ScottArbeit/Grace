@@ -71,6 +71,7 @@
     <Compile Include="MissingDirectoryVersionRecovery.CLI.Tests.fs" />
     <Compile Include="Watch.Tests.fs" />
     <Compile Include="LocalPlanner.SDK.Tests.fs" />
+    <Compile Include="WholeFileUpload.CLI.Tests.fs" />
     <Compile Include="ManifestUpload.SDK.Tests.fs" />
     <Compile Include="ManifestDownload.SDK.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.Contracts.Tests.fs" />
