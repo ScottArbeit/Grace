@@ -2463,21 +2463,46 @@ module HelpDoesNotReadConfigTests =
             let args = [| "alias"; "list"; $"@{responseFile}" |]
             let parsed = (GraceCommand.buildRootCommand (Some "alias")).Parse(args)
             parsed.Errors.Count |> should equal 0
-            GraceCommand.requestsJsonErrors args parsed |> should equal expectJson)
+            GraceCommand.requestsJsonErrors Set.empty args parsed |> should equal expectJson)
 
     /// A failure outside dispatch must not add exception details to a response-file selection.
-    [<Test>]
-    let ``response file selection reports an ordinary failure after parsing`` () =
+    [<TestCase("Count")>]
+    [<TestCase("-oJson")>]
+    let ``response file selection reports an ordinary failure after parsing`` (selection: string) =
         withTempDir (fun root ->
             let responseFile = Path.Combine(root, "selection.rsp")
-            File.WriteAllLines(responseFile, [| "--select"; "Count" |])
-            let args = [| "alias"; "list"; $"@{responseFile}"; "--correlation-id"; "corr-selection" |]
+            File.WriteAllLines(responseFile, [| "--select"; selection |])
+
+            let args =
+                [|
+                    "alias"
+                    "list"
+                    $"@{responseFile}"
+                    "--source"
+                    "-oJson"
+                    "--correlation-id"
+                    "corr-selection"
+                |]
+
+            let expanded =
+                [|
+                    "alias"
+                    "list"
+                    "--select"
+                    selection
+                    "--source"
+                    "-oJson"
+                    "--correlation-id"
+                    "corr-selection"
+                |]
+
             let parsed = (GraceCommand.buildRootCommand (Some "alias")).Parse(args)
             parsed.Errors.Count |> should equal 0
             let failure = InvalidOperationException("Synthetic list failure")
             let mutable exitCode = 0
 
-            let standardOut, standardError = captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.reportException args parsed failure)
+            let standardOut, standardError =
+                captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.reportException (Set.ofList [ 2; 3 ]) expanded parsed failure)
 
             exitCode |> should equal -1
             standardError |> should equal String.Empty
@@ -2617,6 +2642,102 @@ module HelpDoesNotReadConfigTests =
             exitCode |> should equal 0
             standardError |> should equal String.Empty
             received |> should equal (Some("--Output", "Json")))
+
+    /// A response file can end with an option whose value is typed after the file. That text reaches the handler as typed,
+    /// and it doesn't ask for JSON.
+    [<Test>]
+    let ``text typed after a response file can be the value of its last option`` () =
+        withTempDir (fun root ->
+            let path = Path.Combine(root, "source.rsp")
+            File.WriteAllLines(path, [| "--source" |])
+            let mutable received = None
+
+            /// Keeps the values the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(parseResult.GetValue(Common.Options.source), parseResult.GetValue(Common.Options.output))
+                0
+
+            let run (arguments: string array) = runWithCountingHandler handler [| "alias"; "list"; $"@{path}"; yield! arguments |]
+
+            let exitCode, _, standardError, handlerCalls = run [| "--Output"; "--output"; "Json" |]
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            received |> should equal (Some("--Output", "Json"))
+
+            let exitCode, standardOut, standardError, handlerCalls = run [| "-oJson"; "--bogus" |]
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "--bogus"
+            standardOut |> should contain "alias list [options]")
+
+    /// An exception before the handler prints as text when the only `-oJson` is the message, even when a response file names
+    /// the command or the message option. The malformed configuration raises the exception, so no handler runs.
+    [<TestCase("branch|save", "", "-m|-oJson")>]
+    [<TestCase("-m", "branch|save", "-oJson")>]
+    let ``an exception before the handler ignores message text beside a response file`` (contents: string) (before: string) (after: string) =
+        withTempDir (fun root ->
+            writeInvalidConfig root
+            let path = Path.Combine(root, "arguments.rsp")
+            File.WriteAllLines(path, contents.Split('|'))
+            let typed = before.Split('|', StringSplitOptions.RemoveEmptyEntries)
+
+            let exitCode, standardOut, _, handlerCalls = runWithCountingHandler (fun _ -> 0) [| yield! typed; $"@{path}"; yield! after.Split('|') |]
+
+            handlerCalls |> should equal 0
+            exitCode |> should equal -1
+            standardOut |> should not' (contain "\"Error\""))
+
+    /// Typed option names follow the platform's case rule when the command itself comes from a response file.
+    [<Test>]
+    let ``typed option names work after a command from a response file`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+            let path = Path.Combine(root, "command.rsp")
+            File.WriteAllLines(path, [| "branch"; "get" |])
+            let mutable received = None
+
+            /// Keeps the branch name the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(Services.getValueByName<string> parseResult OptionName.BranchName)
+                0
+
+            let _, _, standardError, handlerCalls = runWithCountingHandler handler [| $"@{path}"; "--Branch-Name"; "--Force" |]
+
+            if OperatingSystem.IsWindows() then
+                handlerCalls |> should equal 1
+                received |> should equal (Some "--Force")
+            else
+                handlerCalls |> should equal 0
+                standardError |> should contain "--Branch-Name")
+
+    /// A response file that can't be read is still reported, in the format another file or the typed arguments ask for.
+    [<Test>]
+    let ``an unreadable response file is reported in the requested format`` () =
+        withTempDir (fun root ->
+            let path = Path.Combine(root, "output.rsp")
+            File.WriteAllLines(path, [| "--output"; "Json" |])
+
+            for arguments in [ [| "@missing.rsp"; $"@{path}" |]; [| "@missing.rsp"; "--output"; "Json" |] ] do
+                let _, standardOut, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; yield! arguments |]
+                handlerCalls |> should equal 0
+
+                assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+                |> should contain "missing.rsp"
+
+            // The parser skips the file, so `-oJson` here is the text of `--source`, not a request for JSON.
+            for arguments in [ [| "@missing.rsp" |]; [| "--source"; "@missing.rsp"; "-oJson" |] ] do
+                let exitCode, _, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; yield! arguments |]
+                handlerCalls |> should equal 0
+                exitCode |> should equal 1
+                standardError |> should contain "missing.rsp"
+
+            // Windows still accepts the names in the file it could read, so they add no errors of their own.
+            if OperatingSystem.IsWindows() then
+                File.WriteAllLines(path, [| "--Source"; "text" |])
+                let _, _, standardError, _ = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; "@missing.rsp"; $"@{path}" |]
+                standardError |> should contain "missing.rsp"
+                standardError |> should not' (contain "--Source"))
 
     /// Text after `--` in a response file isn't an option name, so it keeps its case and doesn't ask for JSON.
     [<Test>]
@@ -2803,6 +2924,79 @@ module HelpDoesNotReadConfigTests =
             exitCode |> should equal 0
             standardError |> should equal String.Empty
             received |> should equal (Some expected))
+
+    /// Runs a command whose arguments can include a response file. Each `|` separates two arguments, and `@` is replaced by a
+    /// file that holds the given lines.
+    let private runWithResponseFile handler root (contents: string) (typed: string) =
+        let path = Path.Combine(root, "arguments.rsp")
+        File.WriteAllLines(path, contents.Split('|'))
+
+        typed.Split('|')
+        |> Array.map (fun arg -> if arg = "@" then $"@{path}" else arg)
+        |> runWithCountingHandler handler
+
+    /// Help text given to an option is that option's value. The command runs as it does with any other text, so an exception in
+    /// it still follows the JSON rule.
+    [<TestCase("", "--source|-h", "-h")>]
+    [<TestCase("", "--source|--help", "--help")>]
+    [<TestCase("", "--source|/?", "/?")>]
+    [<TestCase("--source", "@|--Help", "--Help")>]
+    [<TestCase("--source", "@|-h", "-h")>]
+    [<TestCase("--source|-h", "@", "-h")>]
+    let ``option text that looks like help follows the Json error rule`` (contents: string) (typed: string) (expected: string) =
+        withTempDir (fun root ->
+            let mutable received = None
+
+            /// Keeps the text the command would have used, then fails.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(parseResult.GetValue(Common.Options.source))
+                invalidOp "Synthetic list failure"
+
+            let _, standardOut, standardError, handlerCalls = runWithResponseFile handler root contents $"alias|list|--output|Json|{typed}"
+
+            handlerCalls |> should equal 1
+            received |> should equal (Some expected)
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should equal "The command failed.")
+
+    /// An option's value that looks like help doesn't skip the configuration check, so the command doesn't run without a
+    /// repository.
+    [<TestCase("", "commit|-m|-h")>]
+    [<TestCase("", "commit|--message|--help")>]
+    [<TestCase("-m", "commit|@|--Help")>]
+    [<TestCase("", "commit|-m|text|-o|-h")>]
+    let ``a message that looks like help still needs a repository configuration`` (contents: string) (typed: string) =
+        withTempDir (fun root ->
+            let exitCode, _, _, handlerCalls = runWithResponseFile (fun _ -> 0) root contents typed
+            handlerCalls |> should equal 0
+            exitCode |> should equal -1)
+
+    /// A real request for help still prints help without running the command, even beside a message that looks like help. So does
+    /// help text that the parser took as a value, when the arguments have a parse error.
+    [<TestCase("", "commit|-h", 0)>]
+    [<TestCase("", "commit|-m|text|--help", 0)>]
+    [<TestCase("", "commit|-m|-h|--help", 0)>]
+    [<TestCase("-m", "commit|@|-h|-h", 0)>]
+    [<TestCase("--help", "commit|@", 0)>]
+    [<TestCase("", "repository|set-record-saves|--record-saves|--help", 1)>]
+    [<TestCase("", "branch|get-commits|--max-count|--help", 1)>]
+    [<TestCase("", "commit|-m|-h|--bogus", 1)>]
+    let ``a request for help never runs the command`` (contents: string) (typed: string) (expectedExitCode: int) =
+        withTempDir (fun root ->
+            let exitCode, standardOut, _, handlerCalls = runWithResponseFile (fun _ -> 0) root contents typed
+            handlerCalls |> should equal 0
+            exitCode |> should equal expectedExitCode
+            standardOut |> should contain "Usage:")
+
+    /// The value of a `--select` in a response file never becomes the value of an `-o` typed before the file.
+    [<Test>]
+    let ``a response file selection does not complete a typed output option`` () =
+        withTempDir (fun root ->
+            let exitCode, _, standardError, handlerCalls = runWithResponseFile (fun _ -> 0) root "--select|Json" "alias|list|-o|@"
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "'Json'")
 
     /// System.CommandLine returns 1 without a diagnostic when the handler observes cancellation.
     [<TestCase("Json")>]
