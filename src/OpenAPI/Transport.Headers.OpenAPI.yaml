@@ -55,7 +55,7 @@ components:
       name: x-grace-webhook-event-name
       in: header
       required: true
-      description: Grace event name included with outbound webhook requests.
+      description: Grace event name included with outbound webhook requests, `promotion-set.applied` or `validation.requested`.
       schema:
         type: string
       example: promotion-set.applied

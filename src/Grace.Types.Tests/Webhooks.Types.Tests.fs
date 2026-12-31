@@ -90,17 +90,24 @@ type ExternalWebhookEventRegistryTests() =
         match parsed with
         | Ok definition ->
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(definition.Name, Is.EqualTo(PromotionSetAppliedName))
                     Assert.That(definition.Version, Is.EqualTo(1)))
             )
+        | Error errorText -> Assert.Fail(errorText)
+
+    /// A webhook rule can be created for the event a CI system waits for.
+    [<Test>]
+    member _.ValidationRequestedParsesAsVersionOne() =
+        match parse "validation.requested" with
+        | Ok definition -> Assert.That(definition.Version, Is.EqualTo(1))
         | Error errorText -> Assert.Fail(errorText)
 
     /// Verifies that event name parsing is stable and case sensitive.
     [<Test>]
     member _.EventNameParsingIsStableAndCaseSensitive() =
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That((tryParse "promotion-set.applied").IsSome, Is.True)
                 Assert.That((tryParse " Promotion-Set.Applied ").IsNone, Is.True)
                 Assert.That((tryParse "PromotionSetApplied").IsNone, Is.True)

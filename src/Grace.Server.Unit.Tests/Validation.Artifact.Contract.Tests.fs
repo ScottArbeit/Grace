@@ -305,7 +305,16 @@ type ValidationExecutionTests() =
 
             /// Capture every outgoing event without starting a hub.
             let emit envelope = task { events.Add envelope }
-            do! Notification.Subscriber.requestValidations read emit source (repository, branch, "main", Some promotion, Some 2)
+
+            let webhookAttempts = ResizeArray<int>()
+
+            /// Capture the attempt of every webhook request without sending it.
+            let sendWebhook (request: WebhookDispatch.ValidationRequest) =
+                webhookAttempts.Add request.StepsComputationAttempt
+                Task.FromResult WebhookDispatch.DispatchResult.Empty
+
+            do! Notification.Subscriber.requestValidations read emit sendWebhook source (repository, branch, "main", Some promotion, Some 2)
+            Assert.That(webhookAttempts, Is.EqualTo [| 2 |])
             Assert.That(events.Count, Is.EqualTo 1)
             Assert.That(events[0].EventType, Is.EqualTo AutomationEventType.ValidationRequested)
             use payload = System.Text.Json.JsonDocument.Parse(events[0].DataJson)

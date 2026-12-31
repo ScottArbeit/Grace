@@ -125,6 +125,7 @@
     <Compile Include="Review.Server.Tests.fs" />
     <Compile Include="Review.Recompute.Routes.Tests.fs" />
     <Compile Include="WebhookDispatch.Server.Tests.fs" />
+    <Compile Include="ValidationRequestedWebhook.Server.Tests.fs" />
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Relationship.Tests.fs" />

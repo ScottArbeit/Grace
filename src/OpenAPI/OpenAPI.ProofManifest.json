@@ -97,7 +97,7 @@
     },
     {
       "path": "Transport.Headers.OpenAPI.yaml",
-      "sha256": "629ac65a0f2a0d052d7b557f3cd97c42738597a054de8f0386824b623253029f"
+      "sha256": "1a80d9b7f91d3588938a19ceca40b341880608fea7874c0cb8fa0c0a4e8258af"
     },
     {
       "path": "Usage.Components.OpenAPI.yaml",
@@ -109,11 +109,11 @@
     },
     {
       "path": "Webhook.Components.OpenAPI.yaml",
-      "sha256": "84b9522a2c607110d6557e96ee91defab3cdcd7c0752cb84b268f1a3f5341aa4"
+      "sha256": "8cba5bf3e01132a468c172c4ad1adacdbbfcc4b186b26ee22659f4a8e3ea7122"
     },
     {
       "path": "Webhook.Paths.OpenAPI.yaml",
-      "sha256": "44ceaaafb8612e00b0872262ac826fd405de478b2fff96b78d9a7b451383c604"
+      "sha256": "939788ae192a311f3092956068dab4bba9c7e4a72ca6a747f4c954fed6001c11"
     },
     {
       "path": "WorkItem.Components.OpenAPI.yaml",
@@ -128,26 +128,26 @@
     {
       "path": "Grace.OpenAPI.yaml",
       "kind": "canonical-bundle",
-      "sourceDigest": "88e2170b761c5d0e101ae720cff946530a2cdcdd57ce1de24cd0c9be61a9afad",
+      "sourceDigest": "e46669d79a2f3056b13de207b272b4b956a2592f73c4b49cfc8e4893a2e7fafb",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
-      "sha256": "8c4c8e6bba70dc93835a1f7e41c84155b97f285e659eb47738d79cf6fac7f2fc"
+      "sha256": "821c6cce9efe4f6118c40d5f8adfe4f56cf0b50bcd3553769b802594f40ec4fd"
     },
     {
       "path": "Grace.OpenAPI.3.1.2.yaml",
       "kind": "generator-projection",
-      "sourceDigest": "88e2170b761c5d0e101ae720cff946530a2cdcdd57ce1de24cd0c9be61a9afad",
+      "sourceDigest": "e46669d79a2f3056b13de207b272b4b956a2592f73c4b49cfc8e4893a2e7fafb",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
       "lossReport": "Grace.OpenAPI.3.1.2.loss-report.json",
-      "sha256": "d5ce6968550c22dca6fd9e461527f2e52906dc1e376110e680472a90a2f31df0"
+      "sha256": "54dd31d702987e8ba623b0bc9dc7ced889bb1fd31da87ce1ff4281c7f71cb099"
     },
     {
       "path": "Grace.OpenAPI.3.1.2.loss-report.json",
       "kind": "projection-loss-report",
-      "sourceDigest": "88e2170b761c5d0e101ae720cff946530a2cdcdd57ce1de24cd0c9be61a9afad",
+      "sourceDigest": "e46669d79a2f3056b13de207b272b4b956a2592f73c4b49cfc8e4893a2e7fafb",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",

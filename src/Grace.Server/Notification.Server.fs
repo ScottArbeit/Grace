@@ -1514,8 +1514,7 @@ module Notification =
         /// Determines whether a persisted PromotionSet snapshot is still eligible for public projection fanout. A logically
         /// deleted PromotionSet counts as hidden (Issue #638, decision 4).
         let internal promotionSetDtoAllowsPublicProjection (promotionSet: PromotionSet.PromotionSetDto) =
-            promotionSet.DeletedAt.IsNone
-            && allowsPublicProjection promotionSet.Visibility promotionSet.Ownership
+            WebhookDispatch.promotionSetAllowsPublicProjection promotionSet
 
         /// Re-reads a PromotionSet before public projection so stale event metadata cannot publish hidden work.
         let private currentPromotionSetAllowsPublicProjection (reads: WebhookDispatch.CurrentSourceReads) repositoryId promotionSetId correlationId =
@@ -1772,15 +1771,20 @@ module Notification =
                 | _ -> return None
             }
 
-        /// Request work for matching rules. Only a caller reporting the outcome can satisfy a required validation.
+        /// Request work for matching rules. Only a caller reporting the outcome can satisfy a required validation. SignalR
+        /// clients hear about every validation first, so a slow webhook receiver doesn't delay them. If a webhook's retry
+        /// can't be queued, the event is delivered again and repeats the SignalR messages. `sendWebhook` gets each validation
+        /// once the PromotionSet's steps have been computed, because /validation-result/record refuses a result for attempt 0.
         let internal requestValidations
             (read: RepositoryId -> (ValidationSetDto -> bool) -> CorrelationId -> Task<ValidationSetDto list>)
             (emit: AutomationEventEnvelope -> Task<unit>)
+            (sendWebhook: WebhookDispatch.ValidationRequest -> Task<WebhookDispatch.DispatchResult>)
             (sourceEnvelope: AutomationEventEnvelope)
             (repositoryId, branchId: BranchId, branchName, promotionSetId: PromotionSetId option, stepsComputationAttempt: int option)
             =
             task {
                 let correlationId = sourceEnvelope.CorrelationId
+                let webhookRequests = ResizeArray<WebhookDispatch.ValidationRequest>()
 
                 /// Select rules matching both the event and the Branch before retaining a set.
                 let eligible (validationSet: ValidationSetDto) =
@@ -1820,23 +1824,54 @@ module Notification =
 
                             do! emit validationRequestedEnvelope
 
+                            match promotionSetId, stepsComputationAttempt with
+                            | Some promotionSetId, Some attempt when attempt > 0 ->
+                                let request: WebhookDispatch.ValidationRequest =
+                                    {
+                                        Scope =
+                                            {
+                                                OwnerId = validationSet.OwnerId
+                                                OrganizationId = validationSet.OrganizationId
+                                                RepositoryId = repositoryId
+                                                TargetBranchId = Some branchId
+                                            }
+                                        TargetBranchName = branchName
+                                        PromotionSetId = promotionSetId
+                                        StepsComputationAttempt = attempt
+                                        ValidationSetId = validationSet.ValidationSetId
+                                        ValidationName = validation.Name
+                                        ValidationVersion = validation.Version
+                                        SourceEventType = sourceEnvelope.EventType
+                                        SourceEventTime = sourceEnvelope.EventTime
+                                        CorrelationId = correlationId
+                                    }
+
+                                webhookRequests.Add request
+                            | _ -> ()
+
+                for request in webhookRequests do
+                    let! _ = sendWebhook request
+                    ()
             }
 
         /// Resolve the Branch before requesting its validations.
-        let private emitValidationRequestedEvents
+        let internal emitValidationRequestedEventsWith
+            resolveContext
+            readValidationSets
+            sendWebhook
             (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
             (sourceEnvelope: AutomationEventEnvelope)
             (graceEvent: GraceEvent)
             =
             task {
-                let correlationId = sourceEnvelope.CorrelationId
-
-                let! context = tryResolveAutomationBranchContext graceEvent correlationId
-
-                match context with
+                match! resolveContext graceEvent sourceEnvelope.CorrelationId with
                 | None -> ()
-                | Some branch -> do! requestValidations getValidationSets (emitAutomationEvent hubContext) sourceEnvelope branch
+                | Some branch -> do! requestValidations readValidationSets (emitAutomationEvent hubContext) sendWebhook sourceEnvelope branch
             }
+
+        /// Requests validations using the current actor state and the saved ValidationSets.
+        let private emitValidationRequestedEvents sendWebhook hubContext sourceEnvelope graceEvent =
+            emitValidationRequestedEventsWith tryResolveAutomationBranchContext getValidationSets sendWebhook hubContext sourceEnvelope graceEvent
 
         /// Reads a property the Branch recorded on one of its events.
         let private recordedOn (recordedEvent: Grace.Types.Branch.BranchEvent) name =
@@ -2515,9 +2550,11 @@ module Notification =
                     let hostEnvironment = serviceProvider.GetService<IHostEnvironment>()
                     use transport = new WebhookDispatch.HttpOutboundWebhookTransport(configuration, hostEnvironment)
 
+                    let retries = serviceProvider.GetRequiredService<WebhookDispatch.RetryTopicConnection>().Retries
+
                     let! _ =
                         WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
-                            (serviceProvider.GetRequiredService<WebhookDispatch.RetryTopicConnection>().Retries)
+                            retries
                             log
                             configuration
                             hostEnvironment
@@ -2538,7 +2575,20 @@ module Notification =
 
                         do! emitAutomationEvent hubContext recomputeSucceededEnvelope
 
-                    do! emitValidationRequestedEvents hubContext envelope graceEvent
+                    /// Sends one validation request to the rules already read for this event.
+                    let sendValidationRequest request =
+                        WebhookDispatch.dispatchValidationRequestAsync
+                            retries
+                            log
+                            configuration
+                            hostEnvironment
+                            (transport :> WebhookDispatch.IOutboundWebhookTransport)
+                            WebhookDispatch.recheckDeliverySourceAsync
+                            webhookRules
+                            request
+                            CancellationToken.None
+
+                    do! emitValidationRequestedEvents sendValidationRequest hubContext envelope graceEvent
                 | None -> ()
 
             //return! setStatusCode StatusCodes.Status204NoContent next context

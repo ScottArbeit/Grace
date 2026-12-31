@@ -30,6 +30,25 @@
                 MaxAttempts: 8
                 InitialDelaySeconds: 30
                 MaxDelaySeconds: 3600
+            validationRequestedWebhook:
+              summary: Ask a CI system to run the validations of a PromotionSet
+              value:
+                CorrelationId: cli-20260604T181500Z-0002
+                Principal: user:alice
+                OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                TargetBranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                Name: Validation requested webhook
+                EventName: validation.requested
+                EventVersion: 1
+                Url: https://hooks.example.net/grace
+                UrlSafety: publicHttps
+                AcknowledgeUnsafeLocalDevelopment: false
+                SigningSecretVersion: secret-v1
+                MaxAttempts: 8
+                InitialDelaySeconds: 30
+                MaxDelaySeconds: 3600
     responses:
       '200':
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleResponse'
