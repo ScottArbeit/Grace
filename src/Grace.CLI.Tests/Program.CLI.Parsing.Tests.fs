@@ -636,14 +636,14 @@ module JsonOutputRequestTests =
         let failed = root.Parse(invalid, configuration)
         Assert.That(failed.Errors.Count, Is.EqualTo(1))
         Assert.That(failed.GetValue(output), Is.EqualTo(value))
-        Assert.That(GraceCommand.requestsJsonErrors invalid invalid failed, Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors Set.empty invalid failed, Is.EqualTo(expected))
 
         let args = [| "@demo" |]
         let parsed = root.Parse(args, configuration)
         Assert.That(parsed.Errors, Is.Empty)
         Assert.That(parsed.Invoke(), Is.EqualTo(17))
         Assert.That(received, Is.EqualTo(Some value))
-        Assert.That(GraceCommand.requestsJsonErrors args args parsed, Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors Set.empty args parsed, Is.EqualTo(expected))
 
     /// Uses the global option's validation policy without invoking any command.
     [<TestCase("--output:jSoN")>]
@@ -660,7 +660,7 @@ module JsonOutputRequestTests =
             if ignoreCase then
                 Assert.That(parsed.Errors, Is.Empty)
                 Assert.That(Common.OutputFormat.TryParse(parsed.GetValue(output)), Is.EqualTo(Some Common.OutputFormat.Json))
-                Assert.That(GraceCommand.requestsJsonErrors args args parsed, Is.True)
+                Assert.That(GraceCommand.requestsJsonErrors Set.empty args parsed, Is.True)
             else
                 Assert.That(parsed.Errors, Is.Not.Empty)
 
@@ -684,18 +684,20 @@ module JsonOutputRequestTests =
         let root, _ = syntheticRoot ()
         root.Options.Add(Option<bool>("--include-deleted", [| "-d" |]))
         let args = [| "--bogus"; token |]
-        Assert.That(GraceCommand.requestsJsonErrors args args (root.Parse(args)), Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors Set.empty args (root.Parse(args)), Is.EqualTo(expected))
 
     /// In a response file, only an output option that the parser accepts asks for JSON. Where names are case-sensitive, `--Output`
     /// isn't one, so its error stays as text.
-    [<TestCase("--output", true)>]
-    [<TestCase("--Output", false)>]
-    let ``a response file asks for Json only through the parser`` (name: string) (expected: bool) =
+    [<TestCase("--output", "--bogus", true)>]
+    [<TestCase("--Output", "--bogus", false)>]
+    [<TestCase("--Output", "-m|-oJson", false)>]
+    [<TestCase("--Output", "-m|text|-oJson", true)>]
+    let ``a response file asks for Json only through the parser`` (name: string) (typed: string) (expected: bool) =
         let root, _ = syntheticRoot ()
-        let expanded = [| "--bogus"; name; "Json" |]
+        let expanded = [| name; "Json"; yield! typed.Split('|') |]
         let parsed = root.Parse(expanded)
         Assert.That(parsed.Errors, Is.Not.Empty)
-        Assert.That(GraceCommand.requestsJsonErrors [| "@arguments.rsp" |] expanded parsed, Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors (Set.ofList [ 0; 1 ]) expanded parsed, Is.EqualTo(expected))
 
     /// Text that the parser gave to another option isn't a request for JSON, but a real request beside it still counts.
     [<TestCase("-m -oJson", false)>]
@@ -732,7 +734,7 @@ module JsonOutputRequestTests =
         let args = [| "--bogus"; yield! typed.Split(' ') |]
         let parsed = root.Parse(args)
         Assert.That(parsed.Errors, Is.Not.Empty)
-        Assert.That(GraceCommand.requestsJsonErrors args args parsed, Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors Set.empty args parsed, Is.EqualTo(expected))
 
     let private jsonForms =
         [

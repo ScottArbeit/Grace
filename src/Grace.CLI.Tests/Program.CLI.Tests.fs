@@ -2463,7 +2463,7 @@ module HelpDoesNotReadConfigTests =
             let args = [| "alias"; "list"; $"@{responseFile}" |]
             let parsed = (GraceCommand.buildRootCommand (Some "alias")).Parse(args)
             parsed.Errors.Count |> should equal 0
-            GraceCommand.requestsJsonErrors args args parsed |> should equal expectJson)
+            GraceCommand.requestsJsonErrors Set.empty args parsed |> should equal expectJson)
 
     /// A failure outside dispatch must not add exception details to a response-file selection.
     [<TestCase("Count")>]
@@ -2501,7 +2501,8 @@ module HelpDoesNotReadConfigTests =
             let failure = InvalidOperationException("Synthetic list failure")
             let mutable exitCode = 0
 
-            let standardOut, standardError = captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.reportException args expanded parsed failure)
+            let standardOut, standardError =
+                captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.reportException (Set.ofList [ 2; 3 ]) expanded parsed failure)
 
             exitCode |> should equal -1
             standardError |> should equal String.Empty

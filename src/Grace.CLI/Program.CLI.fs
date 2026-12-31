@@ -212,8 +212,8 @@ module GraceCommand =
             let groupPath = path |> List.take (path.Length - 1)
             CommandOutputContract.commandIdentity groupPath commandName
 
-    /// Replaces each response file (`@file`) with the arguments in it, and says whether every file could be read. A file that
-    /// can't be read stays as `@file`.
+    /// Replaces each response file (`@file`) with the arguments in it. Returns the arguments, the positions of those that came
+    /// from a file, and whether every file could be read. A file that can't be read stays as `@file`.
     ///
     /// A command without options reads the files as the real one does, because System.CommandLine expands them before it
     /// looks for option names. Without options it also leaves `--schema=true` whole. Text that a file puts first on the
@@ -228,32 +228,48 @@ module GraceCommand =
 
         configuration.ResponseFileTokenReplacer <-
             TryReplaceToken(fun path tokens error ->
-                // The parser would expand `@file` again without end, so a mark comes first. No typed argument can contain it.
-                if not (readResponseFile.Invoke(path, &tokens, &error)) then
+                // Text from a file gets a mark, which no typed argument can contain. A nested `@file` and a `--` stay unmarked, so
+                // the parser still acts on them. It would expand an unread `@file` again without end, so that gets the mark too.
+                if readResponseFile.Invoke(path, &tokens, &error) then
+                    tokens <-
+                        tokens
+                        |> Seq.map (fun text ->
+                            if text = ArgumentText.Separator || text.StartsWith('@') then
+                                text
+                            else
+                                mark + text)
+                        |> Seq.toArray
+                else
                     tokens <- [| $"{mark}@{path}" |]
                     error <- null
 
                 true)
 
-        let tokens = reader.Parse(args, configuration).Tokens
-
-        /// Checks if a token names a file that couldn't be read.
-        let isUnread (token: Token) = token.Value.StartsWith(mark, StringComparison.Ordinal)
-
-        let expanded =
-            tokens
-            |> Seq.map (fun token -> if isUnread token then token.Value.Substring mark.Length else token.Value)
+        let texts =
+            reader.Parse(args, configuration).Tokens
+            |> Seq.map (fun token -> token.Value)
             |> Seq.toArray
 
-        expanded, not (tokens |> Seq.exists isUnread)
+        /// Checks if text came from a response file.
+        let isMarked (text: string) = text.StartsWith(mark, StringComparison.Ordinal)
 
-    /// Parses arguments that name response files, and also returns the arguments with the files expanded.
+        let expanded =
+            texts
+            |> Array.map (fun text -> if isMarked text then text.Substring mark.Length else text)
+
+        let fromFiles = texts |> Seq.indexed |> Seq.filter (snd >> isMarked) |> Seq.map fst |> Set.ofSeq
+
+        let isUnread (text: string) = text.StartsWith($"{mark}@", StringComparison.Ordinal)
+        expanded, fromFiles, not (texts |> Array.exists isUnread)
+
+    /// Parses arguments that name response files. Also returns the arguments with the files expanded, and the positions of those
+    /// that came from a file.
     ///
     /// `normalizeNames` corrects option names after the files are expanded, because a file can name the command, or end with
     /// an option whose value is typed after it. When a file can't be read, the parser tries it again, so that it reports the
     /// file.
     let private parseWithResponseFiles (normalizeNames: string array -> string array) (rootCommand: RootCommand) (args: string array) =
-        let expanded, allRead = expandResponseFiles args
+        let expanded, fromFiles, allRead = expandResponseFiles args
         let normalized = normalizeNames expanded
 
         let configuration = ParserConfiguration()
@@ -261,7 +277,7 @@ module GraceCommand =
         if allRead then
             configuration.ResponseFileTokenReplacer <- null
 
-        rootCommand.Parse(normalized, configuration), normalized
+        rootCommand.Parse(normalized, configuration), normalized, fromFiles
 
     /// Defines root parser introspection request from tokens behavior for Grace CLI startup and help output.
     let private introspectionRequestFromTokens (args: string array) =
@@ -451,11 +467,12 @@ module GraceCommand =
                 tryFindAwaitingOption takesArgument tryFind args[index - 1]
                 |> Option.filter (fun _ -> tryFindValueOwner ignoreCase scopes args (index - 1) |> Option.isNone)
 
-    /// Removes text such as the `-oJson` in `-m -oJson`, which looks like a request for JSON but is another option's value.
+    /// Blanks text that can't be a typed request for JSON: text from a response file, and text such as the `-oJson` in
+    /// `-m -oJson`, which is another option's value. Every argument keeps its position.
     ///
     /// A bare `--output`, `-o` or `--select` stays. After an option whose value was left out, as in `--source --output Json`,
     /// the parser takes that name as the value, but the caller still asked for JSON. The value of `--output` stays too.
-    let private withoutOptionLikeValues (args: string array) (parseResult: ParseResult) =
+    let private possibleJsonRequests (fromFiles: Set<int>) (args: string array) (parseResult: ParseResult) =
         let options = ArgumentText.beforeSeparator args
         let scopes = optionScopes false parseResult.RootCommandResult.Command options
 
@@ -464,37 +481,24 @@ module GraceCommand =
             [ OptionName.Output; "-o"; OptionName.Select ]
             |> List.exists (fun name -> name.Equals(arg, StringComparison.OrdinalIgnoreCase))
 
+        /// Checks if the argument is another option's value.
+        let isOtherValue index =
+            tryFindValueOwner false scopes options index
+            |> Option.exists (fun owner -> owner.Name <> OptionName.Output)
+
         options
-        |> Array.indexed
-        |> Array.filter (fun (index, arg) ->
-            isBareName arg
-            || tryFindValueOwner false scopes options index
-               |> Option.forall (fun owner -> owner.Name = OptionName.Output))
-        |> Array.map snd
-
-    /// Chooses how to report an error. `expandedArgs` holds the typed arguments with response files expanded. It shows which
-    /// text is an option's value, and the typed ones show whether `--select` came only from a file.
-    ///
-    /// The text check also covers malformed input, directly typed --select and failures before parsing finishes. Once
-    /// parsing finishes, it skips text that the parser gave to another option. The parsed `--select` is present even when the
-    /// response file omits its value.
-    let private errorOutput (typedArgs: string array) (expandedArgs: string array) (parseResult: ParseResult) =
-        /// Checks if an argument is `--select`, with or without text attached.
-        let isSelect (arg: string) =
-            arg.Equals(OptionName.Select, StringComparison.OrdinalIgnoreCase)
-            || arg.StartsWith($"{OptionName.Select}=", StringComparison.OrdinalIgnoreCase)
-            || arg.StartsWith($"{OptionName.Select}:", StringComparison.OrdinalIgnoreCase)
-
-        let selectIsTyped = ArgumentText.beforeSeparator typedArgs |> Array.exists isSelect
-
-        let options =
-            if isNull parseResult then
-                expandedArgs
+        |> Array.mapi (fun index arg ->
+            if fromFiles.Contains index || (not (isBareName arg) && isOtherValue index) then
+                String.Empty
             else
-                withoutOptionLikeValues expandedArgs parseResult
-            // Keep the position, so that the text before and after `--select` isn't read as one option with its value.
-            |> Array.map (fun arg -> if isSelect arg && not selectIsTyped then String.Empty else arg)
+                arg)
 
+    /// Chooses how to report an error. `args` holds the arguments with response files expanded, and `fromFiles` the positions of
+    /// those that came from a file.
+    ///
+    /// The text check ignores case and works on malformed input and before parsing finishes, so it applies only to what the caller
+    /// typed. For a response file, the parser decides. The parsed `--select` is present even when the file omits its value.
+    let private errorOutput (fromFiles: Set<int>) (args: string array) (parseResult: ParseResult) =
         /// Checks if the parser gave `Json` to `--output`.
         let parsedJson () =
             match Services.getResultByName parseResult OptionName.Output with
@@ -503,13 +507,12 @@ module GraceCommand =
                 output.Tokens
                 |> Seq.exists (fun token -> token.Value.Equals("Json", StringComparison.OrdinalIgnoreCase))
 
-        // The text check ignores case and works on malformed input, so it applies only to what the caller typed. The parser
-        // decides for a response file.
-        if ArgumentText.requestsJson typedArgs && ArgumentText.requestsJson options then
-            RequestedJson
-        elif isNull parseResult then
-            TextErrors
-        elif parsedJson () then
+        if isNull parseResult then
+            if ArgumentText.requestsJson args then RequestedJson else TextErrors
+        elif
+            ArgumentText.requestsJson (possibleJsonRequests fromFiles args parseResult)
+            || parsedJson ()
+        then
             RequestedJson
         elif not (isNull (parseResult.GetResult(Options.select))) then
             ResponseFileSelection
@@ -517,7 +520,7 @@ module GraceCommand =
             TextErrors
 
     /// Parse errors use the same JSON envelope for either source of the request.
-    let internal requestsJsonErrors typedArgs expandedArgs parseResult = errorOutput typedArgs expandedArgs parseResult <> TextErrors
+    let internal requestsJsonErrors fromFiles args parseResult = errorOutput fromFiles args parseResult <> TextErrors
 
     /// Writes json parse error data through the CLI output contract.
     let private writeJsonParseError (parseResult: ParseResult) =
@@ -559,8 +562,8 @@ module GraceCommand =
         -1
 
     /// Reports an exception raised outside the command handler.
-    let internal reportException typedArgs expandedArgs parseResult (ex: exn) =
-        match errorOutput typedArgs expandedArgs parseResult with
+    let internal reportException fromFiles args parseResult (ex: exn) =
+        match errorOutput fromFiles args parseResult with
         | RequestedJson -> writeJsonException parseResult ex
         | ResponseFileSelection -> writeCommandFailure parseResult
         | TextErrors ->
@@ -1607,8 +1610,9 @@ module GraceCommand =
             let mutable returnValue: int = 0
             let mutable parseSucceeded: bool = false
             let mutable isIntrospection: bool = false
-            // The arguments with response files expanded, once they have been read.
+            // The arguments with response files expanded, once they have been read, and the positions of those from a file.
             let mutable argvExpanded = argvNormalized
+            let mutable argvFromFiles = Set.empty
 
             try
                 try
@@ -1628,7 +1632,7 @@ module GraceCommand =
                         | [| "--version" |] -> createRootCommand []
                         | _ -> buildCommands (tryGetTopLevelCommandFromArgs argvToParse false)
 
-                    let parsed, expandedArgv =
+                    let parsed, expandedArgv, fromFiles =
                         if
                             argvToParse
                             |> Array.exists (fun arg -> arg.StartsWith("@", StringComparison.Ordinal))
@@ -1640,10 +1644,11 @@ module GraceCommand =
                             else
                                 parseWithResponseFiles id rootCommand argvToParse
                         else
-                            rootCommand.Parse(argvToParse), argvToParse
+                            rootCommand.Parse(argvToParse), argvToParse, Set.empty
 
                     parseResult <- parsed
                     argvExpanded <- expandedArgv
+                    argvFromFiles <- fromFiles
                     parseSucceeded <- parseResult.Errors.Count = 0
 
                     match introspectionRequestFromTokens expandedArgv with
@@ -1665,7 +1670,7 @@ module GraceCommand =
 
                         if
                             parseResult.Errors.Count > 0
-                            && requestsJsonErrors argvNormalized expandedArgv parseResult
+                            && requestsJsonErrors fromFiles expandedArgv parseResult
                         then
                             returnValue <- writeJsonParseError parseResult
                             raise (IntrospectionExit returnValue)
@@ -1965,7 +1970,7 @@ module GraceCommand =
                 with
                 | IntrospectionExit exitCode -> return exitCode
                 | ex ->
-                    returnValue <- reportException argvNormalized argvExpanded parseResult ex
+                    returnValue <- reportException argvFromFiles argvExpanded parseResult ex
                     return returnValue
             finally
                 let finishTime = getCurrentInstant ()
