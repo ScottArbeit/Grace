@@ -540,6 +540,11 @@ module MaintenanceCliTests =
 
                                     request.DirectoryVersions |> Seq.iter record
                                     serialize (GraceReturnValue.Create "Saved." "loopback")
+                                | None when route.Equals("/branch/save", StringComparison.OrdinalIgnoreCase) ->
+                                    // A successful stopped Save needs the replay position of the accepted Reference.
+                                    let saved = GraceReturnValue.Create "Saved." "loopback"
+                                    saved.Properties.Add("ReferenceEventCursor", Grace.Shared.ReferenceCursor.encode (getCurrentInstant ()))
+                                    serialize saved
                                 | None -> serialize (GraceReturnValue.Create "Saved." "loopback")
 
                             if isNull body then

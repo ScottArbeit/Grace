@@ -25,6 +25,7 @@
 		<Compile Include="ArgumentText.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdateContracts.CLI.fs" />
 		<Compile Include="Command\ConnectZipStaging.CLI.fs" />
+		<Compile Include="../Grace.Shared/ReferenceCursor.Shared.fs" Link="ReferenceCursor.Shared.fs" />
 		<Compile Include="LocalStateDb.CLI.fs" />
 		<Compile Include="Library\LibraryOperation.CLI.fs" />
 		<Compile Include="Library\LibraryConflictCopyMove.CLI.fs" />
