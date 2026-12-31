@@ -135,6 +135,97 @@ module LibrarySynchronizationParentTests =
         checkParents copy (fun configuration library _ directoryExists attributes ->
             LibrarySynchronization.requirePublicationParentsWith directoryExists attributes configuration (Path.Combine(library, "after.bin")))
 
+/// Checks the pending queue after sync has recorded an older deletion from another copy.
+module LibraryBaselinePendingTests =
+
+    open Grace.CLI
+    open Grace.CLI.LibraryOperation
+
+    /// A waiting revision must not delay its sibling or replace the first create's captured bytes.
+    [<Test>]
+    let ``after a parent deletion sync submits sibling additions unchanged in capture order`` () =
+        task {
+            let root = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }
+            let folder = { Parent = root; Name = "Drafts"; NamespaceVersion = Guid.NewGuid() }
+
+            let prior: LibraryItemDto =
+                {
+                    ItemId = Guid.NewGuid()
+                    ItemKind = ItemKind.Directory
+                    LastChangeCursor = "before"
+                    Namespace = Some folder
+                    Content = None
+                    ContentRevision = None
+                    Tombstone = None
+                }
+
+            let parent = { Kind = "item"; LibraryPath = None; ItemId = Some prior.ItemId }
+            let notes = { Parent = parent; Name = "notes.txt" }
+            // Capture in reverse name order so a name sort would change the submission sequence.
+            let other = { Parent = parent; Name = "appendix.txt" }
+
+            /// Capture distinct synthetic objects without opening a working copy.
+            let save ticks (placement: CreationPlacement) sourceBase (text: string) =
+                let content = LibraryFilesystem.content (Encoding.UTF8.GetBytes(text))
+
+                let saved =
+                    { ObjectPath = $"object-{ticks}"; Content = { Size = content.Size; Sha256Hash = content.Sha256Hash; Blake3Hash = content.Blake3Hash } }
+
+                let intent = { SourcePath = $"Library/Drafts/{placement.Name}"; Object = saved; Base = sourceBase }
+                { OperationId = Guid.NewGuid(); CreatedAtTicks = ticks; Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
+
+            let first = save 1L notes (SavedBase.NewFile notes) "draft"
+            let revised = save 2L notes (SavedBase.PendingCreate(first.OperationId, notes)) "revision"
+            let sibling = save 3L other (SavedBase.NewFile other) "other"
+
+            let tombstone =
+                { DeletedAt = getCurrentInstant (); DeletedBy = "another copy"; DeleteCursor = "after"; LastNamespace = folder; LastContentVersionId = None }
+
+            let deletion: LibraryChangeDto =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = ChangeKind.Delete
+                    AcceptedAt = tombstone.DeletedAt
+                    AcceptedBy = tombstone.DeletedBy
+                    LibraryCatalogVersion = Guid.NewGuid()
+                    Item = { prior with Namespace = None; Tombstone = Some tombstone; LastChangeCursor = tombstone.DeleteCursor }
+                    Conflict = None
+                }
+
+            let checkpoint =
+                {
+                    ExpectedCursor = prior.LastChangeCursor
+                    ExpectedAncestry = [||]
+                    ExpectedTarget = TargetObservation.DirectoryPresent
+                    SourcePath = "Library/Drafts"
+                    TargetPath = "Library/Drafts"
+                    Echo = EchoState.Clear
+                }
+
+            let received =
+                {
+                    OperationId = deletion.OperationId
+                    CreatedAtTicks = 4L
+                    Work = OperationWork.Incoming(deletion, checkpoint.SourcePath, Some prior, ApplicationProgress.Completed checkpoint)
+                }
+
+            let queue = [| first; revised; sibling; received |]
+            let submitted = ResizeArray<Operation>()
+
+            /// Observe selection only. No receipt has arrived for either create.
+            let submit operation =
+                submitted.Add(operation)
+                Task.FromResult(operation)
+
+            let! sent = LibrarySynchronization.submitReady CancellationToken.None submit queue
+            Assert.That(sent, Is.True)
+            // Compare the complete operations, including placement, saved object, base and progress.
+            Assert.That(submitted.ToArray(), Is.EqualTo([| first; sibling |]))
+            Assert.That(LibrarySynchronization.editBase queue revised, Is.EqualTo((Error first.OperationId: Result<LibraryItemDto option, Guid>)))
+            Assert.That(LibraryConflictCopyMove.predecessorAt queue None "Library/Drafts/notes.txt", Is.EqualTo(Some revised))
+            Assert.That(LibraryConflictCopyMove.predecessorAt queue None "Library/Drafts/appendix.txt", Is.EqualTo(Some sibling))
+        }
+
 /// Exercises production baseline orchestration against real SQLite and Windows filesystem effects.
 /// Uses real SQLite and Windows publication plus controlled remote DTO responses. Keep its transaction interruptions
 /// and partial-installation capture controls distinct from the actual hosted CLI scenario in
