@@ -267,6 +267,16 @@ module QueueCommand =
                 return result |> renderOutput parseResult
             }
 
+    /// Pause and resume also return Ok when skipped. Only a saved event confirms the change.
+    let private writeQueueActionResult parseResult successMessage (result: GraceResult<string>) =
+        match result with
+        | Ok reply when not (parseResult |> json) && not (parseResult |> silent) ->
+            if reply.Properties.ContainsKey(nameof PromotionQueueEventType) then
+                AnsiConsole.MarkupLine(successMessage)
+            else
+                AnsiConsole.MarkupLine(Markup.Escape(reply.ReturnValue))
+        | _ -> ()
+
     /// Routes the pause command from parsed options through validation, the SDK call, and result rendering.
     let private pauseHandler (parseResult: ParseResult) =
         task {
@@ -295,8 +305,7 @@ module QueueCommand =
 
                     let! result = Queue.Pause(parameters)
 
-                    if Result.isOk result && not (parseResult |> json) && not (parseResult |> silent) then
-                        AnsiConsole.MarkupLine("[green]Queue paused.[/]")
+                    writeQueueActionResult parseResult "[green]Queue paused.[/]" result
 
                     return result
             with ex ->
@@ -342,8 +351,7 @@ module QueueCommand =
 
                     let! result = Queue.Resume(parameters)
 
-                    if Result.isOk result && not (parseResult |> json) && not (parseResult |> silent) then
-                        AnsiConsole.MarkupLine("[green]Queue resumed.[/]")
+                    writeQueueActionResult parseResult "[green]Queue resumed.[/]" result
 
                     return result
             with ex ->
