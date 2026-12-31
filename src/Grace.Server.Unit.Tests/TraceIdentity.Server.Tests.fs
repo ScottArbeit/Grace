@@ -7,8 +7,10 @@ open Grace.Shared.Parameters.DirectoryVersion
 open Grace.Shared.Validation.Errors
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Options
 open NUnit.Framework
 open OpenTelemetry
+open OpenTelemetry.Exporter
 open OpenTelemetry.Resources
 open OpenTelemetry.Trace
 open System
@@ -17,6 +19,50 @@ open System.Diagnostics
 open System.IO
 open System.Text
 open System.Threading.Tasks
+
+/// Exercises startup's trace registrations without starting a network exporter.
+[<NonParallelizable>]
+type TraceExporterTests() =
+
+    /// Each configured destination registers its own exporter, even when both are present.
+    [<TestCase(null, null, false, false)>]
+    [<TestCase(" ", " ", false, false)>]
+    [<TestCase("https://collector.invalid", null, true, false)>]
+    [<TestCase(null, "InstrumentationKey=00000000-0000-0000-0000-000000000001", false, true)>]
+    [<TestCase("https://collector.invalid", "InstrumentationKey=00000000-0000-0000-0000-000000000001", true, true)>]
+    member _.RegistersConfiguredExporters(endpoint: string, connection: string, otlp: bool, azure: bool) =
+        let services = ServiceCollection()
+
+        services.AddOpenTelemetry().WithTracing(Action<_>(Application.configureTraceExporters endpoint connection))
+        |> ignore
+
+        // Inspect the SDK registrations before resolving a provider can start Azure Monitor.
+        let registered optionsType = services |> Seq.exists (fun service -> service.ServiceType = optionsType)
+
+        Assert.That(registered typeof<IOptionsFactory<OtlpExporterOptions>>, Is.EqualTo otlp)
+        Assert.That(registered typeof<IConfigureOptions<Azure.Monitor.OpenTelemetry.Exporter.AzureMonitorExporterOptions>>, Is.EqualTo azure)
+
+    /// The previous fallback wrote the span name synchronously when the activity stopped.
+    [<Test>]
+    member _.NoDestinationLeavesTracesOffTheConsole() =
+        let name = $"synthetic-{Guid.NewGuid():N}"
+        use source = new ActivitySource(name)
+        use output = new StringWriter()
+        let original = Console.Out
+
+        try
+            Console.SetOut output
+            let builder = Sdk.CreateTracerProviderBuilder().AddSource(name)
+            Application.configureTraceExporters null null builder
+            use provider = builder.Build()
+            use span = source.StartActivity(name)
+            Assert.That(span, Is.Not.Null)
+            span.Stop()
+            Assert.That(provider.ForceFlush(), Is.True)
+        finally
+            Console.SetOut original
+
+        Assert.That(output.ToString(), Does.Not.Contain name)
 
 /// Covers the service name and request tags an operator uses to find Grace Server's traces. The tests register no
 /// exporter, so nothing leaves the process.
@@ -29,15 +75,12 @@ type TraceIdentityTests() =
             let parameters = GetParameters(RepositoryId = $"{Guid.NewGuid()}", DirectoryVersionId = $"{Guid.NewGuid()}", CorrelationId = "trace-identity")
 
             let context = DefaultHttpContext()
-            context.Items[ Constants.CorrelationId ] <- parameters.CorrelationId
+            context.Items[Constants.CorrelationId] <- parameters.CorrelationId
             context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Utilities.serialize parameters))
             context.Response.Body <- new MemoryStream()
 
             context.RequestServices <-
-                ServiceCollection()
-                    .AddGiraffe()
-                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                    .BuildServiceProvider()
+                ServiceCollection().AddGiraffe().AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
 
             let failValidation (_: GetParameters) =
                 [|
@@ -63,12 +106,7 @@ type TraceIdentityTests() =
         attributes.Add("host.name", "synthetic-host")
 
         use provider =
-            Sdk
-                .CreateTracerProviderBuilder()
-                .ConfigureResource(fun builder ->
-                    Application.describeTelemetryResource attributes builder
-                    |> ignore)
-                .Build()
+            Sdk.CreateTracerProviderBuilder().ConfigureResource(fun builder -> Application.describeTelemetryResource attributes builder |> ignore).Build()
 
         let resource =
             provider.GetResource().Attributes
@@ -87,11 +125,7 @@ type TraceIdentityTests() =
             let requestSourceName = $"synthetic-request-{Guid.NewGuid():N}"
             use requestSource = new ActivitySource(requestSourceName)
 
-            use _provider =
-                Sdk
-                    .CreateTracerProviderBuilder()
-                    .AddSource(requestSourceName, "DirectoryVersion")
-                    .Build()
+            use _provider = Sdk.CreateTracerProviderBuilder().AddSource(requestSourceName, "DirectoryVersion").Build()
 
             use request = requestSource.StartActivity("request", ActivityKind.Server)
             do! runHandler handlerName
