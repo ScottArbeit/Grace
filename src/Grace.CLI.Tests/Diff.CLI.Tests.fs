@@ -429,9 +429,8 @@ type DiffWithReferenceCommandTests() =
                 Grace.Types.PersonalAccessToken.formatToken "diff" (Guid.NewGuid()) (Array.zeroCreate 32)
             )
 
-            let exitCode, output, _ = run [| "maintenance"; "update-index"; "--output"; "Json" |]
-
-            Assert.That(exitCode, Is.Zero, output)
+            // A test may refuse every upload. Build local status before exercising Diff.
+            MaintenanceCliTests.createIndex ()
             action root requests
         finally
             stop.Cancel()

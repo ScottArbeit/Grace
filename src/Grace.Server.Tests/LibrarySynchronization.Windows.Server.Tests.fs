@@ -28,7 +28,7 @@ open System.Threading.Tasks
 module LibrarySynchronizationWindowsServerTests =
 
     /// Captures one external Grace CLI process result without hiding its diagnostics.
-    type private ProcessResult = { ExitCode: int; StandardOutput: string; StandardError: string }
+    type internal ProcessResult = { ExitCode: int; StandardOutput: string; StandardError: string }
 
     /// Forwards real SDK requests through Kestrel with the fixture principal and bounded failure injection.
     type private AuthenticatedProxy(serverBaseAddress: string, principalId: string) =
@@ -504,7 +504,7 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// Runs one real CLI process from the selected working copy and preserves bounded failure output.
-    let private runGraceWithTokenAsync token workingDirectory serverUri arguments = runGraceWithEnvironmentAsync [] token workingDirectory serverUri arguments
+    let internal runGraceWithTokenAsync token workingDirectory serverUri arguments = runGraceWithEnvironmentAsync [] token workingDirectory serverUri arguments
 
     /// Runs the fixture-authenticated CLI without changing the parent test process authentication.
     let private runGraceAsync workingDirectory serverUri arguments = runGraceWithTokenAsync None workingDirectory serverUri arguments
@@ -734,7 +734,7 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// Starts `grace watch` in a working copy with real credentials and collects its output lines.
-    let private startWatch (copyA: string) (token: string) =
+    let internal startWatch (copyA: string) (token: string) =
         let startInfo = ProcessStartInfo("dotnet")
         startInfo.WorkingDirectory <- copyA
         startInfo.UseShellExecute <- false
