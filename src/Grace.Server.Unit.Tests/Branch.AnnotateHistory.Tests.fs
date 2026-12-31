@@ -100,13 +100,20 @@ type BranchAnnotateHistoryTests() =
         this.Annotate(false, Some(listingNumber, failure), "original")
 
     /// Compare every annotation field and permission decision against the same history served entirely by listings.
-    [<TestCase("shared"); TestCase("distinct"); TestCase("restored"); TestCase("denied"); TestCase("repeated"); TestCase("wide")>]
+    [<TestCase("shared");
+      TestCase("distinct");
+      TestCase("restored");
+      TestCase("denied");
+      TestCase("repeated");
+      TestCase("wide");
+      TestCase("nested wide");
+      TestCase("large positive")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.AnnotateAcrossMissingTrees(scenario: string) = this.Annotate(true, None, scenario)
 
     /// Runs Annotate and retries failed requests with in-memory responses for all storage and permission checks.
     member private _.Annotate(foldersAreReadable: bool, failure: (int * string) option, scenario: string) =
-        let count = if scenario = "original" then 40 else 1000
+        let count = if scenario = "original" || scenario = "large positive" then 40 else 1000
         let ownerId, organizationId, repositoryId, branchId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
         let annotatedPath = "src/app/file.txt"
 
@@ -177,6 +184,15 @@ type BranchAnnotateHistoryTests() =
             [|
                 let missing = folder "src" [ for i in 1..24 -> folder $"src/other{i}" [] [] ] []
                 let repeated = folder "." [ missing ] []
+                let stable = folder "src" [] [ store annotatedPath "a\nb\nc\n" ]
+
+                let siblings =
+                    if scenario = "large positive" then
+                        [
+                            for i in 1..8 -> folder $"src/s{i}" [ for j in 1..514 -> folder $"src/s{i}/{j}" [] [] ] []
+                        ]
+                    else
+                        []
 
                 for index in 0 .. count - 1 do
                     match index with
@@ -191,6 +207,12 @@ type BranchAnnotateHistoryTests() =
                     let root =
                         if scenario = "original" then
                             folder "." [ folder "src" [ neighbor; app ] [] ] []
+                        elif scenario = "nested wide" then
+                            let other = folder "other" [ for i in 1..10 -> folder $"other/{i}" [] [] ] []
+                            folder "." [ other; stable ] []
+                        elif scenario = "large positive" then
+                            let edited = folder "src/app" [] [ store annotatedPath $"a\nb\n{index}\n" ]
+                            folder "." [ folder "src" (siblings @ [ edited ]) [] ] []
                         elif scenario = "distinct" || scenario = "wide" then
                             let files =
                                 if scenario = "wide" || index >= 500 then
@@ -467,7 +489,7 @@ type BranchAnnotateHistoryTests() =
                         if scenario = "distinct" then
                             Assert.That(listingsRead, Is.LessThanOrEqualTo 501)
                             Assert.That(gets, Is.LessThanOrEqualTo 515)
-                        elif scenario = "wide" then
+                        elif scenario = "wide" || scenario = "nested wide" || scenario = "large positive" then
                             Assert.That(listingsRead, Is.EqualTo 1)
                         elif scenario = "denied" then
                             Assert.That(permissionChecks, Is.EqualTo 503)
