@@ -82,7 +82,7 @@ export interface LibraryChangeDto {
      * @type {LibraryConflictProvenanceDto}
      * @memberof LibraryChangeDto
      */
-    Conflict: LibraryConflictProvenanceDto;
+    Conflict: LibraryConflictProvenanceDto | null;
 }
 
 

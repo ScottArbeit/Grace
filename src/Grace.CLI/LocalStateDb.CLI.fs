@@ -4438,6 +4438,15 @@ module LocalStateDb =
                                     if (readRecovery connection).IsSome then
                                         invalidOp "Another Rebase is unfinished."
 
+                                    // A later Promotion can return to a root applied by an earlier Rebase.
+                                    // Its operation ID repeats, but the completed update no longer describes
+                                    // the accepted files. Retire only that receipt as the new plan is saved.
+                                    if pending.Accepted.RootDirectoryId <> pending.Merged.RootDirectoryId then
+                                        executeNonQueryWithParams
+                                            connection
+                                            "DELETE FROM working_directory_update_completions WHERE operation_value = $operation_value AND finalization_state = 'Terminal';"
+                                            (fun parameters -> parameters.AddWithValue("$operation_value", pending.OperationId) |> ignore)
+
                                     writeRecovery connection { pending with Revision = committedRevision }
                                 | None -> ()
 
@@ -4984,7 +4993,7 @@ module LocalStateDb =
             return result
         }
 
-    /// Verifies that a status snapshot is one complete rooted graph whose hashes cover every descendant.
+    /// Verifies one rooted graph with unique Repository sibling paths and hashes covering every descendant.
     let validateCompleteStatusTree (status: GraceStatus) =
         try
             if isNull status.Index then
@@ -5038,6 +5047,11 @@ module LocalStateDb =
                                     Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
                         }
                         |> Seq.toArray
+
+                    if entries.Length > 1 then
+                        match Grace.Shared.Services.tryFindRepositoryPathCollision (entries |> Seq.map (fun entry -> entry.RelativePath)) with
+                        | Some error -> invalidOp error
+                        | None -> ()
 
                     let expectedSha256 = Grace.Shared.Services.computeSha256ForDirectoryEntries directory.RelativePath entries
                     let expectedBlake3 = Grace.Shared.Services.computeBlake3ForDirectory directory.RelativePath entries

@@ -15,15 +15,15 @@ use serde::{Deserialize, Serialize};
 pub struct LibraryConflictProvenanceDto {
     #[serde(rename = "OriginalItemId")]
     pub original_item_id: uuid::Uuid,
-    #[serde(rename = "BaseContentVersionId")]
-    pub base_content_version_id: uuid::Uuid,
+    #[serde(rename = "BaseContentVersionId", deserialize_with = "Option::deserialize")]
+    pub base_content_version_id: Option<uuid::Uuid>,
     /// Opaque repository cursor. Clients must not parse or compare its contents.
-    #[serde(rename = "BaseContentRevision")]
-    pub base_content_revision: String,
+    #[serde(rename = "BaseContentRevision", deserialize_with = "Option::deserialize")]
+    pub base_content_revision: Option<String>,
 }
 
 impl LibraryConflictProvenanceDto {
-    pub fn new(original_item_id: uuid::Uuid, base_content_version_id: uuid::Uuid, base_content_revision: String) -> LibraryConflictProvenanceDto {
+    pub fn new(original_item_id: uuid::Uuid, base_content_version_id: Option<uuid::Uuid>, base_content_revision: Option<String>) -> LibraryConflictProvenanceDto {
         LibraryConflictProvenanceDto {
             original_item_id,
             base_content_version_id,

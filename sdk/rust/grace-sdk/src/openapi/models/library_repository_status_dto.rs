@@ -21,12 +21,12 @@ pub struct LibraryRepositoryStatusDto {
     pub library_catalog_version: uuid::Uuid,
     #[serde(rename = "PendingOperationCount")]
     pub pending_operation_count: i32,
-    #[serde(rename = "LastCompletedAt")]
-    pub last_completed_at: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(rename = "LastCompletedAt", deserialize_with = "Option::deserialize")]
+    pub last_completed_at: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
 impl LibraryRepositoryStatusDto {
-    pub fn new(state: String, repository_id: uuid::Uuid, library_catalog_version: uuid::Uuid, pending_operation_count: i32, last_completed_at: chrono::DateTime<chrono::FixedOffset>) -> LibraryRepositoryStatusDto {
+    pub fn new(state: String, repository_id: uuid::Uuid, library_catalog_version: uuid::Uuid, pending_operation_count: i32, last_completed_at: Option<chrono::DateTime<chrono::FixedOffset>>) -> LibraryRepositoryStatusDto {
         LibraryRepositoryStatusDto {
             state,
             repository_id,

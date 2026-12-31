@@ -222,6 +222,25 @@ module CommandOutputContractRegistryTests =
         Assert.That(messages, Does.Contain("--blake3-hash-1"))
         Assert.That(messages, Does.Contain("--blake3-hash-2"))
 
+    /// These commands must describe their current support without running a Branch operation or replaying history.
+    [<TestCase("branch", "rebase")>]
+    [<TestCase("branch", "status")>]
+    [<TestCase("branch", "switch")>]
+    [<TestCase("history", "run")>]
+    let ``Branch and History introspection needs no execution arguments`` (group: string, verb: string) =
+        for kind in [ "schema"; "examples" ] do
+            let code, output = introspect [| group; verb; $"--{kind}" |]
+            Assert.That(code, Is.Zero, output)
+            use document = parseJsonDocument output
+            let root = document.RootElement
+            Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
+            Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo($"{group}.{verb}"))
+
+            if kind = "schema" then
+                Assert.That(root.GetProperty("Schema").GetProperty("Status").GetString(), Is.Not.Empty)
+            else
+                Assert.That(root.GetProperty("Examples").GetArrayLength(), Is.Positive)
+
     /// Bad input and unrelated required options still block introspection.
     [<TestCase("diff", "blake3", "--schema", "--blake3-hash-1=invalid", "--blake3-hash-1")>]
     [<TestCase("diff", "blake3", "--examples", "--blake3-hash-2", "--blake3-hash-2")>]
@@ -501,39 +520,55 @@ module CommandOutputContractRegistryTests =
         Assert.That(result.GetProperty("title").GetString(), Is.EqualTo("DiffDto"))
         Assert.That(result.GetProperty("properties").GetProperty("HasDifferences").GetProperty("type").GetString(), Is.EqualTo("boolean"))
 
-        let diff = { Grace.Types.Diff.DiffDto.Default with HasDifferences = true }
+        let change = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "removed.txt"
+        let diff = { Grace.Types.Diff.DiffDto.Default with HasDifferences = true; Differences = ResizeArray [ change ] }
         let success = GraceReturnValue.Create diff "diff-success"
         let successCode, output = captureStdout (fun () -> Common.renderOutput parsed (Ok success))
         Assert.That(successCode, Is.Zero, output)
         use document = parseJsonDocument output
         Assert.That(document.RootElement.GetProperty("ReturnValue").GetProperty("HasDifferences").GetBoolean(), Is.True)
 
-        // Check bare Save introspection against the actual rendered payload as well as the example.
-        if verb = "save" then
-            let read (kind: string) =
-                let code, output = introspect [| "diff"; "save"; $"--{kind}" |]
-                Assert.That(code, Is.Zero, output)
-                use document = parseJsonDocument output
-                let root = document.RootElement
-                Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
-                Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo("diff.save"))
-                root.Clone()
+        /// Read the document through the CLI without supplying comparison options.
+        let read (kind: string) =
+            let code, output = introspect [| "diff"; verb; $"--{kind}" |]
+            Assert.That(code, Is.Zero, output)
+            use document = parseJsonDocument output
+            let root = document.RootElement
+            Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
+            Assert.That(root.GetProperty("Command").GetProperty("Id").GetString(), Is.EqualTo($"diff.{verb}"))
+            root.Clone()
 
-            let saveSchema = (read "schema").GetProperty("Schema")
-            let examples = (read "examples").GetProperty("Examples")
-            Assert.That(examples.GetArrayLength(), Is.EqualTo(2))
-            let saveResult = saveSchema.GetProperty("SuccessSchema").GetProperty("properties").GetProperty("ReturnValue")
-            let fields (element: JsonElement) = element.EnumerateObject() |> Seq.map _.Name |> Seq.sort |> Seq.toList
-            let properties = saveResult.GetProperty("properties")
+        let bareSchema = (read "schema").GetProperty("Schema")
+        let examples = (read "examples").GetProperty("Examples")
+        Assert.That(examples.GetArrayLength(), Is.EqualTo(2))
+        let bareResult = bareSchema.GetProperty("SuccessSchema").GetProperty("properties").GetProperty("ReturnValue")
+        let fields (element: JsonElement) = element.EnumerateObject() |> Seq.map _.Name |> Seq.sort |> Seq.toList
+        let properties = bareResult.GetProperty("properties")
 
-            for envelope in [ examples[0].GetProperty("Document"); document.RootElement ] do
-                let payload = envelope.GetProperty("ReturnValue")
-                fields payload |> should equal (fields properties)
-                payload.GetProperty("HasDifferences").GetBoolean() |> ignore
-                payload.GetProperty("Differences").GetArrayLength() |> ignore
-                payload.GetProperty("FileDiffs").GetArrayLength() |> ignore
+        for envelope in [ examples[0].GetProperty("Document"); document.RootElement ] do
+            let payload = envelope.GetProperty("ReturnValue")
+            fields payload |> should equal (fields properties)
+            Assert.That(payload.GetProperty("HasDifferences").GetBoolean(), Is.True)
+            let differences = payload.GetProperty("Differences")
+            Assert.That(differences.GetArrayLength(), Is.Positive, $"Expected a file change for diff {verb}.")
+            let item = differences[0]
+            let itemSchema = properties.GetProperty("Differences").GetProperty("items").GetProperty("properties")
+            fields item |> should equal (fields itemSchema)
+            Assert.That(item.GetProperty("RelativePath").GetString(), Is.Not.Empty)
 
-            Assert.That(examples[1].GetProperty("Document").GetProperty("Error").GetString(), Is.Not.Empty)
+            for name in [ "DifferenceType"; "FileSystemEntryType" ] do
+                let allowed =
+                    itemSchema.GetProperty(name).GetProperty("enum").EnumerateArray()
+                    |> Seq.map _.GetString()
+
+                Assert.That(allowed, Does.Contain(item.GetProperty(name).GetString()))
+
+            payload.GetProperty("FileDiffs").GetArrayLength() |> ignore
+
+        let removed = document.RootElement.GetProperty("ReturnValue").GetProperty("Differences")[0]
+        Assert.That(removed.GetProperty("RelativePath").GetString(), Is.EqualTo(change.RelativePath))
+
+        Assert.That(examples[1].GetProperty("Document").GetProperty("Error").GetString(), Is.Not.Empty)
 
         use errorSchema = JsonDocument.Parse(Grace.Shared.Utilities.serialize schema.ErrorSchema)
         Assert.That(errorSchema.RootElement.GetProperty("properties").GetProperty("Error").GetProperty("type").GetString(), Is.EqualTo("string"))

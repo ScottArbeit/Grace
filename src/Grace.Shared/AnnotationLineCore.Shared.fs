@@ -287,8 +287,46 @@ module AnnotationLineCore =
 
     let private unknownAlignment = -1
 
-    /// Represents the line alignment contract.
-    type private LineAlignment = { FirstLineNumber: int; Values: int array }
+    /// A run starts at a zero-based index. Positive previous line numbers advance by one, while new and unknown stay constant.
+    [<Struct>]
+    type private AlignmentRun = { Start: int; Value: int }
+
+    /// Completed maps are shared across occurrences of the same ordered document pair.
+    type private LineAlignment =
+        | Dense of values: int array
+        | Uniform of firstLineNumber: int * count: int * value: int
+        | Runs of count: int * runs: AlignmentRun array
+
+    /// Check whether the previous mapping continues at the next line.
+    let inline private continuesRun previous current = if previous > 0 then current = previous + 1 else current = previous
+
+    /// Keep the original array when two integers per run would not save space. Allocate only the final run array.
+    let private compactAlignment (mapping: int array) =
+        let length = mapping.Length
+        let mutable count = 1
+        let mutable i = 1
+
+        while i < length && count * 2 < length do
+            if not (continuesRun mapping[i - 1] mapping[i]) then
+                count <- count + 1
+
+            i <- i + 1
+
+        if count * 2 >= length then
+            Dense mapping
+        elif count = 1 then
+            Uniform(1, length, mapping[0])
+        else
+            let runs = Array.zeroCreate<AlignmentRun> count
+            runs[0] <- { Start = 0; Value = mapping[0] }
+            let mutable next = 1
+
+            for index in 1 .. length - 1 do
+                if not (continuesRun mapping[index - 1] mapping[index]) then
+                    runs[next] <- { Start = index; Value = mapping[index] }
+                    next <- next + 1
+
+            Runs(length, runs)
 
     /// Represents common block search result.
     type private CommonBlockSearchResult =
@@ -337,9 +375,6 @@ module AnnotationLineCore =
 
     /// Finds an anchorable common line block between old and new ranges, or reports that the scan budget was exceeded.
     let private findLongestCommonBlock oldStart oldEnd newStart newEnd (oldLines: string array) (newLines: string array) =
-        let mutable bestOldStart = 0
-        let mutable bestNewStart = 0
-        let mutable bestLength = 0
         let mutable bestAnchorOldStart = 0
         let mutable bestAnchorNewStart = 0
         let mutable bestAnchorLength = 0
@@ -358,11 +393,6 @@ module AnnotationLineCore =
                         length > 0
                         && canAnchorBlock oldStart oldEnd newStart newEnd oldIndex newIndex length
 
-                    if length > bestLength then
-                        bestOldStart <- oldIndex
-                        bestNewStart <- newIndex
-                        bestLength <- length
-
                     if canAnchor && length > bestAnchorLength then
                         bestAnchorOldStart <- oldIndex
                         bestAnchorNewStart <- newIndex
@@ -370,15 +400,13 @@ module AnnotationLineCore =
 
             if bestAnchorLength > 0 then
                 CommonBlock(bestAnchorOldStart, bestAnchorNewStart, bestAnchorLength)
-            elif bestLength = 0 then
-                NoCommonBlock
             else
-                CommonBlock(bestOldStart, bestNewStart, bestLength)
+                NoCommonBlock
         else
             SearchExceededBudget
 
-    /// Builds line alignment range.
-    let private buildLineAlignmentRange firstLineNumber lineCount (oldDocument: VisibleTextDocument) (newDocument: VisibleTextDocument) =
+    /// Build the full mapping before choosing its retained representation.
+    let private buildLineAlignment (oldDocument: VisibleTextDocument) (newDocument: VisibleTextDocument) =
         let mapping = Array.zeroCreate<int> newDocument.Lines.Length
 
         /// Recursively maps unchanged or anchorable new lines back to their previous line numbers.
@@ -409,28 +437,16 @@ module AnnotationLineCore =
                     | SearchExceededBudget ->
                         for newIndex in newFirst..newLast do
                             mapping[newIndex] <- unknownAlignment
-                    | CommonBlock(oldBlockStart, newBlockStart, blockLength) when
-                        canAnchorBlock oldFirst oldLast newFirst newLast oldBlockStart newBlockStart blockLength
-                        ->
+                    | CommonBlock(oldBlockStart, newBlockStart, blockLength) ->
                         for offset in 0 .. blockLength - 1 do
                             mapping[newBlockStart + offset] <- oldBlockStart + offset + 1
 
                         alignRange oldFirst (oldBlockStart - 1) newFirst (newBlockStart - 1)
                         alignRange (oldBlockStart + blockLength) oldLast (newBlockStart + blockLength) newLast
-                    | _ -> ()
+                    | NoCommonBlock -> ()
 
         alignRange 0 (oldDocument.Lines.Length - 1) 0 (newDocument.Lines.Length - 1)
-        let startIndex = max 0 (firstLineNumber - 1)
-        let boundedLineCount = max 0 (min lineCount (mapping.Length - startIndex))
-
-        {
-            FirstLineNumber = startIndex + 1
-            Values =
-                if boundedLineCount = 0 then
-                    Array.empty
-                else
-                    mapping[startIndex .. startIndex + boundedLineCount - 1]
-        }
+        compactAlignment mapping
 
     /// Builds line alignment for request.
     let private buildLineAlignmentForRequest requestedLineRange (oldDocument: VisibleTextDocument) (newDocument: VisibleTextDocument) =
@@ -444,30 +460,33 @@ module AnnotationLineCore =
                 else
                     0
 
-            { FirstLineNumber = firstExistingLine; Values = Array.create lineCount unknownAlignment }
+            Uniform(firstExistingLine, lineCount, unknownAlignment)
         else
-            let lineCount = if newDocument.Lines.Length = 0 then 0 else newDocument.Lines.Length
+            buildLineAlignment oldDocument newDocument
 
-            buildLineAlignmentRange 1 lineCount oldDocument newDocument
+    /// Return the mapping at an offset within a run, preserving both nonpositive states.
+    let inline private runValue value offset = if value > 0 then value + offset else value
 
-    /// Attempts to get previous line number.
-    let private tryGetPreviousLineNumber lineNumber (alignment: LineAlignment) =
-        let alignmentIndex = lineNumber - alignment.FirstLineNumber
+    /// Find the last run starting at or before the requested line.
+    let private tryGetPreviousLineNumber lineNumber alignment =
+        let index = lineNumber - 1
 
-        if
-            alignmentIndex >= 0
-            && alignmentIndex < alignment.Values.Length
-            && alignment.Values[alignmentIndex] > 0
-        then
-            Some alignment.Values[alignmentIndex], false
-        elif
-            alignmentIndex >= 0
-            && alignmentIndex < alignment.Values.Length
-            && alignment.Values[alignmentIndex] = unknownAlignment
-        then
-            None, true
-        else
-            None, false
+        let value =
+            match alignment with
+            | Dense values when index >= 0 && index < values.Length -> values[index]
+            | Uniform(first, count, value) when lineNumber >= first && lineNumber - first < count -> runValue value (lineNumber - first)
+            | Runs(count, runs) when index >= 0 && index < count ->
+                let mutable low = 0
+                let mutable high = runs.Length
+
+                while high - low > 1 do
+                    let mid = (low + high) / 2
+                    if runs[mid].Start <= index then low <- mid else high <- mid
+
+                runValue runs[low].Value (index - runs[low].Start)
+            | _ -> 0
+
+        (if value > 0 then Some value else None), value = unknownAlignment
 
     /// Creates an annotation source coordinate from a history document and one-based line number.
     let private lineSourceFromDocument lineNumber document =

@@ -887,6 +887,10 @@ module Connect =
                 }
         }
 
+    /// Prepare the permitted files before filtered Connect acquires the directory.
+    let internal prepareFilteredContent manifest (reader: WorkingDirectoryUpdateContracts.IPreparedContentReader) cancellationToken =
+        prepareCommandContent "Connect retrieval was cancelled." manifest reader cancellationToken
+
     /// Repeat the same selection before writing anything. A changed Reference or visible file list invalidates preparation.
     let private retrieveFiltered (parseResult: ParseResult) (graceIds: GraceIds) repo (read: ConnectReadDto) configurationOutput ct =
         task {
@@ -909,7 +913,7 @@ module Connect =
 
                     use reader = filteredReader repo read correlationId downloadFailed
 
-                    match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader ct with
+                    match! prepareFilteredContent manifest reader ct with
                     | Error reason ->
                         match downloadError with
                         | Some error -> return fail error
@@ -955,7 +959,6 @@ module Connect =
                                                 content
                                                 boundary.EventCursor
                                                 (parseResult.GetValue Options.force)
-                                                correlationId
                                                 ct
                                                 WorkingDirectoryUpdate.Connect.none
 
@@ -1070,7 +1073,6 @@ module Connect =
                                                         preparedContent
                                                         eventCursor
                                                         force
-                                                        correlationId
                                                         cancellationToken
                                                         WorkingDirectoryUpdate.Connect.none
 

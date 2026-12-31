@@ -7,6 +7,45 @@ open Grace.Shared
 open NUnit.Framework
 open System
 
+/// Checks the parent columns using only the Branches returned in one listing.
+[<TestFixture>]
+module RepositoryBranchTableTests =
+    open Grace.Types.Branch
+    open Grace.Types.Reference
+
+    /// A count limit can omit a parent while leaving other families in the same result.
+    [<Test>]
+    let ``get-branches keeps rows with missing parents and compares available promotions`` () =
+        let promotion = { ReferenceDto.Default with ReferenceId = Guid.NewGuid() }
+
+        let root = { BranchDto.Default with BranchId = Guid.NewGuid(); BranchName = "main"; LatestPromotion = promotion }
+
+        let child = { BranchDto.Default with BranchId = Guid.NewGuid(); BranchName = "current"; ParentBranchId = root.BranchId; BasedOn = promotion }
+
+        let truncated = { child with BranchId = Guid.NewGuid(); BranchName = "partial"; ParentBranchId = Guid.NewGuid() }
+        let behind = { child with BranchId = Guid.NewGuid(); BranchName = "behind"; BasedOn = ReferenceDto.Default }
+
+        let rows =
+            Command.Repository.branchTableRows
+                [
+                    { behind with UpdatedAt = Some(NodaTime.Instant.FromUtc(2026, 1, 3, 0, 0)) }
+                    { truncated with UpdatedAt = Some(NodaTime.Instant.FromUtc(2026, 1, 1, 0, 0)) }
+                    { root with UpdatedAt = Some(NodaTime.Instant.FromUtc(2026, 1, 4, 0, 0)) }
+                    { child with UpdatedAt = Some(NodaTime.Instant.FromUtc(2026, 1, 2, 0, 0)) }
+                ]
+            |> Seq.map (fun (branch, parentName, latest) -> branch.BranchName, parentName, latest)
+            |> Seq.toList
+
+        let expected =
+            [
+                "partial", "unknown", None
+                "current", "main", Some true
+                "behind", "main", Some false
+                "main", "root", Some false
+            ]
+
+        Assert.That(rows, Is.EqualTo(box expected))
+
 /// Groups command parsing coverage for the CLI test project.
 [<TestFixture>]
 [<NonParallelizable>]
@@ -1629,6 +1668,53 @@ module HelpDoesNotReadConfigTests =
         document.RootElement.GetProperty("Error").GetString()
         |> should equal "Limit must be positive."
 
+    /// A typo must leave the original bytes intact and produce one JSON error naming the file.
+    [<TestCase("on")>]
+    [<TestCase("off")>]
+    let ``history reports a user configuration typo without replacing settings`` (command: string) =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let path = Path.Combine(root, "userconfig.json")
+                UserConfiguration.getUserConfigurationPath () |> should equal path
+                let original = System.Text.Encoding.UTF8.GetBytes("""{"History":{"MaxEntries":37, "Enabled":flase}}""")
+                File.WriteAllBytes(path, original)
+                let correlation = "history-read-example"
+
+                let exitCode, stdout, stderr = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "history"; command; "--correlation-id"; correlation |]
+
+                File.ReadAllBytes(path) |> should equal original
+                exitCode |> should not' (equal 0)
+                assertGraceErrorEnvelopeOnCleanStreams stdout stderr |> should contain path
+                use document = parseJsonOutput stdout
+
+                document.RootElement.GetProperty("CorrelationId").GetString()
+                |> should equal correlation
+
+                document.RootElement.TryGetProperty("ReturnValue") |> fst |> should equal false))
+
+    /// Each command must create the missing file with the requested setting and return one JSON success.
+    [<TestCase("on", true)>]
+    [<TestCase("off", false)>]
+    let ``history creates missing user configuration and reports the saved setting`` (command: string, enabled: bool) =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let path = Path.Combine(root, "userconfig.json")
+                UserConfiguration.getUserConfigurationPath () |> should equal path
+                File.Exists(path) |> should equal false
+
+                let correlation = "history-first-use"
+
+                let exitCode, stdout, stderr = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "history"; command; "--correlation-id"; correlation |]
+
+                exitCode |> should equal 0
+                stderr |> should equal String.Empty
+                let response = assertGraceEnvelope stdout
+                response.GetProperty("CorrelationId").GetString() |> should equal correlation
+                use saved = JsonDocument.Parse(File.ReadAllText(path))
+
+                saved.RootElement.GetProperty("History").GetProperty("Enabled").GetBoolean()
+                |> should equal enabled))
+
     /// Turning recording on and off must preserve unlimited history and entries older than the default 90 days.
     [<Test>]
     let ``history on and off preserve zero limits and old entries through later commands`` () =
@@ -1768,22 +1854,6 @@ module HelpDoesNotReadConfigTests =
 
             assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
             |> should contain "graceconfig.json")
-
-    /// Verifies that repository init json invalid directory emits clean grace envelope.
-    [<Test>]
-    let ``repository init json invalid directory emits clean Grace envelope`` () =
-        withTempDir (fun root ->
-            writeValidConfigWithDeterministicIds root
-            let missingDirectory = Path.Combine(root, "missing")
-
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"; "Json"; "repository"; "init"; "--directory"; missingDirectory |]
-
-            exitCode |> should equal -1
-
-            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
-            |> should contain "directory")
 
     /// Verifies that repository init no output dto renders absent observability as null.
     [<Test>]

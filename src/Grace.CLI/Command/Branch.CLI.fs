@@ -238,8 +238,6 @@ module Branch =
                 Arity = ArgumentArity.ZeroOrOne
             )
 
-        let fullSha = HashOptions.deprecatedFullSha
-
         let fullHashes = HashOptions.fullHashes
 
         let showSha256 = HashOptions.showSha256
@@ -1060,8 +1058,12 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
-    /// Reads recursive size impl from ParseResult, local configuration, or Grace ids.
-    let private getRecursiveSizeImpl (parseResult: ParseResult) : Tasks.Task<int> =
+    /// Gets the recursive size with the supplied SDK call and prints it. Json output is only the result document.
+    let private getRecursiveSizeImpl
+        (getRecursiveSize: Parameters.Branch.ListContentsParameters -> Task<GraceResult<int64>>)
+        (parseResult: ParseResult)
+        : Tasks.Task<int>
+        =
         if parseResult |> verbose then
             printParseResult parseResult
 
@@ -1111,29 +1113,33 @@ module Branch =
                                 task {
                                     let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                    let! response = Branch.GetRecursiveSize(sdkParameters)
+                                    let! response = getRecursiveSize sdkParameters
                                     t0.Increment(100.0)
                                     return response
                                 })
                     else
-                        Branch.GetRecursiveSize(sdkParameters)
+                        getRecursiveSize sdkParameters
 
-                match result with
-                | Ok returnValue -> AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Total file size: {returnValue.ReturnValue:N0}[/]"
-                | Error error -> AnsiConsole.MarkupLine $"[{Colors.Error}]{error}[/]"
+                if not (parseResult |> json) then
+                    match result with
+                    | Ok returnValue -> AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Total file size: {returnValue.ReturnValue:N0}[/]"
+                    | Error error -> AnsiConsole.MarkupLine $"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]"
 
                 return result |> renderOutput parseResult
             }
 
     /// Executes the get recursive size command by binding ParseResult values to the SDK request and CLI output contract.
-    type GetRecursiveSize() =
+    type GetRecursiveSize internal (getRecursiveSize: Parameters.Branch.ListContentsParameters -> Task<GraceResult<int64>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Creates the action that calls the Grace server.
+        new() = GetRecursiveSize(Branch.GetRecursiveSize)
 
         /// Runs the asynchronous get recursive size action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    return! getRecursiveSizeImpl parseResult
+                    return! getRecursiveSizeImpl getRecursiveSize parseResult
                 with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
@@ -3424,6 +3430,10 @@ module Branch =
             CorrelationId = graceIds.CorrelationId
         )
 
+    /// Prepare all three switch routes before any working directory changes.
+    let internal prepareSwitchContent manifest (reader: WorkingDirectoryUpdateContracts.IPreparedContentReader) cancellationToken =
+        prepareCommandContent "Branch switch was cancelled." manifest reader cancellationToken
+
     /// Reads already downloaded object-cache files as exact prepared content before the WDU lease is acquired.
     type private BranchSwitchPreparedReader(files: IReadOnlyDictionary<string, string>) =
         interface WorkingDirectoryUpdateContracts.IPreparedContentReader with
@@ -3826,54 +3836,54 @@ module Branch =
                         match! Branch.GetVersion versionParameters with
                         | Error error -> return renderOutput parseResult (GraceResult.Error error)
                         | Ok versionResult ->
-                            let directoryIds = versionResult.ReturnValue |> Seq.distinct |> Seq.toArray
-
-                            // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
-                            // could not read, so the checks below are what prove the tree is complete.
-                            let getDirectoriesParameters =
-                                Parameters.DirectoryVersion.GetParameters(
-                                    OwnerId = graceIds.OwnerIdString,
-                                    OwnerName = graceIds.OwnerName,
-                                    OrganizationId = graceIds.OrganizationIdString,
-                                    OrganizationName = graceIds.OrganizationName,
-                                    RepositoryId = graceIds.RepositoryIdString,
-                                    RepositoryName = graceIds.RepositoryName,
-                                    DirectoryVersionId = $"{directoryIds[0]}",
-                                    CorrelationId = graceIds.CorrelationId
-                                )
-
-                            match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
+                            match hashSwitchReferenceId versionResult with
                             | Error error -> return renderOutput parseResult (GraceResult.Error error)
-                            | Ok directoryResult ->
-                                let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
+                            | Ok referenceId ->
+                                let directoryIds = versionResult.ReturnValue |> Seq.distinct |> Seq.toArray
 
-                                let returnedIds =
-                                    directoryDtos
-                                    |> Seq.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
-                                    |> HashSet
+                                // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
+                                // could not read, so the checks below are what prove the tree is complete.
+                                let getDirectoriesParameters =
+                                    Parameters.DirectoryVersion.GetParameters(
+                                        OwnerId = graceIds.OwnerIdString,
+                                        OwnerName = graceIds.OwnerName,
+                                        OrganizationId = graceIds.OrganizationIdString,
+                                        OrganizationName = graceIds.OrganizationName,
+                                        RepositoryId = graceIds.RepositoryIdString,
+                                        RepositoryName = graceIds.RepositoryName,
+                                        DirectoryVersionId = $"{directoryIds[0]}",
+                                        CorrelationId = graceIds.CorrelationId
+                                    )
 
-                                if directoryIds |> Array.exists (returnedIds.Contains >> not) then
-                                    let error =
-                                        GraceError.Create
-                                            "The server did not return the complete selected DirectoryVersion graph."
-                                            (getCorrelationId parseResult)
+                                match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
+                                | Error error -> return renderOutput parseResult (GraceResult.Error error)
+                                | Ok directoryResult ->
+                                    let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
 
-                                    return renderOutput parseResult (GraceResult.Error error)
-                                else
-                                    match validatedSelectedTreeStatus currentStatus directoryDtos with
-                                    | Error validationError ->
+                                    let returnedIds =
+                                        directoryDtos
+                                        |> Seq.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
+                                        |> HashSet
+
+                                    if directoryIds |> Array.exists (returnedIds.Contains >> not) then
                                         let error =
                                             GraceError.Create
-                                                $"The selected DirectoryVersion graph is incomplete: {validationError}"
+                                                "The server did not return the complete selected DirectoryVersion graph."
                                                 (getCorrelationId parseResult)
 
                                         return renderOutput parseResult (GraceResult.Error error)
-                                    | Ok targetStatus ->
-                                        let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+                                    else
+                                        match validatedSelectedTreeStatus currentStatus directoryDtos with
+                                        | Error validationError ->
+                                            let error =
+                                                GraceError.Create
+                                                    $"The selected DirectoryVersion graph is incomplete: {validationError}"
+                                                    (getCorrelationId parseResult)
 
-                                        match hashSwitchReferenceId versionResult with
-                                        | Error error -> return renderOutput parseResult (GraceResult.Error error)
-                                        | Ok referenceId ->
+                                            return renderOutput parseResult (GraceResult.Error error)
+                                        | Ok targetStatus ->
+                                            let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+
                                             let getDownloadUriParameters = buildHashSwitchDownloadUriParameters graceIds referenceId
 
                                             let targetFiles =
@@ -3921,7 +3931,7 @@ module Branch =
 
                                                     let reader = new BranchSwitchPreparedReader(preparedFiles)
 
-                                                    match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken with
+                                                    match! prepareSwitchContent manifest reader cancellationToken with
                                                     | Error error ->
                                                         return
                                                             renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
@@ -3943,11 +3953,7 @@ module Branch =
                                                             |> Result.defaultWith invalidOp
 
                                                         let request =
-                                                            WorkingDirectoryUpdateContracts.Request.create
-                                                                target
-                                                                operation
-                                                                preparedContent
-                                                                (getCorrelationId parseResult)
+                                                            WorkingDirectoryUpdateContracts.Request.create target operation preparedContent
                                                             |> Result.defaultWith invalidOp
 
                                                         let! outcome =
@@ -4171,7 +4177,7 @@ module Branch =
 
                                                 let reader = new BranchSwitchPreparedReader(preparedFiles)
 
-                                                match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken with
+                                                match! prepareSwitchContent manifest reader cancellationToken with
                                                 | Error error ->
                                                     return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
                                                 | Ok preparedContent ->
@@ -4210,13 +4216,9 @@ module Branch =
                                                             manifest
                                                         |> Result.defaultWith invalidOp
 
-                                                    let request =
-                                                        WorkingDirectoryUpdateContracts.Request.create
-                                                            target
-                                                            operation
-                                                            preparedContent
-                                                            (getCorrelationId parseResult)
-                                                        |> Result.defaultWith invalidOp
+                                                    WorkingDirectoryUpdateContracts.Request.create target operation preparedContent
+                                                    |> Result.defaultWith invalidOp
+                                                    |> ignore
 
                                                     let! libraries =
                                                         getCurrentLibraries
@@ -4236,7 +4238,6 @@ module Branch =
                                                             selection
                                                             resolvedTargetGraph
                                                             preparedContent
-                                                            (getCorrelationId parseResult)
                                                             cancellationToken
                                                             WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
@@ -5091,7 +5092,7 @@ module Branch =
 
                                                         let reader = new BranchSwitchPreparedReader(preparedFiles)
 
-                                                        match! WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken with
+                                                        match! prepareSwitchContent manifest reader cancellationToken with
                                                         | Error error -> return Error(GraceError.Create error (getCorrelationId parseResult))
                                                         | Ok preparedContent ->
                                                             let selection =
@@ -5136,7 +5137,6 @@ module Branch =
                                                                     selection
                                                                     resolvedTargetGraph
                                                                     preparedContent
-                                                                    (getCorrelationId parseResult)
                                                                     cancellationToken
                                                                     WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
@@ -5853,7 +5853,20 @@ module Branch =
         Grace.CLI.LocalStateDb.validateCompleteStatusTree status
         |> Result.defaultWith invalidOp
 
-        status, uploads
+        // Both trees have been validated through every descendant. Keep the Promotion's exact IDs
+        // for matching content, unless an interrupted update already committed to another root.
+        if
+            status.RootDirectoryBlake3Hash = parent.RootDirectoryBlake3Hash
+            && status.RootDirectorySha256Hash = parent.RootDirectorySha256Hash
+            && Option.forall ((=) parent.RootDirectoryId) retryRootId
+        then
+            let promotedStatus =
+                selectedReferenceTargetStatus child parent.Index.Values
+                |> Result.defaultWith invalidOp
+
+            promotedStatus, List<DirectoryVersion>()
+        else
+            status, uploads
 
     /// Reconstruct the exact target, even when the local status has since advanced.
     let private rebaseTarget (branch: BranchDto) (merged: GraceStatus) =
@@ -5918,7 +5931,7 @@ module Branch =
                     match prepared with
                     | Error error -> return Wdu.Outcome.Rejected(Wdu.Failure.create error |> Result.defaultWith invalidOp)
                     | Ok content ->
-                        let! result = WorkingDirectoryUpdate.run phase selection graph content correlationId CancellationToken.None injection
+                        let! result = WorkingDirectoryUpdate.run phase selection graph content CancellationToken.None injection
                         return WorkingDirectoryUpdate.projectRunOutcome result
                 }
 
@@ -7093,7 +7106,6 @@ module Branch =
             |> addOption Options.blake3Hash
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
             |> addOption Options.referenceId
             |> addCommonOptions
 
@@ -7178,7 +7190,6 @@ module Branch =
             |> addOption Options.blake3Hash
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
             |> addOption Options.forceRecompute
             |> addCommonOptions
 
@@ -7192,7 +7203,6 @@ module Branch =
             |> addOption Options.blake3Hash
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
             |> addCommonOptions
 
         getRecursiveSizeCommand.Action <- new GetRecursiveSize()
@@ -7311,7 +7321,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getReferencesCommand.Action <- new GetReferences()
         branchCommand.Subcommands.Add(getReferencesCommand)
@@ -7322,7 +7331,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getPromotionsCommand.Action <- new GetPromotions()
         branchCommand.Subcommands.Add(getPromotionsCommand)
@@ -7333,7 +7341,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getCommitsCommand.Action <- new GetCommits()
         branchCommand.Subcommands.Add(getCommitsCommand)
@@ -7344,7 +7351,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getCheckpointsCommand.Action <- new GetCheckpoints()
         branchCommand.Subcommands.Add(getCheckpointsCommand)
@@ -7355,7 +7361,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getSavesCommand.Action <- new GetSaves()
         branchCommand.Subcommands.Add(getSavesCommand)
@@ -7366,7 +7371,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getTagsCommand.Action <- new GetTags()
         branchCommand.Subcommands.Add(getTagsCommand)
@@ -7377,7 +7381,6 @@ module Branch =
             |> addOption Options.maxCount
             |> addOption Options.fullHashes
             |> addOption Options.showSha256
-            |> addOption Options.fullSha
 
         getExternalsCommand.Action <- new GetExternals()
         branchCommand.Subcommands.Add(getExternalsCommand)

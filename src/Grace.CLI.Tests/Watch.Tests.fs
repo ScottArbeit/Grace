@@ -15770,6 +15770,20 @@ module WatchTests =
             updateCalls |> should equal 1
             uploadCalls |> should equal 0)
 
+    /// Startup must identify the same directory as a live event with an absolute path.
+    [<Test>]
+    let ``startup directories resolve from the repository root`` () =
+        let root = if OperatingSystem.IsWindows() then @"D:\Repo" else "/Repo"
+
+        Watch.startupDirectoryPath root "docs"
+        |> should equal (Path.Combine(root, "docs"))
+
+        Watch.startupDirectoryPath root "src/new"
+        |> should equal (Path.Combine(root, "src", "new"))
+
+        Watch.startupDirectoryPath root "src/Release Notes/images"
+        |> should equal (Path.Combine(root, "src", "Release Notes", "images"))
+
     /// Starting in src must upload only the edited README even when the repository root has one too.
     [<Test>]
     let ``startup from src uploads only the edited src README`` () =
@@ -23256,10 +23270,67 @@ module WatchTests =
 
                 File.Exists(ipcFileName) |> should equal true))
 
-    /// Replay the same Reference after a failed transfer or bad bytes. Only verified content may advance the cursor.
+    /// Watch must listen to the server that GRACE_SERVER_URI names, and say so, when graceconfig.json names another one.
+    [<Test>]
+    let ``Watch receives notifications from the environment server when the Repository names another server`` () =
+        withTempRepo (fun root ->
+            ServerSelection.withUncontactedServer (fun configuredUri ->
+                ServerSelection.configureServer root configuredUri
+                writeTrustedRootOnlyWatchState (DirectoryVersionId.NewGuid())
+
+                let startedListener, uri = ServerSelection.startListener ()
+                use listener = startedListener
+                let requests = ConcurrentQueue<string>()
+                let server = ServerSelection.serveNotifications listener (Current().RepositoryId) requests "hello-watch"
+
+                let output = ConcurrentQueue<string>()
+                use received = new ManualResetEventSlim()
+
+                /// Keeps each line and notices the notification.
+                let read (line: DataReceivedEventArgs) =
+                    if not (isNull line.Data) then
+                        output.Enqueue line.Data
+
+                        if line.Data.Contains "From Grace Server: hello-watch" then
+                            received.Set()
+
+                use watch = new Process(StartInfo = ServerSelection.startInfo root uri [ "watch" ])
+                watch.OutputDataReceived.Add read
+                watch.ErrorDataReceived.Add read
+                Assert.That(watch.Start(), Is.True)
+
+                try
+                    watch.BeginOutputReadLine()
+                    watch.BeginErrorReadLine()
+                    let deadline = Stopwatch.StartNew()
+
+                    while not (received.Wait 100)
+                          && not watch.HasExited
+                          && deadline.Elapsed < TimeSpan.FromSeconds 60.0 do
+                        ()
+                finally
+                    if not watch.HasExited then
+                        watch.Kill true
+
+                    watch.WaitForExit()
+                    listener.Stop()
+                    server.GetAwaiter().GetResult()
+
+                let log = String.Join(Environment.NewLine, Seq.append output requests)
+                Assert.That(received.IsSet, Is.True, log)
+
+                Assert.That(
+                    output
+                    |> Seq.exists (fun line -> line.Contains $"signalRUrl: {uri}/notifications."),
+                    Is.True,
+                    log
+                )))
+
+    /// Replay the same Reference after cancellation, a failed transfer or bad bytes. Only verified content may advance the cursor.
     [<TestCase("missing")>]
     [<TestCase("corrupt")>]
     [<TestCase("manifest")>]
+    [<TestCase("cancel")>]
     [<TestCase("corrupt-manifest")>]
     [<TestCase("complete")>]
     [<Category("CurrentBranchCursorReplay")>]
@@ -23282,7 +23353,9 @@ module WatchTests =
 
             let manifest = FileManifest.Create("test-manifest", "test-suite", file.Blake3Hash, file.Size, [])
 
-            if scenario = "manifest" || scenario = "corrupt-manifest" then
+            use stop = new CancellationTokenSource()
+
+            if scenario = "manifest" || scenario = "corrupt-manifest" || scenario = "cancel" then
                 file.ContentReference <- FileContentReference.FileManifest manifest
 
             let remote = remoteDirectoryVersion (Guid.NewGuid()) Constants.RootDirectoryPath [||] [| file |]
@@ -23330,6 +23403,9 @@ module WatchTests =
                 let bytes = Text.Encoding.UTF8.GetBytes(content)
                 request.OutputStream.Value.Write(bytes, 0, bytes.Length)
 
+                if scenario = "cancel" then
+                    stop.Cancel()
+
                 let result: Grace.SDK.ManifestDownload.ManifestDownloadResult =
                     {
                         FileVersion = request.FileVersion
@@ -23355,6 +23431,17 @@ module WatchTests =
             let previousBoundary = boundary ()
 
             let retry = scenario = "missing" || scenario = "corrupt" || scenario = "corrupt-manifest"
+
+            if scenario = "cancel" then
+                let pending = Watch.applyCurrentBranchReferenceWithClients metadata blocks whole payload accepted "next-cursor" stop.Token
+                let cancelled = Assert.Catch<OperationCanceledException>(fun () -> pending.GetAwaiter().GetResult())
+                let errors = ResizeArray<string>()
+                Watch.reportReplayFailure stop.Token errors.Add cancelled
+                Assert.That(cancelled.CancellationToken, Is.EqualTo stop.Token)
+                Assert.That(Watch.isGraceWatchResyncPendingForWatchTests (), Is.False)
+                Assert.That(errors, Is.Empty)
+                Assert.That(File.Exists path, Is.False)
+                Assert.That(boundary (), Is.EqualTo previousBoundary)
 
             if retry then
                 let error = Assert.Throws<InvalidOperationException>(Action replay)

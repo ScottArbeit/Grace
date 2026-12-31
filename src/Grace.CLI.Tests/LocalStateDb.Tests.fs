@@ -334,6 +334,57 @@ module LocalStateDbTests =
             LastSuccessfulDirectoryVersionUpload = Instant.FromUnixTimeTicks(ticks)
         }
 
+    /// Matching hashes alone cannot establish that a complete local snapshot has one entry per Repository path.
+    [<TestCase("files"); TestCase("directories"); TestCase("mixed"); TestCase("distinct")>]
+    let ``complete status refuses case collisions even with matching hashes`` (scenario: string) =
+        let index = GraceIndex()
+
+        /// Compute both hashes from the actual children, including any competing spellings.
+        let directory path (children: LocalDirectoryVersion list) (files: LocalFileVersion list) =
+            let entries =
+                [
+                    for child in children do
+                        Services.DirectoryVersionPreimageEntry.Directory child.RelativePath child.Size child.Blake3Hash child.Sha256Hash
+                    for file in files do
+                        Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+                ]
+
+            let version =
+                LocalDirectoryVersion.CreateWithHashes
+                    (Guid.NewGuid())
+                    Guid.Empty
+                    Guid.Empty
+                    Guid.Empty
+                    path
+                    (Services.computeSha256ForDirectoryEntries path entries)
+                    (Services.computeBlake3ForDirectory path entries)
+                    (List<DirectoryVersionId>(children |> List.map (fun child -> child.DirectoryVersionId)))
+                    (List<LocalFileVersion>(files))
+                    (entries |> List.sumBy (fun entry -> entry.Size))
+                    DateTime.UtcNow
+
+            index[version.DirectoryVersionId] <- version
+            version
+
+        /// Give each file its own stored spelling, even when the content matches.
+        let file path = createFileVersion path (String.replicate 64 "a") false 1L Instant.MinValue DateTime.UtcNow
+        let root = directory Constants.RootDirectoryPath
+
+        let version =
+            match scenario with
+            | "files" -> root [] [ file "Foo.fs"; file "foo.fs" ]
+            | "directories" -> root [ directory "Src" [] []; directory "src" [] [] ] []
+            | "mixed" -> root [ directory "Src" [] [] ] [ file "src" ]
+            | _ -> root [ directory "Src" [] [] ] [ file "Foo.fs"; file "Foo.fsx" ]
+
+        let status = { createTestStatus version.DirectoryVersionId version.Sha256Hash 0L with Index = index; RootDirectoryBlake3Hash = version.Blake3Hash }
+
+        match LocalStateDb.validateCompleteStatusTree status with
+        | Error error ->
+            Assert.That(scenario, Is.Not.EqualTo "distinct")
+            Assert.That(error, Does.Contain "colliding")
+        | Ok() -> Assert.That(scenario, Is.EqualTo "distinct", "Accepted colliding siblings in a complete status tree.")
+
     /// Requires a successful private Working Directory Update contract construction in local-state tests.
     let private requiredWorkingDirectoryUpdate value =
         match value with
@@ -3564,6 +3615,136 @@ module LocalStateDbTests =
         executeScalarInt connection "SELECT COUNT(*) FROM pragma_foreign_key_check;"
         |> should equal 0
 
+    /// Stop the child without disposing SQLite connections or running the exception rollback path.
+    let internal interruptSwitch repositoryId branchId previousId referenceId beforeCommit =
+        task {
+            let! result = LocalStateDb.readStatusSnapshotReadOnly (Path.GetFullPath("selected.db")) (Guid.NewGuid()) (Guid.NewGuid()) repositoryId
+            let selected = result |> Result.defaultWith (fun error -> failwithf "%A" error)
+            let root = selected.Index[selected.RootDirectoryId]
+
+            let target =
+                WorkingDirectoryUpdate.Target.create root.RepositoryId branchId root.DirectoryVersionId root.Sha256Hash root.Blake3Hash
+                |> requiredWorkingDirectoryUpdate
+
+            let operation =
+                WorkingDirectoryUpdate.Operation.branchSwitch previousId referenceId target
+                |> requiredWorkingDirectoryUpdate
+
+            let details = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchFinalization(previousId, referenceId)
+
+            /// Exit only after SQLite has staged both the status and completion.
+            let stop () =
+                if beforeCommit then
+                    Environment.Exit(41)
+
+            let! _ =
+                LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit
+                    (Path.GetFullPath("switch.db"))
+                    selected
+                    selected.Index.Values
+                    details
+                    target
+                    operation
+                    stop
+
+            Environment.Exit(42)
+        }
+
+    /// A fresh reader must see the entire old or new tree and the matching completion after process loss.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``Branch switch survives writer exit on either side of commit`` (beforeCommit: bool) =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = Path.Combine(root, "switch.db")
+                let expectedPath = Path.Combine(root, "expected.db")
+                let before = switchStatus configuration "a" 1L [||]
+                let time = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let file = createFileVersion "src/a" "sha" false 1L (Instant.FromUnixTimeTicks(77L)) time
+                let child = createDirectoryVersion configuration (Guid.NewGuid()) "src" "child" [||] [| file |] 1L time
+                let selected = switchStatus configuration "c" 2L [| child |]
+                do! writeFullSnapshot dbPath before
+                do! writeFullSnapshot expectedPath before
+                do! writeFullSnapshot (Path.Combine(root, "selected.db")) selected
+
+                if not beforeCommit then
+                    do! writeFullSnapshot expectedPath selected
+
+                SqliteConnection.ClearAllPools()
+
+                let previousId, referenceId = Guid.NewGuid(), Guid.NewGuid()
+                let start = ProcessStartInfo("dotnet", WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true)
+
+                for arg in
+                    [
+                        typeof<WorkerCommand>.Assembly.Location
+                        "interrupt-switch"
+                        string configuration.RepositoryId
+                        string configuration.BranchId
+                        string previousId
+                        string referenceId
+                        string beforeCommit
+                    ] do
+                    start.ArgumentList.Add(arg)
+
+                use writer = Process.Start(start)
+
+                if not (writer.WaitForExit(60000)) then
+                    writer.Kill()
+                    writer.WaitForExit()
+                    failwith "Switch writer timed out."
+
+                writer.ExitCode |> should equal (if beforeCommit then 41 else 42)
+                let! actual = LocalStateDb.readStatusSnapshot dbPath
+
+                actual.RootDirectoryId
+                |> should equal (if beforeCommit then before.RootDirectoryId else selected.RootDirectoryId)
+
+                assertSwitchSnapshot dbPath expectedPath
+                let! revision = LocalStateDb.readLocalStatusRevision dbPath
+                revision |> should equal (if beforeCommit then 1L else 2L)
+
+                let target =
+                    WorkingDirectoryUpdate.Target.create
+                        configuration.RepositoryId
+                        configuration.BranchId
+                        selected.RootDirectoryId
+                        selected.RootDirectorySha256Hash
+                        selected.RootDirectoryBlake3Hash
+                    |> requiredWorkingDirectoryUpdate
+
+                let operation =
+                    WorkingDirectoryUpdate.Operation.branchSwitch previousId referenceId target
+                    |> requiredWorkingDirectoryUpdate
+
+                let! completion = LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation
+
+                completion
+                |> should
+                    equal
+                    (if beforeCommit then
+                         None
+                     else
+                         Some LocalStateDb.WorkingDirectoryUpdateCompletion.Pending)
+
+                let! pending = LocalStateDb.readPendingWorkingDirectoryUpdateFinalization dbPath
+
+                match beforeCommit, pending with
+                | true, None -> ()
+                | false, Some(LocalStateDb.PendingBranchFinalization(savedTarget, savedOperation, previous, selection)) ->
+                    WorkingDirectoryUpdate.Target.canonical savedTarget
+                    |> should equal (WorkingDirectoryUpdate.Target.canonical target)
+
+                    WorkingDirectoryUpdate.Operation.value savedOperation
+                    |> should equal (WorkingDirectoryUpdate.Operation.value operation)
+
+                    previous |> should equal previousId
+
+                    selection
+                    |> should equal (WorkingDirectoryUpdate.BranchSelection.Reference referenceId)
+                | _ -> failwith "The pending Branch finalization did not match the committed switch."
+            })
+
     /// A Branch switch must copy or clear a confirmed reference even when the file and its parent keep the same hashes and IDs.
     [<TestCase(true)>]
     [<TestCase(false)>]
@@ -3705,7 +3886,14 @@ module LocalStateDbTests =
                 Grace.CLI.Services.recordVerifiedWriteTimes verifiedTimes after
                 do! writeFullSnapshot dbPath before
                 do! writeFullSnapshot expectedPath before
-                do! writeFullSnapshot expectedPath after
+                use baseline = openRawConnection expectedPath
+                executeScalarInt baseline "PRAGMA wal_checkpoint(TRUNCATE);" |> should equal 0
+                do! LocalStateDb.replaceStatusSnapshot expectedPath after
+                let statusBytes = FileInfo(expectedPath + "-wal").Length
+                executeScalarInt baseline "PRAGMA wal_checkpoint(TRUNCATE);" |> should equal 0
+                do! LocalStateDb.upsertObjectCache expectedPath after.Index.Values
+                let fullBytes = statusBytes + FileInfo(expectedPath + "-wal").Length
+                baseline.Close()
 
                 use observer = openRawConnection dbPath
                 executeNonQuery observer "CREATE TABLE retained_writes (source TEXT, action TEXT, path TEXT);"
@@ -3739,7 +3927,14 @@ module LocalStateDbTests =
                     |> requiredWorkingDirectoryUpdate
 
                 let details = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchDirectoryVersionFinalization configuration.BranchId
+                // Start with an empty WAL and keep the observer open so SQLite cannot remove it on last close.
+                executeScalarInt observer "PRAGMA wal_checkpoint(TRUNCATE);" |> should equal 0
                 let! revision = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath after after.Index.Values details target operation
+                let bytes = FileInfo(dbPath + "-wal").Length
+                TestContext.Out.WriteLine($"WAL bytes for full rewrite {fullBytes}, Branch switch {bytes}")
+                // Each WAL frame can cost at most one more page when SQLite checkpoints the database.
+                Assert.That(bytes * 2L, Is.InRange(1L, 1048576L))
+                Assert.That(bytes, Is.LessThan(fullBytes))
 
                 // Status compares all columns. The cache currently upserts every DirectoryVersion unconditionally.
                 let statusUpdates = if refreshTimes then 99 else 0

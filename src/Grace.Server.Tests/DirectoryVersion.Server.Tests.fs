@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open Grace.Server.Tests.Services
 open Grace.Shared
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Services
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
@@ -394,6 +395,132 @@ module PrivateDirectorySave =
 /// Covers directory version server scenarios.
 [<Parallelizable(ParallelScope.Self)>]
 type DirectoryVersionServer() =
+
+    /// Read the stored Save and Promotion by ID so a path lookup cannot hide repeated FileVersions.
+    [<Test; NonParallelizable>]
+    member _.RebaseAfterFirstPromotionKeepsEachFileOnceOnChildAndMain() =
+        /// Release the CLI's SQLite handles before each temporary working copy is deleted on Windows.
+        let withWorkingCopy (action: unit -> System.Threading.Tasks.Task<unit>) =
+            BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                task {
+                    try
+                        return! action ()
+                    finally
+                        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                })
+
+        withWorkingCopy (fun () ->
+            task {
+                let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+                let repositoryId = string (Guid.NewGuid())
+                let repositoryName = $"FirstPromotion{Guid.NewGuid():N}"
+
+                let files =
+                    [|
+                        "a.txt", System.Text.Encoding.UTF8.GetBytes "alpha"
+                        "b.txt", System.Text.Encoding.UTF8.GetBytes "beta"
+                    |]
+
+                /// Run the public CLI against the disposable working copy and the test server.
+                let run args =
+                    let code, output = BranchServerTestHelpers.runGraceCommandWithCapturedStdout (Array.append args [| "--output"; "Json" |])
+                    Assert.That(code, Is.Zero, String.concat " " args + Environment.NewLine + output)
+                    resetConfiguration ()
+
+                /// Both working copies start with the same two untracked files.
+                let writeFiles () =
+                    for name, data in files do
+                        File.WriteAllBytes(name, data)
+
+                /// Select a Branch created through the server without switching away from the existing files.
+                let configure (branch: Branch.BranchDto) =
+                    let config = Current()
+                    config.OwnerId <- Guid.Parse ownerId
+                    config.OrganizationId <- Guid.Parse organizationId
+                    config.RepositoryId <- Guid.Parse repositoryId
+                    config.RepositoryName <- repositoryName
+                    config.BranchId <- branch.BranchId
+                    config.BranchName <- branch.BranchName
+                    config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                    saveConfigFile (Path.Combine(config.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) config
+                    resetConfiguration ()
+
+                /// Compare the full list with the original bytes, including multiplicity.
+                let checkFiles (reference: Reference.ReferenceDto) =
+                    task {
+                        use! response = DirectoryVersionServerTestHelpers.getDirectoryVersionsRecursiveResponseAsync Client repositoryId reference.DirectoryId
+                        do! DirectoryVersionServerTestHelpers.assertOk response
+                        let! result = deserializeContent<GraceReturnValue<DirectoryVersionDto array>> response
+                        let root = (Array.exactlyOne result.ReturnValue).DirectoryVersion
+                        Assert.That(root.DirectoryVersionId, Is.EqualTo reference.DirectoryId)
+                        Assert.That(root.Sha256Hash, Is.EqualTo reference.Sha256Hash)
+                        Assert.That(root.Blake3Hash, Is.EqualTo reference.Blake3Hash)
+
+                        let entries =
+                            root.Files
+                            |> Seq.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+                            |> Seq.toArray
+
+                        let expected =
+                            files
+                            |> Array.map (fun (path, data) -> path, BranchServerTestHelpers.sha256Hex data, BranchServerTestHelpers.blake3Hex data)
+
+                        Assert.That(entries, Has.Length.EqualTo 2)
+                        Assert.That(entries, Is.EquivalentTo expected)
+                    }
+
+                writeFiles ()
+
+                let create =
+                    Parameters.Repository.CreateRepositoryParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        RepositoryName = repositoryName
+                    )
+
+                use! created = Client.PostAsync("/repository/create", createJsonContent create)
+                do! BranchServerTestHelpers.assertOk created
+                let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+                let main = Array.exactlyOne branches
+                Assert.That(main.BranchName, Is.EqualTo Constants.InitialBranchName)
+                // Keep the files in local status while the new Branch still has no Save of its own.
+                configure main
+                run [| "repository"; "init" |]
+                let! initialized = Grace.CLI.Services.readGraceStatusFile ()
+                Assert.That((Grace.CLI.Services.getRootDirectoryVersion initialized).Files, Has.Count.EqualTo 2)
+                let! child = BranchServerTestHelpers.createBranchAsync repositoryId main "young"
+                configure child
+                Assert.That(child.LatestSave.ReferenceId, Is.EqualTo Guid.Empty)
+                Assert.That(child.BasedOn.ReferenceId, Is.EqualTo main.LatestPromotion.ReferenceId)
+                let! seed = BranchServerTestHelpers.createBranchAsync repositoryId main "seed"
+
+                do!
+                    withWorkingCopy (fun () ->
+                        task {
+                            configure seed
+                            writeFiles ()
+                            run [| "branch"; "commit"; "-m"; "Initial files" |]
+                            run [| "branch"; "promote"; "-m"; "First promotion" |]
+                        })
+
+                let! first = BranchServerTestHelpers.getBranchAsync repositoryId (string main.BranchId)
+                Assert.That(first.LatestPromotion.ReferenceId, Is.Not.EqualTo child.BasedOn.ReferenceId)
+                do! checkFiles first.LatestPromotion
+                run [| "branch"; "rebase" |]
+                let! rebased = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo first.LatestPromotion.ReferenceId)
+                Assert.That(rebased.LatestSave.ReferenceId, Is.Not.EqualTo Guid.Empty)
+                Assert.That(rebased.LatestSave.ReferenceText, Does.StartWith "Save after rebase from")
+                do! checkFiles rebased.LatestSave
+                run [| "branch"; "commit"; "-m"; "Rebased files" |]
+                run [| "branch"; "promote"; "-m"; "Promote young" |]
+                let! promoted = BranchServerTestHelpers.getBranchAsync repositoryId (string main.BranchId)
+                Assert.That(promoted.LatestPromotion.ReferenceId, Is.Not.EqualTo first.LatestPromotion.ReferenceId)
+                Assert.That(promoted.LatestPromotion.DirectoryId, Is.EqualTo rebased.LatestSave.DirectoryId)
+                do! checkFiles promoted.LatestPromotion
+            })
 
     /// Verifies the create get get by SHA and recursive routes preserve directory DTO shape and identity scenario.
     [<Test>]

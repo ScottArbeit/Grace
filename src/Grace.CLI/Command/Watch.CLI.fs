@@ -1515,7 +1515,7 @@ module Watch =
     let mutable private requestCurrentBranchReferenceReplayAfterTransitionCompletion = ignore
 
     /// Requests current-branch cursor replay only after transition SignalR subscriptions are current.
-    let private requestCurrentBranchReplayAfterTransitionSubscriptionRefresh () =
+    let internal requestCurrentBranchReplayAfterTransitionSubscriptionRefresh () =
         let request = lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion)
         request ()
 
@@ -5098,12 +5098,34 @@ module Watch =
     /// Combines status differences without applying the same filesystem observation twice.
     let private mergeStatusDifferences (first: List<FileSystemDifference>) (second: List<FileSystemDifference>) =
         let merged = List<FileSystemDifference>()
+        let mutable index: HashSet<FileSystemDifference> option = None
 
-        let addIfMissing (difference: FileSystemDifference) =
-            if
-                not
-                <| merged.Exists(fun existing -> statusDifferenceMatches existing difference)
-            then
+        /// Avoid building a set for small batches or repeated deliveries of a few changes.
+        let inline addIfMissing (difference: FileSystemDifference) =
+            let isNew =
+                match index with
+                | Some seen -> seen.Add(difference)
+                | None when merged.Count < 10 ->
+                    let mutable i = 0
+
+                    while i < merged.Count && not (statusDifferenceMatches merged[i] difference) do
+                        i <- i + 1
+
+                    i = merged.Count
+                | None ->
+                    let comparer = StringComparer.FromComparison watchPathComparison
+
+                    /// Hash the same kinds and normalized path that statusDifferenceMatches compares.
+                    let hash (item: FileSystemDifference) =
+                        HashCode.Combine(item.DifferenceType, item.FileSystemEntryType, comparer.GetHashCode(normalizeRelativePath item.RelativePath))
+
+                    // The second batch may replay the first, so reserve space for the larger input.
+                    let seen = HashSet<FileSystemDifference>(max first.Count second.Count, HashIdentity.FromFunctions hash statusDifferenceMatches)
+                    seen.UnionWith(merged)
+                    index <- Some seen
+                    seen.Add(difference)
+
+            if isNew then
                 merged.Add(difference)
 
         for difference in first do
@@ -6523,6 +6545,12 @@ module Watch =
             })
         |> WorkingDirectoryUpdateContracts.PreparedManifest.create
 
+    /// Report a failed replay unless Watch was asked to stop.
+    let internal reportReplayFailure (token: CancellationToken) report (ex: exn) =
+        match ex with
+        | :? OperationCanceledException when token.IsCancellationRequested -> ()
+        | _ -> report $"Watch replay stopped without acknowledging the failing event: {Markup.Escape(ex.Message)}."
+
     /// Resolves and applies one exact cursor-backed current-Reference through the shared WDU transaction.
     let internal applyCurrentBranchReferenceWithClients
         (getDirectories: GetParameters -> Task<GraceResult<IEnumerable<Grace.Types.DirectoryVersion.DirectoryVersionDto>>>)
@@ -6638,7 +6666,10 @@ module Watch =
                     | Ok() -> cancellationToken.ThrowIfCancellationRequested()
 
                 do! verifyCurrentBranchMaterializationBinaryClassifications plan
-            with ex ->
+            with
+            // Stopping before or after a download does not invalidate the working copy.
+            | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+            | ex ->
                 requestGraceWatchExplicitResync $"Watch WDU preparation validation failed: {ex.Message}"
                 return raise ex
 
@@ -6663,7 +6694,6 @@ module Watch =
                     (targetStatus.Index.Values |> Seq.toArray)
                     preparedContent
                     eventCursor
-                    (string payload.CorrelationId)
                     revisionBefore
                     cancellationToken
                     WorkingDirectoryUpdate.Watch.none
@@ -7913,9 +7943,8 @@ module Watch =
                 | CurrentBranchReferenceReplayOutcomeReason.EventNotAcknowledged -> ()
                 | CurrentBranchReferenceReplayOutcomeReason.IntervalAcknowledged -> ()
                 | _ -> logToAnsiConsole Colors.Error "Watch replay returned an unsupported local outcome; the durable cursor remains unchanged."
-            with
-            | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
-            | ex -> logToAnsiConsole Colors.Error $"Watch replay stopped without acknowledging the failing event: {Markup.Escape(ex.Message)}."
+            with ex ->
+                reportReplayFailure cancellationToken (logToAnsiConsole Colors.Error) ex
         }
 
     /// Replays for a wake admitted by a completed SignalR registration, only while that registration is still current once
@@ -7923,20 +7952,29 @@ module Watch =
     let private replayCurrentBranchReferenceEvents (wake: SignalRBranchSubscriptionRefreshAuthority) (cancellationToken: CancellationToken) =
         replayCurrentBranchReferenceEventsWhile (Some wake.BranchId) (fun () -> signalRReplayWakeStillCurrent wake) cancellationToken
 
-    /// The production transition and marker replay wake, admitted by a completed SignalR registration.
-    let private requestRegisteredCurrentBranchReplay () =
-        replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake CancellationToken.None)
-        |> ignore
+    /// Keep the transition and marker callbacks registered only for the lifetime of this Watch command.
+    let internal registerTransitionReplay (token: CancellationToken) replay =
+        let request () = replay token
+        lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- request)
 
-    do lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- requestRegisteredCurrentBranchReplay)
+        { new IDisposable with
+            member _.Dispose() =
+                lock transitionReplayRequestLock (fun () ->
+                    if obj.ReferenceEquals(requestCurrentBranchReferenceReplayAfterTransitionCompletion, request) then
+                        requestCurrentBranchReferenceReplayAfterTransitionCompletion <- ignore)
+        }
+
+    /// The production transition and marker replay wake, admitted by a completed SignalR registration.
+    let private requestRegisteredCurrentBranchReplay cancellationToken =
+        replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken)
+        |> ignore
 
     /// Installs a deterministic cursor-replay wake used by marker and transition tests.
     let internal setCurrentBranchReferenceReplayRequestForWatchTests request =
         lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- request)
 
-    /// Restores the production cursor-replay wake after focused tests replace it.
-    let internal resetCurrentBranchReferenceReplayRequestForWatchTests () =
-        lock transitionReplayRequestLock (fun () -> requestCurrentBranchReferenceReplayAfterTransitionCompletion <- requestRegisteredCurrentBranchReplay)
+    /// Clear the test callback when no Watch command is running.
+    let internal resetCurrentBranchReferenceReplayRequestForWatchTests () = setCurrentBranchReferenceReplayRequestForWatchTests ignore
 
     /// Exposes sequential cursor replay to deterministic Watch tests without a server or filesystem watcher.
     let internal replayCurrentBranchReferenceEventsWithClientsForWatchTests replayGate clients cancellationToken =
@@ -9798,24 +9836,29 @@ module Watch =
     /// Keep the working-directory lease through the final status write, then release it before replay.
     let processChangedFiles () = withWorkingTreeCapture () processAvailableFiles
 
-    /// Coordinates queue startup difference for watch behavior for this CLI command path.
+    /// Resolve a startup directory against the repository root so its queue key matches live events.
+    let internal startupDirectoryPath (root: string) (relativePath: RelativePath) = Path.GetFullPath(relativePath, root)
+
+    /// Keep status differences repository-relative and queue directory work by full path.
     let internal queueStartupDifferenceForWatch (difference: FileSystemDifference) =
         addPendingStatusDifference difference
 
         match difference.FileSystemEntryType, difference.DifferenceType with
         | Directory, _ ->
+            let root = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
+            let fullPath = startupDirectoryPath root difference.RelativePath
             let generation = Interlocked.Increment(&directoryWorkGeneration)
 
             directoriesToProcess.TryAdd(
-                difference.RelativePath,
+                fullPath,
                 {
-                    FullPath = difference.RelativePath
+                    FullPath = fullPath
                     Generation = generation
                     RepositoryId = Current().RepositoryId
                     RepositoryName = Current().RepositoryName
                     BranchId = Current().BranchId
                     BranchName = Current().BranchName
-                    RootDirectory = Current().RootDirectory |> Path.GetFullPath |> Path.TrimEndingDirectorySeparator
+                    RootDirectory = root
                 }
             )
             |> ignore
@@ -10246,6 +10289,8 @@ module Watch =
                     // A live watcher waits one timer interval after the most recent raw callback before it reads filesystem state.
                     configureLocalObservationCandidateScheduler liveLocalObservationQuietWindow
                     setLocalObservationCandidateSchedulingActive true
+
+                    use transitionReplay = registerTransitionReplay cancellationToken requestRegisteredCurrentBranchReplay
 
                     // Create the FileSystemWatcher, but don't enable it yet.
                     use rootDirectoryFileSystemWatcher = createFileSystemWatcher operationalConfiguration.RootDirectory

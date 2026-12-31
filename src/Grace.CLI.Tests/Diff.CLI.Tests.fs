@@ -28,6 +28,71 @@ open System.Threading.Tasks
 [<NonParallelizable>]
 type DiffCommandTests() =
 
+    /// Drain the SDK's HTTP/1.1 request before closing the connection, even when the last chunk arrives separately.
+    let readRequest (stream: Stream) =
+        task {
+            // Latin-1 maps each byte to one character, so HTTP byte counts also work for UTF-8 JSON.
+            use reader = new StreamReader(stream, Encoding.Latin1, detectEncodingFromByteOrderMarks = false, leaveOpen = true)
+
+            /// EOF before a complete request must not trigger a successful response.
+            let readLine () =
+                task {
+                    let! line = reader.ReadLineAsync()
+
+                    if isNull line then
+                        raise (EndOfStreamException())
+
+                    return line
+                }
+
+            /// Consume exactly the declared number of bytes, including any already buffered with the headers.
+            let readBytes count =
+                task {
+                    let! read = reader.ReadBlockAsync(Array.zeroCreate<char> count, 0, count)
+
+                    if read <> count then
+                        raise (EndOfStreamException())
+                }
+
+            let mutable chunked = false
+            let mutable length = 0
+            let! firstLine = readLine ()
+            let mutable line = firstLine
+
+            while line <> "" do
+                if line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) then
+                    chunked <- line.Contains("chunked", StringComparison.OrdinalIgnoreCase)
+                elif line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) then
+                    length <- int (line.Substring("Content-Length:".Length))
+
+                let! next = readLine ()
+                line <- next
+
+            if chunked then
+                let mutable more = true
+
+                while more do
+                    let! size = readLine ()
+                    let count = Convert.ToInt32(size, 16)
+                    more <- count <> 0
+
+                    if more then
+                        do! readBytes count
+                        let! ending = readLine ()
+
+                        if ending <> "" then
+                            failwith "Expected a CRLF after the SDK request chunk."
+
+                // The empty line after any trailers completes the zero-length chunk.
+                let mutable trailers = true
+
+                while trailers do
+                    let! trailer = readLine ()
+                    trailers <- trailer <> ""
+            else
+                do! readBytes length
+        }
+
     /// Answers one request with the diff, and returns the exit code and everything the command printed.
     let runDiff (diff: DiffDto) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
@@ -37,22 +102,7 @@ type DiffCommandTests() =
             task {
                 use! client = listener.AcceptTcpClientAsync()
                 use stream = client.GetStream()
-                let received = StringBuilder()
-                let buffer = Array.zeroCreate<byte> 65536
-                let! firstRead = stream.ReadAsync buffer
-                let mutable read = firstRead
-
-                // Read the whole request before answering. The body is JSON, so it ends with a closing brace.
-                while read > 0 do
-                    received.Append(Encoding.UTF8.GetString(buffer, 0, read)) |> ignore
-
-                    let request = received.ToString().TrimEnd('\r', '\n', '0')
-
-                    if request.Contains("\r\n\r\n") && request.EndsWith('}') then
-                        read <- 0
-                    else
-                        let! nextRead = stream.ReadAsync buffer
-                        read <- nextRead
+                do! readRequest stream
 
                 let content = Encoding.UTF8.GetBytes(serialize (GraceReturnValue.Create diff "diff-command-test"))
 
@@ -129,6 +179,72 @@ type DiffCommandTests() =
                         FileDiff.Create path hash now hash now false (List [ lines ]) (List()) (List())
                     ]
         }
+
+    /// Compare fresh text through the shared diff builder and the registered command's loopback response.
+    [<TestCase(2); TestCase(3)>]
+    member _.DiffPrintsContextAndSectionBreaks(firstEdit: int) =
+        /// Leave the last line unterminated and exactly two unchanged lines between edits 12 and 15.
+        let version edited =
+            let lines =
+                [ 1..15 ]
+                |> List.map (fun n ->
+                    if edited && List.contains n [ firstEdit; 10; 12; 15 ] then
+                        $"edited {n}"
+                    else
+                        $"line {n}")
+
+            new MemoryStream(Encoding.UTF8.GetBytes(String.concat "\n" lines))
+
+        let sections = (Grace.Shared.Diff.diffTwoFiles (version false) (version true)).GetAwaiter().GetResult()
+
+        let diff = oneFile "context.txt" [||]
+        let file = diff.FileDiffs[0]
+        diff.FileDiffs[0] <- { file with InlineDiff = sections.InlineDiff }
+        let exitCode, output = runDiff diff
+        Assert.That(exitCode, Is.Zero, output)
+
+        // Keep the change marker and text, ignoring the line number column.
+        let rows =
+            output.ReplaceLineEndings("\n").Split('\n')
+            |> Array.choose (fun row ->
+                if row = "-------" then
+                    Some row
+                elif
+                    row.Length >= 9
+                    && (row.Substring(9).StartsWith("line ") || row.Substring(9).StartsWith("edited "))
+                then
+                    Some(string row[0] + row.Substring(9))
+                else
+                    None)
+            |> Array.toList
+
+        let expected =
+            [
+                " line 1"
+                if firstEdit = 3 then
+                    " line 2"
+                $"-line {firstEdit}"
+                $"+edited {firstEdit}"
+                $" line {firstEdit + 1}"
+                $" line {firstEdit + 2}"
+                "-------"
+                " line 8"
+                " line 9"
+                "-line 10"
+                "+edited 10"
+                " line 11"
+                "-line 12"
+                "+edited 12"
+                " line 13"
+                " line 14"
+                "-------"
+                " line 13"
+                " line 14"
+                "-line 15"
+                "+edited 15"
+            ]
+
+        Assert.That(rows, Is.EqualTo(expected), output)
 
     /// Other people write the files in a diff, so nothing in their text or paths may reach the terminal as a command.
     [<Test>]
@@ -261,7 +377,7 @@ type DiffWithReferenceCommandTests() =
 
     /// Gives `action` a temporary working directory whose one file is already in local status, and the requests the
     /// server received. `respond` can replace the status code and body for a route.
-    let withServer (respond: string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
+    let withRequestHandler (respond: string -> string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-diff-reference-tests-{Guid.NewGuid():N}")
         let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
         let configurationPath = Path.Combine(graceDirectory, Constants.GraceConfigFileName)
@@ -327,7 +443,7 @@ type DiffWithReferenceCommandTests() =
                         requests.Enqueue(route.ToLowerInvariant(), body)
 
                         let status, answer =
-                            respond (route.ToLowerInvariant())
+                            respond (route.ToLowerInvariant()) body
                             |> Option.defaultWith (fun () -> success route body)
 
                         response.StatusCode <- status
@@ -363,9 +479,8 @@ type DiffWithReferenceCommandTests() =
                 Grace.Types.PersonalAccessToken.formatToken "diff" (Guid.NewGuid()) (Array.zeroCreate 32)
             )
 
-            let exitCode, output, _ = run [| "maintenance"; "update-index"; "--output"; "Json" |]
-
-            Assert.That(exitCode, Is.Zero, output)
+            // A test may refuse every upload. Build local status before exercising Diff.
+            MaintenanceCliTests.createIndex ()
             action root requests
         finally
             stop.Cancel()
@@ -376,6 +491,9 @@ type DiffWithReferenceCommandTests() =
             resetConfiguration ()
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
             Directory.Delete(root, true)
+
+    /// Most tests only need the route to choose a reply.
+    let withServer respond action = withRequestHandler (fun route _ -> respond route) action
 
     /// Runs one diff command with JSON output.
     let runJson (verb: string) = run [| "diff"; verb; "--output"; "Json" |]
@@ -392,6 +510,75 @@ type DiffWithReferenceCommandTests() =
 
     /// Lists the routes that the server received.
     let routes (requests: ConcurrentQueue<string * string>) = requests |> Seq.map fst |> Seq.toArray
+
+    /// Check what the CLI prints and what the loopback server receives for the same clean root.
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    member _.``positive selector display through the CLI``(mode: string) =
+        let firstHash = String.replicate 64 "a"
+        let secondHash = String.replicate 64 "b"
+        let secondId = Guid.NewGuid()
+
+        /// Reply with the same fabricated change for both hash algorithms.
+        let respond route =
+            if route = "/diff/getdiffbysha256hash" || route = "/diff/getdiffbyblake3hash" then
+                Some(200, serialize (GraceReturnValue.Create expectedDiff "server"))
+            else
+                None
+
+        withServer respond (fun _ requests ->
+            let root = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
+            Assert.That(root.RootDirectoryId, Is.Not.EqualTo Guid.Empty)
+            Assert.That(root.RootDirectorySha256Hash, Is.Not.Empty)
+
+            /// Require exactly one comparison even when no text is expected.
+            let compare (arguments: string array) (route: string) =
+                requests.Clear()
+                let exitCode, output, error = run (Array.concat [ [| "diff" |]; arguments; [| "--output"; mode |] ])
+                Assert.That(exitCode, Is.Zero, output + error)
+                Assert.That(error, Is.Empty)
+
+                if mode = "Silent" then
+                    Assert.That(output, Is.Empty)
+                else
+                    Assert.That(output.Trim().ReplaceLineEndings("\n"), Is.EqualTo "Differences found.\nChange from-server.txt")
+
+                let actual, body =
+                    requests
+                    |> Seq.filter (fun (path, _) -> path.StartsWith("/diff/"))
+                    |> Seq.exactlyOne
+
+                Assert.That(actual, Is.EqualTo route)
+                body
+
+            let oneId = [| "directoryid"; "--directory-version-id-1"; string referenceDirectoryId |]
+            let twoIds = Array.append oneId [| "--directory-version-id-2"; string secondId |]
+            let tag = [| "tag"; "--tag"; "v1" |]
+
+            for arguments, expected in [ tag, root.RootDirectoryId; oneId, root.RootDirectoryId; twoIds, secondId ] do
+                let request = compare arguments "/diff/getdiff" |> deserialize<GetDiffParameters>
+                Assert.That(request.DirectoryVersionId1, Is.EqualTo referenceDirectoryId)
+                Assert.That(request.DirectoryVersionId2, Is.EqualTo expected)
+
+            let oneHash = [| "sha"; "--sha256-hash-1"; firstHash |]
+            let twoHashes = Array.append oneHash [| "--sha256-hash-2"; secondHash |]
+
+            for arguments, expected in [ oneHash, root.RootDirectorySha256Hash; twoHashes, secondHash ] do
+                let request =
+                    compare arguments "/diff/getdiffbysha256hash"
+                    |> deserialize<GetDiffBySha256HashParameters>
+
+                Assert.That(request.Sha256Hash1, Is.EqualTo firstHash)
+                Assert.That(request.Sha256Hash2, Is.EqualTo expected)
+
+            let hashes = [| "blake3"; "--blake3-hash-1"; firstHash; "--blake3-hash-2"; secondHash |]
+
+            let request =
+                compare hashes "/diff/getdiffbyblake3hash"
+                |> deserialize<GetDiffByBlake3HashParameters>
+
+            Assert.That(request.Blake3Hash1, Is.EqualTo firstHash)
+            Assert.That(request.Blake3Hash2, Is.EqualTo secondHash))
 
     /// Every command that compares with a Reference prints the server's diff between that Reference and the working directory.
     [<TestCase("save")>]
@@ -502,6 +689,70 @@ type DiffWithReferenceCommandTests() =
                 runJson "commit" |> assertJsonError "tracked.txt"
                 Assert.That(routes requests, Does.Not.Contain "/branch/save")
                 Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// With Watch stopped, the first comparison shows the edit and the next one uses the new Save.
+    [<Test>]
+    member _.``diff save displays a tracked edit once and leaves clean files alone``() =
+        let mutable latestRoot = Guid.Empty
+
+        /// Remember each successful Save and compare the roots the CLI actually requested.
+        let respond route body =
+            match route with
+            | "/branch/getsaves" ->
+                let reference = { ReferenceDto.Default with ReferenceType = Save; DirectoryId = latestRoot }
+                Some(200, serialize (GraceReturnValue.Create [| reference |] "server"))
+            | "/branch/save" ->
+                latestRoot <- (deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters> body).DirectoryVersionId
+                None
+            | "/diff/getdiff" ->
+                let request = deserialize<GetDiffParameters> body
+
+                let diff =
+                    if request.DirectoryVersionId1 = request.DirectoryVersionId2 then
+                        DiffDto.Default
+                    else
+                        { DiffDto.Default with
+                            HasDifferences = true
+                            Differences =
+                                List
+                                    [
+                                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "tracked.txt"
+                                    ]
+                        }
+
+                Some(200, serialize (GraceReturnValue.Create diff "server"))
+            | _ -> None
+
+        withRequestHandler respond (fun root requests ->
+            let original = (Services.readGraceStatusFile ()).GetAwaiter().GetResult().RootDirectoryId
+            Assert.That(original, Is.Not.EqualTo Guid.Empty)
+            latestRoot <- original
+
+            /// Check the displayed result, the exact pair of roots and the number of new Saves for this invocation.
+            let compareFiles (expectedRoot: Guid) (expectedSaves: int) (expectedText: string) =
+                requests.Clear()
+                let code, output, error = run [| "diff"; "save" |]
+                Assert.That(code, Is.Zero, output + error)
+                Assert.That(output, Does.Contain expectedText)
+                let saves = routes requests |> Array.filter ((=) "/branch/save")
+                Assert.That(saves.Length, Is.EqualTo expectedSaves)
+
+                let request =
+                    requests
+                    |> Seq.filter (fun (route, _) -> route = "/diff/getdiff")
+                    |> Seq.exactlyOne
+                    |> snd
+                    |> deserialize<GetDiffParameters>
+
+                Assert.That(request.DirectoryVersionId1, Is.EqualTo expectedRoot)
+                Assert.That(request.DirectoryVersionId2, Is.EqualTo latestRoot)
+
+            compareFiles original 0 "No differences found."
+            File.WriteAllText(Path.Combine(root, "tracked.txt"), "edited tracked content")
+            compareFiles original 1 "Change tracked.txt"
+            Assert.That(latestRoot, Is.Not.EqualTo original)
+            Assert.That(latestRoot, Is.Not.EqualTo Guid.Empty)
+            compareFiles latestRoot 0 "No differences found.")
 
     /// Normal output still prints the diff as text.
     [<Test>]
