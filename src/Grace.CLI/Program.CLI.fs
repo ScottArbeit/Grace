@@ -1015,9 +1015,10 @@ module GraceCommand =
     /// as typed. When names are case-sensitive, only `--OUTPUT=value` changes. Expects arguments after alias expansion.
     ///
     /// The declared names come from the root and from each command on the way to the selected one, so a value that names
-    /// some other command's option is left alone. A value that names one of these options is still read as that option.
-    /// Commands are built only when a name typed with an uppercase letter isn't a root option, so ordinary input doesn't
-    /// delay the start bar.
+    /// some other command's option is left alone. So is a value that is exactly one of these names, such as the message in
+    /// `-m --Output`. With text attached, as in `-m --Output=Json`, it is still read as that option.
+    /// Commands are built only when a name typed with an uppercase letter isn't a root option or follows another option, so
+    /// ordinary input doesn't delay the start bar.
     let internal normalizeOptionNameCase (args: string array) (isCaseInsensitive: bool) =
         if isCaseInsensitive then
             /// Lists an option's name and aliases.
@@ -1057,7 +1058,7 @@ module GraceCommand =
 
             let rootNames = lazy (rootOptions.Value |> Seq.collect namesOf |> Seq.toArray)
 
-            let commandNames =
+            let commandOptions =
                 lazy
                     (tryFindTopLevelCommandIndex args true
                      |> Option.bind (fun index ->
@@ -1066,9 +1067,45 @@ module GraceCommand =
                          |> Option.map (fun (_, build) ->
                              let command = build ()
                              optionsOnPath (rootOptions.Value @ List.ofSeq command.Options) command (index + 1)))
-                     |> Option.defaultValue []
-                     |> Seq.collect namesOf
-                     |> Seq.toArray)
+                     |> Option.defaultValue rootOptions.Value)
+
+            let commandNames = lazy (commandOptions.Value |> Seq.collect namesOf |> Seq.toArray)
+
+            /// Checks if an option requires a value. When a command and the root declare the same name, the command's applies.
+            let requiresValue name =
+                commandOptions.Value
+                |> List.tryFindBack (isNameOf name)
+                |> Option.map (fun option -> option.Arity.MinimumNumberOfValues > 0)
+
+            /// Checks if an argument ends with an option that still needs its value: `-m`, `--message=`, or `-fm` for `-f -m`.
+            let awaitsValue (arg: string) =
+                let name =
+                    if arg.EndsWith('=') || arg.EndsWith(':') then
+                        arg.Substring(0, arg.Length - 1)
+                    else
+                        arg
+
+                match requiresValue name with
+                | Some required -> required
+                | None ->
+                    let isBundle =
+                        arg.Length > 2
+                        && arg[0] = '-'
+                        && not (arg.StartsWith("--", StringComparison.Ordinal))
+
+                    isBundle
+                    && arg[1 .. arg.Length - 2]
+                       |> Seq.forall (fun letter -> requiresValue $"-{letter}" = Some false)
+                    && requiresValue $"-{arg[arg.Length - 1]}" = Some true
+
+            /// Checks if the parser reads a whole argument as the value of the option before it. In `-m -m --Output`, the
+            /// second `-m` is the value, so `--Output` is an option. An argument with text attached is never such a value.
+            let rec isValue index =
+                index > 0
+                && args[index].IndexOfAny([| '='; ':' |]) < 0
+                && args[index - 1].StartsWith("-", StringComparison.Ordinal)
+                && awaitsValue args[index - 1]
+                && not (isValue (index - 1))
 
             /// Finds the declared spelling of a name in one list, preferring an exact match.
             let tryFind (name: string) (names: string array) =
@@ -1082,6 +1119,10 @@ module GraceCommand =
             |> ArgumentText.normalizeOptionNames (fun name ->
                 tryFind name rootNames.Value
                 |> Option.orElseWith (fun () -> tryFind name commandNames.Value))
+            |> Array.mapi (fun index normalized ->
+                let typed = args[index]
+
+                if normalized <> typed && isValue index then typed else normalized)
         else
             let outputEqualsPrefix = $"{OptionName.Output}="
 
