@@ -53,9 +53,7 @@ module Queue =
             let queuedWorkVisible =
                 queuedIds.Length = observablePromotionSetIds.Length
                 && queuedIds
-                   |> List.forall (fun promotionSetId ->
-                       observablePromotionSetIds
-                       |> List.contains promotionSetId)
+                   |> List.forall (fun promotionSetId -> observablePromotionSetIds |> List.contains promotionSetId)
 
             let runningWorkVisible =
                 match queue.RunningPromotionSetId with
@@ -83,8 +81,7 @@ module Queue =
             | QueueState.Running -> if isNull (box queue.UpdatedAt) then None else queue.UpdatedAt
             | _ -> None
 
-        if observablePromotionSetIds.IsEmpty
-           && observableRunningPromotionSetId.IsNone then
+        if observablePromotionSetIds.IsEmpty && observableRunningPromotionSetId.IsNone then
             PromotionQueue.Default
         else
             { queue with
@@ -96,8 +93,7 @@ module Queue =
 
     /// Decides whether a queue route may mutate state from caller-visible work.
     let internal hasCallerVisibleQueueWork (observablePromotionSetIds: PromotionSetId list) (observableRunningPromotionSetId: PromotionSetId option) =
-        not observablePromotionSetIds.IsEmpty
-        || observableRunningPromotionSetId.IsSome
+        not observablePromotionSetIds.IsEmpty || observableRunningPromotionSetId.IsSome
 
     /// Requires every queued or running PromotionSet to be observable before a queue-wide mutation can run.
     let internal allAffectedQueueWorkVisible
@@ -110,9 +106,7 @@ module Queue =
         let queuedWorkVisible =
             queuedIds.Length = observablePromotionSetIds.Length
             && queuedIds
-               |> List.forall (fun promotionSetId ->
-                   observablePromotionSetIds
-                   |> List.contains promotionSetId)
+               |> List.forall (fun promotionSetId -> observablePromotionSetIds |> List.contains promotionSetId)
 
         let runningWorkVisible =
             match queue.RunningPromotionSetId with
@@ -146,7 +140,8 @@ module Queue =
                 let promotionSetId = promotionSetIdArray[index]
                 let! promotionSet = tryGetObservablePromotionSet context repositoryId correlationId promotionSetId
 
-                if promotionSet.IsSome then observablePromotionSetIds.Add promotionSetId
+                if promotionSet.IsSome then
+                    observablePromotionSetIds.Add promotionSetId
 
                 index <- index + 1
 
@@ -159,9 +154,7 @@ module Queue =
                         task {
                             let! promotionSet = tryGetObservablePromotionSet context repositoryId correlationId promotionSetId
 
-                            return
-                                promotionSet
-                                |> Option.map (fun _ -> promotionSetId)
+                            return promotionSet |> Option.map (fun _ -> promotionSetId)
                         }
                     | None -> Task.FromResult None
 
@@ -170,18 +163,17 @@ module Queue =
 
     /// Copies private PromotionSet visibility facts onto queue automation metadata.
     let private inheritPromotionSetVisibilityMetadata (metadata: EventMetadata) (promotionSet: Grace.Types.PromotionSet.PromotionSetDto) =
-        metadata.Properties[ "InheritedVisibility" ] <- $"{promotionSet.Visibility}"
-        metadata.Properties[ "InheritedOwnership" ] <- $"{promotionSet.Ownership}"
+        metadata.Properties["InheritedVisibility"] <- $"{promotionSet.Visibility}"
+        metadata.Properties["InheritedOwnership"] <- $"{promotionSet.Ownership}"
 
         promotionSet.CreatorUserId
-        |> Option.iter (fun creatorUserId -> metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}")
+        |> Option.iter (fun creatorUserId -> metadata.Properties["InheritedCreatorUserId"] <- $"{creatorUserId}")
 
         metadata
 
     /// Implements requires policy snapshot for initialization for the server request pipeline.
     let internal requiresPolicySnapshotForInitialization (queueExists: bool) (policySnapshotId: string) =
-        not queueExists
-        && String.IsNullOrEmpty(policySnapshotId)
+        not queueExists && String.IsNullOrEmpty(policySnapshotId)
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> QueueParameters>
@@ -211,7 +203,7 @@ module Queue =
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
                             .enhance(nameof BranchId, targetBranchId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result200Ok graceReturnValue
                 else
@@ -224,18 +216,17 @@ module Queue =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 let graceError =
                     (GraceError.CreateWithException ex String.Empty correlationId)
                         .enhance(parameterDictionary)
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return!
                     context
@@ -251,7 +242,7 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: QueueStatusParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
                     |]
 
                 let! parameters = context |> parse<QueueStatusParameters>
@@ -270,7 +261,8 @@ module Queue =
                         for promotionSetId in promotionSetIds do
                             let! promotionSet = tryGetObservablePromotionSet context graceIds.RepositoryId (getCorrelationId context) promotionSetId
 
-                            if promotionSet.IsSome then observablePromotionSetIds.Add promotionSetId
+                            if promotionSet.IsSome then
+                                observablePromotionSetIds.Add promotionSetId
 
                         let! observableRunningPromotionSetId =
                             if isNull (box queue.RunningPromotionSetId) then
@@ -281,9 +273,7 @@ module Queue =
                                     task {
                                         let! promotionSet = tryGetObservablePromotionSet context graceIds.RepositoryId (getCorrelationId context) promotionSetId
 
-                                        return
-                                            promotionSet
-                                            |> Option.map (fun _ -> promotionSetId)
+                                        return promotionSet |> Option.map (fun _ -> promotionSetId)
                                     }
                                 | None -> Task.FromResult None
 
@@ -436,10 +426,7 @@ module Queue =
                                     | None ->
                                         let graceError = GraceError.Create "Queue initialization requires a current policy snapshot." correlationId
                                         return! context |> result400BadRequest graceError
-                                    | Some snapshot when
-                                        snapshot.PolicySnapshotId
-                                        <> PolicySnapshotId parameters.PolicySnapshotId
-                                        ->
+                                    | Some snapshot when snapshot.PolicySnapshotId <> PolicySnapshotId parameters.PolicySnapshotId ->
                                         let graceError = GraceError.Create "PolicySnapshotId does not match the current policy snapshot." correlationId
 
                                         graceError.enhance ("RequestedPolicySnapshotId", parameters.PolicySnapshotId)
@@ -469,8 +456,7 @@ module Queue =
                         let graceError = GraceError.Create "The specified promotion set does not exist." correlationId
                         return! context |> result400BadRequest graceError
                     | Some observablePromotionSet ->
-                        inheritPromotionSetVisibilityMetadata metadata observablePromotionSet
-                        |> ignore
+                        inheritPromotionSetVisibilityMetadata metadata observablePromotionSet |> ignore
 
                         return! continueEnqueue ()
                 else
