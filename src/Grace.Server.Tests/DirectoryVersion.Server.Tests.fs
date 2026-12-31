@@ -507,6 +507,7 @@ type DirectoryVersionServer() =
 
                 let! first = BranchServerTestHelpers.getBranchAsync repositoryId (string main.BranchId)
                 Assert.That(first.LatestPromotion.ReferenceId, Is.Not.EqualTo child.BasedOn.ReferenceId)
+                do! checkFiles first.LatestPromotion
                 run [| "branch"; "rebase" |]
                 let! rebased = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
                 Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo first.LatestPromotion.ReferenceId)
