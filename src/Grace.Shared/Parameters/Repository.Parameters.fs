@@ -107,11 +107,10 @@ module Repository =
         member val public Force = false with get, set
         member val public DeleteReason = String.Empty with get, set
 
-    /// Parameters for the /repository/getReferencesByReferenceId endpoint.
+    /// Looks up 1 to 1000 ReferenceIds, counting repeated IDs.
     type GetReferencesByReferenceIdParameters() =
         inherit RepositoryParameters()
         member val public ReferenceIds: IEnumerable<ReferenceId> = Array.Empty<ReferenceId>() with get, set
-        member val public MaxCount: int = 1 with get, set
 
     /// Parameters for the /repository/getBranched endpoint.
     type GetBranchesParameters() =
@@ -119,11 +118,10 @@ module Repository =
         member val public IncludeDeleted = false with get, set
         member val public MaxCount: int = 30 with get, set
 
-    /// Parameters for the /repository/getBranchesByBranchId endpoint.
+    /// Looks up 1 to 1000 BranchIds, counting repeated IDs.
     type GetBranchesByBranchIdParameters() =
         inherit RepositoryParameters()
         member val public BranchIds: IEnumerable<BranchId> = Array.Empty<BranchId>() with get, set
-        member val public MaxCount: int = 1 with get, set
         member val public IncludeDeleted = false with get, set
 
     /// Parameters for the /repository/undelete endpoint.

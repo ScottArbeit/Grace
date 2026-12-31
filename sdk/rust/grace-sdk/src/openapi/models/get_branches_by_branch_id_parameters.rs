@@ -32,17 +32,15 @@ pub struct GetBranchesByBranchIdParameters {
     pub repository_id: Option<uuid::Uuid>,
     #[serde(rename = "RepositoryName", skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
-    #[serde(rename = "BranchIds", skip_serializing_if = "Option::is_none")]
-    pub branch_ids: Option<Vec<uuid::Uuid>>,
-    #[serde(rename = "MaxCount", skip_serializing_if = "Option::is_none")]
-    pub max_count: Option<i32>,
+    #[serde(rename = "BranchIds")]
+    pub branch_ids: Vec<uuid::Uuid>,
     #[serde(rename = "IncludeDeleted", skip_serializing_if = "Option::is_none")]
     pub include_deleted: Option<bool>,
 }
 
 impl GetBranchesByBranchIdParameters {
     /// Parameters for the /repository/getBranchesByBranchId endpoint.
-    pub fn new() -> GetBranchesByBranchIdParameters {
+    pub fn new(branch_ids: Vec<uuid::Uuid>) -> GetBranchesByBranchIdParameters {
         GetBranchesByBranchIdParameters {
             correlation_id: None,
             principal: None,
@@ -52,8 +50,7 @@ impl GetBranchesByBranchIdParameters {
             organization_name: None,
             repository_id: None,
             repository_name: None,
-            branch_ids: None,
-            max_count: None,
+            branch_ids,
             include_deleted: None,
         }
     }
