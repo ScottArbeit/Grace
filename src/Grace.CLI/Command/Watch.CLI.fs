@@ -7268,6 +7268,7 @@ module Watch =
     /// Replays one immutable server interval sequentially and advances only terminally acknowledged opaque cursors. A
     /// wake that is no longer current once it holds the replay gate, or after it reads its boundary, replays nothing.
     let private replayCurrentBranchReferenceEventsWithClients
+        (coveredLocalSave: ReferenceReplayEventDto -> unit)
         (replayGate: SemaphoreSlim)
         (wakeStillCurrent: unit -> bool)
         (clients: CurrentBranchReferenceReplayClients)
@@ -7352,6 +7353,11 @@ module Watch =
                                         if currentBranchReplayEventReachedTerminalAcknowledgement outcome then
                                             let! acceptedBoundary =
                                                 clients.AcknowledgeCursor currentBoundary (Some replayEvent.Reference) replayEvent.EventCursor cancellationToken
+
+                                            // The durable cursor now covers the earlier completed Saves in this prefix.
+                                            if eventIndex < localCount then
+                                                for skipped in 0 .. eventIndex - 1 do
+                                                    coveredLocalSave replay.Events[skipped]
 
                                             currentBoundary <- acceptedBoundary
                                             acknowledgedEventCount <- eventIndex + 1
@@ -7442,36 +7448,41 @@ module Watch =
                     return response
                 }
 
+            /// Announce only after the durable cursor covers the awaited Save.
+            let reportCompletion (reference: CurrentBranchReferenceNotification option) cursor =
+                let acknowledged =
+                    match pending, reference with
+                    | Some(repo, branch, id, _), Some save ->
+                        save.RepositoryId = repo
+                        && save.BranchId = branch
+                        && save.ReferenceId = id
+                        && save.ReferenceType = ReferenceType.Save
+                        && mergedCursor = Some cursor
+                    | Some _, None -> recoveredBoundary
+                    | _ -> false
+
+                if acknowledged then
+                    mergedCursor <- None
+
+                    if wakeStillCurrent () then
+                        pending <- None
+                        announce ()
+                    else
+                        // This interval may advance past the Save before the next registration.
+                        // The next complete replay can report it just like an already recorded Save.
+                        pending <- pending |> Option.map (fun (repo, branch, id, _) -> repo, branch, id, true)
+
+            let covered (event: ReferenceReplayEventDto) = reportCompletion (Some event.Reference) event.EventCursor
+
             let acknowledge prior reference cursor cancellationToken =
                 task {
                     let! accepted = clients.AcknowledgeCursor prior reference cursor cancellationToken
 
-                    let acknowledged =
-                        match pending, reference with
-                        | Some(repo, branch, id, _), Some save ->
-                            save.RepositoryId = repo
-                            && save.BranchId = branch
-                            && save.ReferenceId = id
-                            && save.ReferenceType = ReferenceType.Save
-                            && mergedCursor = Some cursor
-                        | Some _, None -> recoveredBoundary
-                        | _ -> false
-
-                    if acknowledged then
-                        mergedCursor <- None
-
-                        if wakeStillCurrent () then
-                            pending <- None
-                            announce ()
-                        else
-                            // This interval may advance past the Save before the next registration.
-                            // The next complete replay can report it just like an already recorded Save.
-                            pending <- pending |> Option.map (fun (repo, branch, id, _) -> repo, branch, id, true)
-
+                    reportCompletion reference cursor
                     return accepted
                 }
 
-            replayCurrentBranchReferenceEventsWithClients gate wakeStillCurrent { clients with Replay = observe; AcknowledgeCursor = acknowledge } token
+            replayCurrentBranchReferenceEventsWithClients covered gate wakeStillCurrent { clients with Replay = observe; AcknowledgeCursor = acknowledge } token
 
     /// Rejects replay acknowledgement unless the current local root exactly matches the event root identity.
     let internal ensureCurrentBranchReplayReferenceRootAcknowledged (status: GraceWatchStatus) (reference: CurrentBranchReferenceNotification option) =
@@ -8115,12 +8126,12 @@ module Watch =
 
     /// Exposes sequential cursor replay to deterministic Watch tests without a server or filesystem watcher.
     let internal replayCurrentBranchReferenceEventsWithClientsForWatchTests replayGate clients cancellationToken =
-        replayCurrentBranchReferenceEventsWithClients replayGate (fun () -> true) clients cancellationToken
+        replayCurrentBranchReferenceEventsWithClients ignore replayGate (fun () -> true) clients cancellationToken
 
     /// Exposes a registration-admitted replay wake to Watch tests: it replays only while the registration that admitted
     /// `wake` is still current once the wake owns `replayGate`.
     let internal replayCurrentBranchReferenceEventsForRegistrationWakeForWatchTests replayGate wake clients cancellationToken =
-        replayCurrentBranchReferenceEventsWithClients replayGate (fun () -> signalRReplayWakeStillCurrent wake) clients cancellationToken
+        replayCurrentBranchReferenceEventsWithClients ignore replayGate (fun () -> signalRReplayWakeStillCurrent wake) clients cancellationToken
 
     /// Runs the composed production missing-boundary, SDK replay, materialization, and cursor-acknowledgement path for hosted acceptance tests.
     let internal replayCurrentBranchReferenceEventsForHostedTests cancellationToken =

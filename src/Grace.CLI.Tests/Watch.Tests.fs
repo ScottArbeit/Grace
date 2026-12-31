@@ -24069,11 +24069,33 @@ module WatchTests =
                 }
 
             /// A delayed response or a root change during admission must leave the same cursor available for retry.
+            let mutable announcements = 0
+            let nextPath = Path.Combine(root, "next.txt")
+
+            // Make a new edit as soon as the recovered Rebase announces success.
+            let completion =
+                Watch.AutomaticRebaseCompletion(
+                    gate,
+                    fun () ->
+                        Assert.That((read ()).Result.Value.EventCursor, Is.EqualTo "bulk")
+                        announcements <- announcements + 1
+                        File.WriteAllText(nextPath, "next")
+                )
+
+            let awaited = events[0].Reference
+
+            let rebase completed =
+                completed (awaited.RepositoryId, awaited.BranchId, awaited.ReferenceId, true)
+                Task.FromResult(0)
+
+            completion.Run(rebase, ignore, token).GetAwaiter().GetResult() |> ignore
+
             let expectRetry attempt =
                 let before = (read ()).Result
-                let result = (Watch.replayCurrentBranchReferenceEventsWithClientsForWatchTests gate attempt token).GetAwaiter().GetResult()
+                let result = (completion.Replay((fun () -> true), attempt, token)).GetAwaiter().GetResult()
                 Assert.That(result.Reason, Is.EqualTo Watch.CurrentBranchReferenceReplayOutcomeReason.EventNotAcknowledged)
                 Assert.That((read ()).Result, Is.EqualTo before)
+                Assert.That(announcements, Is.Zero)
 
             if includeEarlier then
                 // The server captured only the first Save before the second one finished locally.
@@ -24095,12 +24117,13 @@ module WatchTests =
 
                 expectRetry { clients with ProcessReference = changed }
 
-            let outcome = (Watch.replayCurrentBranchReferenceEventsWithClientsForWatchTests gate clients token).GetAwaiter().GetResult()
+            let outcome = (completion.Replay((fun () -> true), clients, token)).GetAwaiter().GetResult()
             Assert.That(outcome.AcknowledgedEventCount, Is.EqualTo events.Length)
             let boundary = (read ()).Result.Value
             Assert.That(boundary.EventCursor, Is.EqualTo "bulk")
             Assert.That(boundary.DirectoryId, Is.EqualTo saved.RootDirectoryId)
-            File.WriteAllText(Path.Combine(root, "next.txt"), "next")
+            Assert.That(announcements, Is.EqualTo 1)
+            Assert.That(File.ReadAllText(nextPath), Is.EqualTo "next")
             let followUp, _ = (Services.getNewGraceStatusAndDirectoryVersions saved (Services.scanForDifferences saved).Result).Result
 
             let files =
