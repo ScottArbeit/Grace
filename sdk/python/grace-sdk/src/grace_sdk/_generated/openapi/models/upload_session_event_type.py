@@ -18,19 +18,21 @@ import json
 import pprint
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator
 from typing import Any, List, Optional
+from grace_sdk._generated.openapi.models.upload_session_abandoned_event import UploadSessionAbandonedEvent
 from grace_sdk._generated.openapi.models.upload_session_block_upload_confirmed_event import UploadSessionBlockUploadConfirmedEvent
 from grace_sdk._generated.openapi.models.upload_session_block_upload_intent_registered_event import UploadSessionBlockUploadIntentRegisteredEvent
 from grace_sdk._generated.openapi.models.upload_session_cleanup_reminder_scheduled_event import UploadSessionCleanupReminderScheduledEvent
 from grace_sdk._generated.openapi.models.upload_session_dedupe_discovery_issued_event import UploadSessionDedupeDiscoveryIssuedEvent
+from grace_sdk._generated.openapi.models.upload_session_expired_event import UploadSessionExpiredEvent
 from grace_sdk._generated.openapi.models.upload_session_finalized_event import UploadSessionFinalizedEvent
-from grace_sdk._generated.openapi.models.upload_session_operation_event import UploadSessionOperationEvent
+from grace_sdk._generated.openapi.models.upload_session_physical_state_deleted_event import UploadSessionPhysicalStateDeletedEvent
 from grace_sdk._generated.openapi.models.upload_session_reuse_ranges_claimed_event import UploadSessionReuseRangesClaimedEvent
 from grace_sdk._generated.openapi.models.upload_session_started_event import UploadSessionStartedEvent
 from pydantic import StrictStr, Field
 from typing import Union, List, Set, Optional, Dict
 from typing_extensions import Literal, Self
 
-UPLOADSESSIONEVENTTYPE_ONE_OF_SCHEMAS = ["UploadSessionBlockUploadConfirmedEvent", "UploadSessionBlockUploadIntentRegisteredEvent", "UploadSessionCleanupReminderScheduledEvent", "UploadSessionDedupeDiscoveryIssuedEvent", "UploadSessionFinalizedEvent", "UploadSessionOperationEvent", "UploadSessionReuseRangesClaimedEvent", "UploadSessionStartedEvent"]
+UPLOADSESSIONEVENTTYPE_ONE_OF_SCHEMAS = ["UploadSessionAbandonedEvent", "UploadSessionBlockUploadConfirmedEvent", "UploadSessionBlockUploadIntentRegisteredEvent", "UploadSessionCleanupReminderScheduledEvent", "UploadSessionDedupeDiscoveryIssuedEvent", "UploadSessionExpiredEvent", "UploadSessionFinalizedEvent", "UploadSessionPhysicalStateDeletedEvent", "UploadSessionReuseRangesClaimedEvent", "UploadSessionStartedEvent"]
 
 class UploadSessionEventType(BaseModel):
     """
@@ -38,22 +40,26 @@ class UploadSessionEventType(BaseModel):
     """
     # data type: UploadSessionStartedEvent
     oneof_schema_1_validator: Optional[UploadSessionStartedEvent] = None
-    # data type: UploadSessionOperationEvent
-    oneof_schema_2_validator: Optional[UploadSessionOperationEvent] = None
+    # data type: UploadSessionAbandonedEvent
+    oneof_schema_2_validator: Optional[UploadSessionAbandonedEvent] = None
+    # data type: UploadSessionExpiredEvent
+    oneof_schema_3_validator: Optional[UploadSessionExpiredEvent] = None
+    # data type: UploadSessionPhysicalStateDeletedEvent
+    oneof_schema_4_validator: Optional[UploadSessionPhysicalStateDeletedEvent] = None
     # data type: UploadSessionFinalizedEvent
-    oneof_schema_3_validator: Optional[UploadSessionFinalizedEvent] = None
+    oneof_schema_5_validator: Optional[UploadSessionFinalizedEvent] = None
     # data type: UploadSessionCleanupReminderScheduledEvent
-    oneof_schema_4_validator: Optional[UploadSessionCleanupReminderScheduledEvent] = None
+    oneof_schema_6_validator: Optional[UploadSessionCleanupReminderScheduledEvent] = None
     # data type: UploadSessionBlockUploadIntentRegisteredEvent
-    oneof_schema_5_validator: Optional[UploadSessionBlockUploadIntentRegisteredEvent] = None
+    oneof_schema_7_validator: Optional[UploadSessionBlockUploadIntentRegisteredEvent] = None
     # data type: UploadSessionBlockUploadConfirmedEvent
-    oneof_schema_6_validator: Optional[UploadSessionBlockUploadConfirmedEvent] = None
+    oneof_schema_8_validator: Optional[UploadSessionBlockUploadConfirmedEvent] = None
     # data type: UploadSessionDedupeDiscoveryIssuedEvent
-    oneof_schema_7_validator: Optional[UploadSessionDedupeDiscoveryIssuedEvent] = None
+    oneof_schema_9_validator: Optional[UploadSessionDedupeDiscoveryIssuedEvent] = None
     # data type: UploadSessionReuseRangesClaimedEvent
-    oneof_schema_8_validator: Optional[UploadSessionReuseRangesClaimedEvent] = None
-    actual_instance: Optional[Union[UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionFinalizedEvent, UploadSessionOperationEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent]] = None
-    one_of_schemas: Set[str] = { "UploadSessionBlockUploadConfirmedEvent", "UploadSessionBlockUploadIntentRegisteredEvent", "UploadSessionCleanupReminderScheduledEvent", "UploadSessionDedupeDiscoveryIssuedEvent", "UploadSessionFinalizedEvent", "UploadSessionOperationEvent", "UploadSessionReuseRangesClaimedEvent", "UploadSessionStartedEvent" }
+    oneof_schema_10_validator: Optional[UploadSessionReuseRangesClaimedEvent] = None
+    actual_instance: Optional[Union[UploadSessionAbandonedEvent, UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionExpiredEvent, UploadSessionFinalizedEvent, UploadSessionPhysicalStateDeletedEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent]] = None
+    one_of_schemas: Set[str] = { "UploadSessionAbandonedEvent", "UploadSessionBlockUploadConfirmedEvent", "UploadSessionBlockUploadIntentRegisteredEvent", "UploadSessionCleanupReminderScheduledEvent", "UploadSessionDedupeDiscoveryIssuedEvent", "UploadSessionExpiredEvent", "UploadSessionFinalizedEvent", "UploadSessionPhysicalStateDeletedEvent", "UploadSessionReuseRangesClaimedEvent", "UploadSessionStartedEvent" }
 
     model_config = ConfigDict(
         validate_assignment=True,
@@ -81,9 +87,19 @@ class UploadSessionEventType(BaseModel):
             error_messages.append(f"Error! Input type `{type(v)}` is not `UploadSessionStartedEvent`")
         else:
             match += 1
-        # validate data type: UploadSessionOperationEvent
-        if not isinstance(v, UploadSessionOperationEvent):
-            error_messages.append(f"Error! Input type `{type(v)}` is not `UploadSessionOperationEvent`")
+        # validate data type: UploadSessionAbandonedEvent
+        if not isinstance(v, UploadSessionAbandonedEvent):
+            error_messages.append(f"Error! Input type `{type(v)}` is not `UploadSessionAbandonedEvent`")
+        else:
+            match += 1
+        # validate data type: UploadSessionExpiredEvent
+        if not isinstance(v, UploadSessionExpiredEvent):
+            error_messages.append(f"Error! Input type `{type(v)}` is not `UploadSessionExpiredEvent`")
+        else:
+            match += 1
+        # validate data type: UploadSessionPhysicalStateDeletedEvent
+        if not isinstance(v, UploadSessionPhysicalStateDeletedEvent):
+            error_messages.append(f"Error! Input type `{type(v)}` is not `UploadSessionPhysicalStateDeletedEvent`")
         else:
             match += 1
         # validate data type: UploadSessionFinalizedEvent
@@ -118,10 +134,10 @@ class UploadSessionEventType(BaseModel):
             match += 1
         if match > 1:
             # more than 1 match
-            raise ValueError("Multiple matches found when setting `actual_instance` in UploadSessionEventType with oneOf schemas: UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionFinalizedEvent, UploadSessionOperationEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent. Details: " + ", ".join(error_messages))
+            raise ValueError("Multiple matches found when setting `actual_instance` in UploadSessionEventType with oneOf schemas: UploadSessionAbandonedEvent, UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionExpiredEvent, UploadSessionFinalizedEvent, UploadSessionPhysicalStateDeletedEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent. Details: " + ", ".join(error_messages))
         elif match == 0:
             # no match
-            raise ValueError("No match found when setting `actual_instance` in UploadSessionEventType with oneOf schemas: UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionFinalizedEvent, UploadSessionOperationEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent. Details: " + ", ".join(error_messages))
+            raise ValueError("No match found when setting `actual_instance` in UploadSessionEventType with oneOf schemas: UploadSessionAbandonedEvent, UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionExpiredEvent, UploadSessionFinalizedEvent, UploadSessionPhysicalStateDeletedEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent. Details: " + ", ".join(error_messages))
         else:
             return v
 
@@ -142,9 +158,21 @@ class UploadSessionEventType(BaseModel):
             match += 1
         except (ValidationError, ValueError) as e:
             error_messages.append(str(e))
-        # deserialize data into UploadSessionOperationEvent
+        # deserialize data into UploadSessionAbandonedEvent
         try:
-            instance.actual_instance = UploadSessionOperationEvent.from_json(json_str)
+            instance.actual_instance = UploadSessionAbandonedEvent.from_json(json_str)
+            match += 1
+        except (ValidationError, ValueError) as e:
+            error_messages.append(str(e))
+        # deserialize data into UploadSessionExpiredEvent
+        try:
+            instance.actual_instance = UploadSessionExpiredEvent.from_json(json_str)
+            match += 1
+        except (ValidationError, ValueError) as e:
+            error_messages.append(str(e))
+        # deserialize data into UploadSessionPhysicalStateDeletedEvent
+        try:
+            instance.actual_instance = UploadSessionPhysicalStateDeletedEvent.from_json(json_str)
             match += 1
         except (ValidationError, ValueError) as e:
             error_messages.append(str(e))
@@ -187,10 +215,10 @@ class UploadSessionEventType(BaseModel):
 
         if match > 1:
             # more than 1 match
-            raise ValueError("Multiple matches found when deserializing the JSON string into UploadSessionEventType with oneOf schemas: UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionFinalizedEvent, UploadSessionOperationEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent. Details: " + ", ".join(error_messages))
+            raise ValueError("Multiple matches found when deserializing the JSON string into UploadSessionEventType with oneOf schemas: UploadSessionAbandonedEvent, UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionExpiredEvent, UploadSessionFinalizedEvent, UploadSessionPhysicalStateDeletedEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent. Details: " + ", ".join(error_messages))
         elif match == 0:
             # no match
-            raise ValueError("No match found when deserializing the JSON string into UploadSessionEventType with oneOf schemas: UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionFinalizedEvent, UploadSessionOperationEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent. Details: " + ", ".join(error_messages))
+            raise ValueError("No match found when deserializing the JSON string into UploadSessionEventType with oneOf schemas: UploadSessionAbandonedEvent, UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionExpiredEvent, UploadSessionFinalizedEvent, UploadSessionPhysicalStateDeletedEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent. Details: " + ", ".join(error_messages))
         else:
             return instance
 
@@ -204,7 +232,7 @@ class UploadSessionEventType(BaseModel):
         else:
             return json.dumps(self.actual_instance)
 
-    def to_dict(self) -> Optional[Union[Dict[str, Any], UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionFinalizedEvent, UploadSessionOperationEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent]]:
+    def to_dict(self) -> Optional[Union[Dict[str, Any], UploadSessionAbandonedEvent, UploadSessionBlockUploadConfirmedEvent, UploadSessionBlockUploadIntentRegisteredEvent, UploadSessionCleanupReminderScheduledEvent, UploadSessionDedupeDiscoveryIssuedEvent, UploadSessionExpiredEvent, UploadSessionFinalizedEvent, UploadSessionPhysicalStateDeletedEvent, UploadSessionReuseRangesClaimedEvent, UploadSessionStartedEvent]]:
         """Returns the dict representation of the actual instance"""
         if self.actual_instance is None:
             return None

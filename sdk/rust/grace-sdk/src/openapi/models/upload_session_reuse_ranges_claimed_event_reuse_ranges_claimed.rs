@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionReuseRangesClaimedEventReuseRangesClaimed {
     /// Caller-supplied idempotency key for one upload-session operation.
-    #[serde(rename = "OperationId")]
+    #[serde(rename = "operationId")]
     pub operation_id: String,
-    #[serde(rename = "ClaimedRanges")]
+    #[serde(rename = "claimedRanges")]
     pub claimed_ranges: Vec<models::ClaimedReuseRange>,
 }
 

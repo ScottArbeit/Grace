@@ -32,14 +32,14 @@ export interface UploadSessionCleanupReminderScheduledEvent {
      * @type {UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled}
      * @memberof UploadSessionCleanupReminderScheduledEvent
      */
-    CleanupReminderScheduled: UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled;
+    cleanupReminderScheduled: UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled;
 }
 
 /**
  * Check if a given object implements the UploadSessionCleanupReminderScheduledEvent interface.
  */
 export function instanceOfUploadSessionCleanupReminderScheduledEvent(value: object): value is UploadSessionCleanupReminderScheduledEvent {
-    if (!('CleanupReminderScheduled' in value) || value['CleanupReminderScheduled'] === undefined) return false;
+    if (!('cleanupReminderScheduled' in value) || value['cleanupReminderScheduled'] === undefined) return false;
     return true;
 }
 
@@ -53,7 +53,7 @@ export function UploadSessionCleanupReminderScheduledEventFromJSONTyped(json: an
     }
     return {
 
-        'CleanupReminderScheduled': UploadSessionCleanupReminderScheduledEventCleanupReminderScheduledFromJSON(json['CleanupReminderScheduled']),
+        'cleanupReminderScheduled': UploadSessionCleanupReminderScheduledEventCleanupReminderScheduledFromJSON(json['cleanupReminderScheduled']),
     };
 }
 
@@ -68,6 +68,6 @@ export function UploadSessionCleanupReminderScheduledEventToJSONTyped(value?: Up
 
     return {
 
-        'CleanupReminderScheduled': UploadSessionCleanupReminderScheduledEventCleanupReminderScheduledToJSON(value['CleanupReminderScheduled']),
+        'cleanupReminderScheduled': UploadSessionCleanupReminderScheduledEventCleanupReminderScheduledToJSON(value['cleanupReminderScheduled']),
     };
 }

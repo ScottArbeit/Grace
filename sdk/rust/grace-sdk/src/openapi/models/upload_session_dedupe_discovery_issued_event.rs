@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionDedupeDiscoveryIssuedEvent {
-    #[serde(rename = "DedupeDiscoveryIssued")]
+    #[serde(rename = "dedupeDiscoveryIssued")]
     pub dedupe_discovery_issued: Box<models::UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued>,
 }
 

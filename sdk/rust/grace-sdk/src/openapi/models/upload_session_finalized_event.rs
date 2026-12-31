@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionFinalizedEvent {
-    #[serde(rename = "Finalized")]
+    #[serde(rename = "finalized")]
     pub finalized: Box<models::UploadSessionFinalizedEventFinalized>,
 }
 

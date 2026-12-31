@@ -29,9 +29,9 @@ class UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued(BaseModel):
     """
     UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued
     """ # noqa: E501
-    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
-    discovery: DedupeDiscoverySnapshot = Field(alias="Discovery")
-    __properties: ClassVar[List[str]] = ["OperationId", "Discovery"]
+    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="operationId")
+    discovery: DedupeDiscoverySnapshot
+    __properties: ClassVar[List[str]] = ["operationId", "discovery"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -74,7 +74,7 @@ class UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of discovery
         if self.discovery:
-            _dict['Discovery'] = self.discovery.to_dict()
+            _dict['discovery'] = self.discovery.to_dict()
         return _dict
 
     @classmethod
@@ -87,7 +87,7 @@ class UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "OperationId": obj.get("OperationId"),
-            "Discovery": DedupeDiscoverySnapshot.from_dict(obj["Discovery"]) if obj.get("Discovery") is not None else None
+            "operationId": obj.get("operationId"),
+            "discovery": DedupeDiscoverySnapshot.from_dict(obj["discovery"]) if obj.get("discovery") is not None else None
         })
         return _obj

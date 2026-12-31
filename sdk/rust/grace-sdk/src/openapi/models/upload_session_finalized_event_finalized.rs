@@ -14,18 +14,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionFinalizedEventFinalized {
     /// Caller-supplied idempotency key for one upload-session operation.
-    #[serde(rename = "OperationId")]
+    #[serde(rename = "operationId")]
     pub operation_id: String,
-    /// Lowercase 64-character BLAKE3-derived FileManifest address.
-    #[serde(rename = "ManifestAddress")]
-    pub manifest_address: String,
+    #[serde(rename = "manifest")]
+    pub manifest: Box<models::FileManifest>,
 }
 
 impl UploadSessionFinalizedEventFinalized {
-    pub fn new(operation_id: String, manifest_address: String) -> UploadSessionFinalizedEventFinalized {
+    pub fn new(operation_id: String, manifest: models::FileManifest) -> UploadSessionFinalizedEventFinalized {
         UploadSessionFinalizedEventFinalized {
             operation_id,
-            manifest_address,
+            manifest: Box::new(manifest),
         }
     }
 }

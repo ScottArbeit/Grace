@@ -29,9 +29,9 @@ class UploadSessionReuseRangesClaimedEventReuseRangesClaimed(BaseModel):
     """
     UploadSessionReuseRangesClaimedEventReuseRangesClaimed
     """ # noqa: E501
-    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
-    claimed_ranges: List[ClaimedReuseRange] = Field(alias="ClaimedRanges")
-    __properties: ClassVar[List[str]] = ["OperationId", "ClaimedRanges"]
+    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="operationId")
+    claimed_ranges: List[ClaimedReuseRange] = Field(alias="claimedRanges")
+    __properties: ClassVar[List[str]] = ["operationId", "claimedRanges"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -78,7 +78,7 @@ class UploadSessionReuseRangesClaimedEventReuseRangesClaimed(BaseModel):
             for _item_claimed_ranges in self.claimed_ranges:
                 if _item_claimed_ranges:
                     _items.append(_item_claimed_ranges.to_dict())
-            _dict['ClaimedRanges'] = _items
+            _dict['claimedRanges'] = _items
         return _dict
 
     @classmethod
@@ -91,7 +91,7 @@ class UploadSessionReuseRangesClaimedEventReuseRangesClaimed(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "OperationId": obj.get("OperationId"),
-            "ClaimedRanges": [ClaimedReuseRange.from_dict(_item) for _item in obj["ClaimedRanges"]] if obj.get("ClaimedRanges") is not None else None
+            "operationId": obj.get("operationId"),
+            "claimedRanges": [ClaimedReuseRange.from_dict(_item) for _item in obj["claimedRanges"]] if obj.get("claimedRanges") is not None else None
         })
         return _obj

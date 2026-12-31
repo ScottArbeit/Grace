@@ -32,21 +32,21 @@ export interface UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed {
      * @type {string}
      * @memberof UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed
      */
-    OperationId: string;
+    operationId: string;
     /**
      *
      * @type {ConfirmedBlockUpload}
      * @memberof UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed
      */
-    ConfirmedBlock: ConfirmedBlockUpload;
+    confirmedBlock: ConfirmedBlockUpload;
 }
 
 /**
  * Check if a given object implements the UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed interface.
  */
 export function instanceOfUploadSessionBlockUploadConfirmedEventBlockUploadConfirmed(value: object): value is UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed {
-    if (!('OperationId' in value) || value['OperationId'] === undefined) return false;
-    if (!('ConfirmedBlock' in value) || value['ConfirmedBlock'] === undefined) return false;
+    if (!('operationId' in value) || value['operationId'] === undefined) return false;
+    if (!('confirmedBlock' in value) || value['confirmedBlock'] === undefined) return false;
     return true;
 }
 
@@ -60,8 +60,8 @@ export function UploadSessionBlockUploadConfirmedEventBlockUploadConfirmedFromJS
     }
     return {
 
-        'OperationId': json['OperationId'],
-        'ConfirmedBlock': ConfirmedBlockUploadFromJSON(json['ConfirmedBlock']),
+        'operationId': json['operationId'],
+        'confirmedBlock': ConfirmedBlockUploadFromJSON(json['confirmedBlock']),
     };
 }
 
@@ -76,7 +76,7 @@ export function UploadSessionBlockUploadConfirmedEventBlockUploadConfirmedToJSON
 
     return {
 
-        'OperationId': value['OperationId'],
-        'ConfirmedBlock': ConfirmedBlockUploadToJSON(value['ConfirmedBlock']),
+        'operationId': value['operationId'],
+        'confirmedBlock': ConfirmedBlockUploadToJSON(value['confirmedBlock']),
     };
 }

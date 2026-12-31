@@ -18,7 +18,7 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 from typing import Any, ClassVar, Dict, List
 from grace_sdk._generated.openapi.models.start_upload_session import StartUploadSession
 from typing import Optional, Set
@@ -29,8 +29,8 @@ class UploadSessionStartedEvent(BaseModel):
     """
     UploadSessionStartedEvent
     """ # noqa: E501
-    started: StartUploadSession = Field(alias="Started")
-    __properties: ClassVar[List[str]] = ["Started"]
+    started: StartUploadSession
+    __properties: ClassVar[List[str]] = ["started"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -73,7 +73,7 @@ class UploadSessionStartedEvent(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of started
         if self.started:
-            _dict['Started'] = self.started.to_dict()
+            _dict['started'] = self.started.to_dict()
         return _dict
 
     @classmethod
@@ -86,6 +86,6 @@ class UploadSessionStartedEvent(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "Started": StartUploadSession.from_dict(obj["Started"]) if obj.get("Started") is not None else None
+            "started": StartUploadSession.from_dict(obj["started"]) if obj.get("started") is not None else None
         })
         return _obj

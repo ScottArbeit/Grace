@@ -12,6 +12,13 @@
  * Do not edit the class manually.
  */
 
+import type { UploadSessionAbandonedEvent } from './UploadSessionAbandonedEvent.js';
+import {
+    instanceOfUploadSessionAbandonedEvent,
+    UploadSessionAbandonedEventFromJSON,
+    UploadSessionAbandonedEventFromJSONTyped,
+    UploadSessionAbandonedEventToJSON,
+} from './UploadSessionAbandonedEvent.js';
 import type { UploadSessionBlockUploadConfirmedEvent } from './UploadSessionBlockUploadConfirmedEvent.js';
 import {
     instanceOfUploadSessionBlockUploadConfirmedEvent,
@@ -40,6 +47,13 @@ import {
     UploadSessionDedupeDiscoveryIssuedEventFromJSONTyped,
     UploadSessionDedupeDiscoveryIssuedEventToJSON,
 } from './UploadSessionDedupeDiscoveryIssuedEvent.js';
+import type { UploadSessionExpiredEvent } from './UploadSessionExpiredEvent.js';
+import {
+    instanceOfUploadSessionExpiredEvent,
+    UploadSessionExpiredEventFromJSON,
+    UploadSessionExpiredEventFromJSONTyped,
+    UploadSessionExpiredEventToJSON,
+} from './UploadSessionExpiredEvent.js';
 import type { UploadSessionFinalizedEvent } from './UploadSessionFinalizedEvent.js';
 import {
     instanceOfUploadSessionFinalizedEvent,
@@ -47,13 +61,13 @@ import {
     UploadSessionFinalizedEventFromJSONTyped,
     UploadSessionFinalizedEventToJSON,
 } from './UploadSessionFinalizedEvent.js';
-import type { UploadSessionOperationEvent } from './UploadSessionOperationEvent.js';
+import type { UploadSessionPhysicalStateDeletedEvent } from './UploadSessionPhysicalStateDeletedEvent.js';
 import {
-    instanceOfUploadSessionOperationEvent,
-    UploadSessionOperationEventFromJSON,
-    UploadSessionOperationEventFromJSONTyped,
-    UploadSessionOperationEventToJSON,
-} from './UploadSessionOperationEvent.js';
+    instanceOfUploadSessionPhysicalStateDeletedEvent,
+    UploadSessionPhysicalStateDeletedEventFromJSON,
+    UploadSessionPhysicalStateDeletedEventFromJSONTyped,
+    UploadSessionPhysicalStateDeletedEventToJSON,
+} from './UploadSessionPhysicalStateDeletedEvent.js';
 import type { UploadSessionReuseRangesClaimedEvent } from './UploadSessionReuseRangesClaimedEvent.js';
 import {
     instanceOfUploadSessionReuseRangesClaimedEvent,
@@ -74,7 +88,7 @@ import {
  * Upload-session event union payload. Event objects contain the fields for one emitted union case.
  * @export
  */
-export type UploadSessionEventType = UploadSessionBlockUploadConfirmedEvent | UploadSessionBlockUploadIntentRegisteredEvent | UploadSessionCleanupReminderScheduledEvent | UploadSessionDedupeDiscoveryIssuedEvent | UploadSessionFinalizedEvent | UploadSessionOperationEvent | UploadSessionReuseRangesClaimedEvent | UploadSessionStartedEvent;
+export type UploadSessionEventType = UploadSessionAbandonedEvent | UploadSessionBlockUploadConfirmedEvent | UploadSessionBlockUploadIntentRegisteredEvent | UploadSessionCleanupReminderScheduledEvent | UploadSessionDedupeDiscoveryIssuedEvent | UploadSessionExpiredEvent | UploadSessionFinalizedEvent | UploadSessionPhysicalStateDeletedEvent | UploadSessionReuseRangesClaimedEvent | UploadSessionStartedEvent;
 
 export function UploadSessionEventTypeFromJSON(json: any): UploadSessionEventType {
     return UploadSessionEventTypeFromJSONTyped(json, false);
@@ -86,6 +100,9 @@ export function UploadSessionEventTypeFromJSONTyped(json: any, ignoreDiscriminat
     }
     if (typeof json !== 'object') {
         return json;
+    }
+    if (instanceOfUploadSessionAbandonedEvent(json)) {
+        return UploadSessionAbandonedEventFromJSONTyped(json, true);
     }
     if (instanceOfUploadSessionBlockUploadConfirmedEvent(json)) {
         return UploadSessionBlockUploadConfirmedEventFromJSONTyped(json, true);
@@ -99,11 +116,14 @@ export function UploadSessionEventTypeFromJSONTyped(json: any, ignoreDiscriminat
     if (instanceOfUploadSessionDedupeDiscoveryIssuedEvent(json)) {
         return UploadSessionDedupeDiscoveryIssuedEventFromJSONTyped(json, true);
     }
+    if (instanceOfUploadSessionExpiredEvent(json)) {
+        return UploadSessionExpiredEventFromJSONTyped(json, true);
+    }
     if (instanceOfUploadSessionFinalizedEvent(json)) {
         return UploadSessionFinalizedEventFromJSONTyped(json, true);
     }
-    if (instanceOfUploadSessionOperationEvent(json)) {
-        return UploadSessionOperationEventFromJSONTyped(json, true);
+    if (instanceOfUploadSessionPhysicalStateDeletedEvent(json)) {
+        return UploadSessionPhysicalStateDeletedEventFromJSONTyped(json, true);
     }
     if (instanceOfUploadSessionReuseRangesClaimedEvent(json)) {
         return UploadSessionReuseRangesClaimedEventFromJSONTyped(json, true);
@@ -125,6 +145,9 @@ export function UploadSessionEventTypeToJSONTyped(value?: UploadSessionEventType
     if (typeof value !== 'object') {
         return value;
     }
+    if (instanceOfUploadSessionAbandonedEvent(value)) {
+        return UploadSessionAbandonedEventToJSON(value as UploadSessionAbandonedEvent);
+    }
     if (instanceOfUploadSessionBlockUploadConfirmedEvent(value)) {
         return UploadSessionBlockUploadConfirmedEventToJSON(value as UploadSessionBlockUploadConfirmedEvent);
     }
@@ -137,11 +160,14 @@ export function UploadSessionEventTypeToJSONTyped(value?: UploadSessionEventType
     if (instanceOfUploadSessionDedupeDiscoveryIssuedEvent(value)) {
         return UploadSessionDedupeDiscoveryIssuedEventToJSON(value as UploadSessionDedupeDiscoveryIssuedEvent);
     }
+    if (instanceOfUploadSessionExpiredEvent(value)) {
+        return UploadSessionExpiredEventToJSON(value as UploadSessionExpiredEvent);
+    }
     if (instanceOfUploadSessionFinalizedEvent(value)) {
         return UploadSessionFinalizedEventToJSON(value as UploadSessionFinalizedEvent);
     }
-    if (instanceOfUploadSessionOperationEvent(value)) {
-        return UploadSessionOperationEventToJSON(value as UploadSessionOperationEvent);
+    if (instanceOfUploadSessionPhysicalStateDeletedEvent(value)) {
+        return UploadSessionPhysicalStateDeletedEventToJSON(value as UploadSessionPhysicalStateDeletedEvent);
     }
     if (instanceOfUploadSessionReuseRangesClaimedEvent(value)) {
         return UploadSessionReuseRangesClaimedEventToJSON(value as UploadSessionReuseRangesClaimedEvent);

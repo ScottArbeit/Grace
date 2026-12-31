@@ -18,26 +18,18 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
 
-class UploadSessionOperationEvent(BaseModel):
+class UploadSessionExpiredEvent(BaseModel):
     """
-    Event cases whose payload is only an operation id.
+    UploadSessionExpiredEvent
     """ # noqa: E501
-    event_case: StrictStr = Field(alias="EventCase")
-    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
-    __properties: ClassVar[List[str]] = ["EventCase", "OperationId"]
-
-    @field_validator('event_case')
-    def event_case_validate_enum(cls, value):
-        """Validates the enum"""
-        if value not in set(['Abandoned', 'Expired', 'PhysicalStateDeleted']):
-            raise ValueError("must be one of enum values ('Abandoned', 'Expired', 'PhysicalStateDeleted')")
-        return value
+    expired: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.")
+    __properties: ClassVar[List[str]] = ["expired"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -57,7 +49,7 @@ class UploadSessionOperationEvent(BaseModel):
 
     @classmethod
     def from_json(cls, json_str: str) -> Optional[Self]:
-        """Create an instance of UploadSessionOperationEvent from a JSON string"""
+        """Create an instance of UploadSessionExpiredEvent from a JSON string"""
         return cls.from_dict(json.loads(json_str))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -82,7 +74,7 @@ class UploadSessionOperationEvent(BaseModel):
 
     @classmethod
     def from_dict(cls, obj: Optional[Dict[str, Any]]) -> Optional[Self]:
-        """Create an instance of UploadSessionOperationEvent from a dict"""
+        """Create an instance of UploadSessionExpiredEvent from a dict"""
         if obj is None:
             return None
 
@@ -90,7 +82,6 @@ class UploadSessionOperationEvent(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "EventCase": obj.get("EventCase"),
-            "OperationId": obj.get("OperationId")
+            "expired": obj.get("expired")
         })
         return _obj

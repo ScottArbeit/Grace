@@ -13,6 +13,14 @@
  */
 
 import { mapValues } from '../runtime.js';
+import type { FileManifest } from './FileManifest.js';
+import {
+    FileManifestFromJSON,
+    FileManifestFromJSONTyped,
+    FileManifestToJSON,
+    FileManifestToJSONTyped,
+} from './FileManifest.js';
+
 /**
  *
  * @export
@@ -24,21 +32,21 @@ export interface UploadSessionFinalizedEventFinalized {
      * @type {string}
      * @memberof UploadSessionFinalizedEventFinalized
      */
-    OperationId: string;
+    operationId: string;
     /**
-     * Lowercase 64-character BLAKE3-derived FileManifest address.
-     * @type {string}
+     *
+     * @type {FileManifest}
      * @memberof UploadSessionFinalizedEventFinalized
      */
-    ManifestAddress: string;
+    manifest: FileManifest;
 }
 
 /**
  * Check if a given object implements the UploadSessionFinalizedEventFinalized interface.
  */
 export function instanceOfUploadSessionFinalizedEventFinalized(value: object): value is UploadSessionFinalizedEventFinalized {
-    if (!('OperationId' in value) || value['OperationId'] === undefined) return false;
-    if (!('ManifestAddress' in value) || value['ManifestAddress'] === undefined) return false;
+    if (!('operationId' in value) || value['operationId'] === undefined) return false;
+    if (!('manifest' in value) || value['manifest'] === undefined) return false;
     return true;
 }
 
@@ -52,8 +60,8 @@ export function UploadSessionFinalizedEventFinalizedFromJSONTyped(json: any, ign
     }
     return {
 
-        'OperationId': json['OperationId'],
-        'ManifestAddress': json['ManifestAddress'],
+        'operationId': json['operationId'],
+        'manifest': FileManifestFromJSON(json['manifest']),
     };
 }
 
@@ -68,7 +76,7 @@ export function UploadSessionFinalizedEventFinalizedToJSONTyped(value?: UploadSe
 
     return {
 
-        'OperationId': value['OperationId'],
-        'ManifestAddress': value['ManifestAddress'],
+        'operationId': value['operationId'],
+        'manifest': FileManifestToJSON(value['manifest']),
     };
 }

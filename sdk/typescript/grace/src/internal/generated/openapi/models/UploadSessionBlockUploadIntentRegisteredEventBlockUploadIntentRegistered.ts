@@ -32,21 +32,21 @@ export interface UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentR
      * @type {string}
      * @memberof UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered
      */
-    OperationId: string;
+    operationId: string;
     /**
      *
      * @type {BlockUploadIntent}
      * @memberof UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered
      */
-    Intent: BlockUploadIntent;
+    intent: BlockUploadIntent;
 }
 
 /**
  * Check if a given object implements the UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered interface.
  */
 export function instanceOfUploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered(value: object): value is UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered {
-    if (!('OperationId' in value) || value['OperationId'] === undefined) return false;
-    if (!('Intent' in value) || value['Intent'] === undefined) return false;
+    if (!('operationId' in value) || value['operationId'] === undefined) return false;
+    if (!('intent' in value) || value['intent'] === undefined) return false;
     return true;
 }
 
@@ -60,8 +60,8 @@ export function UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRe
     }
     return {
 
-        'OperationId': json['OperationId'],
-        'Intent': BlockUploadIntentFromJSON(json['Intent']),
+        'operationId': json['operationId'],
+        'intent': BlockUploadIntentFromJSON(json['intent']),
     };
 }
 
@@ -76,7 +76,7 @@ export function UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRe
 
     return {
 
-        'OperationId': value['OperationId'],
-        'Intent': BlockUploadIntentToJSON(value['Intent']),
+        'operationId': value['operationId'],
+        'intent': BlockUploadIntentToJSON(value['intent']),
     };
 }

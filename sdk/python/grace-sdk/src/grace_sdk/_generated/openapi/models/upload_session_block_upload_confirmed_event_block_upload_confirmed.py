@@ -29,9 +29,9 @@ class UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed(BaseModel):
     """
     UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed
     """ # noqa: E501
-    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
-    confirmed_block: ConfirmedBlockUpload = Field(alias="ConfirmedBlock")
-    __properties: ClassVar[List[str]] = ["OperationId", "ConfirmedBlock"]
+    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="operationId")
+    confirmed_block: ConfirmedBlockUpload = Field(alias="confirmedBlock")
+    __properties: ClassVar[List[str]] = ["operationId", "confirmedBlock"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -74,7 +74,7 @@ class UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of confirmed_block
         if self.confirmed_block:
-            _dict['ConfirmedBlock'] = self.confirmed_block.to_dict()
+            _dict['confirmedBlock'] = self.confirmed_block.to_dict()
         return _dict
 
     @classmethod
@@ -87,7 +87,7 @@ class UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "OperationId": obj.get("OperationId"),
-            "ConfirmedBlock": ConfirmedBlockUpload.from_dict(obj["ConfirmedBlock"]) if obj.get("ConfirmedBlock") is not None else None
+            "operationId": obj.get("operationId"),
+            "confirmedBlock": ConfirmedBlockUpload.from_dict(obj["confirmedBlock"]) if obj.get("confirmedBlock") is not None else None
         })
         return _obj

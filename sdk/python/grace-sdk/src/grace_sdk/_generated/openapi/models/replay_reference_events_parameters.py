@@ -18,7 +18,7 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
@@ -40,25 +40,10 @@ class ReplayReferenceEventsParameters(BaseModel):
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
     branch_id: Optional[UUID] = Field(default=None, alias="BranchId")
     branch_name: Optional[StrictStr] = Field(default=None, alias="BranchName")
-    sha256_hash: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.", alias="Sha256Hash")
-    reference_id: Optional[UUID] = Field(default=None, alias="ReferenceId")
     cursor_repository_id: UUID = Field(alias="CursorRepositoryId")
     cursor_branch_id: UUID = Field(alias="CursorBranchId")
     event_cursor: Annotated[str, Field(min_length=1, strict=True)] = Field(description="Opaque cursor returned by Grace Server; clients must not interpret or modify it.", alias="EventCursor")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "Sha256Hash", "ReferenceId", "CursorRepositoryId", "CursorBranchId", "EventCursor"]
-
-    @field_validator('sha256_hash')
-    def sha256_hash_validate_regular_expression(cls, value):
-        """Validates the regular expression"""
-        if value is None:
-            return value
-
-        if not isinstance(value, str):
-            value = str(value)
-
-        if not re.match(r"^$|^[A-Fa-f0-9]{2,64}$", value):
-            raise ValueError(r"must validate the regular expression /^$|^[A-Fa-f0-9]{2,64}$/")
-        return value
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "CursorRepositoryId", "CursorBranchId", "EventCursor"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -121,8 +106,6 @@ class ReplayReferenceEventsParameters(BaseModel):
             "RepositoryName": obj.get("RepositoryName"),
             "BranchId": obj.get("BranchId"),
             "BranchName": obj.get("BranchName"),
-            "Sha256Hash": obj.get("Sha256Hash"),
-            "ReferenceId": obj.get("ReferenceId"),
             "CursorRepositoryId": obj.get("CursorRepositoryId"),
             "CursorBranchId": obj.get("CursorBranchId"),
             "EventCursor": obj.get("EventCursor")

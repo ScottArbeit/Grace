@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionBlockUploadConfirmedEvent {
-    #[serde(rename = "BlockUploadConfirmed")]
+    #[serde(rename = "blockUploadConfirmed")]
     pub block_upload_confirmed: Box<models::UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed>,
 }
 

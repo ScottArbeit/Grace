@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered {
     /// Caller-supplied idempotency key for one upload-session operation.
-    #[serde(rename = "OperationId")]
+    #[serde(rename = "operationId")]
     pub operation_id: String,
-    #[serde(rename = "Intent")]
+    #[serde(rename = "intent")]
     pub intent: Box<models::BlockUploadIntent>,
 }
 

@@ -32,14 +32,14 @@ export interface UploadSessionStartedEvent {
      * @type {StartUploadSession}
      * @memberof UploadSessionStartedEvent
      */
-    Started: StartUploadSession;
+    started: StartUploadSession;
 }
 
 /**
  * Check if a given object implements the UploadSessionStartedEvent interface.
  */
 export function instanceOfUploadSessionStartedEvent(value: object): value is UploadSessionStartedEvent {
-    if (!('Started' in value) || value['Started'] === undefined) return false;
+    if (!('started' in value) || value['started'] === undefined) return false;
     return true;
 }
 
@@ -53,7 +53,7 @@ export function UploadSessionStartedEventFromJSONTyped(json: any, ignoreDiscrimi
     }
     return {
 
-        'Started': StartUploadSessionFromJSON(json['Started']),
+        'started': StartUploadSessionFromJSON(json['started']),
     };
 }
 
@@ -68,6 +68,6 @@ export function UploadSessionStartedEventToJSONTyped(value?: UploadSessionStarte
 
     return {
 
-        'Started': StartUploadSessionToJSON(value['Started']),
+        'started': StartUploadSessionToJSON(value['started']),
     };
 }

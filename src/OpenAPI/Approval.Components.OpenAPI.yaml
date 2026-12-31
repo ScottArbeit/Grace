@@ -302,14 +302,20 @@ ApprovalPolicyListResponse:
   content:
     application/json:
       schema:
-        allOf:
-          - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceReturnValue'
-          - type: object
-            properties:
-              ReturnValue:
-                type: array
-                items:
-                  $ref: '#/ApprovalPolicy'
+        type: object
+        properties:
+          ReturnValue:
+            type: array
+            items:
+              $ref: '#/ApprovalPolicy'
+          EventTime:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+          CorrelationId:
+            type: string
+          Properties:
+            type: object
+            additionalProperties: true
+        required: [ReturnValue, EventTime, CorrelationId, Properties]
 ApprovalRequestResponse:
   description: OK
   content:

@@ -29,8 +29,8 @@ class UploadSessionDedupeDiscoveryIssuedEvent(BaseModel):
     """
     UploadSessionDedupeDiscoveryIssuedEvent
     """ # noqa: E501
-    dedupe_discovery_issued: UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued = Field(alias="DedupeDiscoveryIssued")
-    __properties: ClassVar[List[str]] = ["DedupeDiscoveryIssued"]
+    dedupe_discovery_issued: UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued = Field(alias="dedupeDiscoveryIssued")
+    __properties: ClassVar[List[str]] = ["dedupeDiscoveryIssued"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -73,7 +73,7 @@ class UploadSessionDedupeDiscoveryIssuedEvent(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of dedupe_discovery_issued
         if self.dedupe_discovery_issued:
-            _dict['DedupeDiscoveryIssued'] = self.dedupe_discovery_issued.to_dict()
+            _dict['dedupeDiscoveryIssued'] = self.dedupe_discovery_issued.to_dict()
         return _dict
 
     @classmethod
@@ -86,6 +86,6 @@ class UploadSessionDedupeDiscoveryIssuedEvent(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "DedupeDiscoveryIssued": UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued.from_dict(obj["DedupeDiscoveryIssued"]) if obj.get("DedupeDiscoveryIssued") is not None else None
+            "dedupeDiscoveryIssued": UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued.from_dict(obj["dedupeDiscoveryIssued"]) if obj.get("dedupeDiscoveryIssued") is not None else None
         })
         return _obj

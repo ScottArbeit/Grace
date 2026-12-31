@@ -32,31 +32,35 @@ export interface InlineObject1 {
      * @type {Array<ApprovalPolicy>}
      * @memberof InlineObject1
      */
-    ReturnValue?: Array<ApprovalPolicy>;
+    ReturnValue: Array<ApprovalPolicy>;
     /**
      *
      * @type {Date}
      * @memberof InlineObject1
      */
-    EventTime?: Date;
+    EventTime: Date;
     /**
      *
      * @type {string}
      * @memberof InlineObject1
      */
-    CorrelationId?: string;
+    CorrelationId: string;
     /**
      *
-     * @type {{ [key: string]: string; }}
+     * @type {{ [key: string]: any; }}
      * @memberof InlineObject1
      */
-    Properties?: { [key: string]: string; };
+    Properties: { [key: string]: any; };
 }
 
 /**
  * Check if a given object implements the InlineObject1 interface.
  */
 export function instanceOfInlineObject1(value: object): value is InlineObject1 {
+    if (!('ReturnValue' in value) || value['ReturnValue'] === undefined) return false;
+    if (!('EventTime' in value) || value['EventTime'] === undefined) return false;
+    if (!('CorrelationId' in value) || value['CorrelationId'] === undefined) return false;
+    if (!('Properties' in value) || value['Properties'] === undefined) return false;
     return true;
 }
 
@@ -70,10 +74,10 @@ export function InlineObject1FromJSONTyped(json: any, ignoreDiscriminator: boole
     }
     return {
 
-        'ReturnValue': json['ReturnValue'] == null ? undefined : ((json['ReturnValue'] as Array<any>).map(ApprovalPolicyFromJSON)),
-        'EventTime': json['EventTime'] == null ? undefined : (new Date(json['EventTime'])),
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Properties': json['Properties'] == null ? undefined : json['Properties'],
+        'ReturnValue': ((json['ReturnValue'] as Array<any>).map(ApprovalPolicyFromJSON)),
+        'EventTime': (new Date(json['EventTime'])),
+        'CorrelationId': json['CorrelationId'],
+        'Properties': json['Properties'],
     };
 }
 
@@ -88,8 +92,8 @@ export function InlineObject1ToJSONTyped(value?: InlineObject1 | null, ignoreDis
 
     return {
 
-        'ReturnValue': value['ReturnValue'] == null ? undefined : ((value['ReturnValue'] as Array<any>).map(ApprovalPolicyToJSON)),
-        'EventTime': value['EventTime'] == null ? value['EventTime'] : value['EventTime'].toISOString(),
+        'ReturnValue': ((value['ReturnValue'] as Array<any>).map(ApprovalPolicyToJSON)),
+        'EventTime': value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],
         'Properties': value['Properties'],
     };

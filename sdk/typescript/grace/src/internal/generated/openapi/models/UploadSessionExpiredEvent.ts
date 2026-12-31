@@ -14,73 +14,52 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Event cases whose payload is only an operation id.
+ *
  * @export
- * @interface UploadSessionOperationEvent
+ * @interface UploadSessionExpiredEvent
  */
-export interface UploadSessionOperationEvent {
-    /**
-     *
-     * @type {UploadSessionOperationEventEventCaseEnum}
-     * @memberof UploadSessionOperationEvent
-     */
-    EventCase: UploadSessionOperationEventEventCaseEnum;
+export interface UploadSessionExpiredEvent {
     /**
      * Caller-supplied idempotency key for one upload-session operation.
      * @type {string}
-     * @memberof UploadSessionOperationEvent
+     * @memberof UploadSessionExpiredEvent
      */
-    OperationId: string;
+    expired: string;
 }
 
-
 /**
- * @export
+ * Check if a given object implements the UploadSessionExpiredEvent interface.
  */
-export const UploadSessionOperationEventEventCaseEnum = {
-    Abandoned: 'Abandoned',
-    Expired: 'Expired',
-    PhysicalStateDeleted: 'PhysicalStateDeleted'
-} as const;
-export type UploadSessionOperationEventEventCaseEnum = typeof UploadSessionOperationEventEventCaseEnum[keyof typeof UploadSessionOperationEventEventCaseEnum];
-
-
-/**
- * Check if a given object implements the UploadSessionOperationEvent interface.
- */
-export function instanceOfUploadSessionOperationEvent(value: object): value is UploadSessionOperationEvent {
-    if (!('EventCase' in value) || value['EventCase'] === undefined) return false;
-    if (!('OperationId' in value) || value['OperationId'] === undefined) return false;
+export function instanceOfUploadSessionExpiredEvent(value: object): value is UploadSessionExpiredEvent {
+    if (!('expired' in value) || value['expired'] === undefined) return false;
     return true;
 }
 
-export function UploadSessionOperationEventFromJSON(json: any): UploadSessionOperationEvent {
-    return UploadSessionOperationEventFromJSONTyped(json, false);
+export function UploadSessionExpiredEventFromJSON(json: any): UploadSessionExpiredEvent {
+    return UploadSessionExpiredEventFromJSONTyped(json, false);
 }
 
-export function UploadSessionOperationEventFromJSONTyped(json: any, ignoreDiscriminator: boolean): UploadSessionOperationEvent {
+export function UploadSessionExpiredEventFromJSONTyped(json: any, ignoreDiscriminator: boolean): UploadSessionExpiredEvent {
     if (json == null) {
         return json;
     }
     return {
 
-        'EventCase': json['EventCase'],
-        'OperationId': json['OperationId'],
+        'expired': json['expired'],
     };
 }
 
-export function UploadSessionOperationEventToJSON(json: any): UploadSessionOperationEvent {
-    return UploadSessionOperationEventToJSONTyped(json, false);
+export function UploadSessionExpiredEventToJSON(json: any): UploadSessionExpiredEvent {
+    return UploadSessionExpiredEventToJSONTyped(json, false);
 }
 
-export function UploadSessionOperationEventToJSONTyped(value?: UploadSessionOperationEvent | null, ignoreDiscriminator: boolean = false): any {
+export function UploadSessionExpiredEventToJSONTyped(value?: UploadSessionExpiredEvent | null, ignoreDiscriminator: boolean = false): any {
     if (value == null) {
         return value;
     }
 
     return {
 
-        'EventCase': value['EventCase'],
-        'OperationId': value['OperationId'],
+        'expired': value['expired'],
     };
 }

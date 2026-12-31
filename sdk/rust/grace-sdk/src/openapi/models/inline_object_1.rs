@@ -13,23 +13,23 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InlineObject1 {
-    #[serde(rename = "ReturnValue", skip_serializing_if = "Option::is_none")]
-    pub return_value: Option<Vec<models::ApprovalPolicy>>,
-    #[serde(rename = "EventTime", skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
-    #[serde(rename = "Properties", skip_serializing_if = "Option::is_none")]
-    pub properties: Option<std::collections::HashMap<String, String>>,
+    #[serde(rename = "ReturnValue")]
+    pub return_value: Vec<models::ApprovalPolicy>,
+    #[serde(rename = "EventTime")]
+    pub event_time: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(rename = "CorrelationId")]
+    pub correlation_id: String,
+    #[serde(rename = "Properties")]
+    pub properties: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl InlineObject1 {
-    pub fn new() -> InlineObject1 {
+    pub fn new(return_value: Vec<models::ApprovalPolicy>, event_time: chrono::DateTime<chrono::FixedOffset>, correlation_id: String, properties: std::collections::HashMap<String, serde_json::Value>) -> InlineObject1 {
         InlineObject1 {
-            return_value: None,
-            event_time: None,
-            correlation_id: None,
-            properties: None,
+            return_value,
+            event_time,
+            correlation_id,
+            properties,
         }
     }
 }

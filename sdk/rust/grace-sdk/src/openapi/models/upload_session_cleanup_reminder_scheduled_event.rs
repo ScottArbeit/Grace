@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionCleanupReminderScheduledEvent {
-    #[serde(rename = "CleanupReminderScheduled")]
+    #[serde(rename = "cleanupReminderScheduled")]
     pub cleanup_reminder_scheduled: Box<models::UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled>,
 }
 

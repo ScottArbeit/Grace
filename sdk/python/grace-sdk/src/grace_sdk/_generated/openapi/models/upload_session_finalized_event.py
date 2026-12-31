@@ -18,7 +18,7 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 from typing import Any, ClassVar, Dict, List
 from grace_sdk._generated.openapi.models.upload_session_finalized_event_finalized import UploadSessionFinalizedEventFinalized
 from typing import Optional, Set
@@ -29,8 +29,8 @@ class UploadSessionFinalizedEvent(BaseModel):
     """
     UploadSessionFinalizedEvent
     """ # noqa: E501
-    finalized: UploadSessionFinalizedEventFinalized = Field(alias="Finalized")
-    __properties: ClassVar[List[str]] = ["Finalized"]
+    finalized: UploadSessionFinalizedEventFinalized
+    __properties: ClassVar[List[str]] = ["finalized"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -73,7 +73,7 @@ class UploadSessionFinalizedEvent(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of finalized
         if self.finalized:
-            _dict['Finalized'] = self.finalized.to_dict()
+            _dict['finalized'] = self.finalized.to_dict()
         return _dict
 
     @classmethod
@@ -86,6 +86,6 @@ class UploadSessionFinalizedEvent(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "Finalized": UploadSessionFinalizedEventFinalized.from_dict(obj["Finalized"]) if obj.get("Finalized") is not None else None
+            "finalized": UploadSessionFinalizedEventFinalized.from_dict(obj["finalized"]) if obj.get("finalized") is not None else None
         })
         return _obj

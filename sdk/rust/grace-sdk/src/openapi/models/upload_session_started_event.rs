@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionStartedEvent {
-    #[serde(rename = "Started")]
+    #[serde(rename = "started")]
     pub started: Box<models::StartUploadSession>,
 }
 

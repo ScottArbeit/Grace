@@ -29,8 +29,8 @@ class UploadSessionReuseRangesClaimedEvent(BaseModel):
     """
     UploadSessionReuseRangesClaimedEvent
     """ # noqa: E501
-    reuse_ranges_claimed: UploadSessionReuseRangesClaimedEventReuseRangesClaimed = Field(alias="ReuseRangesClaimed")
-    __properties: ClassVar[List[str]] = ["ReuseRangesClaimed"]
+    reuse_ranges_claimed: UploadSessionReuseRangesClaimedEventReuseRangesClaimed = Field(alias="reuseRangesClaimed")
+    __properties: ClassVar[List[str]] = ["reuseRangesClaimed"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -73,7 +73,7 @@ class UploadSessionReuseRangesClaimedEvent(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of reuse_ranges_claimed
         if self.reuse_ranges_claimed:
-            _dict['ReuseRangesClaimed'] = self.reuse_ranges_claimed.to_dict()
+            _dict['reuseRangesClaimed'] = self.reuse_ranges_claimed.to_dict()
         return _dict
 
     @classmethod
@@ -86,6 +86,6 @@ class UploadSessionReuseRangesClaimedEvent(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "ReuseRangesClaimed": UploadSessionReuseRangesClaimedEventReuseRangesClaimed.from_dict(obj["ReuseRangesClaimed"]) if obj.get("ReuseRangesClaimed") is not None else None
+            "reuseRangesClaimed": UploadSessionReuseRangesClaimedEventReuseRangesClaimed.from_dict(obj["reuseRangesClaimed"]) if obj.get("reuseRangesClaimed") is not None else None
         })
         return _obj

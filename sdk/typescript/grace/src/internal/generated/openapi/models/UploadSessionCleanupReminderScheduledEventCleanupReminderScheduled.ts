@@ -24,21 +24,21 @@ export interface UploadSessionCleanupReminderScheduledEventCleanupReminderSchedu
      * @type {string}
      * @memberof UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled
      */
-    OperationId: string;
+    operationId: string;
     /**
      *
      * @type {Date}
      * @memberof UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled
      */
-    ReminderTime: Date;
+    reminderTime: Date;
 }
 
 /**
  * Check if a given object implements the UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled interface.
  */
 export function instanceOfUploadSessionCleanupReminderScheduledEventCleanupReminderScheduled(value: object): value is UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled {
-    if (!('OperationId' in value) || value['OperationId'] === undefined) return false;
-    if (!('ReminderTime' in value) || value['ReminderTime'] === undefined) return false;
+    if (!('operationId' in value) || value['operationId'] === undefined) return false;
+    if (!('reminderTime' in value) || value['reminderTime'] === undefined) return false;
     return true;
 }
 
@@ -52,8 +52,8 @@ export function UploadSessionCleanupReminderScheduledEventCleanupReminderSchedul
     }
     return {
 
-        'OperationId': json['OperationId'],
-        'ReminderTime': (new Date(json['ReminderTime'])),
+        'operationId': json['operationId'],
+        'reminderTime': (new Date(json['reminderTime'])),
     };
 }
 
@@ -68,7 +68,7 @@ export function UploadSessionCleanupReminderScheduledEventCleanupReminderSchedul
 
     return {
 
-        'OperationId': value['OperationId'],
-        'ReminderTime': value['ReminderTime'].toISOString(),
+        'operationId': value['operationId'],
+        'reminderTime': value['reminderTime'].toISOString(),
     };
 }

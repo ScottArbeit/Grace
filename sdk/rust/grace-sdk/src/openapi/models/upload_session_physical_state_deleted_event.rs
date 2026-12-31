@@ -11,38 +11,17 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// UploadSessionOperationEvent : Event cases whose payload is only an operation id.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct UploadSessionOperationEvent {
-    #[serde(rename = "EventCase")]
-    pub event_case: EventCase,
+pub struct UploadSessionPhysicalStateDeletedEvent {
     /// Caller-supplied idempotency key for one upload-session operation.
-    #[serde(rename = "OperationId")]
-    pub operation_id: String,
+    #[serde(rename = "physicalStateDeleted")]
+    pub physical_state_deleted: String,
 }
 
-impl UploadSessionOperationEvent {
-    /// Event cases whose payload is only an operation id.
-    pub fn new(event_case: EventCase, operation_id: String) -> UploadSessionOperationEvent {
-        UploadSessionOperationEvent {
-            event_case,
-            operation_id,
+impl UploadSessionPhysicalStateDeletedEvent {
+    pub fn new(physical_state_deleted: String) -> UploadSessionPhysicalStateDeletedEvent {
+        UploadSessionPhysicalStateDeletedEvent {
+            physical_state_deleted,
         }
-    }
-}
-///
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-pub enum EventCase {
-    #[serde(rename = "Abandoned")]
-    Abandoned,
-    #[serde(rename = "Expired")]
-    Expired,
-    #[serde(rename = "PhysicalStateDeleted")]
-    PhysicalStateDeleted,
-}
-
-impl Default for EventCase {
-    fn default() -> EventCase {
-        Self::Abandoned
     }
 }

@@ -29,8 +29,8 @@ class UploadSessionCleanupReminderScheduledEvent(BaseModel):
     """
     UploadSessionCleanupReminderScheduledEvent
     """ # noqa: E501
-    cleanup_reminder_scheduled: UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled = Field(alias="CleanupReminderScheduled")
-    __properties: ClassVar[List[str]] = ["CleanupReminderScheduled"]
+    cleanup_reminder_scheduled: UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled = Field(alias="cleanupReminderScheduled")
+    __properties: ClassVar[List[str]] = ["cleanupReminderScheduled"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -73,7 +73,7 @@ class UploadSessionCleanupReminderScheduledEvent(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of cleanup_reminder_scheduled
         if self.cleanup_reminder_scheduled:
-            _dict['CleanupReminderScheduled'] = self.cleanup_reminder_scheduled.to_dict()
+            _dict['cleanupReminderScheduled'] = self.cleanup_reminder_scheduled.to_dict()
         return _dict
 
     @classmethod
@@ -86,6 +86,6 @@ class UploadSessionCleanupReminderScheduledEvent(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "CleanupReminderScheduled": UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled.from_dict(obj["CleanupReminderScheduled"]) if obj.get("CleanupReminderScheduled") is not None else None
+            "cleanupReminderScheduled": UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled.from_dict(obj["cleanupReminderScheduled"]) if obj.get("cleanupReminderScheduled") is not None else None
         })
         return _obj
