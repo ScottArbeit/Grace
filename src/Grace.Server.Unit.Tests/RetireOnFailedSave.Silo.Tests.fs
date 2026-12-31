@@ -404,6 +404,10 @@ type RetireOnFailedSaveSiloTests() =
                 do!
                     ActorTestHarness.withActorContext first.GrainFactory (fun () ->
                         task {
+                            // Raw grain factories keep the callers on separate silos. Supply the partition that ActorProxy normally sets.
+                            let repositoryId = Guid.NewGuid()
+                            RequestContext.Set(nameof RepositoryId, repositoryId)
+
                             for kind in [ "Review"; "ValidationResult"; "ValidationSet"; "ApprovalRequest" ] do
                                 for failure in [ RefuseOnce; LoseReplyOnce ] do
                                     let id = Guid.NewGuid()
@@ -429,8 +433,10 @@ type RetireOnFailedSaveSiloTests() =
                                     assertSame expected recovered $"{label} must reflect the saved events."
 
                                     if failure = RefuseOnce then
+                                        let before = container.Writes
                                         let! retry = writer.Send "first"
                                         assertSucceeded $"{label} must accept the same CorrelationId." retry
+                                        assertSame (before + 1) container.Writes $"{label} must write once on retry."
                                         let! saved = reader.Read()
                                         assertSame [ "first" ] saved $"{label} must appear once after retry."
                                     elif kind = "Review" then
