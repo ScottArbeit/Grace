@@ -956,6 +956,13 @@ module Branch =
             task {
                 let! listing = getReferenceContents repositoryDto.RepositoryId correlationId referenceDto
                 let file = tryFindFileVersion path listing
+
+                // A missing sibling cannot change a match. Only a complete listing can establish absence.
+                if file.IsNone then
+                    match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete referenceDto.DirectoryId listing correlationId with
+                    | Ok _ -> ()
+                    | Error error -> invalidOp error.Error
+
                 lastListingHadFile <- file.IsSome
                 relativePaths.Clear()
 
@@ -1078,7 +1085,7 @@ module Branch =
                                 readsLeft <- maxDirectoryVersionReads
                                 let! found = findBelow referenceDto.DirectoryId ValueNone
 
-                                // A listing takes three blob requests and one read of the root DirectoryVersion.
+                                // Keep the path walk score independent of the number of Blob requests for a cached listing.
                                 let listingRequests = if found.IsSome then 4 else 1
 
                                 requestsSaved <- requestsSaved + listingRequests - (maxDirectoryVersionReads - readsLeft)

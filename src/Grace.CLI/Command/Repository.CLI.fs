@@ -218,14 +218,6 @@ module Repository =
                 Arity = ArgumentArity.ZeroOrOne
             )
 
-        let directory =
-            new Option<String>(
-                OptionName.Directory,
-                Required = false,
-                Description = "The directory to use when initializing the repository. [default: current directory]",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let includeDeleted =
             new Option<bool>(
                 OptionName.IncludeDeleted,
@@ -272,11 +264,13 @@ module Repository =
                 DefaultValueFactory = (fun _ -> 0.8f)
             )
 
-        confidenceThreshold.Validators.Add(fun optionResult ->
-            let parseResult = optionResult.GetValueOrDefault<float32>()
-
-            if parseResult < 0.0f || parseResult > 1.0f then
-                optionResult.AddError("The confidence threshold must be between 0.0 and 1.0."))
+        confidenceThreshold.CustomParser <-
+            Func<ArgumentResult, float32>(fun argument ->
+                match Single.TryParse(argument.Tokens[0].Value, Globalization.NumberStyles.Float, Globalization.CultureInfo.CurrentCulture) with
+                | true, threshold when Single.IsFinite(threshold) && threshold >= 0.0f && threshold <= 1.0f -> threshold
+                | _ ->
+                    argument.AddError("The confidence threshold must be between 0.0 and 1.0.")
+                    Unchecked.defaultof<float32>)
 
     /// Builds the repository create request from the single identity resolved for verbose output and server submission.
     let internal buildCreateParameters (graceIds: GraceIds) =
@@ -387,7 +381,12 @@ module Repository =
 
                     let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
-                    match validateIncomingParameters with
+                    let switches = not (parseResult.GetValue(Options.doNotSwitch))
+
+                    let! lease, admission = WorkingDirectoryUpdateCoordination.Lease.admitCreate switches graceIds.CorrelationId validateIncomingParameters
+                    use _selection = lease
+
+                    match admission with
                     | Ok _ ->
                         let parameters = buildCreateParameters graceIds
                         let! result = create parameters
@@ -424,15 +423,76 @@ module Repository =
             }
 
     // Init subcommand
-    /// Validates that the directory exists. Placed here so it can use InitParameters.
-    let ``Directory must be a valid path`` (parseResult: ParseResult) =
-        if
-            parseResult.CommandResult.Command.Options.Contains(Options.directory)
-            && not <| Directory.Exists(parseResult.GetValue(Options.directory))
-        then
-            Error(GraceError.Create (RepositoryError.getErrorMessage InvalidDirectory) (getCorrelationId parseResult))
-        else
-            Ok parseResult
+    /// What repository init reads from outside the command. Tests replace it, so they need no disk or server.
+    type internal InitEnvironment =
+        {
+            /// Returns the configuration found from the current directory.
+            LoadConfiguration: unit -> Result<GraceConfiguration, GraceConfigurationInspectionError>
+            /// Explains why a filtered working directory must not be changed, or returns None when it isn't filtered.
+            DescribeFilteredRefusal: GraceConfiguration -> Task<string option>
+            /// Asks the server whether the Repository can still be initialized.
+            IsRepositoryEmpty: IsEmptyParameters -> Task<GraceResult<bool>>
+        }
+
+    /// Finds the first typed ID or name that differs from the configuration, and explains it.
+    let private describeRepositoryMismatch (parseResult: ParseResult) (configuration: GraceConfiguration) =
+        /// Compares one option with its configured value. Options that weren't typed always match, and case is ignored because
+        /// the server ignores it when it looks up names.
+        let mismatch optionName (typedValue: 'T) (configuredValue: 'T) =
+            if
+                isOptionResultImplicit parseResult optionName
+                || String.Equals($"{typedValue}", $"{configuredValue}", StringComparison.OrdinalIgnoreCase)
+            then
+                None
+            else
+                Some
+                    $"{optionName} is '{typedValue}', but the working directory '{configuration.RootDirectory}' is connected to '{configuredValue}'. Nothing was uploaded."
+
+        [
+            mismatch OptionName.OwnerId (parseResult.GetValue Options.ownerId) configuration.OwnerId
+            mismatch OptionName.OwnerName (parseResult.GetValue Options.ownerName) configuration.OwnerName
+            mismatch OptionName.OrganizationId (parseResult.GetValue Options.organizationId) configuration.OrganizationId
+            mismatch OptionName.OrganizationName (parseResult.GetValue Options.organizationName) configuration.OrganizationName
+            mismatch OptionName.RepositoryId (parseResult.GetValue Options.repositoryId) configuration.RepositoryId
+            mismatch OptionName.RepositoryName (parseResult.GetValue Options.repositoryName) configuration.RepositoryName
+        ]
+        |> List.tryPick id
+
+    /// Checks the current directory's configuration, and builds the request from that configuration alone. The upload takes
+    /// the files and the Branch from the same configuration, so two Repositories can't be mixed.
+    let private buildInitParameters (environment: InitEnvironment) (parseResult: ParseResult) =
+        task {
+            let correlationId = getCorrelationId parseResult
+            let notConnected = "The current directory isn't connected to a Repository. Run `grace connect` first. Nothing was uploaded."
+
+            match environment.LoadConfiguration() with
+            | Error(ConfigurationFileNotFound _) -> return Error(GraceError.Create notConnected correlationId)
+            | Error(ConfigurationFileMalformed(path, _)) ->
+                return Error(GraceError.Create $"Grace can't read the configuration file '{path}'. Nothing was uploaded." correlationId)
+            | Ok configuration when
+                configuration.OwnerId = OwnerId.Empty
+                || configuration.OrganizationId = OrganizationId.Empty
+                || configuration.RepositoryId = RepositoryId.Empty
+                || configuration.BranchId = BranchId.Empty
+                ->
+                return Error(GraceError.Create notConnected correlationId)
+            | Ok configuration ->
+                match! environment.DescribeFilteredRefusal configuration with
+                | Some reason -> return Error(GraceError.Create reason correlationId)
+                | None ->
+                    match describeRepositoryMismatch parseResult configuration with
+                    | Some reason -> return Error(GraceError.Create reason correlationId)
+                    | None ->
+                        return
+                            Ok(
+                                InitParameters(
+                                    OwnerId = $"{configuration.OwnerId}",
+                                    OrganizationId = $"{configuration.OrganizationId}",
+                                    RepositoryId = $"{configuration.RepositoryId}",
+                                    CorrelationId = correlationId
+                                )
+                            )
+        }
 
     /// Builds the repository init output from the local status written by initialization, carrying both full root hashes.
     let internal toInitOutput (graceStatus: GraceStatus) : LocalOutputDto.RepositoryInitDto =
@@ -472,23 +532,20 @@ module Repository =
     /// Restores the production repository-initialization publication path after deterministic failure tests.
     let internal resetBeforeRepositoryInitializationSaveForTests () = beforeRepositoryInitializationSave <- fun () -> ()
 
-    /// Routes the init command from parsed options through validation, the SDK call, and result rendering.
-    let private initHandler (parseResult: ParseResult) (parameters: InitParameters) =
+    /// Checks the configuration, refuses a Repository that is already initialized, and then uploads the working directory.
+    let internal initHandler (environment: InitEnvironment) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then
-                    printParseResult parseResult
+                match! buildInitParameters environment parseResult with
+                | Ok parameters ->
+                    // Print after the checks. The resolved values come from the configuration, so a malformed one would throw here.
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
-                let directoryIsValid = parseResult |> ``Directory must be a valid path``
-
-                match directoryIsValid with
-                | Ok _ ->
                     let validateIncomingParameters = parseResult |> CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
-                        let graceIds = parseResult |> getNormalizedIdsAndNames
-
                         let isEmptyParameters =
                             Repository.IsEmptyParameters(
                                 OwnerId = parameters.OwnerId,
@@ -500,7 +557,7 @@ module Repository =
                                 CorrelationId = parameters.CorrelationId
                             )
 
-                        let! repositoryIsEmpty = Repository.IsEmpty isEmptyParameters
+                        let! repositoryIsEmpty = environment.IsRepositoryEmpty isEmptyParameters
 
                         match repositoryIsEmpty with
                         | Ok isEmpty when isEmpty.ReturnValue && Current().ObjectStorageProvider <> AzureBlobStorage ->
@@ -880,47 +937,23 @@ module Repository =
             | ex -> return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
-    /// Executes the init command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Runs init against the current directory's configuration and Grace Server.
     type Init() =
         inherit AsynchronousCommandLineAction()
 
         /// Runs the asynchronous init action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                try
-                    if parseResult |> verbose then
-                        printParseResult parseResult
+                let environment =
+                    {
+                        LoadConfiguration = tryCurrent
+                        DescribeFilteredRefusal = WorkingDirectoryUpdate.Connect.describeFilteredRefusal
+                        IsRepositoryEmpty = Repository.IsEmpty
+                    }
 
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
-
-                    match validateIncomingParameters with
-                    | Ok _ ->
-                        let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                        // Build the InitParameters object from the parsed values so we can reuse existing handler logic.
-                        let initParameters = InitParameters()
-                        initParameters.OwnerId <- graceIds.OwnerIdString
-                        initParameters.OwnerName <- graceIds.OwnerName
-                        initParameters.OrganizationId <- graceIds.OrganizationIdString
-                        initParameters.OrganizationName <- graceIds.OrganizationName
-                        initParameters.RepositoryId <- graceIds.RepositoryIdString
-                        initParameters.RepositoryName <- graceIds.RepositoryName
-                        initParameters.GraceConfig <- parseResult.GetValue(Options.graceConfig)
-                        initParameters.CorrelationId <- getCorrelationId parseResult
-
-                        let! result = initHandler parseResult initParameters
-                        return result |> renderOutput parseResult
-                    | Error error -> return Error error |> renderOutput parseResult
-
-                with ex ->
-                    return
-                        renderOutput
-                            parseResult
-                            (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
+                let! result = initHandler environment parseResult
+                return result |> renderOutput parseResult
             }
-
 
     /// Names a content class the way people read it, for the usage table.
     let internal contentClassLabel contentClass =
@@ -1061,6 +1094,23 @@ module Repository =
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
 
+    /// A count limit can leave a Branch in the table without its parent or the Promotion needed for comparison.
+    let internal branchTableRows (branches: seq<Grace.Types.Branch.BranchDto>) =
+        let rows = branches |> Seq.toArray
+        let byId = Dictionary<BranchId, Grace.Types.Branch.BranchDto>()
+
+        for branch in rows do
+            byId.TryAdd(branch.BranchId, branch) |> ignore
+
+        rows.OrderBy(fun branch -> branch.UpdatedAt)
+        |> Seq.map (fun branch ->
+            if branch.ParentBranchId = Constants.DefaultParentBranchId then
+                branch, "root", Some(branch.BasedOn.ReferenceId = branch.LatestPromotion.ReferenceId)
+            else
+                match byId.TryGetValue(branch.ParentBranchId) with
+                | true, parent -> branch, parent.BranchName, Some(branch.BasedOn.ReferenceId = parent.LatestPromotion.ReferenceId)
+                | _ -> branch, "unknown", None)
+
     /// Repository.GetBranches subcommand definition
     type GetBranches() =
         inherit AsynchronousCommandLineAction()
@@ -1127,63 +1177,25 @@ module Repository =
                                 )
                                 |> ignore
 
-                                let allBranches = returnValue.ReturnValue
-
-                                // Get the parent branch names and latest promotions for all branches
-                                let parents =
-                                    allBranches.Select(fun branch ->
-                                        {|
-                                            BranchId = branch.BranchId
-                                            BranchName =
-                                                if branch.ParentBranchId = Constants.DefaultParentBranchId then
-                                                    "root"
-                                                else
-                                                    allBranches.Where(fun br -> br.BranchId = branch.ParentBranchId).Select(fun br -> br.BranchName).First()
-                                            LatestPromotion =
-                                                if branch.ParentBranchId = Constants.DefaultParentBranchId then
-                                                    branch.LatestPromotion
-                                                else
-                                                    allBranches
-                                                        .Where(fun br -> br.BranchId = branch.ParentBranchId)
-                                                        .Select(fun br -> br.LatestPromotion)
-                                                        .First()
-                                        |})
-
-                                let branchesWithParentNames =
-                                    allBranches
-                                        .Join(
-                                            parents,
-                                            (fun branch -> branch.BranchId),
-                                            (fun parent -> parent.BranchId),
-                                            (fun branch parent ->
-                                                {|
-                                                    BranchId = branch.BranchId
-                                                    BranchName = branch.BranchName
-                                                    Sha256Hash = branch.LatestReference.Sha256Hash
-                                                    UpdatedAt = branch.UpdatedAt
-                                                    Ago = ago branch.CreatedAt
-                                                    ParentBranchName = parent.BranchName
-                                                    BasedOnLatestPromotion = (branch.BasedOn.ReferenceId = parent.LatestPromotion.ReferenceId)
-                                                |})
-                                        )
-                                        .OrderBy(fun branch -> branch.UpdatedAt)
-
-                                for br in branchesWithParentNames do
+                                for br, parentName, basedOnLatest in branchTableRows returnValue.ReturnValue do
                                     let updatedAt =
                                         match br.UpdatedAt with
                                         | Some t -> instantToLocalTime (t)
                                         | None -> String.Empty
 
+                                    let promotionStatus =
+                                        match basedOnLatest with
+                                        | Some true -> $"[{Colors.Added}]Yes[/]"
+                                        | Some false -> $"[{Colors.Important}]No[/]"
+                                        | None -> "unknown"
+
                                     table.AddRow(
                                         br.BranchName,
                                         $"[{Colors.Deemphasized}]{br.BranchId}[/]",
-                                        br.Sha256Hash |> getShortSha256Hash,
-                                        (if br.BasedOnLatestPromotion then
-                                             $"[{Colors.Added}]Yes[/]"
-                                         else
-                                             $"[{Colors.Important}]No[/]"),
-                                        br.ParentBranchName,
-                                        br.Ago,
+                                        br.LatestReference.Sha256Hash |> getShortSha256Hash,
+                                        promotionStatus,
+                                        parentName,
+                                        ago br.CreatedAt,
                                         $"[{Colors.Deemphasized}]{updatedAt}[/]"
                                     )
                                     |> ignore
@@ -2118,8 +2130,7 @@ module Repository =
         repositoryCommand.Subcommands.Add(repositoryUsageCommand)
 
         let repositoryInitCommand =
-            new Command("init", Description = "Initializes a new repository with the contents of a directory.")
-            |> addOption Options.directory
+            new Command("init", Description = "Initializes a new repository by uploading the current working directory.")
             |> addOption Options.graceConfig
             |> addOption HashOptions.fullHashes
             |> addOption HashOptions.showSha256

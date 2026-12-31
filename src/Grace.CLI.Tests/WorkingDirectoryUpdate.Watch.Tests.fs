@@ -91,11 +91,10 @@ module WorkingDirectoryUpdateWatchTests =
         let sha256, blake3 = hashes bytes
 
         let manifest =
-            WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                          RelativePath path,
-                                                                          sha256,
-                                                                          blake3
-                                                                      ) ]
+            WorkingDirectoryUpdateContracts.PreparedManifest.create
+                [
+                    WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(RelativePath path, sha256, blake3)
+                ]
             |> required
 
         WorkingDirectoryUpdateContracts.PreparedContent.create manifest (new ByteReader(path, bytes)) CancellationToken.None
@@ -166,8 +165,7 @@ module WorkingDirectoryUpdateWatchTests =
             configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
             configuration.ConfigurationDirectory <- configuration.GraceDirectory
 
-            Directory.CreateDirectory(configuration.ConfigurationDirectory)
-            |> ignore
+            Directory.CreateDirectory(configuration.ConfigurationDirectory) |> ignore
 
             saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, GraceConfigFileName)) configuration
             resetConfiguration ()
@@ -180,13 +178,18 @@ module WorkingDirectoryUpdateWatchTests =
             resetConfiguration ()
             SqliteConnection.ClearAllPools()
 
-            if Directory.Exists(root) then Directory.Delete(root, true)
+            if Directory.Exists(root) then
+                Directory.Delete(root, true)
 
     /// A skipped refresh can leave both the status file and its parent directory absent.
     let private cleanWatchStatus (ipc: string) =
-        if File.Exists(ipc) then File.Delete(ipc)
+        if File.Exists(ipc) then
+            File.Delete(ipc)
+
         let directory = Path.GetDirectoryName(ipc)
-        if Directory.Exists(directory) then Directory.Delete(directory)
+
+        if Directory.Exists(directory) then
+            Directory.Delete(directory)
 
     /// Rebase must leave Watch status absent when no Watch owns the working directory, even if Watch just stopped.
     [<TestCase(false)>]
@@ -209,17 +212,9 @@ module WorkingDirectoryUpdateWatchTests =
                 if stopDuringRefresh then
                     let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
 
-                    (Services.updateGraceWatchInterprocessFile prior None)
-                        .GetAwaiter()
-                        .GetResult()
+                    (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
 
-                    Assert.That(
-                        Services
-                            .inspectGraceWatchStatus()
-                            .Result
-                            .WatchIsRunning,
-                        Is.True
-                    )
+                    Assert.That(Services.inspectGraceWatchStatus().Result.WatchIsRunning, Is.True)
 
                     (Services.updateGraceWatchInterprocessFilePreservingLiveWorkStateAfterInspectionForWatchTests stopWatch merged None)
                         .GetAwaiter()
@@ -227,9 +222,7 @@ module WorkingDirectoryUpdateWatchTests =
 
                     Assert.That(stopped, Is.True)
                 else
-                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None)
-                        .GetAwaiter()
-                        .GetResult()
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
 
                 Assert.That(File.Exists(ipc), Is.False, "Rebase published a Watch status without a running Watch.")
             finally
@@ -263,21 +256,11 @@ module WorkingDirectoryUpdateWatchTests =
             index[merged.RootDirectoryId] <- mergedRoot
 
             try
-                (Services.updateGraceWatchInterprocessFile prior None)
-                    .GetAwaiter()
-                    .GetResult()
+                (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
 
-                Assert.That(
-                    Services
-                        .inspectGraceWatchStatus()
-                        .Result
-                        .WatchIsRunning,
-                    Is.True
-                )
+                Assert.That(Services.inspectGraceWatchStatus().Result.WatchIsRunning, Is.True)
 
-                (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState { merged with Index = index } None)
-                    .GetAwaiter()
-                    .GetResult()
+                (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState { merged with Index = index } None).GetAwaiter().GetResult()
 
                 Assert.That(deleted, Is.True, "The refresh never reached the merged root lookup.")
                 Assert.That(File.Exists(ipc), Is.False, "Rebase recreated the status after Watch deleted it.")
@@ -294,30 +277,16 @@ module WorkingDirectoryUpdateWatchTests =
             Assert.That(File.Exists(ipc), Is.False)
 
             try
-                (Services.updateGraceWatchInterprocessFile prior None)
-                    .GetAwaiter()
-                    .GetResult()
+                (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
 
                 let original = File.ReadAllBytes(ipc)
 
-                Assert.That(
-                    Services
-                        .inspectGraceWatchStatus()
-                        .Result
-                        .IsLiveProcess,
-                    Is.True
-                )
+                Assert.That(Services.inspectGraceWatchStatus().Result.IsLiveProcess, Is.True)
 
-                for observation in
-                    [
-                        WatchSession.Free
-                        WatchSession.Unknown
-                    ] do
+                for observation in [ WatchSession.Free; WatchSession.Unknown ] do
                     Services.setWatchLockOperationsForTests { Observe = (fun _ -> observation); TryTake = fun _ -> None }
 
-                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None)
-                        .GetAwaiter()
-                        .GetResult()
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
 
                     Assert.That(File.ReadAllBytes(ipc), Is.EqualTo(original), string observation)
             finally
@@ -379,7 +348,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization CancellationToken.None Grace.CLI.Command.WorkingDirectoryUpdate.Watch.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (actualCursor, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> actualCursor |> should equal eventCursor
+                | Some(actualCursor, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> actualCursor |> should equal eventCursor
                 | outcome -> Assert.Fail($"Expected resumed Watch completion, got {outcome}.")
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
@@ -429,7 +398,6 @@ module WorkingDirectoryUpdateWatchTests =
                 [| targetRoot |]
                 (preparedContent path targetBytes)
                 eventCursor
-                "watch-after-local-completion"
                 acceptedRevision
                 CancellationToken.None
                 injection
@@ -438,8 +406,7 @@ module WorkingDirectoryUpdateWatchTests =
                 | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _ -> ()
                 | outcome -> Assert.Fail($"Expected pending Watch completion, got {outcome}.")
 
-            File.ReadAllBytes(workingPath)
-            |> should equal targetBytes
+            File.ReadAllBytes(workingPath) |> should equal targetBytes
 
             let pendingRevision =
                 LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile
@@ -450,7 +417,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization CancellationToken.None Grace.CLI.Command.WorkingDirectoryUpdate.Watch.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (actualCursor, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> actualCursor |> should equal eventCursor
+                | Some(actualCursor, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> actualCursor |> should equal eventCursor
                 | outcome -> Assert.Fail($"Expected resumed Watch terminal completion, got {outcome}.")
 
             LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile
@@ -493,7 +460,6 @@ module WorkingDirectoryUpdateWatchTests =
                 [| targetRoot |]
                 (preparedContent path targetBytes)
                 eventCursor
-                "watch-before-local-commit"
                 acceptedRevision
                 CancellationToken.None
                 injection
@@ -502,8 +468,7 @@ module WorkingDirectoryUpdateWatchTests =
                 | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ -> ()
                 | outcome -> Assert.Fail($"Expected incomplete Watch local completion, got {outcome}.")
 
-            File.ReadAllBytes(workingPath)
-            |> should equal targetBytes
+            File.ReadAllBytes(workingPath) |> should equal targetBytes
 
             let target =
                 WorkingDirectoryUpdateContracts.Target.create
@@ -546,10 +511,7 @@ module WorkingDirectoryUpdateWatchTests =
             File.WriteAllBytes(workingPath, bytes)
             use workingFileLock = new FileStream(workingPath, FileMode.Open, FileAccess.Read, FileShare.Read)
 
-            [
-                "watch-cursor-same-root-1"
-                "watch-cursor-same-root-2"
-            ]
+            [ "watch-cursor-same-root-1"; "watch-cursor-same-root-2" ]
             |> List.iter (fun eventCursor ->
                 let acceptedRevision =
                     LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile
@@ -560,7 +522,6 @@ module WorkingDirectoryUpdateWatchTests =
                     currentStatus
                     [| currentRoot |]
                     (preparedContent path bytes)
-                    eventCursor
                     eventCursor
                     acceptedRevision
                     CancellationToken.None
@@ -604,8 +565,7 @@ module WorkingDirectoryUpdateWatchTests =
 
             let markerPath = WorkingDirectoryUpdateCoordination.Scope.markerPath scope
 
-            Directory.CreateDirectory(Path.GetDirectoryName(markerPath))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(markerPath)) |> ignore
 
             File.WriteAllText(markerPath, "malformed marker evidence")
             let workingPath = Path.Combine(root, path)
@@ -615,7 +575,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization CancellationToken.None Grace.CLI.Command.WorkingDirectoryUpdate.Watch.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (_, WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure)) ->
+                | Some(_, WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(_, failure)) ->
                     WorkingDirectoryUpdateContracts.Failure.reason failure
                     |> should contain "retained marker evidence"
                 | outcome -> Assert.Fail($"Expected malformed-marker Watch completion, got {outcome}.")
@@ -638,7 +598,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization cancellation.Token Grace.CLI.Command.WorkingDirectoryUpdate.Watch.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (_, WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _) -> ()
+                | Some(_, WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _) -> ()
                 | outcome -> Assert.Fail($"Expected canceled Watch completion, got {outcome}.")
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
@@ -669,7 +629,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization cancellation.Token injection
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (_, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                | Some(_, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
                 | outcome -> Assert.Fail($"Expected terminal Watch completion after cleanup began, got {outcome}.")
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)

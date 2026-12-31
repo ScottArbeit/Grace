@@ -302,7 +302,8 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 - `grace__azure_storage__endpoint_suffix`: Storage endpoint suffix override.
 - `grace__azure_storage__key`: Storage account key.
 - `grace__azure_storage__directoryversion_container_name`: Directory version container name.
-- `grace__azure_storage__diff_container_name`: Diff container name.
+- `grace__azure_storage__diff_container_name`: Diff container name (default `diffs`). `Grace.Server` creates the container
+  when it saves the first diff.
 - `grace__azure_storage__zipfile_container_name`: Zip container name.
 
 ### Cosmos DB (Azure)
@@ -400,7 +401,10 @@ counter/workflow snapshots remain responsible for correctness.
 
 ### Pub/Sub Routing
 
-- `grace__pubsub__system`: Pub/sub provider selector (for example, `AzureServiceBus`).
+- `grace__pubsub__system`: Pub/sub provider selector. Set it to `AzureServiceBus` for a working server. If it is unset,
+  blank, or not a provider name Grace recognizes, `Grace.Server` still starts and logs
+  `Grace pub-sub: provider UnknownPubSubProvider.` Event publishing is then off, and ordinary Repository work, such as
+  creating a Repository or saving changes, doesn't work.
 
 ### Auth (OIDC / Auth0)
 
@@ -499,11 +503,3 @@ export grace__text_content__max_characters="65536"
 
 - `grace__debug_environment`: debug environment marker (for example, `Local`, `Azure`).
 - `grace__log_directory`: Grace server log directory.
-
-### Future / Placeholders
-
-- `grace__aws_sqs__queue_url`
-- `grace__aws_sqs__region`
-- `grace__gcp__projectid`
-- `grace__gcp__topic`
-- `grace__gcp__subscription`

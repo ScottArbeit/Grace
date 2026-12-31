@@ -19,7 +19,7 @@ import re  # noqa: F401
 import json
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
 from grace_sdk._generated.openapi.models.library_catalog_dto import LibraryCatalogDto
 from grace_sdk._generated.openapi.models.library_change_dto import LibraryChangeDto
@@ -35,9 +35,9 @@ class LibraryOperationReceiptDto(BaseModel):
     operation_id: UUID = Field(alias="OperationId")
     request_hash: StrictStr = Field(alias="RequestHash")
     outcome: LibraryOutcomeKind = Field(alias="Outcome")
-    change: LibraryChangeDto = Field(alias="Change")
-    reason_code: StrictStr = Field(alias="ReasonCode")
-    current_library_catalog: LibraryCatalogDto = Field(alias="CurrentLibraryCatalog")
+    change: Optional[LibraryChangeDto] = Field(alias="Change")
+    reason_code: Optional[StrictStr] = Field(alias="ReasonCode")
+    current_library_catalog: Optional[LibraryCatalogDto] = Field(alias="CurrentLibraryCatalog")
     __properties: ClassVar[List[str]] = ["OperationId", "RequestHash", "Outcome", "Change", "ReasonCode", "CurrentLibraryCatalog"]
 
     model_config = ConfigDict(
@@ -85,6 +85,21 @@ class LibraryOperationReceiptDto(BaseModel):
         # override the default output from pydantic by calling `to_dict()` of current_library_catalog
         if self.current_library_catalog:
             _dict['CurrentLibraryCatalog'] = self.current_library_catalog.to_dict()
+        # set to None if change (nullable) is None
+        # and model_fields_set contains the field
+        if self.change is None and "change" in self.model_fields_set:
+            _dict['Change'] = None
+
+        # set to None if reason_code (nullable) is None
+        # and model_fields_set contains the field
+        if self.reason_code is None and "reason_code" in self.model_fields_set:
+            _dict['ReasonCode'] = None
+
+        # set to None if current_library_catalog (nullable) is None
+        # and model_fields_set contains the field
+        if self.current_library_catalog is None and "current_library_catalog" in self.model_fields_set:
+            _dict['CurrentLibraryCatalog'] = None
+
         return _dict
 
     @classmethod

@@ -74,6 +74,116 @@ module PromotionSet =
                 return Some(found.ReferenceId, found.DirectoryId, found.CreatedAt)
         }
 
+    /// Re-read a newer installed Promotion and verify its set committed before using its root.
+    let private selectInstalledPromotion (promotionSetDto: PromotionSetDto) correlationId found slot (usable: ReferenceDto -> Task<bool>) =
+        selectCurrentPromotion promotionSetDto found slot (fun id ->
+            task {
+                let reference = Reference.CreateActorProxy id promotionSetDto.RepositoryId correlationId
+                let! current = reference.Get correlationId
+                let! confirmed = usable current
+                return if confirmed then current else ReferenceDto.Default
+            })
+
+    /// The root a PromotionSet builds on when its receiving Branch has no Promotion of its own.
+    let private inheritedRoot (branchDto: Grace.Types.Branch.BranchDto) =
+        if branchDto.BasedOn.ReferenceId <> ReferenceId.Empty then
+            branchDto.BasedOn.DirectoryId
+        else
+            branchDto.LatestReference.DirectoryId
+
+    /// Reads the Promotion this PromotionSet must be computed against, with its root and creation time. None means the
+    /// installed Promotion can't be used by this set.
+    let private readCurrentTerminalPromotion (promotionSetDto: PromotionSetDto) correlationId =
+        task {
+            let repositoryId = promotionSetDto.RepositoryId
+            let branchId = promotionSetDto.TargetBranchId
+            let outcome = Grace.Actors.Branch.readPromotionSetOutcome repositoryId correlationId
+
+            let usable reference =
+                if
+                    isNotDeletedReference reference
+                    && terminalPromotionVisibleToPromotionSet promotionSetDto reference
+                then
+                    Grace.Actors.Branch.isProjectablePromotion outcome reference
+                else
+                    Task.FromResult false
+
+            let! queried = findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
+            let branch = Branch.CreateActorProxy branchId repositoryId correlationId
+            let! slot = branch.GetLatestPromotion correlationId
+
+            if queried.IsNone && slot.ReferenceId = ReferenceId.Empty then
+                let! dto = branch.Get correlationId
+
+                if dto.LatestPromotion.ReferenceId = ReferenceId.Empty then
+                    return Some(ReferenceId.Empty, inheritedRoot dto, Instant.MinValue)
+                else
+                    return! selectInstalledPromotion promotionSetDto correlationId ReferenceDto.Default dto.LatestPromotion usable
+            else
+                return! selectInstalledPromotion promotionSetDto correlationId (Option.defaultValue ReferenceDto.Default queried) slot usable
+        }
+
+    /// Reports whether the steps were computed against this Promotion. With no installed Promotion, the first step must
+    /// also have been computed against the inherited root.
+    let internal stepsMatchBase (promotionSetDto: PromotionSetDto) (id: ReferenceId) (root: DirectoryVersionId) =
+        promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some id
+        && (id <> ReferenceId.Empty
+            || (promotionSetDto.Steps
+                |> List.sortBy (fun s -> s.Order)
+                |> List.tryHead
+                |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = root)))
+
+    /// Reports whether Apply would have to recompute these steps because the receiving Branch has moved. None means there
+    /// is no answer: the set was applied or deleted, its latest computation didn't succeed, its last save has an unknown
+    /// outcome, or its installed Promotion can't be used. A failed or blocked computation keeps the earlier steps, but the
+    /// saved Promotion can belong to the attempt that failed.
+    ///
+    /// The Branch grain already keeps the Promotion that most sets build on, so this usually reads only memory. A private
+    /// contributor-owned set can also build on its creator's private Promotions. The Branch doesn't keep those that came
+    /// from a PromotionSet, so that set needs the same query as Apply.
+    let internal readStepsOutOfDate (promotionSetDto: PromotionSetDto) correlationId =
+        task {
+            let hasComputedSteps =
+                promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
+                && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId.IsSome
+                && promotionSetDto.Status <> PromotionSetStatus.Succeeded
+                && promotionSetDto.DeletedAt.IsNone
+
+            // An old notification may have replaced the Succeeded status. The outcome comes from the Applied event, and
+            // reading it doesn't wait for a running Apply.
+            let! outcome =
+                if hasComputedSteps then
+                    (Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetDto.PromotionSetId promotionSetDto.RepositoryId correlationId)
+                        .GetOutcome
+                        correlationId
+                else
+                    Task.FromResult Option.None
+
+            match outcome with
+            | Some { AppliedReferenceId = Option.None } when
+                promotionSetDto.Visibility = ResourceVisibility.Private
+                && promotionSetDto.Ownership = ResourceOwnership.ContributorOwned
+                ->
+                let! current = readCurrentTerminalPromotion promotionSetDto correlationId
+
+                return
+                    current
+                    |> Option.map (fun (id, root, _) -> not (stepsMatchBase promotionSetDto id root))
+            | Some { AppliedReferenceId = Option.None } ->
+                let! branchDto = (Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId correlationId).Get correlationId
+                let latest = branchDto.LatestPromotion
+
+                // A Branch can install a direct private Promotion that Apply doesn't let this set build on.
+                if
+                    latest.ReferenceId <> ReferenceId.Empty
+                    && not (terminalPromotionVisibleToPromotionSet promotionSetDto latest)
+                then
+                    return Option.None
+                else
+                    return Some(not (stepsMatchBase promotionSetDto latest.ReferenceId (inheritedRoot branchDto)))
+            | _ -> return Option.None
+        }
+
     /// Immutable inputs to the failed comparison. Earlier successful steps may have advanced the accumulated root.
     type BlockedInputs = { Base: DirectoryVersionId; Accumulated: DirectoryVersionId; Incoming: DirectoryVersionId }
 
@@ -119,17 +229,28 @@ module PromotionSet =
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
 
-    /// Indexes one tree's DirectoryVersions and their files by RelativePath. A later DirectoryVersion replaces an earlier one
-    /// at the same path.
+    /// Refuse duplicate slots before a dictionary can discard the first spelling.
     let private snapshotOf (directoryVersions: seq<DirectoryVersion>) =
         let directoriesByPath = Dictionary<RelativePath, DirectoryVersion>(StringComparer.OrdinalIgnoreCase)
         let filesByPath = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
 
         for directoryVersion in directoryVersions do
-            directoriesByPath[directoryVersion.RelativePath] <- directoryVersion
+            let path = normalizeFilePath directoryVersion.RelativePath
+
+            if
+                filesByPath.ContainsKey path
+                || not (directoriesByPath.TryAdd(path, directoryVersion))
+            then
+                invalidOp "The snapshot contains colliding paths."
 
             for fileVersion in directoryVersion.Files do
-                filesByPath[fileVersion.RelativePath] <- fileVersion
+                let filePath = normalizeFilePath fileVersion.RelativePath
+
+                if
+                    directoriesByPath.ContainsKey filePath
+                    || not (filesByPath.TryAdd(filePath, fileVersion))
+                then
+                    invalidOp "The snapshot contains colliding paths."
 
         { DirectoriesByPath = directoriesByPath; FilesByPath = filesByPath }
 
@@ -149,14 +270,7 @@ module PromotionSet =
                     pending.Push childDirectoryVersionId
             | _ -> complete <- false
 
-        if complete then
-            // GetRecursiveDirectoryVersions answers in this order, which decides between paths that differ only in case.
-            tree
-            |> Seq.sortWith (fun left right -> Comparer<RelativePath>.Default.Compare(left.RelativePath, right.RelativePath))
-            |> snapshotOf
-            |> Some
-        else
-            Option.None
+        if complete then tree |> snapshotOf |> Some else Option.None
 
     /// Replaces everything in `treesInMemory` with the trees under `roots`, built from the `known` DirectoryVersions.
     let private keepTrees (treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>) (known: seq<DirectoryVersion>) roots =
@@ -195,7 +309,7 @@ module PromotionSet =
             metadata.Size
             lastWriteTimeUtc
 
-    /// Coordinates file version equivalent logic for the PromotionSet actor.
+    /// A spelling change is significant even if both content hashes match.
     let internal fileVersionEquivalent (left: FileVersion option) (right: FileVersion option) =
         match left, right with
         | Option.None, Option.None -> true
@@ -203,7 +317,8 @@ module PromotionSet =
             let leftBlake3Hash = string leftFile.Blake3Hash
             let rightBlake3Hash = string rightFile.Blake3Hash
 
-            leftFile.Sha256Hash = rightFile.Sha256Hash
+            leftFile.RelativePath = rightFile.RelativePath
+            && leftFile.Sha256Hash = rightFile.Sha256Hash
             && (String.IsNullOrWhiteSpace leftBlake3Hash
                 || String.IsNullOrWhiteSpace rightBlake3Hash
                 || leftFile.Blake3Hash = rightFile.Blake3Hash)
@@ -276,17 +391,26 @@ module PromotionSet =
                 return fileVersion, compressed.ToArray()
         }
 
-    type private StepConflictFile =
-        { FilePath: RelativePath; BaseFile: FileVersion option; OursFile: FileVersion option; TheirsFile: FileVersion option; IsBinary: bool }
+    type internal StepConflictFile =
+        {
+            ParentConflict: bool
+            FilePath: RelativePath
+            BaseFile: FileVersion option
+            OursFile: FileVersion option
+            TheirsFile: FileVersion option
+            IsBinary: bool
+        }
 
     /// Project version identities without loading file contents or invoking a resolution provider.
-    let private entryFor (file: StepConflictFile) : ConflictEntry =
+    let internal entryFor (file: StepConflictFile) : ConflictEntry =
         let hash = Option.map (fun (version: FileVersion) -> version.Sha256Hash)
 
         {
             RelativePath = file.FilePath
             Kind =
                 match file.BaseFile, file.OursFile, file.TheirsFile with
+                | Option.None, Option.None, Some _ -> "incoming addition"
+                | Option.None, Some _, Option.None -> "accumulated addition"
                 | Option.None, _, _ -> "add/add"
                 | _, Option.None, _ -> "delete/modify"
                 | _, _, Option.None -> "modify/delete"
@@ -294,16 +418,162 @@ module PromotionSet =
             IsBinary = Some file.IsBinary
             BaseSha256 = hash file.BaseFile
             AccumulatedSha256 = hash file.OursFile
+            AccumulatedPath = file.OursFile |> Option.map (fun version -> version.RelativePath)
+            IncomingPath = file.TheirsFile |> Option.map (fun version -> version.RelativePath)
             IncomingSha256 = hash file.TheirsFile
             Proposed = Option.None
             Accepted = Option.None
             Analysis = Option.None
         }
 
+    /// A stored path is part of the object address. A model or replacement cannot decide its spelling.
+    let private needsVersion (file: StepConflictFile) =
+        file.ParentConflict
+        || match file.OursFile, file.TheirsFile with
+           | Some ours, Some theirs -> ours.RelativePath <> theirs.RelativePath
+           | _ -> false
+
+    /// Visit all parent slots, including ancestors with no files of their own.
+    let private parents (file: FileVersion) = Seq.unfold (fun path -> getParentPath path |> Option.map (fun parent -> parent, parent)) file.RelativePath
+
+    /// A choice for one file can also decide the spelling of its siblings' parent.
+    let private mixedParents (files: seq<FileVersion>) =
+        let names = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        let mixed = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        for file in files do
+            for parent in parents file do
+                match names.TryGetValue parent with
+                | true, name when name <> parent -> mixed.Add parent |> ignore
+                | false, _ -> names.Add(parent, parent)
+                | _ -> ()
+
+        mixed
+
+    /// Compute and inspect the same three-way plan before any content resolution or creation.
+    let internal planFiles
+        (b: Dictionary<RelativePath, FileVersion>)
+        (o: Dictionary<RelativePath, FileVersion>)
+        (t: Dictionary<RelativePath, FileVersion>)
+        (decisions: ConflictResolutionDecision list)
+        =
+        let paths = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        for snapshot in [ b; o; t ] do
+            paths.UnionWith snapshot.Keys
+
+        let selected = Dictionary<string, FileVersion>(StringComparer.OrdinalIgnoreCase)
+        let conflicts = Dictionary<string, StepConflictFile>(StringComparer.OrdinalIgnoreCase)
+
+        let lookup (snapshot: Dictionary<string, FileVersion>) path =
+            match snapshot.TryGetValue path with
+            | true, file -> Some file
+            | _ -> Option.None
+
+        let conflict path =
+            let ours, theirs = lookup o path, lookup t path
+
+            {
+                ParentConflict = false
+                FilePath =
+                    (ours
+                     |> Option.orElse theirs
+                     |> Option.map (fun f -> f.RelativePath)
+                     |> Option.defaultValue path)
+                BaseFile = lookup b path
+                OursFile = ours
+                TheirsFile = theirs
+                IsBinary = (ours |> Option.orElse theirs |> Option.exists (fun f -> f.IsBinary))
+            }
+
+        for path in paths do
+            let original, ours, theirs = lookup b path, lookup o path, lookup t path
+
+            let result =
+                if fileVersionEquivalent original theirs || fileVersionEquivalent ours theirs then
+                    ours
+                elif fileVersionEquivalent original ours then
+                    theirs
+                else
+                    conflicts.Add(path, conflict path)
+                    Option.None
+
+            result |> Option.iter (fun file -> selected.Add(path, file))
+
+        let mixed =
+            mixedParents (
+                seq {
+                    yield! selected.Values
+
+                    for file in conflicts.Values do
+                        yield! Option.toList file.OursFile
+                        yield! Option.toList file.TheirsFile
+                }
+            )
+
+        if mixed.Count > 0 then
+            for path in conflicts.Keys |> Seq.toArray do
+                let file = conflicts[path]
+
+                if
+                    [ file.OursFile; file.TheirsFile ]
+                    |> List.exists (Option.exists (fun version -> parents version |> Seq.exists mixed.Contains))
+                then
+                    conflicts[path] <- { file with ParentConflict = true }
+
+            for path in selected.Keys |> Seq.toArray do
+                if parents selected[path] |> Seq.exists mixed.Contains then
+                    conflicts.Add(path, { conflict path with ParentConflict = true })
+                    selected.Remove path |> ignore
+
+        let seen = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        let mutable invalid = false
+        let mutable chose = false
+
+        for decision in decisions do
+            let key =
+                if String.IsNullOrWhiteSpace decision.FilePath then
+                    ""
+                else
+                    normalizeFilePath decision.FilePath
+
+            if not (seen.Add key) then
+                invalid <- true
+
+            match System.Text.Json.Serialization.Skippable.toOption decision.SelectedVersion, conflicts.TryGetValue key with
+            | Some side, (true, file) when decision.Accepted && decision.OverrideContentArtifactId.IsNone ->
+                let version =
+                    match side with
+                    | ConflictVersion.Accumulated -> file.OursFile
+                    | ConflictVersion.Incoming -> file.TheirsFile
+
+                match version with
+                | Some existing ->
+                    selected.Add(key, existing)
+                    conflicts.Remove key |> ignore
+                    chose <- true
+                | _ -> invalid <- true
+            | Some _, _ -> invalid <- true
+            | Option.None, (true, file) when needsVersion file -> invalid <- true
+            | _ -> ()
+
+        let remaining = ResizeArray(conflicts.Values |> Seq.sortBy (fun file -> file.FilePath))
+
+        if
+            invalid
+            || (chose
+                && (remaining |> Seq.exists needsVersion || (mixedParents selected.Values).Count > 0))
+        then
+            Error
+                "Choose an existing version for each conflict with consistent parent spelling and no replacement content. If no combination works, align the spelling on the source Branch and submit a new Promotion."
+        else
+            Ok(selected, remaining)
+
     /// Traverse only ordinary reads. Recursive DirectoryVersion calls can populate a cache and schedule deletion.
     let private readInput repositoryId correlationId (token: Threading.CancellationToken) label root =
         task {
             let files = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
+            let directories = HashSet<string>(StringComparer.OrdinalIgnoreCase)
             let pending = Stack<DirectoryVersionId>()
             let visited = HashSet<DirectoryVersionId>()
 
@@ -333,8 +603,16 @@ module PromotionSet =
                         for child in Seq.rev version.Directories do
                             pending.Push child
 
+                        let path = normalizeFilePath version.RelativePath
+
+                        if files.ContainsKey path || not (directories.Add path) then
+                            failure <- Some "The input contains colliding paths."
+
                         for file in version.Files do
-                            files[file.RelativePath] <- file
+                            let filePath = normalizeFilePath file.RelativePath
+
+                            if directories.Contains filePath || not (files.TryAdd(filePath, file)) then
+                                failure <- Some "The input contains colliding paths."
             with _ ->
                 failure <- Some $"Could not read the {label} DirectoryVersion."
 
@@ -354,39 +632,9 @@ module PromotionSet =
 
             match original, accumulated, incoming with
             | Ok b, Ok o, Ok t ->
-                let paths = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
-
-                for snapshot in [ b; o; t ] do
-                    paths.UnionWith snapshot.Keys
-
-                let lookup (snapshot: Dictionary<RelativePath, FileVersion>) path =
-                    match snapshot.TryGetValue path with
-                    | true, f -> Some f
-                    | _ -> Option.None
-
                 return
-                    Ok
-                        [
-                            for path in paths |> Seq.sort do
-                                let baseFile, ours, theirs = lookup b path, lookup o path, lookup t path
-
-                                if
-                                    not (
-                                        fileVersionEquivalent baseFile ours
-                                        || fileVersionEquivalent baseFile theirs
-                                        || fileVersionEquivalent ours theirs
-                                    )
-                                then
-                                    yield
-                                        entryFor
-                                            {
-                                                FilePath = path
-                                                BaseFile = baseFile
-                                                OursFile = ours
-                                                TheirsFile = theirs
-                                                IsBinary = (ours |> Option.orElse theirs |> Option.exists (fun f -> f.IsBinary))
-                                            }
-                        ]
+                    planFiles b o t []
+                    |> Result.map (fun (_, conflicts) -> conflicts |> Seq.map entryFor |> Seq.toList)
             | _ ->
                 return
                     Error(
@@ -406,6 +654,8 @@ module PromotionSet =
             IsBinary = Option.None
             BaseSha256 = Option.None
             AccumulatedSha256 = Option.None
+            AccumulatedPath = Option.None
+            IncomingPath = Option.None
             IncomingSha256 = Option.None
             Proposed = Option.None
             Accepted = Option.None
@@ -802,51 +1052,7 @@ module PromotionSet =
             )
 
         /// Returns current terminal promotion data from the PromotionSet actor state or related storage.
-        member private this.GetCurrentTerminalPromotion() =
-            task {
-                let repositoryId = promotionSetDto.RepositoryId
-                let branchId = promotionSetDto.TargetBranchId
-                let outcome = Grace.Actors.Branch.readPromotionSetOutcome repositoryId this.correlationId
-
-                let usable reference =
-                    if
-                        isNotDeletedReference reference
-                        && terminalPromotionVisibleToPromotionSet promotionSetDto reference
-                    then
-                        Grace.Actors.Branch.isProjectablePromotion outcome reference
-                    else
-                        Task.FromResult false
-
-                let! queried = findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
-                let branch = Branch.CreateActorProxy branchId repositoryId this.correlationId
-                let! slot = branch.GetLatestPromotion this.correlationId
-
-                if queried.IsNone && slot.ReferenceId = ReferenceId.Empty then
-                    let! dto = branch.Get this.correlationId
-
-                    if dto.LatestPromotion.ReferenceId = ReferenceId.Empty then
-                        let root =
-                            if dto.BasedOn.ReferenceId <> ReferenceId.Empty then
-                                dto.BasedOn.DirectoryId
-                            else
-                                dto.LatestReference.DirectoryId
-
-                        return Some(ReferenceId.Empty, root, Instant.MinValue)
-                    else
-                        return! this.SelectInstalledPromotion(ReferenceDto.Default, dto.LatestPromotion, usable)
-                else
-                    return! this.SelectInstalledPromotion(Option.defaultValue ReferenceDto.Default queried, slot, usable)
-            }
-
-        /// Re-read a newer installed Promotion and verify its set committed before using its root.
-        member private this.SelectInstalledPromotion(found, slot, usable: ReferenceDto -> Task<bool>) =
-            selectCurrentPromotion promotionSetDto found slot (fun id ->
-                task {
-                    let reference = Reference.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId
-                    let! current = reference.Get this.correlationId
-                    let! confirmed = usable current
-                    return if confirmed then current else ReferenceDto.Default
-                })
+        member private this.GetCurrentTerminalPromotion() = readCurrentTerminalPromotion promotionSetDto this.correlationId
 
         /// Returns conflict resolution policy data from the PromotionSet actor state or related storage.
         member private this.GetConflictResolutionPolicy() =
@@ -1156,18 +1362,6 @@ module PromotionSet =
                         return
                             Ok { step with OriginalBasePromotionReferenceId = basedOnReferenceId; OriginalBaseDirectoryVersionId = basedOnDirectoryVersionId }
             }
-
-        /// Attempts to get file version and returns no value when the required invariant is not met.
-        member private this.TryGetFileVersion(fileLookup: Dictionary<RelativePath, FileVersion>, filePath: RelativePath) =
-            let mutable fileVersion = FileVersion.Default
-
-            if fileLookup.TryGetValue(filePath, &fileVersion) then
-                Option.Some fileVersion
-            else
-                Option.None
-
-        /// Coordinates file version equivalent logic for the PromotionSet actor.
-        member private this.FileVersionEquivalent(left: FileVersion option, right: FileVersion option) = fileVersionEquivalent left right
 
         /// Returns the tree under a root DirectoryVersion: the one in `treesInMemory` with exactly that DirectoryVersionId, or
         /// else the one the DirectoryVersion actors return. A tree that can't be read completely is an Error, so the recompute
@@ -1585,6 +1779,7 @@ module PromotionSet =
 
                         if
                             snapshot.DirectoriesByPath.TryGetValue(directoryPath, &existingDirectoryVersion)
+                            && existingDirectoryVersion.RelativePath = directoryPath
                             && existingDirectoryVersion.Sha256Hash = computedSha
                             && existingDirectoryVersion.Blake3Hash = computedBlake3
                         then
@@ -1645,7 +1840,14 @@ module PromotionSet =
                     }
 
                 let! materializationError =
-                    createForCheckedTree this.correlationId orderedDirectoryPaths (mergedFileValues |> Seq.map (fun file -> file.RelativePath)) createVersions
+                    if (mixedParents mergedFileValues).Count > 0 then
+                        Task.FromResult(Some(GraceError.Create "The merged files disagree on parent spelling." this.correlationId))
+                    else
+                        createForCheckedTree
+                            this.correlationId
+                            orderedDirectoryPaths
+                            (mergedFileValues |> Seq.map (fun file -> file.RelativePath))
+                            createVersions
 
                 match materializationError with
                 | Option.Some graceError -> return Error graceError
@@ -1703,66 +1905,40 @@ module PromotionSet =
                         match theirsSnapshotResult with
                         | Error graceError -> return Error(Failed graceError.Error)
                         | Ok theirsSnapshot ->
-                            let mergedFilesByPath = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
-                            let conflicts = ResizeArray<StepConflictFile>()
                             let allFilePaths = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
 
-                            baseSnapshot.FilesByPath.Keys
-                            |> Seq.iter (fun filePath -> allFilePaths.Add(filePath) |> ignore)
+                            for snapshot in [ baseSnapshot; oursSnapshot; theirsSnapshot ] do
+                                allFilePaths.UnionWith snapshot.FilesByPath.Keys
 
-                            oursSnapshot.FilesByPath.Keys
-                            |> Seq.iter (fun filePath -> allFilePaths.Add(filePath) |> ignore)
-
-                            theirsSnapshot.FilesByPath.Keys
-                            |> Seq.iter (fun filePath -> allFilePaths.Add(filePath) |> ignore)
-
-                            let orderedFilePaths = allFilePaths |> Seq.sortBy id |> Seq.toArray
-                            let mutable fileBudgetFailure: RecomputeFailure option = Option.None
-
-                            if orderedFilePaths.Length > maxFilesPerStep then
-                                fileBudgetFailure <-
-                                    Option.Some(Failed($"Step {step.StepId} exceeded configured file budget ({orderedFilePaths.Length} > {maxFilesPerStep})."))
-
-                            let mutable filePathIndex = 0
-
-                            while filePathIndex < orderedFilePaths.Length && fileBudgetFailure.IsNone do
-                                let filePath = orderedFilePaths[filePathIndex]
-                                let baseFile = this.TryGetFileVersion(baseSnapshot.FilesByPath, filePath)
-                                let oursFile = this.TryGetFileVersion(oursSnapshot.FilesByPath, filePath)
-                                let theirsFile = this.TryGetFileVersion(theirsSnapshot.FilesByPath, filePath)
-
-                                let oursChanged = not <| this.FileVersionEquivalent(baseFile, oursFile)
-
-                                let theirsChanged = not <| this.FileVersionEquivalent(baseFile, theirsFile)
-
-                                /// Stores set merged file data in the PromotionSet actor state.
-                                let setMergedFile (fileVersion: FileVersion option) =
-                                    match fileVersion with
-                                    | Option.Some selected -> mergedFilesByPath[filePath] <- selected
-                                    | Option.None -> mergedFilesByPath.Remove(filePath) |> ignore
-
-                                if not theirsChanged then
-                                    setMergedFile oursFile
-                                elif not oursChanged then
-                                    setMergedFile theirsFile
-                                elif this.FileVersionEquivalent(oursFile, theirsFile) then
-                                    setMergedFile oursFile
+                            let plan =
+                                if allFilePaths.Count > maxFilesPerStep then
+                                    Error $"Step {step.StepId} exceeded configured file budget ({allFilePaths.Count} > {maxFilesPerStep})."
                                 else
-                                    let isBinary =
-                                        match oursFile, theirsFile with
-                                        | Option.Some ours, _
-                                        | _, Option.Some ours -> ours.IsBinary
-                                        | _ -> false
+                                    planFiles
+                                        baseSnapshot.FilesByPath
+                                        oursSnapshot.FilesByPath
+                                        theirsSnapshot.FilesByPath
+                                        (Option.defaultValue [] manualDecisionsForStep)
 
-                                    conflicts.Add(
-                                        { FilePath = filePath; BaseFile = baseFile; OursFile = oursFile; TheirsFile = theirsFile; IsBinary = isBinary }
-                                    )
+                            match plan with
+                            | Error error -> return Error(Failed error)
+                            | Ok(_, conflicts) when conflicts |> Seq.exists needsVersion ->
+                                let details =
+                                    {
+                                        StepId = step.StepId
+                                        Paths = conflicts |> Seq.map (fun file -> file.FilePath) |> blockedPaths
+                                        TotalCount = conflicts.Count
+                                        Inputs =
+                                            System.Text.Json.Serialization.Skippable.Include
+                                                {
+                                                    Base = step.OriginalBaseDirectoryVersionId
+                                                    Accumulated = computedAgainstBaseDirectoryVersionId
+                                                    Incoming = step.OriginalPromotion.DirectoryVersionId
+                                                }
+                                    }
 
-                                filePathIndex <- filePathIndex + 1
-
-                            match fileBudgetFailure with
-                            | Option.Some recomputeFailure -> return Error recomputeFailure
-                            | Option.None when conflicts.Count = 0 ->
+                                return Error(Blocked(StoredVersionRequired step.StepId, Option.None, details))
+                            | Ok(mergedFilesByPath, conflicts) when conflicts.Count = 0 ->
                                 match!
                                     this.MaterializeMergedDirectoryVersion(
                                         repositoryDto,
@@ -1775,9 +1951,24 @@ module PromotionSet =
                                         metadata
                                     )
                                 with
-                                | Ok appliedDirectoryVersionId -> return Ok(appliedDirectoryVersionId, StepConflictStatus.NoConflicts, Option.None)
+                                | Ok appliedDirectoryVersionId ->
+                                    let choseVersion =
+                                        manualDecisionsForStep
+                                        |> Option.exists (
+                                            List.exists (fun d ->
+                                                System.Text.Json.Serialization.Skippable.toOption d.SelectedVersion
+                                                |> Option.isSome)
+                                        )
+
+                                    let status =
+                                        if choseVersion then
+                                            StepConflictStatus.AutoResolved
+                                        else
+                                            StepConflictStatus.NoConflicts
+
+                                    return Ok(appliedDirectoryVersionId, status, Option.None)
                                 | Error graceError -> return Error(Failed graceError.Error)
-                            | Option.None ->
+                            | Ok(mergedFilesByPath, conflicts) ->
                                 let acceptedDecisionsByPath = Dictionary<RelativePath, ConflictResolutionDecision>(StringComparer.OrdinalIgnoreCase)
                                 let manualAcceptedWithoutOverride = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
                                 let outcomesByPath = Dictionary<RelativePath, ConflictResolutionOutcome>(StringComparer.OrdinalIgnoreCase)
@@ -2070,6 +2261,7 @@ module PromotionSet =
                                          filePath = decision.FilePath
                                          accepted = decision.Accepted
                                          overrideContentArtifactId = decision.OverrideContentArtifactId
+                                         selectedVersion = decision.SelectedVersion
                                      |}))
                         |}
 
@@ -2288,6 +2480,34 @@ module PromotionSet =
                         Option.None
             }
 
+        /// Validate the inspected versions before RecomputeStarted or any content writes. Reuse these trees in the selected step.
+        member private this.CheckVersionChoices
+            (inputs: BlockedInputs option, decisions: ConflictResolutionDecision list, snapshots: Dictionary<DirectoryVersionId, DirectorySnapshot>)
+            =
+            task {
+                match inputs with
+                | Option.None -> return Error "The conflict inputs changed. Recompute the PromotionSet before inspecting conflicts again."
+                | Some roots ->
+                    let mutable failure = Option.None
+
+                    for id in [ roots.Base; roots.Accumulated; roots.Incoming ] do
+                        if failure.IsNone && not (snapshots.ContainsKey id) then
+                            match! this.LoadDirectorySnapshot(snapshots, id) with
+                            | Error error -> failure <- Some error.Error
+                            | Ok snapshot -> snapshots.Add(id, snapshot)
+
+                    match failure with
+                    | Some error -> return Error error
+                    | _ ->
+                        return
+                            planFiles snapshots[roots.Base].FilesByPath snapshots[roots.Accumulated].FilesByPath snapshots[roots.Incoming].FilesByPath decisions
+                            |> Result.bind (fun (_, remaining) ->
+                                if remaining |> Seq.exists needsVersion then
+                                    Error "Choose an existing version for each conflicting spelling."
+                                else
+                                    Ok())
+            }
+
         /// Coordinates recompute steps logic for the PromotionSet actor.
         member private this.RecomputeSteps
             (metadata: EventMetadata, reason: string option, manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option)
@@ -2317,7 +2537,33 @@ module PromotionSet =
                         then
                             return this.BuildSuccess("PromotionSet steps are already computed against the current terminal promotion.", metadata.CorrelationId)
                         else
-                            match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata } with
+                            let inspectedTrees = Dictionary<DirectoryVersionId, DirectorySnapshot>()
+
+                            let beginRecompute =
+                                task {
+                                    let! validation =
+                                        match manualResolution with
+                                        | Some(_, decisions) when
+                                            (decisions
+                                             |> List.exists (fun d ->
+                                                 System.Text.Json.Serialization.Skippable.toOption d.SelectedVersion
+                                                 |> Option.isSome))
+                                            || (latestBlock state.State
+                                                |> Option.exists (function
+                                                    | _, StoredVersionRequired _, _ -> true
+                                                    | _ -> false))
+                                            ->
+                                            this.CheckVersionChoices(inspectedInputs, decisions, inspectedTrees)
+                                        | _ -> Task.FromResult(Ok())
+
+                                    match validation with
+                                    | Error message -> return this.BuildError(message, metadata.CorrelationId)
+                                    | Ok() ->
+                                        return!
+                                            this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata }
+                                }
+
+                            match! beginRecompute with
                             | Error graceError -> return Error graceError
                             | Ok _ ->
                                 let! conflictResolutionPolicy = this.GetConflictResolutionPolicy()
@@ -2367,6 +2613,10 @@ module PromotionSet =
                                         match manualResolution with
                                         | Some(stepId, _) when stepId = hydratedStep.StepId -> staleDecisions <- manualDecisionsForStep.IsNone
                                         | _ -> ()
+
+                                        if manualDecisionsForStep.IsSome then
+                                            for pair in inspectedTrees do
+                                                treesInMemory[pair.Key] <- pair.Value
 
                                         let hasManualOverride =
                                             manualDecisionsForStep
@@ -2746,14 +2996,8 @@ module PromotionSet =
                                     )
             }
 
-        /// Compare the inherited root as well when there is no installed Promotion.
-        member private _.MatchesBase(id, root) =
-            promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some id
-            && (id <> ReferenceId.Empty
-                || (promotionSetDto.Steps
-                    |> List.sortBy (fun s -> s.Order)
-                    |> List.tryHead
-                    |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = root)))
+        /// Compares the current steps with a Promotion, or with the inherited root when no Promotion is installed.
+        member private _.MatchesBase(id, root) = stepsMatchBase promotionSetDto id root
 
         /// Only this attempt may commit. If the Branch times out, drain an already started callback before releasing the set.
         member private this.PublishTerminal(terminal: ReferenceDto, expected, root, metadata: EventMetadata) =

@@ -18,8 +18,8 @@ pub struct DirectoryVersionApiDto {
     pub directory_version: Option<Box<models::DirectoryVersion>>,
     #[serde(rename = "RecursiveSize", skip_serializing_if = "Option::is_none")]
     pub recursive_size: Option<i64>,
-    #[serde(rename = "DeletedAt", skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(rename = "DeletedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
     #[serde(rename = "DeleteReason", skip_serializing_if = "Option::is_none")]
     pub delete_reason: Option<String>,
     #[serde(rename = "HashesValidated", skip_serializing_if = "Option::is_none")]

@@ -94,8 +94,9 @@
           format: int64
           example: 4096
         DeletedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
           example: ''
