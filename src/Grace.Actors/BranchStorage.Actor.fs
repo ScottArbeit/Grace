@@ -15,7 +15,7 @@ open System.Text.Json.Serialization
 /// response or error under that same date.
 /// No command is saved by this path. A future saved command needs its own revision starting at 1.
 /// Services.publishGraceEvent and Notification exchange GraceEvent.BranchEvent v1 using the shared serializer.
-/// Only Cosmos reads and writes use the event codec below. Revision belongs to each Event case, not the entire State list.
+/// The event codec below defines the Cosmos representation. Revision belongs to each Event case, not the entire State list.
 /// BranchRelationships.envelope builds the Cosmos document around those events, and BranchRelationships.write saves it.
 /// The storage wrapper in OrleansFilters.Server.fs sends Branch saves and clears there. Orleans still reads on activation.
 /// The document also holds liveParentBranchId, which has no revision of its own. envelope derives it from the events: the
