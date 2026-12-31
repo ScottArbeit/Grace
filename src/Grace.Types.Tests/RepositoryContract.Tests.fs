@@ -621,7 +621,8 @@ type RepositoryContractTests() =
             $"""Use ActorProxy.*.CreateActorProxy instead of raw .GetGrain<...>:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
         )
 
-    /// Enforces that server stop/restart orchestration in Grace.Server.Tests stays in SharedGraceServerRestartScenarios or measurement suites.
+    /// Enforces that server stop/restart orchestration in Grace.Server.Tests stays in SharedGraceServerRestartScenarios,
+    /// measurement suites, or the two fixtures that start the server with different settings.
     [<Test>]
     member _.GraceServerTestsRestartServerOnlyViaSharedScenariosOrMeasurements() =
         let serverTestDir = Path.Combine(srcRoot, "Grace.Server.Tests")
@@ -633,6 +634,8 @@ type RepositoryContractTests() =
 
                 not (fileName.Equals("AspireTestHost.fs", StringComparison.OrdinalIgnoreCase))
                 && not (fileName.Equals("RestartDurability.Server.Tests.fs", StringComparison.OrdinalIgnoreCase))
+                && not (fileName.Equals("ContributorOwnedWorkGate.Server.Tests.fs", StringComparison.OrdinalIgnoreCase))
+                && not (fileName.Equals("StartupSettings.Server.Tests.fs", StringComparison.OrdinalIgnoreCase))
                 && not (fileName.EndsWith(".Measurement.Tests.fs", StringComparison.OrdinalIgnoreCase)))
 
         let matches =
@@ -640,7 +643,7 @@ type RepositoryContractTests() =
                 files
                 (stripFSharpTrivia true)
                 (Regex(
-                    @"\b(?:stopGraceServerAsync|restartGraceServerAsync|restartGraceServerWithEvidenceAsync|restartGraceServerWithOfflinePreparationAsync)\b"
+                    @"\b(?:stopGraceServerAsync|restartGraceServerAsync|restartGraceServerWithEvidenceAsync|restartGraceServerWithOfflinePreparationAsync|restartGraceServerWithContributorOwnedWorkAsync|restartGraceServerWithStartupSettingsAsync|restoreGraceServerStartupSettingsAsync)\b"
                 ))
 
         Assert.That(
