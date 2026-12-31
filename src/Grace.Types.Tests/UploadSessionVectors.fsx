@@ -8,6 +8,7 @@ open Grace.Shared
 open Grace.Types.Common
 open Grace.Types.ContentBlockMetadata
 open Grace.Types.UploadSession
+open Grace.Types.Webhooks
 open NodaTime
 open System
 open System.Text.Json.Nodes
@@ -153,3 +154,53 @@ check
     ]
 
 check "upload-placements" [ "null", placement; "tagged", { placement with ETag = Some "tag" } ]
+
+/// Use a fixed response time so both generated clients can share complete response examples.
+let envelope value =
+    box
+        { GraceReturnValue.Create value "synthetic" with
+            EventTime = now
+        }
+
+/// Include the event that produced the session snapshot in the command response.
+let decision session operation event =
+    let metadata =
+        { EventMetadata.New "test" "test" with
+            Timestamp = now
+            ClientType = Some(ClientType.CLI "1.0.0")
+        }
+
+    {
+        Session = session
+        OperationId = operation
+        Events = [ { Event = event; Metadata = metadata } ]
+        WasIdempotentReplay = false
+        Message = "OK"
+    }
+
+/// Supply each optional value so the list example tests the array wrapper independently of nullable fields.
+let policy =
+    { ApprovalPolicy.Default with
+        Scope =
+            { ApprovalScope.Default with
+                PromotionSetId = Some id
+                StepsComputationAttempt = Some 1
+                ApprovalPolicyId = Some id
+                ApprovalPolicyVersion = Some 1
+            }
+        NotificationUrl =
+            Some
+                { ScopedOutboundUrl.Default with
+                    Url = "https://example.invalid/notify"
+                }
+        TimeoutSeconds = Some 60
+        UpdatedAt = Some now
+    }
+
+check
+    "response-envelopes"
+    [
+        "start", envelope (decision started "start" (UploadSessionEventType.Started start))
+        "finish", envelope (decision finalized "finish" (UploadSessionEventType.Finalized("finish", manifest)))
+        "policies", envelope [ policy ]
+    ]

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionBlockUploadIntentRegisteredEvent {
-    #[serde(rename = "BlockUploadIntentRegistered")]
+    #[serde(rename = "blockUploadIntentRegistered")]
     pub block_upload_intent_registered: Box<models::UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered>,
 }
 

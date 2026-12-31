@@ -1702,7 +1702,7 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
         [pscustomobject]@{ File = 'Repository.Paths.OpenAPI.yaml'; OperationId = 'CreateRepository'; Tag = 'Repositories'; Response = 'RepositoryCommandResponse' },
         [pscustomobject]@{ File = 'Repository.Paths.OpenAPI.yaml'; OperationId = 'SetRepositoryVisibility'; Tag = 'Repositories'; Response = 'RepositoryCommandResponse' },
         [pscustomobject]@{ File = 'Repository.Paths.OpenAPI.yaml'; OperationId = 'SetRepositoryName'; Tag = 'Repositories'; Response = 'RepositoryCommandResponse' },
-        [pscustomobject]@{ File = 'Repository.Paths.OpenAPI.yaml'; OperationId = 'SetRepositorySaveDays'; Tag = 'Repositories'; Response = 'RepositoryCommandResponse' },
+        [pscustomobject]@{ File = 'Repository.Paths.OpenAPI.yaml'; OperationId = 'SetRepositorySaveDays'; Tag = 'Repositories'; Response = 'GraceReturnValueOfString' },
         [pscustomobject]@{ File = 'Repository.Paths.OpenAPI.yaml'; OperationId = 'SetRepositoryCheckpointDays'; Tag = 'Repositories'; Response = 'RepositoryCommandResponse' },
         [pscustomobject]@{ File = 'Repository.Paths.OpenAPI.yaml'; OperationId = 'SetRepositoryStatus'; Tag = 'Repositories'; Response = 'RepositoryCommandResponse' },
         [pscustomobject]@{ File = 'Repository.Paths.OpenAPI.yaml'; OperationId = 'SetRepositoryDefaultServerApiVersion'; Tag = 'Repositories'; Response = 'RepositoryCommandResponse' },
@@ -1756,8 +1756,9 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
             Add-Failure "Owner/organization/repository/directory OpenAPI operation is missing reusable 400/500 error responses: $location"
         }
 
-        # Grace Server adds the /owner 200 schemas when the description is generated.
-        if ($operation.File -ne 'Owner.Paths.OpenAPI.yaml') {
+        # Grace Server adds the Owner and setSaveDays success schemas during generation.
+        $isSetSaveDays = $operation.File -eq 'Repository.Paths.OpenAPI.yaml' -and $operation.OperationId -ceq 'SetRepositorySaveDays'
+        if ($operation.File -ne 'Owner.Paths.OpenAPI.yaml' -and -not $isSetSaveDays) {
             Assert-OperationTextMatches `
                 $operation `
                 "(?s)responses:\s*.*?'200':\s*.*?\`$ref:\s*'\./(?:Organization|Repository|Directory)\.Components\.OpenAPI\.yaml#/" `
@@ -1778,6 +1779,25 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
             $operation `
             "(?s)tags:\s*-\s+$($expected.Tag)\b" `
             "Operation '$($expected.OperationId)' must carry primary SDK tag '$($expected.Tag)'."
+
+        if ($expected.OperationId -ceq 'SetRepositorySaveDays') {
+            # The handwritten Repository command envelope accepts only strings in Properties.
+            foreach ($file in 'Grace.OpenAPI.yaml', 'Grace.OpenAPI.3.1.2.yaml') {
+                $text = Get-Content -LiteralPath (Join-Path $OpenApiRoot $file) -Raw
+                foreach ($key in '/repository/setSaveDays', 'post', 'responses', "'200'", 'content', 'application/json', 'schema') {
+                    $block = Get-OpenApiNamedBlock $text $key
+                    if ($null -eq $block) {
+                        $text = ''
+                        break
+                    }
+                    $text = $block.Text
+                }
+                if (-not $text.Contains("`$ref: '#/components/schemas/$($expected.Response)'")) {
+                    Add-Failure "$file must use $($expected.Response) for the setSaveDays 200 JSON response."
+                }
+            }
+            continue
+        }
 
         $componentFilePrefix = $expected.File -replace '\.Paths\.OpenAPI\.yaml$', ''
         Assert-OperationTextMatches `

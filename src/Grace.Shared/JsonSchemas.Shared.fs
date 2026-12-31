@@ -122,6 +122,9 @@ module JsonSchemas =
             | :? MaxLengthAttribute as limit -> schema["maxLength"] <- JsonValue.Create limit.Length
             | :? RegularExpressionAttribute as expression -> schema["pattern"] <- text expression.Pattern
             | :? AllowedValuesAttribute as allowed when allowed.Values.Length = 1 -> schema["const"] <- text (string allowed.Values[0])
+            | :? RangeAttribute as range when range.OperandType = typeof<int> ->
+                schema[if range.MinimumIsExclusive then "exclusiveMinimum" else "minimum"] <- JsonValue.Create(unbox<int> range.Minimum)
+                schema[if range.MaximumIsExclusive then "exclusiveMaximum" else "maximum"] <- JsonValue.Create(unbox<int> range.Maximum)
             | :? RequiredAttribute -> ()
             | _ -> invalidOp $"The published schemas can't describe {annotation.GetType().Name} on {declaration.Name}."
 

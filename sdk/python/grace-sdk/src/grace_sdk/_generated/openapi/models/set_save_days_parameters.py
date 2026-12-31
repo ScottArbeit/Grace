@@ -28,18 +28,18 @@ from pydantic_core import to_jsonable_python
 
 class SetSaveDaysParameters(BaseModel):
     """
-    Parameters for the /repository/setSaveDays endpoint.
+    SetSaveDaysParameters
     """ # noqa: E501
-    correlation_id: Optional[StrictStr] = Field(default=None, description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.", alias="CorrelationId")
-    principal: Optional[StrictStr] = Field(default=None, description="The entity on whose behalf the action is being performed.", alias="Principal")
+    save_days: Optional[Union[Annotated[float, Field(lt=65536, strict=True, ge=0)], Annotated[int, Field(lt=65536, strict=True, ge=0)]]] = Field(default=None, alias="SaveDays")
     owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
     owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
     organization_id: Optional[UUID] = Field(default=None, alias="OrganizationId")
     organization_name: Optional[StrictStr] = Field(default=None, alias="OrganizationName")
     repository_id: Optional[UUID] = Field(default=None, alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
-    save_days: Optional[Union[Annotated[float, Field(strict=True, ge=0)], Annotated[int, Field(strict=True, ge=0)]]] = Field(default=None, alias="SaveDays")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "SaveDays"]
+    correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
+    principal: Optional[StrictStr] = Field(default=None, alias="Principal")
+    __properties: ClassVar[List[str]] = ["SaveDays", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "CorrelationId", "Principal"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -92,14 +92,14 @@ class SetSaveDaysParameters(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "CorrelationId": obj.get("CorrelationId"),
-            "Principal": obj.get("Principal"),
+            "SaveDays": obj.get("SaveDays"),
             "OwnerId": obj.get("OwnerId"),
             "OwnerName": obj.get("OwnerName"),
             "OrganizationId": obj.get("OrganizationId"),
             "OrganizationName": obj.get("OrganizationName"),
             "RepositoryId": obj.get("RepositoryId"),
             "RepositoryName": obj.get("RepositoryName"),
-            "SaveDays": obj.get("SaveDays")
+            "CorrelationId": obj.get("CorrelationId"),
+            "Principal": obj.get("Principal")
         })
         return _obj

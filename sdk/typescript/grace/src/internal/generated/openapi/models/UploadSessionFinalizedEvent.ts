@@ -32,14 +32,14 @@ export interface UploadSessionFinalizedEvent {
      * @type {UploadSessionFinalizedEventFinalized}
      * @memberof UploadSessionFinalizedEvent
      */
-    Finalized: UploadSessionFinalizedEventFinalized;
+    finalized: UploadSessionFinalizedEventFinalized;
 }
 
 /**
  * Check if a given object implements the UploadSessionFinalizedEvent interface.
  */
 export function instanceOfUploadSessionFinalizedEvent(value: object): value is UploadSessionFinalizedEvent {
-    if (!('Finalized' in value) || value['Finalized'] === undefined) return false;
+    if (!('finalized' in value) || value['finalized'] === undefined) return false;
     return true;
 }
 
@@ -53,7 +53,7 @@ export function UploadSessionFinalizedEventFromJSONTyped(json: any, ignoreDiscri
     }
     return {
 
-        'Finalized': UploadSessionFinalizedEventFinalizedFromJSON(json['Finalized']),
+        'finalized': UploadSessionFinalizedEventFinalizedFromJSON(json['finalized']),
     };
 }
 
@@ -68,6 +68,6 @@ export function UploadSessionFinalizedEventToJSONTyped(value?: UploadSessionFina
 
     return {
 
-        'Finalized': UploadSessionFinalizedEventFinalizedToJSON(value['Finalized']),
+        'finalized': UploadSessionFinalizedEventFinalizedToJSON(value['finalized']),
     };
 }

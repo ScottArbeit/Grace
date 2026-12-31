@@ -32,14 +32,14 @@ export interface UploadSessionBlockUploadConfirmedEvent {
      * @type {UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed}
      * @memberof UploadSessionBlockUploadConfirmedEvent
      */
-    BlockUploadConfirmed: UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed;
+    blockUploadConfirmed: UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed;
 }
 
 /**
  * Check if a given object implements the UploadSessionBlockUploadConfirmedEvent interface.
  */
 export function instanceOfUploadSessionBlockUploadConfirmedEvent(value: object): value is UploadSessionBlockUploadConfirmedEvent {
-    if (!('BlockUploadConfirmed' in value) || value['BlockUploadConfirmed'] === undefined) return false;
+    if (!('blockUploadConfirmed' in value) || value['blockUploadConfirmed'] === undefined) return false;
     return true;
 }
 
@@ -53,7 +53,7 @@ export function UploadSessionBlockUploadConfirmedEventFromJSONTyped(json: any, i
     }
     return {
 
-        'BlockUploadConfirmed': UploadSessionBlockUploadConfirmedEventBlockUploadConfirmedFromJSON(json['BlockUploadConfirmed']),
+        'blockUploadConfirmed': UploadSessionBlockUploadConfirmedEventBlockUploadConfirmedFromJSON(json['blockUploadConfirmed']),
     };
 }
 
@@ -68,6 +68,6 @@ export function UploadSessionBlockUploadConfirmedEventToJSONTyped(value?: Upload
 
     return {
 
-        'BlockUploadConfirmed': UploadSessionBlockUploadConfirmedEventBlockUploadConfirmedToJSON(value['BlockUploadConfirmed']),
+        'blockUploadConfirmed': UploadSessionBlockUploadConfirmedEventBlockUploadConfirmedToJSON(value['blockUploadConfirmed']),
     };
 }

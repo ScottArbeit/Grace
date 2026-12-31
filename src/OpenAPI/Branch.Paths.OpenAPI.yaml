@@ -761,7 +761,12 @@
               replay:
                 summary: Replay newer eligible Reference events
                 value:
-                  <<: *getBranchExample
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: 46a7e2f4-58ad-43e8-883e-33c564b4a98b
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
                   CursorRepositoryId: 46a7e2f4-58ad-43e8-883e-33c564b4a98b
                   CursorBranchId: de7bf47d-23ae-4599-af68-68a317ea390d
                   EventCursor: reference-v1:2026-12-07T12:00:00.123Z

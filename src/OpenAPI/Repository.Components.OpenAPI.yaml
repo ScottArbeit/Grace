@@ -68,17 +68,6 @@
             RecordSaves:
               type: boolean
               example: true
-    SetSaveDaysParameters:
-      description: Parameters for the /repository/setSaveDays endpoint.
-      allOf:
-        - $ref: '#/RepositoryParameters'
-        - type: object
-          properties:
-            SaveDays:
-              type: number
-              format: float
-              minimum: 0
-              example: 30
     SetCheckpointDaysParameters:
       description: Parameters for the /repository/setCheckpointDays endpoint.
       allOf:

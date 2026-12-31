@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 #[serde(untagged)]
 pub enum UploadSessionEventType {
     UploadSessionStartedEvent(Box<models::UploadSessionStartedEvent>),
-    UploadSessionOperationEvent(Box<models::UploadSessionOperationEvent>),
+    UploadSessionAbandonedEvent(Box<models::UploadSessionAbandonedEvent>),
+    UploadSessionExpiredEvent(Box<models::UploadSessionExpiredEvent>),
+    UploadSessionPhysicalStateDeletedEvent(Box<models::UploadSessionPhysicalStateDeletedEvent>),
     UploadSessionFinalizedEvent(Box<models::UploadSessionFinalizedEvent>),
     UploadSessionCleanupReminderScheduledEvent(Box<models::UploadSessionCleanupReminderScheduledEvent>),
     UploadSessionBlockUploadIntentRegisteredEvent(Box<models::UploadSessionBlockUploadIntentRegisteredEvent>),
@@ -29,21 +31,5 @@ pub enum UploadSessionEventType {
 impl Default for UploadSessionEventType {
     fn default() -> Self {
         Self::UploadSessionStartedEvent(Default::default())
-    }
-}
-///
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-pub enum EventCase {
-    #[serde(rename = "Abandoned")]
-    Abandoned,
-    #[serde(rename = "Expired")]
-    Expired,
-    #[serde(rename = "PhysicalStateDeleted")]
-    PhysicalStateDeleted,
-}
-
-impl Default for EventCase {
-    fn default() -> EventCase {
-        Self::Abandoned
     }
 }

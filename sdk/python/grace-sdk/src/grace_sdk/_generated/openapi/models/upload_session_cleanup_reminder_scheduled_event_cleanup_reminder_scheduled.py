@@ -29,9 +29,9 @@ class UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled(BaseMod
     """
     UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled
     """ # noqa: E501
-    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
-    reminder_time: datetime = Field(alias="ReminderTime")
-    __properties: ClassVar[List[str]] = ["OperationId", "ReminderTime"]
+    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="operationId")
+    reminder_time: datetime = Field(alias="reminderTime")
+    __properties: ClassVar[List[str]] = ["operationId", "reminderTime"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -84,7 +84,7 @@ class UploadSessionCleanupReminderScheduledEventCleanupReminderScheduled(BaseMod
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "OperationId": obj.get("OperationId"),
-            "ReminderTime": obj.get("ReminderTime")
+            "operationId": obj.get("operationId"),
+            "reminderTime": obj.get("reminderTime")
         })
         return _obj

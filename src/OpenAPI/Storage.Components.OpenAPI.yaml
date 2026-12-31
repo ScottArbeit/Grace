@@ -775,7 +775,9 @@ UploadSessionEventType:
   description: Upload-session event union payload. Event objects contain the fields for one emitted union case.
   oneOf:
     - $ref: '#/UploadSessionStartedEvent'
-    - $ref: '#/UploadSessionOperationEvent'
+    - $ref: '#/UploadSessionAbandonedEvent'
+    - $ref: '#/UploadSessionExpiredEvent'
+    - $ref: '#/UploadSessionPhysicalStateDeletedEvent'
     - $ref: '#/UploadSessionFinalizedEvent'
     - $ref: '#/UploadSessionCleanupReminderScheduledEvent'
     - $ref: '#/UploadSessionBlockUploadIntentRegisteredEvent'
@@ -786,124 +788,132 @@ UploadSessionEventType:
 UploadSessionStartedEvent:
   type: object
   properties:
-    Started:
+    started:
       $ref: '#/StartUploadSession'
   required:
-    - Started
+    - started
 
-UploadSessionOperationEvent:
+UploadSessionAbandonedEvent:
   type: object
-  description: Event cases whose payload is only an operation id.
   properties:
-    EventCase:
-      type: string
-      enum:
-        - Abandoned
-        - Expired
-        - PhysicalStateDeleted
-    OperationId:
+    abandoned:
       $ref: '#/UploadSessionOperationId'
   required:
-    - EventCase
-    - OperationId
+    - abandoned
+
+UploadSessionExpiredEvent:
+  type: object
+  properties:
+    expired:
+      $ref: '#/UploadSessionOperationId'
+  required:
+    - expired
+
+UploadSessionPhysicalStateDeletedEvent:
+  type: object
+  properties:
+    physicalStateDeleted:
+      $ref: '#/UploadSessionOperationId'
+  required:
+    - physicalStateDeleted
 
 UploadSessionFinalizedEvent:
   type: object
   properties:
-    Finalized:
+    finalized:
       type: object
       properties:
-        OperationId:
+        operationId:
           $ref: '#/UploadSessionOperationId'
-        ManifestAddress:
-          $ref: '#/ManifestAddress'
+        manifest:
+          $ref: '#/FileManifest'
       required:
-        - OperationId
-        - ManifestAddress
+        - operationId
+        - manifest
   required:
-    - Finalized
+    - finalized
 
 UploadSessionCleanupReminderScheduledEvent:
   type: object
   properties:
-    CleanupReminderScheduled:
+    cleanupReminderScheduled:
       type: object
       properties:
-        OperationId:
+        operationId:
           $ref: '#/UploadSessionOperationId'
-        ReminderTime:
+        reminderTime:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
       required:
-        - OperationId
-        - ReminderTime
+        - operationId
+        - reminderTime
   required:
-    - CleanupReminderScheduled
+    - cleanupReminderScheduled
 
 UploadSessionBlockUploadIntentRegisteredEvent:
   type: object
   properties:
-    BlockUploadIntentRegistered:
+    blockUploadIntentRegistered:
       type: object
       properties:
-        OperationId:
+        operationId:
           $ref: '#/UploadSessionOperationId'
-        Intent:
+        intent:
           $ref: '#/BlockUploadIntent'
       required:
-        - OperationId
-        - Intent
+        - operationId
+        - intent
   required:
-    - BlockUploadIntentRegistered
+    - blockUploadIntentRegistered
 
 UploadSessionBlockUploadConfirmedEvent:
   type: object
   properties:
-    BlockUploadConfirmed:
+    blockUploadConfirmed:
       type: object
       properties:
-        OperationId:
+        operationId:
           $ref: '#/UploadSessionOperationId'
-        ConfirmedBlock:
+        confirmedBlock:
           $ref: '#/ConfirmedBlockUpload'
       required:
-        - OperationId
-        - ConfirmedBlock
+        - operationId
+        - confirmedBlock
   required:
-    - BlockUploadConfirmed
+    - blockUploadConfirmed
 
 UploadSessionDedupeDiscoveryIssuedEvent:
   type: object
   properties:
-    DedupeDiscoveryIssued:
+    dedupeDiscoveryIssued:
       type: object
       properties:
-        OperationId:
+        operationId:
           $ref: '#/UploadSessionOperationId'
-        Discovery:
+        discovery:
           $ref: '#/DedupeDiscoverySnapshot'
       required:
-        - OperationId
-        - Discovery
+        - operationId
+        - discovery
   required:
-    - DedupeDiscoveryIssued
+    - dedupeDiscoveryIssued
 
 UploadSessionReuseRangesClaimedEvent:
   type: object
   properties:
-    ReuseRangesClaimed:
+    reuseRangesClaimed:
       type: object
       properties:
-        OperationId:
+        operationId:
           $ref: '#/UploadSessionOperationId'
-        ClaimedRanges:
+        claimedRanges:
           type: array
           items:
             $ref: '#/ClaimedReuseRange'
       required:
-        - OperationId
-        - ClaimedRanges
+        - operationId
+        - claimedRanges
   required:
-    - ReuseRangesClaimed
+    - reuseRangesClaimed
 
 ContentBlockReuseRangeHint:
   description: Server-issued hint used to claim a reusable ContentBlock range.

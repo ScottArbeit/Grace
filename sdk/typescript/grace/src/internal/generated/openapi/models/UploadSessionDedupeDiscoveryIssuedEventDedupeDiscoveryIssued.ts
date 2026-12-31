@@ -32,21 +32,21 @@ export interface UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued {
      * @type {string}
      * @memberof UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued
      */
-    OperationId: string;
+    operationId: string;
     /**
      *
      * @type {DedupeDiscoverySnapshot}
      * @memberof UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued
      */
-    Discovery: DedupeDiscoverySnapshot;
+    discovery: DedupeDiscoverySnapshot;
 }
 
 /**
  * Check if a given object implements the UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued interface.
  */
 export function instanceOfUploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued(value: object): value is UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued {
-    if (!('OperationId' in value) || value['OperationId'] === undefined) return false;
-    if (!('Discovery' in value) || value['Discovery'] === undefined) return false;
+    if (!('operationId' in value) || value['operationId'] === undefined) return false;
+    if (!('discovery' in value) || value['discovery'] === undefined) return false;
     return true;
 }
 
@@ -60,8 +60,8 @@ export function UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssuedFrom
     }
     return {
 
-        'OperationId': json['OperationId'],
-        'Discovery': DedupeDiscoverySnapshotFromJSON(json['Discovery']),
+        'operationId': json['operationId'],
+        'discovery': DedupeDiscoverySnapshotFromJSON(json['discovery']),
     };
 }
 
@@ -76,7 +76,7 @@ export function UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssuedToJS
 
     return {
 
-        'OperationId': value['OperationId'],
-        'Discovery': DedupeDiscoverySnapshotToJSON(value['Discovery']),
+        'operationId': value['operationId'],
+        'discovery': DedupeDiscoverySnapshotToJSON(value['discovery']),
     };
 }

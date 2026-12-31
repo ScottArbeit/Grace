@@ -5,7 +5,7 @@ open Grace.Server
 open System
 open System.Net.Http
 
-/// Fails a request to an /owner or /cache route when the running server's answer doesn't match the published OpenAPI
+/// Fails a request to a route with generated schemas when the running server's answer doesn't match the published OpenAPI
 /// description, so a hosted test that calls one of these routes also checks the schemas generated for it (Issue #1758).
 type PublishedAnswerCheck(inner: HttpMessageHandler) =
     inherit DelegatingHandler(inner)

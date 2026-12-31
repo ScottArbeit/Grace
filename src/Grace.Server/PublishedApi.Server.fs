@@ -36,10 +36,11 @@ module PublishedApi =
             Constants.EnvironmentVariables.GracePubSubSystem, "none"
         ]
 
-    /// Whether a path is in a route group whose bodies are generated. The other groups still have handwritten schemas.
+    /// Whether the request and success schemas are generated for this path.
     let isGenerated (path: string) =
         path.StartsWith("/owner/", StringComparison.Ordinal)
         || path.StartsWith("/cache/", StringComparison.Ordinal)
+        || path = "/repository/setSaveDays"
 
     /// Maps routes without starting a host, because Giraffe attaches a route's metadata only when it is mapped.
     let mapRoutes (endpoints: Routers.Endpoint list) =

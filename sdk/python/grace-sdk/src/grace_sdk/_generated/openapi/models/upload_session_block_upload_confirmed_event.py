@@ -29,8 +29,8 @@ class UploadSessionBlockUploadConfirmedEvent(BaseModel):
     """
     UploadSessionBlockUploadConfirmedEvent
     """ # noqa: E501
-    block_upload_confirmed: UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed = Field(alias="BlockUploadConfirmed")
-    __properties: ClassVar[List[str]] = ["BlockUploadConfirmed"]
+    block_upload_confirmed: UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed = Field(alias="blockUploadConfirmed")
+    __properties: ClassVar[List[str]] = ["blockUploadConfirmed"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -73,7 +73,7 @@ class UploadSessionBlockUploadConfirmedEvent(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of block_upload_confirmed
         if self.block_upload_confirmed:
-            _dict['BlockUploadConfirmed'] = self.block_upload_confirmed.to_dict()
+            _dict['blockUploadConfirmed'] = self.block_upload_confirmed.to_dict()
         return _dict
 
     @classmethod
@@ -86,6 +86,6 @@ class UploadSessionBlockUploadConfirmedEvent(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "BlockUploadConfirmed": UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed.from_dict(obj["BlockUploadConfirmed"]) if obj.get("BlockUploadConfirmed") is not None else None
+            "blockUploadConfirmed": UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed.from_dict(obj["blockUploadConfirmed"]) if obj.get("blockUploadConfirmed") is not None else None
         })
         return _obj

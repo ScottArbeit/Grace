@@ -32,14 +32,14 @@ export interface UploadSessionReuseRangesClaimedEvent {
      * @type {UploadSessionReuseRangesClaimedEventReuseRangesClaimed}
      * @memberof UploadSessionReuseRangesClaimedEvent
      */
-    ReuseRangesClaimed: UploadSessionReuseRangesClaimedEventReuseRangesClaimed;
+    reuseRangesClaimed: UploadSessionReuseRangesClaimedEventReuseRangesClaimed;
 }
 
 /**
  * Check if a given object implements the UploadSessionReuseRangesClaimedEvent interface.
  */
 export function instanceOfUploadSessionReuseRangesClaimedEvent(value: object): value is UploadSessionReuseRangesClaimedEvent {
-    if (!('ReuseRangesClaimed' in value) || value['ReuseRangesClaimed'] === undefined) return false;
+    if (!('reuseRangesClaimed' in value) || value['reuseRangesClaimed'] === undefined) return false;
     return true;
 }
 
@@ -53,7 +53,7 @@ export function UploadSessionReuseRangesClaimedEventFromJSONTyped(json: any, ign
     }
     return {
 
-        'ReuseRangesClaimed': UploadSessionReuseRangesClaimedEventReuseRangesClaimedFromJSON(json['ReuseRangesClaimed']),
+        'reuseRangesClaimed': UploadSessionReuseRangesClaimedEventReuseRangesClaimedFromJSON(json['reuseRangesClaimed']),
     };
 }
 
@@ -68,6 +68,6 @@ export function UploadSessionReuseRangesClaimedEventToJSONTyped(value?: UploadSe
 
     return {
 
-        'ReuseRangesClaimed': UploadSessionReuseRangesClaimedEventReuseRangesClaimedToJSON(value['ReuseRangesClaimed']),
+        'reuseRangesClaimed': UploadSessionReuseRangesClaimedEventReuseRangesClaimedToJSON(value['reuseRangesClaimed']),
     };
 }

@@ -331,6 +331,7 @@ __all__ = [
     "UndeleteWorkItemAttachmentParameters",
     "UploadMetadata",
     "UploadMetadataArrayReturnValue",
+    "UploadSessionAbandonedEvent",
     "UploadSessionBlockUploadConfirmedEvent",
     "UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed",
     "UploadSessionBlockUploadIntentRegisteredEvent",
@@ -344,10 +345,11 @@ __all__ = [
     "UploadSessionDto",
     "UploadSessionEvent",
     "UploadSessionEventType",
+    "UploadSessionExpiredEvent",
     "UploadSessionFinalizedEvent",
     "UploadSessionFinalizedEventFinalized",
     "UploadSessionLifecycleState",
-    "UploadSessionOperationEvent",
+    "UploadSessionPhysicalStateDeletedEvent",
     "UploadSessionReuseRangesClaimedEvent",
     "UploadSessionReuseRangesClaimedEventReuseRangesClaimed",
     "UploadSessionStartedEvent",
@@ -680,6 +682,7 @@ from grace_sdk._generated.openapi.models.undelete_repository_parameters import U
 from grace_sdk._generated.openapi.models.undelete_work_item_attachment_parameters import UndeleteWorkItemAttachmentParameters as UndeleteWorkItemAttachmentParameters
 from grace_sdk._generated.openapi.models.upload_metadata import UploadMetadata as UploadMetadata
 from grace_sdk._generated.openapi.models.upload_metadata_array_return_value import UploadMetadataArrayReturnValue as UploadMetadataArrayReturnValue
+from grace_sdk._generated.openapi.models.upload_session_abandoned_event import UploadSessionAbandonedEvent as UploadSessionAbandonedEvent
 from grace_sdk._generated.openapi.models.upload_session_block_upload_confirmed_event import UploadSessionBlockUploadConfirmedEvent as UploadSessionBlockUploadConfirmedEvent
 from grace_sdk._generated.openapi.models.upload_session_block_upload_confirmed_event_block_upload_confirmed import UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed as UploadSessionBlockUploadConfirmedEventBlockUploadConfirmed
 from grace_sdk._generated.openapi.models.upload_session_block_upload_intent_registered_event import UploadSessionBlockUploadIntentRegisteredEvent as UploadSessionBlockUploadIntentRegisteredEvent
@@ -693,10 +696,11 @@ from grace_sdk._generated.openapi.models.upload_session_dedupe_discovery_issued_
 from grace_sdk._generated.openapi.models.upload_session_dto import UploadSessionDto as UploadSessionDto
 from grace_sdk._generated.openapi.models.upload_session_event import UploadSessionEvent as UploadSessionEvent
 from grace_sdk._generated.openapi.models.upload_session_event_type import UploadSessionEventType as UploadSessionEventType
+from grace_sdk._generated.openapi.models.upload_session_expired_event import UploadSessionExpiredEvent as UploadSessionExpiredEvent
 from grace_sdk._generated.openapi.models.upload_session_finalized_event import UploadSessionFinalizedEvent as UploadSessionFinalizedEvent
 from grace_sdk._generated.openapi.models.upload_session_finalized_event_finalized import UploadSessionFinalizedEventFinalized as UploadSessionFinalizedEventFinalized
 from grace_sdk._generated.openapi.models.upload_session_lifecycle_state import UploadSessionLifecycleState as UploadSessionLifecycleState
-from grace_sdk._generated.openapi.models.upload_session_operation_event import UploadSessionOperationEvent as UploadSessionOperationEvent
+from grace_sdk._generated.openapi.models.upload_session_physical_state_deleted_event import UploadSessionPhysicalStateDeletedEvent as UploadSessionPhysicalStateDeletedEvent
 from grace_sdk._generated.openapi.models.upload_session_reuse_ranges_claimed_event import UploadSessionReuseRangesClaimedEvent as UploadSessionReuseRangesClaimedEvent
 from grace_sdk._generated.openapi.models.upload_session_reuse_ranges_claimed_event_reuse_ranges_claimed import UploadSessionReuseRangesClaimedEventReuseRangesClaimed as UploadSessionReuseRangesClaimedEventReuseRangesClaimed
 from grace_sdk._generated.openapi.models.upload_session_started_event import UploadSessionStartedEvent as UploadSessionStartedEvent

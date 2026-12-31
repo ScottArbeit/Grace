@@ -32,14 +32,14 @@ export interface UploadSessionBlockUploadIntentRegisteredEvent {
      * @type {UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered}
      * @memberof UploadSessionBlockUploadIntentRegisteredEvent
      */
-    BlockUploadIntentRegistered: UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered;
+    blockUploadIntentRegistered: UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered;
 }
 
 /**
  * Check if a given object implements the UploadSessionBlockUploadIntentRegisteredEvent interface.
  */
 export function instanceOfUploadSessionBlockUploadIntentRegisteredEvent(value: object): value is UploadSessionBlockUploadIntentRegisteredEvent {
-    if (!('BlockUploadIntentRegistered' in value) || value['BlockUploadIntentRegistered'] === undefined) return false;
+    if (!('blockUploadIntentRegistered' in value) || value['blockUploadIntentRegistered'] === undefined) return false;
     return true;
 }
 
@@ -53,7 +53,7 @@ export function UploadSessionBlockUploadIntentRegisteredEventFromJSONTyped(json:
     }
     return {
 
-        'BlockUploadIntentRegistered': UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegisteredFromJSON(json['BlockUploadIntentRegistered']),
+        'blockUploadIntentRegistered': UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegisteredFromJSON(json['blockUploadIntentRegistered']),
     };
 }
 
@@ -68,6 +68,6 @@ export function UploadSessionBlockUploadIntentRegisteredEventToJSONTyped(value?:
 
     return {
 
-        'BlockUploadIntentRegistered': UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegisteredToJSON(value['BlockUploadIntentRegistered']),
+        'blockUploadIntentRegistered': UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegisteredToJSON(value['blockUploadIntentRegistered']),
     };
 }

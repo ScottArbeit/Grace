@@ -1587,9 +1587,8 @@ paths:
                   Principal: user:alice
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  RepositoryId: 46a7e2f4-58ad-43e8-883e-33c564b4a98b
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  IncludeDeleted: false
                   CursorRepositoryId: 46a7e2f4-58ad-43e8-883e-33c564b4a98b
                   CursorBranchId: de7bf47d-23ae-4599-af68-68a317ea390d
                   EventCursor: reference-v1:2026-12-07T12:00:00.123Z
@@ -3230,8 +3229,6 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/SetSaveDaysParameters'
             examples:
               setRepositorySaveDays:
                 summary: Set save retention
@@ -3242,11 +3239,27 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: azureBlobStorage
                   SaveDays: 30
+            schema:
+              $ref: '#/components/schemas/SetSaveDaysParameters'
       responses:
         '200':
-          $ref: '#/components/responses/RepositoryCommandResponse'
+          description: OK
+          content:
+            application/json:
+              examples:
+                repositoryCommand:
+                  summary: Save retention updated
+                  value:
+                    ReturnValue: Repository command succeeded.
+                    EventTime: '2026-06-04T18:15:00Z'
+                    CorrelationId: cli-20260604T181500Z-0001
+                    Properties:
+                      Path: /repository/setSaveDays
+                      Command: SetSaveDays
+                      parameter:SaveDays: 30
+              schema:
+                $ref: '#/components/schemas/GraceReturnValueOfString'
         '400':
           $ref: '#/components/responses/400'
         '403':
@@ -5612,17 +5625,6 @@ components:
             RecordSaves:
               type: boolean
               example: true
-    SetSaveDaysParameters:
-      description: Parameters for the /repository/setSaveDays endpoint.
-      allOf:
-        - $ref: '#/components/schemas/RepositoryParameters'
-        - type: object
-          properties:
-            SaveDays:
-              type: number
-              format: float
-              minimum: 0
-              example: 30
     SetCheckpointDaysParameters:
       description: Parameters for the /repository/setCheckpointDays endpoint.
       allOf:
@@ -8336,7 +8338,7 @@ components:
     ReplayReferenceEventsParameters:
       description: Replays eligible Reference events after one opaque cursor for the exact branch scope that produced it.
       allOf:
-        - $ref: '#/components/schemas/BranchQueryParameters'
+        - $ref: '#/components/schemas/BranchParameters'
         - type: object
           properties:
             CursorRepositoryId:
@@ -9670,122 +9672,130 @@ components:
     UploadSessionStartedEvent:
       type: object
       properties:
-        Started:
+        started:
           $ref: '#/components/schemas/StartUploadSession'
       required:
-        - Started
-    UploadSessionOperationEvent:
+        - started
+    UploadSessionAbandonedEvent:
       type: object
-      description: Event cases whose payload is only an operation id.
       properties:
-        EventCase:
-          type: string
-          enum:
-            - Abandoned
-            - Expired
-            - PhysicalStateDeleted
-        OperationId:
+        abandoned:
           $ref: '#/components/schemas/UploadSessionOperationId'
       required:
-        - EventCase
-        - OperationId
+        - abandoned
+    UploadSessionExpiredEvent:
+      type: object
+      properties:
+        expired:
+          $ref: '#/components/schemas/UploadSessionOperationId'
+      required:
+        - expired
+    UploadSessionPhysicalStateDeletedEvent:
+      type: object
+      properties:
+        physicalStateDeleted:
+          $ref: '#/components/schemas/UploadSessionOperationId'
+      required:
+        - physicalStateDeleted
     UploadSessionFinalizedEvent:
       type: object
       properties:
-        Finalized:
+        finalized:
           type: object
           properties:
-            OperationId:
+            operationId:
               $ref: '#/components/schemas/UploadSessionOperationId'
-            ManifestAddress:
-              $ref: '#/components/schemas/ManifestAddress'
+            manifest:
+              $ref: '#/components/schemas/FileManifest'
           required:
-            - OperationId
-            - ManifestAddress
+            - operationId
+            - manifest
       required:
-        - Finalized
+        - finalized
     UploadSessionCleanupReminderScheduledEvent:
       type: object
       properties:
-        CleanupReminderScheduled:
+        cleanupReminderScheduled:
           type: object
           properties:
-            OperationId:
+            operationId:
               $ref: '#/components/schemas/UploadSessionOperationId'
-            ReminderTime:
+            reminderTime:
               $ref: '#/components/schemas/Instant'
           required:
-            - OperationId
-            - ReminderTime
+            - operationId
+            - reminderTime
       required:
-        - CleanupReminderScheduled
+        - cleanupReminderScheduled
     UploadSessionBlockUploadIntentRegisteredEvent:
       type: object
       properties:
-        BlockUploadIntentRegistered:
+        blockUploadIntentRegistered:
           type: object
           properties:
-            OperationId:
+            operationId:
               $ref: '#/components/schemas/UploadSessionOperationId'
-            Intent:
+            intent:
               $ref: '#/components/schemas/BlockUploadIntent'
           required:
-            - OperationId
-            - Intent
+            - operationId
+            - intent
       required:
-        - BlockUploadIntentRegistered
+        - blockUploadIntentRegistered
     UploadSessionBlockUploadConfirmedEvent:
       type: object
       properties:
-        BlockUploadConfirmed:
+        blockUploadConfirmed:
           type: object
           properties:
-            OperationId:
+            operationId:
               $ref: '#/components/schemas/UploadSessionOperationId'
-            ConfirmedBlock:
+            confirmedBlock:
               $ref: '#/components/schemas/ConfirmedBlockUpload'
           required:
-            - OperationId
-            - ConfirmedBlock
+            - operationId
+            - confirmedBlock
       required:
-        - BlockUploadConfirmed
+        - blockUploadConfirmed
     UploadSessionDedupeDiscoveryIssuedEvent:
       type: object
       properties:
-        DedupeDiscoveryIssued:
+        dedupeDiscoveryIssued:
           type: object
           properties:
-            OperationId:
+            operationId:
               $ref: '#/components/schemas/UploadSessionOperationId'
-            Discovery:
+            discovery:
               $ref: '#/components/schemas/DedupeDiscoverySnapshot'
           required:
-            - OperationId
-            - Discovery
+            - operationId
+            - discovery
       required:
-        - DedupeDiscoveryIssued
+        - dedupeDiscoveryIssued
     UploadSessionReuseRangesClaimedEvent:
       type: object
       properties:
-        ReuseRangesClaimed:
+        reuseRangesClaimed:
           type: object
           properties:
-            OperationId:
+            operationId:
               $ref: '#/components/schemas/UploadSessionOperationId'
-            ClaimedRanges:
+            claimedRanges:
               type: array
               items:
                 $ref: '#/components/schemas/ClaimedReuseRange'
           required:
-            - OperationId
-            - ClaimedRanges
+            - operationId
+            - claimedRanges
       required:
-        - ReuseRangesClaimed
+        - reuseRangesClaimed
     UploadSessionEventType:
       description: Upload-session event union payload. Event objects contain the fields for one emitted union case.
       oneOf:
         - $ref: '#/components/schemas/UploadSessionStartedEvent'
-        - $ref: '#/components/schemas/UploadSessionOperationEvent'
+        - $ref: '#/components/schemas/UploadSessionAbandonedEvent'
+        - $ref: '#/components/schemas/UploadSessionExpiredEvent'
+        - $ref: '#/components/schemas/UploadSessionPhysicalStateDeletedEvent'
         - $ref: '#/components/schemas/UploadSessionFinalizedEvent'
         - $ref: '#/components/schemas/UploadSessionCleanupReminderScheduledEvent'
         - $ref: '#/components/schemas/UploadSessionBlockUploadIntentRegisteredEvent'
@@ -10294,6 +10304,33 @@ components:
           type: string
         Principal:
           type: string
+    SetSaveDaysParameters:
+      type: object
+      properties:
+        SaveDays:
+          type: number
+          format: float
+          minimum: 0
+          exclusiveMaximum: 65536
+        OwnerId:
+          type: string
+          format: uuid
+        OwnerName:
+          type: string
+        OrganizationId:
+          type: string
+          format: uuid
+        OrganizationName:
+          type: string
+        RepositoryId:
+          type: string
+          format: uuid
+        RepositoryName:
+          type: string
+        CorrelationId:
+          type: string
+        Principal:
+          type: string
     UndeleteOwnerParameters:
       type: object
       properties:
@@ -10519,14 +10556,24 @@ components:
       content:
         application/json:
           schema:
-            allOf:
-              - $ref: '#/components/schemas/GraceReturnValue'
-              - type: object
-                properties:
-                  ReturnValue:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ApprovalPolicy'
+            type: object
+            properties:
+              ReturnValue:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ApprovalPolicy'
+              EventTime:
+                $ref: '#/components/schemas/Instant'
+              CorrelationId:
+                type: string
+              Properties:
+                type: object
+                additionalProperties: true
+            required:
+              - ReturnValue
+              - EventTime
+              - CorrelationId
+              - Properties
     ApprovalRequestListResponse:
       description: OK
       content:

@@ -29,9 +29,9 @@ class UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered(B
     """
     UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered
     """ # noqa: E501
-    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
-    intent: BlockUploadIntent = Field(alias="Intent")
-    __properties: ClassVar[List[str]] = ["OperationId", "Intent"]
+    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="operationId")
+    intent: BlockUploadIntent
+    __properties: ClassVar[List[str]] = ["operationId", "intent"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -74,7 +74,7 @@ class UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered(B
         )
         # override the default output from pydantic by calling `to_dict()` of intent
         if self.intent:
-            _dict['Intent'] = self.intent.to_dict()
+            _dict['intent'] = self.intent.to_dict()
         return _dict
 
     @classmethod
@@ -87,7 +87,7 @@ class UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered(B
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "OperationId": obj.get("OperationId"),
-            "Intent": BlockUploadIntent.from_dict(obj["Intent"]) if obj.get("Intent") is not None else None
+            "operationId": obj.get("operationId"),
+            "intent": BlockUploadIntent.from_dict(obj["intent"]) if obj.get("intent") is not None else None
         })
         return _obj

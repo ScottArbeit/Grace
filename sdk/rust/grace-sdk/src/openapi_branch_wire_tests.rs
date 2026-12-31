@@ -1,4 +1,4 @@
-// Test the generated GetBranch operation on loopback with a Grace-serialized response.
+// Test generated GetBranch and setSaveDays operations over loopback with Grace-serialized responses.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpListener;
@@ -139,6 +139,28 @@ fn serve_response(media_type: &'static str, payload: String) -> (String, thread:
     });
 
     (base_path, handle)
+}
+
+/// Decode the same synthetic Grace response as Python through the generated Repository operation.
+#[tokio::test(flavor = "current_thread")]
+async fn set_save_days_preserves_numeric_properties() {
+    let body = include_str!("../../../../test-vectors/sdk/set-save-days.json");
+    let (base_path, server) = serve_response("application/json", body.to_owned());
+    let mut parameters = crate::openapi::models::SetSaveDaysParameters::new();
+    parameters.repository_name = Some("sample-repository".to_owned());
+    parameters.save_days = Some(30.5);
+    let result = crate::openapi::apis::repositories_api::set_repository_save_days(
+        &configuration(base_path),
+        parameters,
+    )
+    .await;
+    let request = server.join().expect("synthetic response");
+    assert_eq!(request.path, "/repository/setSaveDays");
+    assert_eq!(request.body["SaveDays"], 30.5);
+    let answer = result.expect("decode setSaveDays");
+    assert_eq!(answer.return_value, "Repository command succeeded.");
+    assert_eq!(answer.properties["parameter:SaveDays"], 30.5);
+    assert_eq!(answer.properties["Command"], "SetSaveDays");
 }
 
 /// Exercises both decoding paths without following the returned URI.

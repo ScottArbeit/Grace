@@ -520,8 +520,6 @@ components:
       $ref: 'Repository.Components.OpenAPI.yaml#/SetRepositoryStatusParameters'
     RecordSavesParameters:
       $ref: 'Repository.Components.OpenAPI.yaml#/RecordSavesParameters'
-    SetSaveDaysParameters:
-      $ref: 'Repository.Components.OpenAPI.yaml#/SetSaveDaysParameters'
     SetCheckpointDaysParameters:
       $ref: 'Repository.Components.OpenAPI.yaml#/SetCheckpointDaysParameters'
     SetRepositoryDescriptionParameters:

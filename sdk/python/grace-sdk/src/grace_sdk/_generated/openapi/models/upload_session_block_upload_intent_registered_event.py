@@ -29,8 +29,8 @@ class UploadSessionBlockUploadIntentRegisteredEvent(BaseModel):
     """
     UploadSessionBlockUploadIntentRegisteredEvent
     """ # noqa: E501
-    block_upload_intent_registered: UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered = Field(alias="BlockUploadIntentRegistered")
-    __properties: ClassVar[List[str]] = ["BlockUploadIntentRegistered"]
+    block_upload_intent_registered: UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered = Field(alias="blockUploadIntentRegistered")
+    __properties: ClassVar[List[str]] = ["blockUploadIntentRegistered"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -73,7 +73,7 @@ class UploadSessionBlockUploadIntentRegisteredEvent(BaseModel):
         )
         # override the default output from pydantic by calling `to_dict()` of block_upload_intent_registered
         if self.block_upload_intent_registered:
-            _dict['BlockUploadIntentRegistered'] = self.block_upload_intent_registered.to_dict()
+            _dict['blockUploadIntentRegistered'] = self.block_upload_intent_registered.to_dict()
         return _dict
 
     @classmethod
@@ -86,6 +86,6 @@ class UploadSessionBlockUploadIntentRegisteredEvent(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "BlockUploadIntentRegistered": UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered.from_dict(obj["BlockUploadIntentRegistered"]) if obj.get("BlockUploadIntentRegistered") is not None else None
+            "blockUploadIntentRegistered": UploadSessionBlockUploadIntentRegisteredEventBlockUploadIntentRegistered.from_dict(obj["blockUploadIntentRegistered"]) if obj.get("blockUploadIntentRegistered") is not None else None
         })
         return _obj

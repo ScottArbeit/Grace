@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadSessionReuseRangesClaimedEvent {
-    #[serde(rename = "ReuseRangesClaimed")]
+    #[serde(rename = "reuseRangesClaimed")]
     pub reuse_ranges_claimed: Box<models::UploadSessionReuseRangesClaimedEventReuseRangesClaimed>,
 }
 

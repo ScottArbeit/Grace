@@ -18,9 +18,9 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List
-from typing_extensions import Annotated
+from grace_sdk._generated.openapi.models.file_manifest import FileManifest
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -29,19 +29,9 @@ class UploadSessionFinalizedEventFinalized(BaseModel):
     """
     UploadSessionFinalizedEventFinalized
     """ # noqa: E501
-    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="OperationId")
-    manifest_address: Annotated[str, Field(strict=True)] = Field(description="Lowercase 64-character BLAKE3-derived FileManifest address.", alias="ManifestAddress")
-    __properties: ClassVar[List[str]] = ["OperationId", "ManifestAddress"]
-
-    @field_validator('manifest_address')
-    def manifest_address_validate_regular_expression(cls, value):
-        """Validates the regular expression"""
-        if not isinstance(value, str):
-            value = str(value)
-
-        if not re.match(r"^[a-f0-9]{64}$", value):
-            raise ValueError(r"must validate the regular expression /^[a-f0-9]{64}$/")
-        return value
+    operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="operationId")
+    manifest: FileManifest
+    __properties: ClassVar[List[str]] = ["operationId", "manifest"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -82,6 +72,9 @@ class UploadSessionFinalizedEventFinalized(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # override the default output from pydantic by calling `to_dict()` of manifest
+        if self.manifest:
+            _dict['manifest'] = self.manifest.to_dict()
         return _dict
 
     @classmethod
@@ -94,7 +87,7 @@ class UploadSessionFinalizedEventFinalized(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "OperationId": obj.get("OperationId"),
-            "ManifestAddress": obj.get("ManifestAddress")
+            "operationId": obj.get("operationId"),
+            "manifest": FileManifest.from_dict(obj["manifest"]) if obj.get("manifest") is not None else None
         })
         return _obj

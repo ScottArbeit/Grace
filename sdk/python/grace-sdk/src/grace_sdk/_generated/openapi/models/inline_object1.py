@@ -20,7 +20,7 @@ import json
 
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
-from typing import Any, ClassVar, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List
 from grace_sdk._generated.openapi.models.approval_policy import ApprovalPolicy
 from typing import Optional, Set
 from typing_extensions import Self
@@ -30,10 +30,10 @@ class InlineObject1(BaseModel):
     """
     InlineObject1
     """ # noqa: E501
-    return_value: Optional[List[ApprovalPolicy]] = Field(default=None, alias="ReturnValue")
-    event_time: Optional[datetime] = Field(default=None, alias="EventTime")
-    correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
-    properties: Optional[Dict[str, StrictStr]] = Field(default=None, alias="Properties")
+    return_value: List[ApprovalPolicy] = Field(alias="ReturnValue")
+    event_time: datetime = Field(alias="EventTime")
+    correlation_id: StrictStr = Field(alias="CorrelationId")
+    properties: Dict[str, Any] = Field(alias="Properties")
     __properties: ClassVar[List[str]] = ["ReturnValue", "EventTime", "CorrelationId", "Properties"]
 
     model_config = ConfigDict(

@@ -737,7 +737,7 @@ pub async fn set_repository_record_saves(configuration: &configuration::Configur
 }
 
 /// Sets the number of days to keep saves in the repository.
-pub async fn set_repository_save_days(configuration: &configuration::Configuration, set_save_days_parameters: models::SetSaveDaysParameters) -> Result<models::RepositoryCommandReturnValue, Error<SetRepositorySaveDaysError>> {
+pub async fn set_repository_save_days(configuration: &configuration::Configuration, set_save_days_parameters: models::SetSaveDaysParameters) -> Result<models::GraceReturnValueOfString, Error<SetRepositorySaveDaysError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_set_save_days_parameters = set_save_days_parameters;
 
@@ -767,8 +767,8 @@ pub async fn set_repository_save_days(configuration: &configuration::Configurati
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::RepositoryCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::RepositoryCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfString`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfString`")))),
         }
     } else {
         let content = resp.text().await?;

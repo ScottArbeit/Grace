@@ -32,21 +32,21 @@ export interface UploadSessionReuseRangesClaimedEventReuseRangesClaimed {
      * @type {string}
      * @memberof UploadSessionReuseRangesClaimedEventReuseRangesClaimed
      */
-    OperationId: string;
+    operationId: string;
     /**
      *
      * @type {Array<ClaimedReuseRange>}
      * @memberof UploadSessionReuseRangesClaimedEventReuseRangesClaimed
      */
-    ClaimedRanges: Array<ClaimedReuseRange>;
+    claimedRanges: Array<ClaimedReuseRange>;
 }
 
 /**
  * Check if a given object implements the UploadSessionReuseRangesClaimedEventReuseRangesClaimed interface.
  */
 export function instanceOfUploadSessionReuseRangesClaimedEventReuseRangesClaimed(value: object): value is UploadSessionReuseRangesClaimedEventReuseRangesClaimed {
-    if (!('OperationId' in value) || value['OperationId'] === undefined) return false;
-    if (!('ClaimedRanges' in value) || value['ClaimedRanges'] === undefined) return false;
+    if (!('operationId' in value) || value['operationId'] === undefined) return false;
+    if (!('claimedRanges' in value) || value['claimedRanges'] === undefined) return false;
     return true;
 }
 
@@ -60,8 +60,8 @@ export function UploadSessionReuseRangesClaimedEventReuseRangesClaimedFromJSONTy
     }
     return {
 
-        'OperationId': json['OperationId'],
-        'ClaimedRanges': ((json['ClaimedRanges'] as Array<any>).map(ClaimedReuseRangeFromJSON)),
+        'operationId': json['operationId'],
+        'claimedRanges': ((json['claimedRanges'] as Array<any>).map(ClaimedReuseRangeFromJSON)),
     };
 }
 
@@ -76,7 +76,7 @@ export function UploadSessionReuseRangesClaimedEventReuseRangesClaimedToJSONType
 
     return {
 
-        'OperationId': value['OperationId'],
-        'ClaimedRanges': ((value['ClaimedRanges'] as Array<any>).map(ClaimedReuseRangeToJSON)),
+        'operationId': value['operationId'],
+        'claimedRanges': ((value['claimedRanges'] as Array<any>).map(ClaimedReuseRangeToJSON)),
     };
 }

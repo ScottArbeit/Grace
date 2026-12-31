@@ -1959,6 +1959,7 @@ module Application =
 
                                 route "/setSaveDays" (composeHandlers requireRepositoryAdmin Repository.SetSaveDays)
                                 |> addMetadata typeof<Repository.SetSaveDaysParameters>
+                                |> PublishedApi.returns<string>
 
                                 route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
                                 |> addMetadata typeof<Repository.SetRepositoryStatusParameters>

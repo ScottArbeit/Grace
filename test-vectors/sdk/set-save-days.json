@@ -1,0 +1,18 @@
+{
+  "ReturnValue": "Repository command succeeded.",
+  "EventTime": "2026-12-29T09:24:42.1125879Z",
+  "CorrelationId": "synthetic-1758",
+  "Properties": {
+    "parameter:SaveDays": 30.5,
+    "parameter:OwnerId": "",
+    "parameter:OwnerName": "",
+    "parameter:OrganizationId": "",
+    "parameter:OrganizationName": "",
+    "parameter:RepositoryId": "",
+    "parameter:RepositoryName": "sample-repository",
+    "parameter:CorrelationId": "synthetic-1758",
+    "parameter:Principal": "",
+    "Command": "SetSaveDays",
+    "Path": "/repository/setSaveDays"
+  }
+}

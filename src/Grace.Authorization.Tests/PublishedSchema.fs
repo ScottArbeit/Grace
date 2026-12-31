@@ -64,6 +64,8 @@ module PublishedSchema =
                 "properties"
                 "required"
                 "additionalProperties"
+                "minimum"
+                "exclusiveMaximum"
                 "items"
                 // Only the uuid and uri formats are compared.
                 "format"
@@ -118,6 +120,19 @@ module PublishedSchema =
                 | null, _ -> ()
                 | limit, "string" when (string json).Length > int (string limit) -> $"{path}: is longer than {limit} characters"
                 | _ -> ()
+
+                if kind = "integer" || kind = "number" then
+                    let value = json.Deserialize<double>()
+
+                    match schema["minimum"] with
+                    | null -> ()
+                    | limit when value < limit.Deserialize<double>() -> $"{path}: is less than {limit}"
+                    | _ -> ()
+
+                    match schema["exclusiveMaximum"] with
+                    | null -> ()
+                    | limit when value >= limit.Deserialize<double>() -> $"{path}: must be less than {limit}"
+                    | _ -> ()
 
                 match schema["pattern"], kind with
                 | null, _ -> ()

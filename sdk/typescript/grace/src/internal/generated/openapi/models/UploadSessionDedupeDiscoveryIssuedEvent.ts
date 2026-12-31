@@ -32,14 +32,14 @@ export interface UploadSessionDedupeDiscoveryIssuedEvent {
      * @type {UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued}
      * @memberof UploadSessionDedupeDiscoveryIssuedEvent
      */
-    DedupeDiscoveryIssued: UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued;
+    dedupeDiscoveryIssued: UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssued;
 }
 
 /**
  * Check if a given object implements the UploadSessionDedupeDiscoveryIssuedEvent interface.
  */
 export function instanceOfUploadSessionDedupeDiscoveryIssuedEvent(value: object): value is UploadSessionDedupeDiscoveryIssuedEvent {
-    if (!('DedupeDiscoveryIssued' in value) || value['DedupeDiscoveryIssued'] === undefined) return false;
+    if (!('dedupeDiscoveryIssued' in value) || value['dedupeDiscoveryIssued'] === undefined) return false;
     return true;
 }
 
@@ -53,7 +53,7 @@ export function UploadSessionDedupeDiscoveryIssuedEventFromJSONTyped(json: any, 
     }
     return {
 
-        'DedupeDiscoveryIssued': UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssuedFromJSON(json['DedupeDiscoveryIssued']),
+        'dedupeDiscoveryIssued': UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssuedFromJSON(json['dedupeDiscoveryIssued']),
     };
 }
 
@@ -68,6 +68,6 @@ export function UploadSessionDedupeDiscoveryIssuedEventToJSONTyped(value?: Uploa
 
     return {
 
-        'DedupeDiscoveryIssued': UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssuedToJSON(value['DedupeDiscoveryIssued']),
+        'dedupeDiscoveryIssued': UploadSessionDedupeDiscoveryIssuedEventDedupeDiscoveryIssuedToJSON(value['dedupeDiscoveryIssued']),
     };
 }

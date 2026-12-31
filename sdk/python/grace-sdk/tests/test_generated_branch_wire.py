@@ -1,4 +1,4 @@
-# Test the generated GetBranch operation on loopback with a Grace-serialized response.
+# Test generated GetBranch and setSaveDays operations over loopback with Grace-serialized responses.
 import copy
 import importlib
 import json
@@ -14,6 +14,7 @@ from uuid import UUID
 
 import grace_sdk
 from grace_sdk._generated.openapi import ApiClient, BranchesApi, Configuration, GetBranchParameters
+from grace_sdk._generated.openapi import RepositoriesApi, SetSaveDaysParameters
 from grace_sdk._generated.openapi.models.reference_api_dto import ReferenceApiDto
 from grace_sdk._generated.openapi.models.reference_default_sentinel import ReferenceDefaultSentinel
 from grace_sdk._generated.openapi.models.typed_reference_api_dto import TypedReferenceApiDto
@@ -83,7 +84,7 @@ def read_branch(return_value):
     }
 
 
-class BranchEndpoint:
+class JsonEndpoint:
     """Serves one JSON response body to every POST and records each request."""
 
     def __init__(self, response_body):
@@ -117,7 +118,7 @@ class BranchEndpoint:
     def __enter__(self):
         self._thread.start()
         host, port = self._server.server_address
-        self.branches = BranchesApi(ApiClient(Configuration(host=f"http://{host}:{port}")))
+        self.client = ApiClient(Configuration(host=f"http://{host}:{port}"))
         return self
 
     def __exit__(self, *exc_info):
@@ -157,10 +158,28 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertNotIn(RETIRED_PROTOTYPE_PACKAGE, sys.modules)
 
 
+class GeneratedRepositoryWireTests(unittest.TestCase):
+    """Exercise the response type selected by the generated Repository operation."""
+
+    def test_set_save_days_preserves_numeric_properties(self):
+        """Return a fractional number alongside a string in the same Properties map."""
+        body = Path(__file__).resolve().parents[4] / "test-vectors" / "sdk" / "set-save-days.json"
+        with JsonEndpoint(json.loads(body.read_text(encoding="utf-8"))) as endpoint:
+            result = RepositoriesApi(endpoint.client).set_repository_save_days(
+                SetSaveDaysParameters(RepositoryName="sample-repository", SaveDays=30.5)
+            )
+
+        self.assertEqual(endpoint.requests[0]["path"], "/repository/setSaveDays")
+        self.assertEqual(endpoint.requests[0]["body"]["SaveDays"], 30.5)
+        self.assertEqual(result.return_value, "Repository command succeeded.")
+        self.assertEqual(result.properties["parameter:SaveDays"], 30.5)
+        self.assertEqual(result.properties["Command"], "SetSaveDays")
+
+
 class GeneratedBranchWireTests(unittest.TestCase):
     def test_get_branch_posts_to_branch_get_and_reads_a_real_promotion_and_an_absent_commit(self):
-        with BranchEndpoint(branch_envelope()) as endpoint:
-            return_value = endpoint.branches.get_branch(SELECTION)
+        with JsonEndpoint(branch_envelope()) as endpoint:
+            return_value = BranchesApi(endpoint.client).get_branch(SELECTION)
 
         self.assertEqual(len(endpoint.requests), 1)
         request = endpoint.requests[0]
@@ -188,8 +207,8 @@ class GeneratedBranchWireTests(unittest.TestCase):
 
     def test_a_zero_reference_id_with_real_hashes_fails_the_wire_check(self):
         malformed = dict(ABSENT, Sha256Hash=PROMOTION["Sha256Hash"], Blake3Hash=PROMOTION["Blake3Hash"])
-        with BranchEndpoint(branch_envelope(LatestCommit=malformed)) as endpoint:
-            return_value = endpoint.branches.get_branch(SELECTION)
+        with JsonEndpoint(branch_envelope(LatestCommit=malformed)) as endpoint:
+            return_value = BranchesApi(endpoint.client).get_branch(SELECTION)
 
         with self.assertRaisesRegex(
             ValueError, "LatestCommit has a zero ReferenceId but is not the canonical absent Reference"
@@ -197,8 +216,8 @@ class GeneratedBranchWireTests(unittest.TestCase):
             read_branch(return_value)
 
     def test_the_wire_check_rejects_a_union_decoder_that_drops_the_reference(self):
-        with BranchEndpoint(branch_envelope()) as endpoint:
-            return_value = endpoint.branches.get_branch(SELECTION)
+        with JsonEndpoint(branch_envelope()) as endpoint:
+            return_value = BranchesApi(endpoint.client).get_branch(SELECTION)
 
         broken = copy.deepcopy(return_value)
         broken.return_value.latest_promotion = TypedReferenceApiDto.model_construct(actual_instance=None)
