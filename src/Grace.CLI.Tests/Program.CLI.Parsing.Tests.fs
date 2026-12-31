@@ -58,6 +58,12 @@ module CommandTokenParsingTests =
 
         GraceCommand.normalizeOutputArguments args true |> should equal args
 
+    /// Verifies that `-O` is ordinary text, because the parser knows only `-o`. The search text after it keeps its case.
+    [<Test>]
+    let ``text after an uppercase short output name is not rewritten`` () =
+        let args = [| "history"; "search"; "--source"; "-O"; "json" |]
+        GraceCommand.normalizeOutputArguments args true |> should equal args
+
     /// Verifies that canonicalization preserves the parser's later-option-wins behavior.
     [<Test>]
     let ``later output option still wins`` () =
@@ -513,6 +519,16 @@ module OptionNameCaseTests =
         Services.getValueByName<string> parseResult OptionName.Output
         |> should equal output
 
+    /// Verifies that a name declared by both the root and a command follows the parser: the root's option applies before the
+    /// command, and the command's applies after it. Here the root's `--source` requires a value and the command's doesn't.
+    /// This checks only the text of the arguments.
+    [<TestCase("--Source|--Output|authorize|grant-role", "--source|--Output|authorize|grant-role")>]
+    [<TestCase("authorize|--Source|--Output|grant-role", "authorize|--source|--Output|grant-role")>]
+    [<TestCase("authorize|grant-role|--Source|--Output|Json", "authorize|grant-role|--source|--output|Json")>]
+    let ``a name declared twice follows the option at its position`` (typed: string) (expected: string) =
+        GraceCommand.normalizeArguments (typed.Split('|')) true
+        |> should equal (expected.Split('|'))
+
     /// Verifies help still works in any case right after a true/false option. The parser never gives such an option the next
     /// option's name as its value, even when a value is required. Each command is only parsed, never run.
     [<TestCase("repository|delete|--force|--Help")>]
@@ -546,6 +562,8 @@ module OptionNameCaseTests =
         [
             TestCaseData([| "Commit"; "-m"; "Hi" |], [| "branch"; "commit"; "-m"; "Hi" |]).SetName("a leading alias expands")
             TestCaseData([| "--Output"; "json"; "status" |], [| "--output"; "Json"; "branch"; "status" |]).SetName("an alias after a global option expands")
+            TestCaseData([| "--source="; "commit"; "status" |], [| "--source="; "commit"; "branch"; "status" |])
+                .SetName("an alias name after an option ending in an equals sign is text")
             TestCaseData([| "status"; "--"; "Commit" |], [| "branch"; "status"; "--"; "Commit" |]).SetName("only the alias before the separator expands")
             TestCaseData([| "--"; "commit" |], [| "--"; "commit" |]).SetName("an alias name after a leading separator is text")
             TestCaseData([| "--output"; "Json"; "--"; "Status"; "--Force" |], [| "--output"; "Json"; "--"; "Status"; "--Force" |])
@@ -618,14 +636,14 @@ module JsonOutputRequestTests =
         let failed = root.Parse(invalid, configuration)
         Assert.That(failed.Errors.Count, Is.EqualTo(1))
         Assert.That(failed.GetValue(output), Is.EqualTo(value))
-        Assert.That(GraceCommand.requestsJsonErrors invalid failed, Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors Set.empty invalid failed, Is.EqualTo(expected))
 
         let args = [| "@demo" |]
         let parsed = root.Parse(args, configuration)
         Assert.That(parsed.Errors, Is.Empty)
         Assert.That(parsed.Invoke(), Is.EqualTo(17))
         Assert.That(received, Is.EqualTo(Some value))
-        Assert.That(GraceCommand.requestsJsonErrors args parsed, Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors Set.empty args parsed, Is.EqualTo(expected))
 
     /// Uses the global option's validation policy without invoking any command.
     [<TestCase("--output:jSoN")>]
@@ -642,13 +660,16 @@ module JsonOutputRequestTests =
             if ignoreCase then
                 Assert.That(parsed.Errors, Is.Empty)
                 Assert.That(Common.OutputFormat.TryParse(parsed.GetValue(output)), Is.EqualTo(Some Common.OutputFormat.Json))
-                Assert.That(GraceCommand.requestsJsonErrors args parsed, Is.True)
+                Assert.That(GraceCommand.requestsJsonErrors Set.empty args parsed, Is.True)
             else
                 Assert.That(parsed.Errors, Is.Not.Empty)
 
     /// System.CommandLine can consume an attached-looking token as the value of a preceding message option.
     [<TestCase("-ojSoN")>]
     [<TestCase("-OjSoN")>]
+    [<TestCase("-O=json")>]
+    [<TestCase("-O=normal")>]
+    [<TestCase("--out\u200bput=json")>]
     let ``a split message keeps its case`` (text: string) =
         let root, _ = syntheticRoot ()
         let args = GraceCommand.normalizeOutputArguments [| "-m"; text |] true
@@ -663,7 +684,20 @@ module JsonOutputRequestTests =
         let root, _ = syntheticRoot ()
         root.Options.Add(Option<bool>("--include-deleted", [| "-d" |]))
         let args = [| "--bogus"; token |]
-        Assert.That(GraceCommand.requestsJsonErrors args (root.Parse(args)), Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors Set.empty args (root.Parse(args)), Is.EqualTo(expected))
+
+    /// In a response file, only an output option that the parser accepts asks for JSON. Where names are case-sensitive, `--Output`
+    /// isn't one, so its error stays as text.
+    [<TestCase("--output", "--bogus", true)>]
+    [<TestCase("--Output", "--bogus", false)>]
+    [<TestCase("--Output", "-m|-oJson", false)>]
+    [<TestCase("--Output", "-m|text|-oJson", true)>]
+    let ``a response file asks for Json only through the parser`` (name: string) (typed: string) (expected: bool) =
+        let root, _ = syntheticRoot ()
+        let expanded = [| name; "Json"; yield! typed.Split('|') |]
+        let parsed = root.Parse(expanded)
+        Assert.That(parsed.Errors, Is.Not.Empty)
+        Assert.That(GraceCommand.requestsJsonErrors (Set.ofList [ 0; 1 ]) expanded parsed, Is.EqualTo(expected))
 
     /// Text that the parser gave to another option isn't a request for JSON, but a real request beside it still counts.
     [<TestCase("-m -oJson", false)>]
@@ -679,13 +713,28 @@ module JsonOutputRequestTests =
     [<TestCase("-m -o Json", true)>]
     [<TestCase("-m --select Count", true)>]
     [<TestCase("-m=-- -- --output Json", false)>]
+    [<TestCase("-dm -oJson", false)>]
+    [<TestCase("-m a --message -oJson", false)>]
+    [<TestCase("-m -O:Json", false)>]
+    [<TestCase("-dm -oJson -oJson", true)>]
+    [<TestCase("-m a --message b -oJson", true)>]
+    [<TestCase("-d -oJson", true)>]
+    [<TestCase("-m -o:Json", true)>]
+    [<TestCase("-t -OJson", false)>]
+    [<TestCase("-t -oJson", true)>]
+    [<TestCase("--required-flag -oJson", true)>]
+    [<TestCase("--optional-flag -OJson", true)>]
     let ``message text that looks like an output option is not a Json request`` (typed: string) (expected: bool) =
         let root, _ = syntheticRoot ()
         root.Options.Add(Option<string>(OptionName.Select))
+        root.Options.Add(Option<bool>("--include-deleted", [| "-d" |]))
+        root.Options.Add(Option<string>("--tag", [| "-t" |], Arity = ArgumentArity.ZeroOrOne))
+        root.Options.Add(Option<System.Nullable<bool>>("--required-flag", Arity = ArgumentArity.ExactlyOne))
+        root.Options.Add(Option<System.Nullable<bool>>("--optional-flag"))
         let args = [| "--bogus"; yield! typed.Split(' ') |]
         let parsed = root.Parse(args)
         Assert.That(parsed.Errors, Is.Not.Empty)
-        Assert.That(GraceCommand.requestsJsonErrors args parsed, Is.EqualTo(expected))
+        Assert.That(GraceCommand.requestsJsonErrors Set.empty args parsed, Is.EqualTo(expected))
 
     let private jsonForms =
         [

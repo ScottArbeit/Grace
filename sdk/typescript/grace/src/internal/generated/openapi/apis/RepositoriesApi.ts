@@ -463,7 +463,7 @@ export class RepositoriesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets branches in the repository by branch ids.
+     * Supply 1 to 1000 BranchIds. Repeated IDs count toward the limit.
      * List branches by branch id.
      */
     async listRepositoryBranchesByBranchIdRaw(requestParameters: ListRepositoryBranchesByBranchIdRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<RepositoryBranchesReturnValue>> {
@@ -474,7 +474,7 @@ export class RepositoriesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets branches in the repository by branch ids.
+     * Supply 1 to 1000 BranchIds. Repeated IDs count toward the limit.
      * List branches by branch id.
      */
     async listRepositoryBranchesByBranchId(requestParameters: ListRepositoryBranchesByBranchIdRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<RepositoryBranchesReturnValue> {
@@ -520,7 +520,7 @@ export class RepositoriesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets references in the repository by reference ids.
+     * Supply 1 to 1000 ReferenceIds. Repeated IDs count toward the limit.
      * List references by reference id.
      */
     async listRepositoryReferencesByReferenceIdRaw(requestParameters: ListRepositoryReferencesByReferenceIdRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<RepositoryReferencesReturnValue>> {
@@ -531,7 +531,7 @@ export class RepositoriesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets references in the repository by reference ids.
+     * Supply 1 to 1000 ReferenceIds. Repeated IDs count toward the limit.
      * List references by reference id.
      */
     async listRepositoryReferencesByReferenceId(requestParameters: ListRepositoryReferencesByReferenceIdRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<RepositoryReferencesReturnValue> {
