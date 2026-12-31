@@ -295,7 +295,7 @@ module QueueCommand =
 
                     let! result = Queue.Pause(parameters)
 
-                    if not (parseResult |> json) && not (parseResult |> silent) then
+                    if Result.isOk result && not (parseResult |> json) && not (parseResult |> silent) then
                         AnsiConsole.MarkupLine("[green]Queue paused.[/]")
 
                     return result
@@ -342,7 +342,7 @@ module QueueCommand =
 
                     let! result = Queue.Resume(parameters)
 
-                    if not (parseResult |> json) && not (parseResult |> silent) then
+                    if Result.isOk result && not (parseResult |> json) && not (parseResult |> silent) then
                         AnsiConsole.MarkupLine("[green]Queue resumed.[/]")
 
                     return result
@@ -468,7 +468,7 @@ module QueueCommand =
 
                         let! result = Queue.Dequeue(parameters)
 
-                        if not (parseResult |> json) && not (parseResult |> silent) then
+                        if Result.isOk result && not (parseResult |> json) && not (parseResult |> silent) then
                             AnsiConsole.MarkupLine($"[green]Dequeued promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 
                         return result
