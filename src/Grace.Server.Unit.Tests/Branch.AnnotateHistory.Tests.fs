@@ -107,6 +107,8 @@ type BranchAnnotateHistoryTests() =
       TestCase("repeated");
       TestCase("wide");
       TestCase("nested wide");
+      TestCase("distributed");
+      TestCase("changed path");
       TestCase("large positive")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.AnnotateAcrossMissingTrees(scenario: string) = this.Annotate(true, None, scenario)
@@ -194,6 +196,8 @@ type BranchAnnotateHistoryTests() =
                     else
                         []
 
+                let changingSiblings = List.toArray siblings
+
                 for index in 0 .. count - 1 do
                     match index with
                     | 10 -> app <- folder "src/app" [] [ store annotatedPath "a\nB\n" ]
@@ -210,9 +214,27 @@ type BranchAnnotateHistoryTests() =
                         elif scenario = "nested wide" then
                             let other = folder "other" [ for i in 1..10 -> folder $"other/{i}" [] [] ] []
                             folder "." [ other; stable ] []
+                        elif scenario = "distributed" || scenario = "changed path" then
+                            let other =
+                                folder
+                                    "other"
+                                    [
+                                        for i in 1..3 -> folder $"other/{i}" [ for j in 1..2 -> folder $"other/{i}/{j}" [] [] ] []
+                                    ]
+                                    []
+
+                            let src =
+                                if scenario = "distributed" then
+                                    stable
+                                else
+                                    folder "src" [ folder "src/app" [] [ store annotatedPath $"a\nb\n{index / 20}\n" ] ] []
+
+                            folder "." [ other; src ] []
                         elif scenario = "large positive" then
+                            let slot = index % changingSiblings.Length
+                            changingSiblings[slot] <- folder $"src/s{slot + 1}" (folders[siblings[slot]].Directories |> Seq.toList) []
                             let edited = folder "src/app" [] [ store annotatedPath $"a\nb\n{index}\n" ]
-                            folder "." [ folder "src" (siblings @ [ edited ]) [] ] []
+                            folder "." [ folder "src" (Array.toList changingSiblings @ [ edited ]) [] ] []
                         elif scenario = "distinct" || scenario = "wide" then
                             let files =
                                 if scenario = "wide" || index >= 500 then
@@ -489,7 +511,13 @@ type BranchAnnotateHistoryTests() =
                         if scenario = "distinct" then
                             Assert.That(listingsRead, Is.LessThanOrEqualTo 501)
                             Assert.That(gets, Is.LessThanOrEqualTo 515)
-                        elif scenario = "wide" || scenario = "nested wide" || scenario = "large positive" then
+                        elif
+                            scenario = "wide"
+                            || scenario = "nested wide"
+                            || scenario = "large positive"
+                            || scenario = "distributed"
+                            || scenario = "changed path"
+                        then
                             Assert.That(listingsRead, Is.EqualTo 1)
                         elif scenario = "denied" then
                             Assert.That(permissionChecks, Is.EqualTo 503)

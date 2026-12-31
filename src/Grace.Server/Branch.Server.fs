@@ -1084,15 +1084,14 @@ module Branch =
                 return file
             }
 
-        /// Read only changed nodes. An unrelated sibling can hold the requested path.
+        /// Try the path first so a large unrelated change cannot consume the reads needed to find a file.
         let probe (reference: Reference.ReferenceDto) =
             let pending = Dictionary<DirectoryVersionId, AnnotationSubtree>()
             let visited = HashSet<DirectoryVersionId>()
-            let pathVisited = HashSet<DirectoryVersionId>()
             let readLimit = min maxDirectoryVersionReads extraReadsLeft
             let fetched = Dictionary<DirectoryVersionId, DirectoryVersion>()
-            let mutable tooWide = false
-            let mutable directMatch = None
+            let mutable attempts = 0
+            let mutable uncertain = false
 
             /// Both searches share the same reads and limit. A bad response stops the probe.
             let read id =
@@ -1101,8 +1100,11 @@ module Branch =
 
                     match fetched.TryGetValue id with
                     | true, version -> return Some version
-                    | _ when fetched.Count >= readLimit || id = DirectoryVersionId.Empty -> return None
+                    | _ when attempts >= readLimit || id = DirectoryVersionId.Empty ->
+                        uncertain <- true
+                        return None
                     | _ ->
+                        attempts <- attempts + 1
                         let actor = DirectoryVersion.CreateActorProxy id repositoryDto.RepositoryId correlationId
                         let! dto = actor.Get correlationId
                         cancellationToken.ThrowIfCancellationRequested()
@@ -1111,62 +1113,71 @@ module Branch =
                         if
                             version.DirectoryVersionId <> id
                             || version.RepositoryId <> repositoryDto.RepositoryId
+                            || (id = reference.DirectoryId
+                                && (version.Sha256Hash <> reference.Sha256Hash
+                                    || version.Blake3Hash <> reference.Blake3Hash))
                         then
+                            uncertain <- true
                             return None
                         else
                             fetched[id] <- version
+
+                            if hints.Count < maxEntries then
+                                hints[id] <- isOnPath version
+
                             return Some version
                 }
 
-            /// A wide sibling can rule out a complete walk. Follow the original path search for a hit only.
-            /// Hints choose which ID to read. A fresh actor response supplies the file even for a previously seen ID.
+            /// Hints only select an actor to read. A prefix miss never establishes absence.
             let rec findOnPath id : Task<FileVersion option> =
                 task {
-                    if not (pathVisited.Add id) then
+                    if not (visited.Add id) then
+                        uncertain <- true
                         return None
                     else
                         match! read id with
                         | None -> return None
-                        | Some version when
-                            id = reference.DirectoryId
-                            && (version.Sha256Hash <> reference.Sha256Hash
-                                || version.Blake3Hash <> reference.Blake3Hash)
-                            ->
-                            return None
                         | Some version when id <> reference.DirectoryId && not (isOnPath version) -> return None
                         | Some version ->
                             match version.Files |> Seq.filter isAtPath |> Seq.truncate 2 |> Seq.toList with
                             | [ file ] -> return Some file
                             | [] ->
                                 let mutable next = None
-                                let mutable valid = true
-                                let mutable index = 0
+                                let unseen = ResizeArray<DirectoryVersionId>()
 
-                                while valid && index < version.Directories.Count do
-                                    let child = version.Directories[index]
-
+                                for child in version.Directories do
                                     match hints.TryGetValue child with
-                                    | true, false -> ()
                                     | true, true ->
-                                        valid <- next.IsNone
-                                        next <- Some child
-                                    | _ ->
-                                        match! read child with
-                                        | None -> valid <- false
-                                        | Some childVersion when isOnPath childVersion ->
-                                            valid <- next.IsNone
-                                            next <- Some child
-                                        | _ -> ()
+                                        if next.IsSome then
+                                            uncertain <- true
 
-                                    index <- index + 1
+                                        next <- Some child
+                                    | false, _ when unseen.Count < maxDirectoryVersionReads -> unseen.Add child
+                                    | _ -> ()
+
+                                if next.IsNone && unseen.Count <= readLimit - attempts then
+                                    for child in unseen do
+                                        if not uncertain then
+                                            match! read child with
+                                            | Some childVersion when isOnPath childVersion ->
+                                                if next.IsSome then
+                                                    uncertain <- true
+
+                                                next <- Some child
+                                            | _ -> ()
 
                                 match next with
-                                | Some child when valid -> return! findOnPath child
+                                | Some child when not uncertain ->
+                                    match known.TryGetValue child with
+                                    | true, subtree when subtree.File.IsNone -> return None
+                                    | _ -> return! findOnPath child
                                 | _ -> return None
-                            | _ -> return None
+                            | _ ->
+                                uncertain <- true
+                                return None
                 }
 
-            /// A missing answer means the listing must decide. No intermediate answer escapes a failed probe.
+            /// Only a complete walk can establish absence. Check every declared child, even off the path.
             let rec visit id : Task<AnnotationSubtree option> =
                 task {
                     cancellationToken.ThrowIfCancellationRequested()
@@ -1179,28 +1190,14 @@ module Branch =
                         | _ ->
                             match! read id with
                             | None -> return None
-                            | Some version when
-                                id = reference.DirectoryId
-                                && (version.Sha256Hash <> reference.Sha256Hash
-                                    || version.Blake3Hash <> reference.Blake3Hash)
-                                ->
-                                return None
-                            | Some version when id = reference.DirectoryId && version.Files.Exists(isAtPath) ->
-                                // Preserve the root-first lookup without publishing a partial tree.
-                                match version.Files |> Seq.filter isAtPath |> Seq.truncate 2 |> Seq.toList with
-                                | [ file ] -> directMatch <- Some file
-                                | _ -> ()
-
-                                return None
                             | Some version ->
                                 let unseen =
                                     version.Directories
-                                    |> Seq.filter (known.ContainsKey >> not)
+                                    |> Seq.filter (fun child -> not (known.ContainsKey child || fetched.ContainsKey child))
                                     |> Seq.truncate maxDirectoryVersionReads
                                     |> Seq.length
 
-                                if version.Directories.Count > maxEntries || unseen > readLimit - fetched.Count then
-                                    tooWide <- true
+                                if version.Directories.Count > maxEntries || unseen > readLimit - attempts then
                                     return None
                                 else
                                     let children = ResizeArray<AnnotationSubtree>()
@@ -1221,20 +1218,19 @@ module Branch =
 
             task {
                 try
-                    let! root = visit reference.DirectoryId
+                    let! file = findOnPath reference.DirectoryId
 
-                    if tooWide then
-                        let! file = findOnPath reference.DirectoryId
-                        directMatch <- file
-
-                    let answer =
-                        match directMatch with
-                        | Some file -> Some(Some file)
-                        | None -> remember reference pending root |> Option.map (fun subtree -> subtree.File)
-
-                    extraReadsLeft <- if answer.IsSome then maxExtraRequests else extraReadsLeft - fetched.Count
-                    readsDirectoryVersions <- extraReadsLeft > 0
-                    return answer
+                    match file with
+                    | Some file ->
+                        extraReadsLeft <- maxExtraRequests
+                        return Some(Some file)
+                    | None ->
+                        visited.Clear()
+                        let! root = if uncertain then Task.FromResult None else visit reference.DirectoryId
+                        let answer = remember reference pending root
+                        extraReadsLeft <- if answer.IsSome then maxExtraRequests else extraReadsLeft - attempts
+                        readsDirectoryVersions <- extraReadsLeft > 0
+                        return answer |> Option.map (fun subtree -> subtree.File)
                 with _ ->
                     cancellationToken.ThrowIfCancellationRequested()
                     readsDirectoryVersions <- false
