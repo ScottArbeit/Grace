@@ -474,6 +474,81 @@ type ManifestDownloadSdkTests() =
                 Assert.That(attempts, Is.EqualTo 2)
             })
 
+    /// A second request for both files must leave their bytes readable without calling either download client again.
+    [<Test>]
+    member _.CliReusesCompletedWholeFileAndManifest() =
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
+            task {
+                let text = Text.Encoding.UTF8.GetBytes "cached text"
+                let hash = Blake3Hash(ContentAddress.computeBlake3Hex text)
+
+                let version =
+                    FileVersion.CreateWithHashes "sample.txt" (ManifestDownloadSdkTests.ComputeSha256Hash text) hash String.Empty false text.LongLength
+
+                let whole = Services.objectStorageDownloadFileFromLocal (version.ToLocalFileVersion DateTime.UtcNow)
+                let binary = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+
+                let plan =
+                    LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } binary
+
+                let manifest = ManifestDownloadSdkTests.ManifestFor plan
+
+                let backed =
+                    ManifestDownloadSdkTests.CreateManifestFileVersion "sample.bin" binary manifest
+                    |> Services.objectStorageDownloadFileFromFileVersion
+
+                let wholeCalls = ref 0
+                let manifestCalls = ref 0
+
+                /// Publish the text exactly where the whole-file client would put it.
+                let downloadWhole _ _ correlationId =
+                    System.Threading.Interlocked.Increment wholeCalls |> ignore
+                    let path = whole.LocalFileVersion.FullObjectPath
+                    Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+                    File.WriteAllBytes(path, text)
+                    Task.FromResult(Ok(GraceReturnValue.Create "downloaded" correlationId))
+
+                /// Write the binary payload through the stream supplied by the CLI.
+                let downloadManifest (request: ManifestDownload.ManifestDownloadRequest) =
+                    System.Threading.Interlocked.Increment manifestCalls |> ignore
+                    request.OutputStream.Value.Write(binary, 0, binary.Length)
+
+                    let result: ManifestDownload.ManifestDownloadResult =
+                        {
+                            FileVersion = request.FileVersion
+                            Manifest = Some manifest
+                            BytesWritten = binary.LongLength
+                            DownloadedBlockCount = manifest.Blocks.Count
+                            UsedManifestDownload = true
+                        }
+
+                    Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+                /// Check the downloaded bytes and then read them again after a separate cache lookup.
+                let fetchAndRead correlationId =
+                    task {
+                        let! result =
+                            Services.downloadFilesFromObjectStorageWithClients
+                                downloadManifest
+                                downloadWhole
+                                (GetDownloadUriParameters())
+                                [| whole; backed |]
+                                correlationId
+
+                        match result with
+                        | Error error -> Assert.Fail error
+                        | Ok() -> ()
+
+                        Assert.That(wholeCalls.Value, Is.EqualTo 1)
+                        Assert.That(manifestCalls.Value, Is.EqualTo 1)
+                        Assert.That(File.ReadAllBytes whole.LocalFileVersion.FullObjectPath, Is.EqualTo text)
+                        Assert.That(File.ReadAllBytes backed.LocalFileVersion.FullObjectPath, Is.EqualTo binary)
+                    }
+
+                do! fetchAndRead "fill"
+                do! fetchAndRead "reuse"
+            })
+
     /// Unsupported providers allow complete cache hits and refuse both missing and corrupt objects without modifying them.
     [<TestCase("Unknown")>]
     [<TestCase("AWSS3")>]
