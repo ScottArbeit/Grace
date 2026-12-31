@@ -10,13 +10,17 @@
     <GenerateProgramFile>false</GenerateProgramFile>
     <AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
     <SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
-    <OtherFlags>--test:GraphBasedChecking --test:ParallelOptimization --test:ParallelIlxGen</OtherFlags>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="..\Grace.Server.Unit.Tests\ServiceBusReceiveBudget.fs" Link="ServiceBusReceiveBudget.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ApplyFailure.fs" Link="ApplyFailure.fs" />
+    <Compile Include="..\Grace.Authorization.Tests\PublishedSchema.fs" Link="PublishedSchema.fs" />
+    <Compile Include="PublishedAnswerCheck.fs" />
+    <Compile Include="..\Grace.CLI.Tests\ProfileCleanup.fs" Link="ProfileCleanup.fs" />
+    <Compile Include="..\Grace.CLI.Tests\UserDirectoryIsolation.fs" Link="UserDirectoryIsolation.fs" />
     <Compile Include="AspireTestHost.fs" />
+    <Compile Include="UserDirectoryIsolation.Diagnostics.Tests.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionMeasurement.fs" Link="ManifestContributionMeasurement.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionDeadLetterMeasurement.fs" Link="ManifestContributionDeadLetterMeasurement.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionGroupedMeasurement.fs" Link="ManifestContributionGroupedMeasurement.fs" />
@@ -103,6 +107,7 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
     <PackageReference Include="coverlet.collector" Version="10.1.1">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
@@ -120,5 +125,7 @@
   <ItemGroup>
     <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
+
+  <Import Project="..\Grace.CLI.Tests\UserDirectoryIsolation.targets" />
 
 </Project>

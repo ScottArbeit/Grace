@@ -22,6 +22,7 @@ __all__ = [
     "ApprovalsApi",
     "BranchesApi",
     "CacheApi",
+    "DefaultApi",
     "DiffsApi",
     "DirectoriesApi",
     "LibrariesApi",
@@ -31,7 +32,6 @@ __all__ = [
     "UsageApi",
     "WebhooksApi",
     "WorkItemsApi",
-    "DefaultApi",
     "ApiResponse",
     "ApiClient",
     "Configuration",
@@ -85,7 +85,6 @@ __all__ = [
     "BranchReturnValue",
     "BranchVersionReturnValue",
     "CacheArtifactGrantValidationKey",
-    "CacheArtifactGrantValidationKeyReturnValue",
     "ChangeType",
     "ClaimReuseRangesParameters",
     "ClaimedReuseRange",
@@ -119,7 +118,6 @@ __all__ = [
     "DeleteRepositoryParameters",
     "DeleteWorkItemAttachmentParameters",
     "DiffApiDto",
-    "DiffDto",
     "DiffParameters",
     "DiffPiece",
     "DiffPopulateReturnValue",
@@ -144,6 +142,7 @@ __all__ = [
     "EnablePromotionTypeParameters",
     "EvaluateApprovalPolicyParameters",
     "EventMetadata",
+    "ExceptionObject",
     "FileContentReference",
     "FileDiff",
     "FileManifest",
@@ -163,7 +162,6 @@ __all__ = [
     "GetContentBlockDownloadUriParameters",
     "GetContentBlockUploadUriParameters",
     "GetDiffByBlake3HashParameters",
-    "GetDiffByReferenceTypeParameters",
     "GetDiffBySha256HashParameters",
     "GetDiffParameters",
     "GetDiffsForReferenceTypeParameters",
@@ -185,6 +183,11 @@ __all__ = [
     "GraceResult",
     "GraceReturnValue",
     "GraceReturnValueBase",
+    "GraceReturnValueOfCacheArtifactGrantValidationKey",
+    "GraceReturnValueOfDirectoryVersionZipFillSource",
+    "GraceReturnValueOfDirectoryVersionZipPreparation",
+    "GraceReturnValueOfOwnerDto",
+    "GraceReturnValueOfString",
     "InitParameters",
     "InlineObject",
     "InlineObject1",
@@ -249,20 +252,16 @@ __all__ = [
     "OrganizationReturnValue",
     "OrganizationType",
     "OutboundUrlSafety",
-    "OwnerCommandReturnValue",
     "OwnerDto",
-    "OwnerParameters",
-    "OwnerReturnValue",
     "OwnerType",
     "P256PublicJwk",
     "PopulateParameters",
+    "PrepareDirectoryVersionZip403Response",
     "PrepareDirectoryVersionZipParameters",
     "PrepareLibraryContentParameters",
     "PrepareLibraryContentReadParameters",
-    "ProblemDetails",
     "PromoteParameters",
     "PromotionSetApprovalState",
-    "PromotionSetApprovalSummary",
     "RebaseParameters",
     "RecordSavesParameters",
     "RedeemDirectoryVersionZipFillParameters",
@@ -278,6 +277,7 @@ __all__ = [
     "ReferenceReplayReturnValue",
     "ReferenceReturnValue",
     "ReferenceType",
+    "ReferenceTypeName",
     "RegisterContentBlockUploadParameters",
     "RemoveLibraryParameters",
     "ReplayReferenceEventsParameters",
@@ -367,6 +367,7 @@ __all__ = [
 from grace_sdk._generated.openapi.api.approvals_api import ApprovalsApi as ApprovalsApi
 from grace_sdk._generated.openapi.api.branches_api import BranchesApi as BranchesApi
 from grace_sdk._generated.openapi.api.cache_api import CacheApi as CacheApi
+from grace_sdk._generated.openapi.api.default_api import DefaultApi as DefaultApi
 from grace_sdk._generated.openapi.api.diffs_api import DiffsApi as DiffsApi
 from grace_sdk._generated.openapi.api.directories_api import DirectoriesApi as DirectoriesApi
 from grace_sdk._generated.openapi.api.libraries_api import LibrariesApi as LibrariesApi
@@ -376,7 +377,6 @@ from grace_sdk._generated.openapi.api.repositories_api import RepositoriesApi as
 from grace_sdk._generated.openapi.api.usage_api import UsageApi as UsageApi
 from grace_sdk._generated.openapi.api.webhooks_api import WebhooksApi as WebhooksApi
 from grace_sdk._generated.openapi.api.work_items_api import WorkItemsApi as WorkItemsApi
-from grace_sdk._generated.openapi.api.default_api import DefaultApi as DefaultApi
 
 # import ApiClient
 from grace_sdk._generated.openapi.api_response import ApiResponse as ApiResponse
@@ -434,7 +434,6 @@ from grace_sdk._generated.openapi.models.branch_recursive_size_return_value impo
 from grace_sdk._generated.openapi.models.branch_return_value import BranchReturnValue as BranchReturnValue
 from grace_sdk._generated.openapi.models.branch_version_return_value import BranchVersionReturnValue as BranchVersionReturnValue
 from grace_sdk._generated.openapi.models.cache_artifact_grant_validation_key import CacheArtifactGrantValidationKey as CacheArtifactGrantValidationKey
-from grace_sdk._generated.openapi.models.cache_artifact_grant_validation_key_return_value import CacheArtifactGrantValidationKeyReturnValue as CacheArtifactGrantValidationKeyReturnValue
 from grace_sdk._generated.openapi.models.change_type import ChangeType as ChangeType
 from grace_sdk._generated.openapi.models.claim_reuse_ranges_parameters import ClaimReuseRangesParameters as ClaimReuseRangesParameters
 from grace_sdk._generated.openapi.models.claimed_reuse_range import ClaimedReuseRange as ClaimedReuseRange
@@ -468,7 +467,6 @@ from grace_sdk._generated.openapi.models.delete_owner_parameters import DeleteOw
 from grace_sdk._generated.openapi.models.delete_repository_parameters import DeleteRepositoryParameters as DeleteRepositoryParameters
 from grace_sdk._generated.openapi.models.delete_work_item_attachment_parameters import DeleteWorkItemAttachmentParameters as DeleteWorkItemAttachmentParameters
 from grace_sdk._generated.openapi.models.diff_api_dto import DiffApiDto as DiffApiDto
-from grace_sdk._generated.openapi.models.diff_dto import DiffDto as DiffDto
 from grace_sdk._generated.openapi.models.diff_parameters import DiffParameters as DiffParameters
 from grace_sdk._generated.openapi.models.diff_piece import DiffPiece as DiffPiece
 from grace_sdk._generated.openapi.models.diff_populate_return_value import DiffPopulateReturnValue as DiffPopulateReturnValue
@@ -493,6 +491,7 @@ from grace_sdk._generated.openapi.models.enable_feature_parameters import Enable
 from grace_sdk._generated.openapi.models.enable_promotion_type_parameters import EnablePromotionTypeParameters as EnablePromotionTypeParameters
 from grace_sdk._generated.openapi.models.evaluate_approval_policy_parameters import EvaluateApprovalPolicyParameters as EvaluateApprovalPolicyParameters
 from grace_sdk._generated.openapi.models.event_metadata import EventMetadata as EventMetadata
+from grace_sdk._generated.openapi.models.exception_object import ExceptionObject as ExceptionObject
 from grace_sdk._generated.openapi.models.file_content_reference import FileContentReference as FileContentReference
 from grace_sdk._generated.openapi.models.file_diff import FileDiff as FileDiff
 from grace_sdk._generated.openapi.models.file_manifest import FileManifest as FileManifest
@@ -512,7 +511,6 @@ from grace_sdk._generated.openapi.models.get_by_sha256_hash_parameters import Ge
 from grace_sdk._generated.openapi.models.get_content_block_download_uri_parameters import GetContentBlockDownloadUriParameters as GetContentBlockDownloadUriParameters
 from grace_sdk._generated.openapi.models.get_content_block_upload_uri_parameters import GetContentBlockUploadUriParameters as GetContentBlockUploadUriParameters
 from grace_sdk._generated.openapi.models.get_diff_by_blake3_hash_parameters import GetDiffByBlake3HashParameters as GetDiffByBlake3HashParameters
-from grace_sdk._generated.openapi.models.get_diff_by_reference_type_parameters import GetDiffByReferenceTypeParameters as GetDiffByReferenceTypeParameters
 from grace_sdk._generated.openapi.models.get_diff_by_sha256_hash_parameters import GetDiffBySha256HashParameters as GetDiffBySha256HashParameters
 from grace_sdk._generated.openapi.models.get_diff_parameters import GetDiffParameters as GetDiffParameters
 from grace_sdk._generated.openapi.models.get_diffs_for_reference_type_parameters import GetDiffsForReferenceTypeParameters as GetDiffsForReferenceTypeParameters
@@ -534,6 +532,11 @@ from grace_sdk._generated.openapi.models.grace_error import GraceError as GraceE
 from grace_sdk._generated.openapi.models.grace_result import GraceResult as GraceResult
 from grace_sdk._generated.openapi.models.grace_return_value import GraceReturnValue as GraceReturnValue
 from grace_sdk._generated.openapi.models.grace_return_value_base import GraceReturnValueBase as GraceReturnValueBase
+from grace_sdk._generated.openapi.models.grace_return_value_of_cache_artifact_grant_validation_key import GraceReturnValueOfCacheArtifactGrantValidationKey as GraceReturnValueOfCacheArtifactGrantValidationKey
+from grace_sdk._generated.openapi.models.grace_return_value_of_directory_version_zip_fill_source import GraceReturnValueOfDirectoryVersionZipFillSource as GraceReturnValueOfDirectoryVersionZipFillSource
+from grace_sdk._generated.openapi.models.grace_return_value_of_directory_version_zip_preparation import GraceReturnValueOfDirectoryVersionZipPreparation as GraceReturnValueOfDirectoryVersionZipPreparation
+from grace_sdk._generated.openapi.models.grace_return_value_of_owner_dto import GraceReturnValueOfOwnerDto as GraceReturnValueOfOwnerDto
+from grace_sdk._generated.openapi.models.grace_return_value_of_string import GraceReturnValueOfString as GraceReturnValueOfString
 from grace_sdk._generated.openapi.models.init_parameters import InitParameters as InitParameters
 from grace_sdk._generated.openapi.models.inline_object import InlineObject as InlineObject
 from grace_sdk._generated.openapi.models.inline_object1 import InlineObject1 as InlineObject1
@@ -598,20 +601,16 @@ from grace_sdk._generated.openapi.models.organization_parameters import Organiza
 from grace_sdk._generated.openapi.models.organization_return_value import OrganizationReturnValue as OrganizationReturnValue
 from grace_sdk._generated.openapi.models.organization_type import OrganizationType as OrganizationType
 from grace_sdk._generated.openapi.models.outbound_url_safety import OutboundUrlSafety as OutboundUrlSafety
-from grace_sdk._generated.openapi.models.owner_command_return_value import OwnerCommandReturnValue as OwnerCommandReturnValue
 from grace_sdk._generated.openapi.models.owner_dto import OwnerDto as OwnerDto
-from grace_sdk._generated.openapi.models.owner_parameters import OwnerParameters as OwnerParameters
-from grace_sdk._generated.openapi.models.owner_return_value import OwnerReturnValue as OwnerReturnValue
 from grace_sdk._generated.openapi.models.owner_type import OwnerType as OwnerType
 from grace_sdk._generated.openapi.models.p256_public_jwk import P256PublicJwk as P256PublicJwk
 from grace_sdk._generated.openapi.models.populate_parameters import PopulateParameters as PopulateParameters
+from grace_sdk._generated.openapi.models.prepare_directory_version_zip403_response import PrepareDirectoryVersionZip403Response as PrepareDirectoryVersionZip403Response
 from grace_sdk._generated.openapi.models.prepare_directory_version_zip_parameters import PrepareDirectoryVersionZipParameters as PrepareDirectoryVersionZipParameters
 from grace_sdk._generated.openapi.models.prepare_library_content_parameters import PrepareLibraryContentParameters as PrepareLibraryContentParameters
 from grace_sdk._generated.openapi.models.prepare_library_content_read_parameters import PrepareLibraryContentReadParameters as PrepareLibraryContentReadParameters
-from grace_sdk._generated.openapi.models.problem_details import ProblemDetails as ProblemDetails
 from grace_sdk._generated.openapi.models.promote_parameters import PromoteParameters as PromoteParameters
 from grace_sdk._generated.openapi.models.promotion_set_approval_state import PromotionSetApprovalState as PromotionSetApprovalState
-from grace_sdk._generated.openapi.models.promotion_set_approval_summary import PromotionSetApprovalSummary as PromotionSetApprovalSummary
 from grace_sdk._generated.openapi.models.rebase_parameters import RebaseParameters as RebaseParameters
 from grace_sdk._generated.openapi.models.record_saves_parameters import RecordSavesParameters as RecordSavesParameters
 from grace_sdk._generated.openapi.models.redeem_directory_version_zip_fill_parameters import RedeemDirectoryVersionZipFillParameters as RedeemDirectoryVersionZipFillParameters
@@ -627,6 +626,7 @@ from grace_sdk._generated.openapi.models.reference_replay_event_api_dto import R
 from grace_sdk._generated.openapi.models.reference_replay_return_value import ReferenceReplayReturnValue as ReferenceReplayReturnValue
 from grace_sdk._generated.openapi.models.reference_return_value import ReferenceReturnValue as ReferenceReturnValue
 from grace_sdk._generated.openapi.models.reference_type import ReferenceType as ReferenceType
+from grace_sdk._generated.openapi.models.reference_type_name import ReferenceTypeName as ReferenceTypeName
 from grace_sdk._generated.openapi.models.register_content_block_upload_parameters import RegisterContentBlockUploadParameters as RegisterContentBlockUploadParameters
 from grace_sdk._generated.openapi.models.remove_library_parameters import RemoveLibraryParameters as RemoveLibraryParameters
 from grace_sdk._generated.openapi.models.replay_reference_events_parameters import ReplayReferenceEventsParameters as ReplayReferenceEventsParameters

@@ -216,6 +216,7 @@ type BranchHiddenCommandRouteTests() =
         |> Map.ofSeq
 
     /// A signed-in request to `route` whose body names only the Branch, with the IDs ValidateIds would have resolved.
+    /// setPromotionMode also gets a mode, because it refuses a request without one.
     let createContext (services: IServiceProvider) (userId: string) (route: string) (correlationId: string) =
         let parameters = EnableFeatureParameters()
         parameters.OwnerId <- string ownerId
@@ -224,6 +225,21 @@ type BranchHiddenCommandRouteTests() =
         parameters.BranchId <- string branchId
         parameters.Enabled <- true
         parameters.CorrelationId <- correlationId
+
+        let body =
+            if route = "/branch/setPromotionMode" then
+                Utilities.serialize (
+                    SetPromotionModeParameters(
+                        OwnerId = parameters.OwnerId,
+                        OrganizationId = parameters.OrganizationId,
+                        RepositoryId = parameters.RepositoryId,
+                        BranchId = parameters.BranchId,
+                        PromotionMode = nameof BranchPromotionMode.GroupOnly,
+                        CorrelationId = correlationId
+                    )
+                )
+            else
+                Utilities.serialize parameters
 
         let context = DefaultHttpContext()
         context.RequestServices <- services
@@ -241,7 +257,7 @@ type BranchHiddenCommandRouteTests() =
         context.Request.Method <- "POST"
         context.Request.Path <- PathString route
         context.Request.ContentType <- "application/json"
-        context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Utilities.serialize parameters))
+        context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes body)
         context.Response.Body <- new MemoryStream()
         context.Items[ Constants.CorrelationId ] <- correlationId
 

@@ -29,9 +29,6 @@
 		<NoWarn>1057,3391</NoWarn>
 		<UseAppHost>false</UseAppHost>
 		<PackageProjectUrl>https://github.com/ScottArbeit/Grace</PackageProjectUrl>
-		<OtherFlags>--test:GraphBasedChecking</OtherFlags>
-		<OtherFlags>--test:ParallelOptimization</OtherFlags>
-		<OtherFlags>--test:ParallelIlxGen</OtherFlags>
 	</PropertyGroup>
 	<PropertyGroup>
 		<!-- The same in Debug and Release. Restore reads this setting, so a value that depends on the configuration makes each
@@ -72,7 +69,6 @@
 		<Compile Include="Security\StorageAuthorizationResources.Server.fs" />
         <Compile Include="Security\CacheArtifactGrant.Server.fs" />
         <Compile Include="OrleansFilters.Server.fs" />
-		<Compile Include="Middleware\Fake.Middleware.fs" />
 		<Compile Include="Middleware\HttpSecurityHeaders.Middleware.fs" />
 		<Compile Include="Middleware\CorrelationId.Middleware.fs" />
 		<Compile Include="Middleware\ApiVersionAlias.Middleware.fs" />
@@ -81,7 +77,6 @@
 		<Compile Include="Middleware\ValidateIds.Middleware.fs" />
 		<Compile Include="Middleware\LogRequestHeaders.Middleware.fs" />
 		<Compile Include="Middleware\LogAuthorizationFailure.Middleware.fs" />
-		<Compile Include="Middleware\Timing.Middleware.fs" />
 		<Compile Include="Owner.Server.fs" />
 		<Compile Include="Organization.Server.fs" />
 		<Compile Include="Repository.Server.fs" />
@@ -124,6 +119,8 @@
                 <Compile Include="Notification.Server.fs" />
 		<Compile Include="Library.Server.fs" />
 		<Compile Include="StorageUsage.Server.fs" />
+		<Compile Include="OrganizationDailyUsage.Server.fs" />
+    <Compile Include="PublishedApi.Server.fs" />
     <Compile Include="Startup.Server.fs" />
 		<Compile Include="DiffBlobGrainStorage.Server.fs" />
 		<Compile Include="Program.Server.fs" />

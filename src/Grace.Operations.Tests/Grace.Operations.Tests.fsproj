@@ -9,11 +9,10 @@
     <GenerateProgramFile>false</GenerateProgramFile>
     <AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
     <SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
-    <OtherFlags>--test:GraphBasedChecking --test:ParallelOptimization --test:ParallelIlxGen</OtherFlags>
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="OperationsSchemaBootstrap.Tests.fs" />
+    <Compile Include="StorageByteTime.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

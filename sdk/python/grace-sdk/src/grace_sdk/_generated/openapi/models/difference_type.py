@@ -27,9 +27,9 @@ class DifferenceType(str, Enum):
     """
     allowed enum values
     """
-    ADD = 'Add'
-    CHANGE = 'Change'
-    DELETE = 'Delete'
+    ADD = 'add'
+    CHANGE = 'change'
+    DELETE = 'delete'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

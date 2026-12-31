@@ -11,32 +11,36 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-use serde_repr::{Serialize_repr,Deserialize_repr};
 ///
-#[repr(i64)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize_repr, Deserialize_repr)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ChangeType {
-    Variant0 = 0,
-    Variant1 = 1,
-    Variant2 = 2,
-    Variant3 = 3,
-    Variant4 = 4,
+    #[serde(rename = "unchanged")]
+    Unchanged,
+    #[serde(rename = "deleted")]
+    Deleted,
+    #[serde(rename = "inserted")]
+    Inserted,
+    #[serde(rename = "imaginary")]
+    Imaginary,
+    #[serde(rename = "modified")]
+    Modified,
 
 }
 
 impl std::fmt::Display for ChangeType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", match self {
-            Self::Variant0 => "0",
-            Self::Variant1 => "1",
-            Self::Variant2 => "2",
-            Self::Variant3 => "3",
-            Self::Variant4 => "4",
-        })
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Unchanged => write!(f, "unchanged"),
+            Self::Deleted => write!(f, "deleted"),
+            Self::Inserted => write!(f, "inserted"),
+            Self::Imaginary => write!(f, "imaginary"),
+            Self::Modified => write!(f, "modified"),
+        }
     }
 }
+
 impl Default for ChangeType {
     fn default() -> ChangeType {
-        Self::Variant0
+        Self::Unchanged
     }
 }

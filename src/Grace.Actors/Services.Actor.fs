@@ -14,7 +14,6 @@ open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
-open Grace.Actors.Timing
 open Grace.Actors.Types
 open Grace.Shared
 open Grace.Shared.AzureEnvironment
@@ -35,7 +34,6 @@ open Grace.Types.Visibility
 open Grace.Types.Usage
 open Grace.Shared.Utilities
 open Microsoft.Azure.Cosmos
-open Microsoft.Azure.Cosmos.Linq
 open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.Logging
 open NodaTime
@@ -47,20 +45,10 @@ open System.Diagnostics
 open System.IO
 open System.Linq
 open System.Net
-open System.Net.Http
-open System.Net.Http.Json
-open System.Net.Security
 open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 open System.Threading
-open System
-open Microsoft.Extensions.DependencyInjection
-open System.Runtime.Serialization
-open System.Reflection
-open System.Text.RegularExpressions
-open Microsoft.Azure.Amqp
-open Azure.Core.Amqp
 
 /// Checks a save or Reference create runs on the DirectoryVersions it read, on the server. A DirectoryVersion is missing
 /// when its actor holds no state, or condemned when DeletedAt is set; either way a new save must not reference it.
@@ -105,29 +93,8 @@ module MissingDirectoryVersionChecks =
 module Services =
     /// Wraps server grace index records exchanged by actor queries or projections.
     type ServerGraceIndex = Dictionary<RelativePath, DirectoryVersion>
-    /// Wraps owner id record records exchanged by actor queries or projections.
-    type OwnerIdRecord = { OwnerId: string }
-    /// Wraps organization id record records exchanged by actor queries or projections.
-    type OrganizationIdRecord = { organizationId: string }
-    /// Wraps repository id record records exchanged by actor queries or projections.
-    type RepositoryIdRecord = { repositoryId: string }
     /// Wraps branch id record records exchanged by actor queries or projections.
     type BranchIdRecord = { branchId: string }
-
-    /// Wraps organization dto value records exchanged by actor queries or projections.
-    type OrganizationDtoValue() =
-        /// Stores the service query value returned from Orleans storage.
-        member val public value = OrganizationDto.Default with get, set
-
-    /// Wraps repository dto value records exchanged by actor queries or projections.
-    type RepositoryDtoValue() =
-        /// Stores the service query value returned from Orleans storage.
-        member val public value = RepositoryDto.Default with get, set
-
-    /// Wraps branch dto value records exchanged by actor queries or projections.
-    type BranchDtoValue() =
-        /// Stores the service query value returned from Orleans storage.
-        member val public value = BranchDto.Default with get, set
 
     /// Wraps branch id value records exchanged by actor queries or projections.
     type BranchIdValue() =
@@ -169,18 +136,10 @@ module Services =
         /// Stores the actor state payload returned from Orleans storage.
         member val public State: DirectoryVersionEvent array = Array.Empty<DirectoryVersionEvent>() with get, set
 
-    /// Wraps directory version value records exchanged by actor queries or projections.
-    type DirectoryVersionValue() =
-        /// Stores the service query value returned from Orleans storage.
-        member val public value = DirectoryVersion.Default with get, set
-
     /// Wraps reminder value records exchanged by actor queries or projections.
     type ReminderValue() =
         /// Stores the reminder payload returned from reminder lookup storage.
         member val public Reminder: ReminderDto = ReminderDto.Default with get, set
-
-    /// Dictionary for caching blob container clients
-    let containerClients = new ConcurrentDictionary<string, BlobContainerClient>()
 
     /// Shared key credential for Azure Storage when available.
     let private sharedKeyCredential =
@@ -206,11 +165,11 @@ module Services =
     let internal shardBlobHostForConfiguredHost (accountName: string) (configuredHost: string) =
         let firstDot = configuredHost.IndexOf('.')
 
-        if firstDot > 0
-           && configuredHost
-               .Substring(firstDot)
-                  .IndexOf(".blob.", StringComparison.OrdinalIgnoreCase)
-              >= 0 then
+        if
+            firstDot > 0
+            && configuredHost.Substring(firstDot).IndexOf(".blob.", StringComparison.OrdinalIgnoreCase)
+               >= 0
+        then
             $"{accountName}{configuredHost.Substring(firstDot)}"
         else
             $"{accountName}.blob.core.windows.net"
@@ -223,12 +182,7 @@ module Services =
             Uri($"{configuredEndpoint.AbsoluteUri.TrimEnd('/')}/{containerAndObjectPath.TrimStart('/')}")
             |> normalizeLocalAzuriteBlobUri accountName
         else
-            UriBuilder(
-                configuredEndpoint.Scheme,
-                shardBlobHostForConfiguredHost accountName configuredEndpoint.Host,
-                -1,
-                containerAndObjectPath.TrimStart('/')
-            )
+            UriBuilder(configuredEndpoint.Scheme, shardBlobHostForConfiguredHost accountName configuredEndpoint.Host, -1, containerAndObjectPath.TrimStart('/'))
                 .Uri
 
     /// Coordinates storage shared key credential for shard logic for the Services workflow.
@@ -279,22 +233,12 @@ module Services =
 
     /// Resolves version hash prefix matches data required by the Services workflow.
     let internal resolveVersionHashPrefixMatches<'T> (matches: seq<'T>) : VersionHashPrefixResolution<'T> =
-        let boundedMatches =
-            matches
-            |> Seq.truncate maxVersionHashPrefixResolutionMatches
-            |> Seq.toArray
+        let boundedMatches = matches |> Seq.truncate maxVersionHashPrefixResolutionMatches |> Seq.toArray
 
         match boundedMatches.Length with
         | 0 -> NoMatches
         | 1 -> UniqueMatch boundedMatches[0]
         | _ -> AmbiguousMatches boundedMatches
-
-    /// Attempts to load unique version hash prefix match data and returns None when it is unavailable.
-    let internal tryGetUniqueVersionHashPrefixMatch<'T> (resolution: VersionHashPrefixResolution<'T>) =
-        match resolution with
-        | UniqueMatch value -> Some value
-        | NoMatches
-        | AmbiguousMatches _ -> None
 
     /// Coordinates hash matches prefix logic for the Services workflow.
     let private hashMatchesPrefix (hashPrefix: string) (candidateHash: string) =
@@ -369,12 +313,10 @@ module Services =
                 message.Subject <- "GraceEvent"
                 message.CorrelationId <- metadata.CorrelationId
                 message.MessageId <- messageId
-                message.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName graceEvent
+                message.ApplicationProperties["graceEventType"] <- getDiscriminatedUnionFullName graceEvent
 
-                for property in
-                    metadata.Properties
-                    |> Seq.sortBy (fun property -> property.Key) do
-                    message.ApplicationProperties[ property.Key ] <- property.Value
+                for property in metadata.Properties |> Seq.sortBy (fun property -> property.Key) do
+                    message.ApplicationProperties[property.Key] <- property.Value
 
                 let sender = exactServiceBusSenders.GetOrAdd(settings.TopicName, (fun topicName -> serviceBusClient.Value.CreateSender topicName))
                 do! sender.SendMessageAsync(message, cancellationToken)
@@ -412,11 +354,7 @@ module Services =
                      (Environment.GetEnvironmentVariable RepositoryIdVariable
                       |> Option.ofObj
                       |> Option.defaultValue String.Empty)
-                         .Split(
-                             ';',
-                             StringSplitOptions.RemoveEmptyEntries
-                             ||| StringSplitOptions.TrimEntries
-                         )
+                         .Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
                      |> Array.choose (fun entry ->
                          let parts = entry.Split('@')
 
@@ -483,10 +421,10 @@ module Services =
                         message.Subject <- "GraceEvent"
                         message.CorrelationId <- metadata.CorrelationId
                         message.MessageId <- $"{metadata.CorrelationId}-{getCurrentInstant().ToUnixTimeMilliseconds()}" //Guid.NewGuid().ToString("N")
-                        message.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName graceEvent
+                        message.ApplicationProperties["graceEventType"] <- getDiscriminatedUnionFullName graceEvent
 
                         for kvp in metadata.Properties do
-                            message.ApplicationProperties[ kvp.Key ] <- kvp.Value
+                            message.ApplicationProperties[kvp.Key] <- kvp.Value
 
                         BranchDeletionSendFault.throwIfRefused graceEvent metadata
                         do! serviceBusSender.Value.SendMessageAsync(message)
@@ -499,8 +437,7 @@ module Services =
                         )
 
                         return true
-                    with
-                    | ex ->
+                    with ex ->
                         log.LogError(
                             ex,
                             "{CurrentInstant}: Failed publishing GraceEvent via Azure Service Bus. CorrelationId: {CorrelationId}; EventType: {EventType}.",
@@ -544,50 +481,24 @@ module Services =
         }
         :> Task
 
-    /// Prints a Cosmos DB QueryDefinition with parameters replaced for easier debugging.
-    let printQueryDefinition (queryDefinition: QueryDefinition) =
-        let sb = stringBuilderPool.Get()
-
-        try
-            sb.Append(queryDefinition.QueryText) |> ignore
-
-            queryDefinition.GetQueryParameters()
-            |> Seq.iter (fun struct (name, value: obj) ->
-                match value with
-                | :? int64 as intValue -> sb.Replace(name, $"{intValue}")
-                | :? int as intValue -> sb.Replace(name, $"{intValue}")
-                | :? double as doubleValue -> sb.Replace(name, $"{doubleValue}")
-                | :? bool as boolValue -> sb.Replace(name, $"{boolValue.ToString().ToLower()}")
-                | :? single as floatValue -> sb.Replace(name, $"{floatValue}")
-                | :? Guid as guidValue -> sb.Replace(name, $"\"{guidValue}\"")
-                | _ -> sb.Replace(name, $"\"{value}\"")
-                |> ignore)
-
-            // Replaces any leading spaces or tabs at the start of each line with four spaces (multiline) and then trims leading/trailing whitespace from the entire multi-line string.
-            let trimmedSql =
-                Regex
-                    .Replace(sb.ToString(), @"(?m)^[ \t]+", "    ")
-                    .Trim()
-
-            trimmedSql
-        finally
-            stringBuilderPool.Return sb
-
     /// Custom QueryRequestOptions that requests Index Metrics only in DEBUG build.
     let queryRequestOptions = QueryRequestOptions()
 #if DEBUG
     queryRequestOptions.PopulateIndexMetrics <- true
 #endif
 
+    /// The first page's options for readers that want only the newest qualifying Reference, which is nearly always among
+    /// the first few rows.
+    let private latestReferenceFirstPageOptions =
+        let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
+        options.MaxItemCount <- Nullable 10
+        options
+
     /// Copy paging and diagnostics settings and route by the Repository and Reference prefix shared by these queries.
     let internal routeToRepositoryPartition (options: QueryRequestOptions) (repositoryId: RepositoryId) =
         let routed = options.ShallowCopy() :?> QueryRequestOptions
 
-        routed.PartitionKey <-
-            PartitionKeyBuilder()
-                .Add(string repositoryId)
-                .Add(StateName.Reference)
-                .Build()
+        routed.PartitionKey <- PartitionKeyBuilder().Add(string repositoryId).Add(StateName.Reference).Build()
 
         routed
 
@@ -637,11 +548,7 @@ module Services =
 
             let routed = options.ShallowCopy() :?> QueryRequestOptions
 
-            routed.PartitionKey <-
-                PartitionKeyBuilder()
-                    .Add(string repositoryId)
-                    .Add(StateName.AccessControl)
-                    .Build()
+            routed.PartitionKey <- PartitionKeyBuilder().Add(string repositoryId).Add(StateName.AccessControl).Build()
 
             use iterator = container.GetItemQueryIterator<string>(query, requestOptions = routed)
             let branchIds = HashSet<BranchId>()
@@ -653,10 +560,7 @@ module Services =
                     match scopeKey.Split(':') with
                     | [| "branch"; _; _; scopeRepositoryId; scopeBranchId |] ->
                         match Guid.TryParse scopeRepositoryId, Guid.TryParse scopeBranchId with
-                        | (true, actualRepositoryId), (true, branchId) when
-                            actualRepositoryId = repositoryId
-                            && branchId <> Guid.Empty
-                            ->
+                        | (true, actualRepositoryId), (true, branchId) when actualRepositoryId = repositoryId && branchId <> Guid.Empty ->
                             branchIds.Add branchId |> ignore
                         | _ -> invalidOp "AccessControl query returned an invalid Branch scope for the Repository."
                     | _ -> invalidOp "AccessControl query returned an invalid Branch scope."
@@ -720,8 +624,18 @@ module Services =
                 let blobClient = containerClient.GetBlobClient(blobPath)
                 let! deleted = blobClient.DeleteIfExistsAsync()
                 return Ok deleted.Value
-            with
-            | ex -> return Error(GraceError.Create $"Artifact payload could not be deleted from object storage: {ex.Message}" correlationId)
+            with ex ->
+                return Error(GraceError.Create $"Artifact payload could not be deleted from object storage: {ex.Message}" correlationId)
+        }
+
+    /// Reads one Artifact Blob's stored length with a single properties request. This doesn't use getContainerClient, because
+    /// that also reads the Owner and Organization and tries to create the container when its client isn't cached.
+    let readArtifactBlobLength (repositoryId: RepositoryId) (blobPath: string) (cancellationToken: CancellationToken) =
+        task {
+            let containerClient = createBlobContainerClientFromEndpoint $"{repositoryId}"
+            let blobClient = containerClient.GetBlobClient(blobPath)
+            let! properties = blobClient.GetPropertiesAsync(cancellationToken = cancellationToken)
+            return properties.Value.ContentLength
         }
 
     /// Gets an Azure Blob Storage client instance for the given repository and file version.
@@ -745,7 +659,7 @@ module Services =
         task {
             match StoragePoolRouting.validateShard correlationId shard with
             | Error error -> return Error error
-            | Ok () ->
+            | Ok() ->
                 let key = $"CasCon:{shard.StorageAccountName}-{shard.StorageContainerName}"
 
                 let! blobContainerClient =
@@ -761,16 +675,6 @@ module Services =
                     )
 
                 return Ok blobContainerClient
-        }
-
-    /// Returns azure content block client data from Services storage or actor state.
-    let getAzureContentBlockClient (route: StoragePoolRouting.StoragePoolRoute) (contentBlockAddress: ContentBlockAddress) correlationId =
-        task {
-            let objectKey = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey contentBlockAddress)
-
-            match! getCasContainerClient route.Shard correlationId with
-            | Error error -> return Error error
-            | Ok containerClient -> return Ok(containerClient.GetBlockBlobClient objectKey)
         }
 
     /// Returns azure content block client for placement data from Services storage or actor state.
@@ -795,7 +699,7 @@ module Services =
         | Ok decodedBlock ->
             match ContentBlockFormat.validateAddress contentBlockAddress decodedBlock with
             | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-            | Ok () -> Ok decodedBlock
+            | Ok() -> Ok decodedBlock
 
     /// Implements content block payloads are equivalent for staged and existing content blocks.
     let private contentBlockPayloadsAreEquivalent (expected: ContentBlockFormat.DecodedContentBlock) (actual: ContentBlockFormat.DecodedContentBlock) =
@@ -821,8 +725,7 @@ module Services =
                 | Ok blobClient ->
                     let! downloadResult = blobClient.DownloadContentAsync()
                     return Ok(downloadResult.Value.Content.ToArray(), Some(downloadResult.Value.Details.ETag.ToString()))
-            with
-            | :? RequestFailedException as ex ->
+            with :? RequestFailedException as ex ->
                 return Error(GraceError.Create $"ContentBlock payload could not be read from object storage: {ex.Message}" correlationId)
         }
 
@@ -856,9 +759,10 @@ module Services =
                     | :? RequestFailedException as ex when isExistingBlobConflict ex ->
                         match! readContentBlockPayloadFromPlacement placement correlationId with
                         | Error error -> return Error error
-                        | Ok (existing, tag) ->
-                            match decodeContentBlockPayload address existing correlationId, decodeContentBlockPayload address confirmation.Payload correlationId
-                                with
+                        | Ok(existing, tag) ->
+                            match
+                                decodeContentBlockPayload address existing correlationId, decodeContentBlockPayload address confirmation.Payload correlationId
+                            with
                             | Error error, _ ->
                                 return
                                     Error(
@@ -897,27 +801,25 @@ module Services =
                 | Ok blobClient ->
                     let! deleted = blobClient.DeleteIfExistsAsync()
                     return Ok deleted.Value
-            with
-            | :? RequestFailedException as ex ->
+            with :? RequestFailedException as ex ->
                 return Error(GraceError.Create $"ContentBlock payload could not be deleted from object storage: {ex.Message}" correlationId)
         }
 
     /// Deletes upload session staging payloads for route data from Services storage.
     let deleteUploadSessionStagingPayloadsForRoute (route: StoragePoolRouting.StoragePoolRoute) (session: UploadSessionDto) correlationId =
         task {
-            if session.UploadSessionId = UploadSessionId.Empty
-               || session.RepositoryId = RepositoryId.Empty
-               || isNull session.BlockUploadIntents
-               || session.BlockUploadIntents.Length = 0 then
+            if
+                session.UploadSessionId = UploadSessionId.Empty
+                || session.RepositoryId = RepositoryId.Empty
+                || isNull session.BlockUploadIntents
+                || session.BlockUploadIntents.Length = 0
+            then
                 return Ok 0
             else
                 let distinctAddresses =
                     session.BlockUploadIntents
                     |> Array.choose (fun intent ->
-                        if
-                            isNull (box intent)
-                            || String.IsNullOrWhiteSpace intent.ContentBlockAddress
-                        then
+                        if isNull (box intent) || String.IsNullOrWhiteSpace intent.ContentBlockAddress then
                             None
                         else
                             Some intent.ContentBlockAddress)
@@ -927,12 +829,13 @@ module Services =
                 let mutable firstError = None
                 let mutable index = 0
 
-                while index < distinctAddresses.Length
-                      && firstError.IsNone do
+                while index < distinctAddresses.Length && firstError.IsNone do
                     let placement = getContentBlockStagingPlacement route session.RepositoryId session.UploadSessionId distinctAddresses[index] None
 
                     match! deleteAzureContentBlockPlacementIfExists placement correlationId with
-                    | Ok deleted -> if deleted then deletedCount <- deletedCount + 1
+                    | Ok deleted ->
+                        if deleted then
+                            deletedCount <- deletedCount + 1
                     | Error error -> firstError <- Some error
 
                     index <- index + 1
@@ -945,22 +848,17 @@ module Services =
     /// Deletes upload session staging payloads data from Services storage.
     let deleteUploadSessionStagingPayloads (session: UploadSessionDto) correlationId =
         task {
-            if session.UploadSessionId = UploadSessionId.Empty
-               || session.RepositoryId = RepositoryId.Empty
-               || isNull session.BlockUploadIntents
-               || session.BlockUploadIntents.Length = 0 then
+            if
+                session.UploadSessionId = UploadSessionId.Empty
+                || session.RepositoryId = RepositoryId.Empty
+                || isNull session.BlockUploadIntents
+                || session.BlockUploadIntents.Length = 0
+            then
                 return Ok 0
             else
                 match resolveUploadSessionStoragePoolRoute session.RepositoryId session.StoragePoolId correlationId with
                 | Error error -> return Error error
                 | Ok route -> return! deleteUploadSessionStagingPayloadsForRoute route session correlationId
-        }
-
-    /// Returns azure blob client for file version data from Services storage or actor state.
-    let getAzureBlobClientForFileVersion (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
-        task {
-            let blobName = StorageKeys.wholeFileContentObjectKey fileVersion
-            return! getAzureBlobClient repositoryDto blobName correlationId
         }
 
     /// Returns readable whole file content object key data from Services storage or actor state.
@@ -1052,7 +950,7 @@ module Services =
         task {
             match StoragePoolRouting.validateShard correlationId route.Shard with
             | Error error -> return Error error
-            | Ok () when
+            | Ok() when
                 not AzureEnvironment.useManagedIdentityForStorage
                 && not (StoragePoolRouting.sharedKeyCanSignShard route.Shard)
                 ->
@@ -1062,7 +960,7 @@ module Services =
                             $"StorageShard '{route.Shard.StorageAccountName}/{route.Shard.StorageContainerName}' cannot be signed with the configured shared-key account '{AzureEnvironment.storageEndpoints.AccountName}'. Configure managed identity for cross-account CAS SAS."
                             correlationId
                     )
-            | Ok () ->
+            | Ok() ->
                 match! getCasContainerClient route.Shard correlationId with
                 | Error error -> return Error error
                 | Ok blobContainerClient ->
@@ -1128,15 +1026,6 @@ module Services =
                     return Ok(UriWithSharedAccessSignature($"{sasUri}"))
         }
 
-    let createAzureContentBlockSasUri
-        (route: StoragePoolRouting.StoragePoolRoute)
-        (contentBlockAddress: ContentBlockAddress)
-        (permission: BlobSasPermissions)
-        (correlationId: CorrelationId)
-        =
-        let objectKey = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey contentBlockAddress)
-        createAzureContentBlockSasUriForObjectKey route objectKey permission correlationId
-
     let azureBlobReadPermissions = BlobSasPermissions.Read
 
     /// Gets a full Uri, including shared access signature, for reading from the object storage provider.
@@ -1165,9 +1054,7 @@ module Services =
          ||| BlobSasPermissions.Tag
          ||| BlobSasPermissions.Read)
 
-    let azureBlobCreatePermissions =
-        (BlobSasPermissions.Create
-         ||| BlobSasPermissions.Write)
+    let azureBlobCreatePermissions = (BlobSasPermissions.Create ||| BlobSasPermissions.Write)
 
     /// Gets a full Uri, including shared access signature, for writing from the object storage provider.
     let getUriWithWriteSharedAccessSignature (repositoryDto: RepositoryDto) (blobName: string) (correlationId: CorrelationId) =
@@ -1181,18 +1068,6 @@ module Services =
             | ObjectStorageProvider.Unknown -> return UriWithSharedAccessSignature(String.Empty)
         }
 
-    /// Gets a full Uri, including shared access signature, for creating a new blob without granting overwrite permission.
-    let getUriWithCreateSharedAccessSignature (repositoryDto: RepositoryDto) (blobName: string) (correlationId: CorrelationId) =
-        task {
-            match repositoryDto.ObjectStorageProvider with
-            | AWSS3 -> return UriWithSharedAccessSignature(String.Empty)
-            | AzureBlobStorage ->
-                let! sas = createAzureBlobSasUri repositoryDto blobName azureBlobCreatePermissions correlationId
-                return sas
-            | GoogleCloudStorage -> return UriWithSharedAccessSignature(String.Empty)
-            | ObjectStorageProvider.Unknown -> return UriWithSharedAccessSignature(String.Empty)
-        }
-
     /// Gets a full Uri, including shared access signature, for writing from the object storage provider.
     let getUriWithWriteSharedAccessSignatureForFileVersion (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
         task {
@@ -1200,82 +1075,111 @@ module Services =
             return! getUriWithWriteSharedAccessSignature repositoryDto blobName correlationId
         }
 
-    /// Checks whether an owner name exists in the system.
-    let ownerNameExists (ownerName: string) cacheResultIfNotFound (correlationId: CorrelationId) =
+    /// Only the current Owner name resolves. Owners never fall back to their created names.
+    let internal ownerNames (events: OwnerEvent array) =
+        let owner =
+            events
+            |> Array.fold (fun dto event -> OwnerDto.UpdateDto event dto) OwnerDto.Default
+
+        owner.OwnerId, owner.OwnerName, (None: string option)
+
+    /// Keep the created Organization name separate so it cannot displace a current holder.
+    let internal organizationNames (events: OrganizationEvent array) =
+        let organization =
+            events
+            |> Array.fold (fun dto event -> OrganizationDto.UpdateDto event dto) OrganizationDto.Default
+
+        organization.OrganizationId, organization.OrganizationName, createdOrganizationName events
+
+    /// Only the created and last saved Repository names can resolve.
+    let internal repositoryNames (events: RepositoryEvent array) =
+        let repository =
+            events
+            |> Array.fold (fun dto event -> RepositoryDto.UpdateDto event dto) RepositoryDto.Default
+
+        repository.RepositoryId, repository.RepositoryName, createdRepositoryName events
+
+    /// Empty pages and created-name matches can precede the current holder. Only return a fallback after the last page.
+    let internal findNameHolder (name: string) hasMore (readPage: unit -> Task<seq<Guid * string * string option>>) =
         task {
-            let ownerNameActorProxy = OwnerName.CreateActorProxy ownerName correlationId
+            /// Use the same comparison for current and created names.
+            let matches (candidate: string) = String.Equals(candidate, name, StringComparison.OrdinalIgnoreCase)
 
-            match! ownerNameActorProxy.GetOwnerId correlationId with
-            | Some ownerId -> return true
-            | None ->
-                // Check if the owner name exists in the database.
-                // If it does, we need to add it to the memoryCache, and store the ownerId in the OwnerNameActor.
-                // If it does not, we need to add it to the memoryCache with a false value.
-                // We have to call into Actor storage to get the OwnerId.
-                match actorStateStorageProvider with
-                | Unknown -> return false
-                | AzureCosmosDb ->
-                    let owners = List<OwnerDto>()
+            let mutable current = None
+            let mutable fallback = None
 
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT c.State
-                            FROM c
-                            WHERE (STRINGEQUALS(c.State[0].Event.created.ownerName, @ownerName, true)
-                                OR STRINGEQUALS(c.State[0].Event.setName.ownerName, @ownerName, true))
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
-                            .WithParameter("@ownerName", ownerName)
-                            .WithParameter("@grainType", StateName.Owner)
-                            .WithParameter("@partitionKey", StateName.Owner)
+            while current.IsNone && hasMore () do
+                let! page = readPage ()
 
-                    //logToConsole $"QueryDefinition in ownerNameExists:{Environment.NewLine}{printQueryDefinition queryDefinition}"
+                for id, currentName, createdName in page do
+                    if current.IsNone && matches currentName then
+                        current <- Some id
+                    elif fallback.IsNone && Option.exists matches createdName then
+                        fallback <- Some id
 
-                    let iterator =
-                        DefaultRetryPolicy.Execute (fun () ->
-                            cosmosContainer.GetItemQueryIterator<OwnerEventValue>(queryDefinition, requestOptions = queryRequestOptions))
+            return current |> Option.orElse fallback
+        }
 
-                    while iterator.HasMoreResults do
-                        let! result = iterator.ReadNextAsync()
-                        let ownersThatMatchName = result.Resource
+    /// Consume one query iterator, folding only the candidate histories returned by each page.
+    let private storedNameHolder name (iterator: FeedIterator<'T>) names =
+        findNameHolder name (fun () -> iterator.HasMoreResults) (fun () ->
+            task {
+                let! page = iterator.ReadNextAsync()
+                return page.Resource |> Seq.map names
+            })
 
-                        ownersThatMatchName
-                        |> Seq.iter (fun eventsForOneOwner ->
-                            let ownerDto =
-                                eventsForOneOwner.State
-                                |> Seq.fold (fun ownerDto ownerEvent -> ownerDto |> OwnerDto.UpdateDto ownerEvent) OwnerDto.Default
+    /// Read the Owner name grain or rebuild it from saved events under the same key used by a rename.
+    let private lookupOwnerIdByName (ownerName: string) (correlationId: CorrelationId) =
+        lookupUnderNameGate nameLookupGate [ ownerNameKey ownerName ] (fun () ->
+            task {
+                let actor = OwnerName.CreateActorProxy ownerName correlationId
+                let! cached = actor.GetOwnerId correlationId
 
-                            owners.Add(ownerDto))
+                let! holder =
+                    task {
+                        match cached, actorStateStorageProvider with
+                        | Some _, _ -> return cached
+                        | None, AzureCosmosDb ->
+                            let queryDefinition =
+                                QueryDefinition(
+                                    """
+                                    SELECT c.State
+                                    FROM c
+                                    WHERE (STRINGEQUALS(c.State[0].Event.created.ownerName, @ownerName, true)
+                                        OR EXISTS (SELECT VALUE e FROM e IN c.State WHERE STRINGEQUALS(e.Event.nameSet, @ownerName, true)))
+                                        AND c.PartitionKey2 = @grainType
+                                        AND c.PartitionKey = @partitionKey
+                                    """
+                                )
+                                    .WithParameter("@ownerName", ownerName)
+                                    .WithParameter("@grainType", StateName.Owner)
+                                    .WithParameter("@partitionKey", StateName.Owner)
 
-                    let ownerWithName =
-                        owners.FirstOrDefault(
-                            (fun owner -> String.Equals(owner.OwnerName, ownerName, StringComparison.InvariantCultureIgnoreCase)),
-                            OwnerDto.Default
-                        )
+                            use iterator =
+                                DefaultRetryPolicy.Execute(fun () ->
+                                    cosmosContainer.GetItemQueryIterator<OwnerEventValue>(queryDefinition, requestOptions = queryRequestOptions))
 
-                    if String.IsNullOrEmpty(ownerWithName.OwnerName) then
-                        logToConsole $"Did not find ownerId using OwnerName {ownerName}. cacheResultIfNotFound: {cacheResultIfNotFound}."
-                        // We didn't find the OwnerId, so add this OwnerName to the MemoryCache and indicate that we have already checked.
-                        //use newCacheEntry =
-                        //    memoryCache.CreateEntry(
-                        //        $"OwN:{ownerName}",
-                        //        Value = MemoryCache.EntityDoesNotExist,
-                        //        AbsoluteExpirationRelativeToNow = MemoryCache.DefaultExpirationTime
-                        //    )
-                        return false
-                    else
-                        // Add this OwnerName and OwnerId to the MemoryCache.
-                        memoryCache.CreateOwnerNameEntry ownerName ownerWithName.OwnerId
-                        memoryCache.CreateOwnerIdEntry ownerWithName.OwnerId MemoryCache.Exists
+                            return! storedNameHolder ownerName iterator (fun row -> ownerNames row.State)
+                        | None, _ -> return None
+                    }
 
-                        // Set the OwnerId in the OwnerName actor.
-                        do! ownerNameActorProxy.SetOwnerId ownerWithName.OwnerId correlationId
-                        return true
-                | MongoDB -> return false
+                match holder with
+                | Some ownerId ->
+                    if cached.IsNone then
+                        do! actor.SetOwnerId ownerId correlationId
 
+                    memoryCache.CreateOwnerNameEntry ownerName ownerId
+                    memoryCache.CreateOwnerIdEntry ownerId MemoryCache.Exists
+                | None -> ()
+
+                return holder
+            })
+
+    /// An Owner may change the case of its own name. Creation excludes no Owner.
+    let ownerNameExists (excludedOwnerId: OwnerId option) ownerName correlationId =
+        task {
+            let! holder = lookupOwnerIdByName ownerName correlationId
+            return holder.IsSome && holder <> excludedOwnerId
         }
 
     /// Checks whether an organization has been deleted by querying the actor, and updates the MemoryCache with the result.
@@ -1316,10 +1220,7 @@ module Services =
         task {
             let mutable ownerGuid = Guid.Empty
 
-            if
-                not <| String.IsNullOrEmpty(ownerId)
-                && Guid.TryParse(ownerId, &ownerGuid)
-            then
+            if not <| String.IsNullOrEmpty(ownerId) && Guid.TryParse(ownerId, &ownerGuid) then
                 // Check if we have this owner id in MemoryCache.
                 match memoryCache.GetOwnerIdEntry ownerGuid with
                 | Some value ->
@@ -1339,28 +1240,8 @@ module Services =
                     memoryCache.CreateOwnerIdEntry ownerGuid MemoryCache.Exists
                     return Some $"{ownerGuid}"
                 | None ->
-                    // Check if we have an active OwnerName actor with a cached result.
-                    let ownerNameActorProxy = OwnerName.CreateActorProxy ownerName correlationId
-
-                    match! ownerNameActorProxy.GetOwnerId correlationId with
-                    | Some ownerId ->
-                        // Add this OwnerName and OwnerId to the MemoryCache.
-                        memoryCache.CreateOwnerNameEntry ownerName ownerId
-                        memoryCache.CreateOwnerIdEntry ownerGuid MemoryCache.Exists
-
-                        return Some $"{ownerId}"
-                    | None ->
-                        let! nameExists = ownerNameExists ownerName true correlationId
-
-                        if nameExists then
-                            // We have already checked and the owner exists.
-                            match memoryCache.GetOwnerNameEntry ownerName with
-                            | Some ownerGuid -> return Some $"{ownerGuid}"
-                            | None -> // This should never happen, because we just populated the cache in ownerNameExists.
-                                return None
-                        else
-                            // The owner name does not exist.
-                            return None
+                    let! holder = lookupOwnerIdByName ownerName correlationId
+                    return holder |> Option.map string
         }
 
     /// Checks whether an organization is deleted by querying the actor, and updates the MemoryCache with the result.
@@ -1412,13 +1293,11 @@ module Services =
 
     /// Stop after the first row or the final empty page.
     let private firstStoredRow (iterator: FeedIterator<'T>) =
-        firstQueryRow
-            (fun () -> iterator.HasMoreResults)
-            (fun () ->
-                task {
-                    let! page = iterator.ReadNextAsync()
-                    return page.Resource
-                })
+        firstQueryRow (fun () -> iterator.HasMoreResults) (fun () ->
+            task {
+                let! page = iterator.ReadNextAsync()
+                return page.Resource
+            })
 
     /// Looks up an organization name under an owner, past the MemoryCache: in its OrganizationName actor, then in storage,
     ///   and publishes what it finds. Callers hold the name's gate; see resolveOrganizationId.
@@ -1441,9 +1320,10 @@ module Services =
                     let queryDefinition =
                         QueryDefinition(
                             """
-                                SELECT c.State[0].Event.created.organizationId AS OrganizationId
+                                SELECT c.State
                                 FROM c
-                                WHERE STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
+                                WHERE (STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
+                                    OR EXISTS (SELECT VALUE e FROM e IN c.State WHERE STRINGEQUALS(e.Event.nameSet, @organizationName, true)))
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
@@ -1454,26 +1334,16 @@ module Services =
                             .WithParameter("@grainType", StateName.Organization)
                             .WithParameter("@partitionKey", StateName.Organization)
 
-                    use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationIdRecord>(queryDefinition))
+                    use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition))
+                    let! holder = storedNameHolder organizationName iterator (fun row -> organizationNames row.State)
 
-                    let! row = firstStoredRow iterator
-
-                    match row with
+                    match holder with
                     | None -> return None
-                    | Some value ->
-                        let organizationId = value.organizationId
-
-                        if String.IsNullOrEmpty(organizationId) then
-                            // We didn't find the OrganizationId. The miss isn't cached; see resolveOrganizationId.
-                            return None
-                        else
-                            // Add this OrganizationName and OrganizationId to the MemoryCache.
-                            let organizationGuid = Guid.Parse(organizationId)
-                            memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid
-                            memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
-
-                            do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
-                            return Some organizationId
+                    | Some organizationGuid ->
+                        memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid
+                        memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
+                        do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
+                        return Some $"{organizationGuid}"
                 | MongoDB -> return None
         }
 
@@ -1508,18 +1378,13 @@ module Services =
                     // Hold the name's gate from the lookup through publishing, so a physical deletion of this name can't
                     //   run between them and have its ID published again after its cleanup.
                     return!
-                        lookupUnderNameGate
-                            nameLookupGate
-                            [
-                                organizationNameKey ownerId organizationName
-                            ]
-                            (fun () ->
-                                task {
-                                    // Another lookup may have published this name while this one waited.
-                                    match memoryCache.GetOrganizationNameEntry ownerId organizationName with
-                                    | Some organizationGuid -> return Some $"{organizationGuid}"
-                                    | None -> return! lookupOrganizationIdByName ownerId organizationName correlationId
-                                })
+                        lookupUnderNameGate nameLookupGate [ organizationNameKey ownerId organizationName ] (fun () ->
+                            task {
+                                // Another lookup may have published this name while this one waited.
+                                match memoryCache.GetOrganizationNameEntry ownerId organizationName with
+                                | Some organizationGuid -> return Some $"{organizationGuid}"
+                                | None -> return! lookupOrganizationIdByName ownerId organizationName correlationId
+                            })
         }
 
     /// Reads the owner and organization Grace recorded for a repository, from the repository's own record. None means no
@@ -1578,10 +1443,7 @@ module Services =
             let repositoryGuid = Guid.Parse(repositoryId)
 
             match! getRecordedRepositoryScope repositoryGuid correlationId with
-            | Some (recordedOwnerId, recordedOrganizationId) when
-                recordedOwnerId = ownerId
-                && recordedOrganizationId = organizationId
-                ->
+            | Some(recordedOwnerId, recordedOrganizationId) when recordedOwnerId = ownerId && recordedOrganizationId = organizationId ->
                 memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
                 return Some repositoryGuid
             | _ -> return None
@@ -1607,9 +1469,10 @@ module Services =
                     let queryDefinition =
                         QueryDefinition(
                             """
-                                SELECT c.State[0].Event.created.repositoryId AS RepositoryId
+                                SELECT c.State
                                 FROM c
-                                WHERE STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
+                                WHERE (STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
+                                    OR EXISTS (SELECT VALUE e FROM e IN c.State WHERE STRINGEQUALS(e.Event.nameSet, @repositoryName, true)))
                                     AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     AND c.PartitionKey2 = @grainType
@@ -1620,28 +1483,12 @@ module Services =
                             .WithParameter("@ownerId", ownerId)
                             .WithParameter("@grainType", StateName.Repository)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<RepositoryIdRecord>(queryDefinition)
-                    let mutable repositoryIdString = String.Empty
+                    use iterator = cosmosContainer.GetItemQueryIterator<RepositoryEventValue>(queryDefinition)
+                    let! holder = storedNameHolder repositoryName iterator (fun row -> repositoryNames row.State)
 
-                    // The query searches every partition, and Cosmos can answer it with empty pages before the
-                    // page that holds the match, so read until a match or the last page.
-                    while String.IsNullOrEmpty(repositoryIdString)
-                          && iterator.HasMoreResults do
-                        let! currentResultSet = iterator.ReadNextAsync()
-
-                        repositoryIdString <-
-                            currentResultSet
-                                .FirstOrDefault(
-                                    { repositoryId = String.Empty }
-                                )
-                                .repositoryId
-
-                    if String.IsNullOrEmpty(repositoryIdString) then
-                        // We didn't find the RepositoryId. The miss isn't cached; see resolveRepositoryId.
-                        return None
-                    else
-                        // Add this RepositoryName and RepositoryId to the MemoryCache.
-                        let repositoryId = Guid.Parse(repositoryIdString)
+                    match holder with
+                    | None -> return None
+                    | Some repositoryId ->
                         memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
                         memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
 
@@ -1682,34 +1529,13 @@ module Services =
                     // Hold the name's gate from the lookup through publishing, so a physical deletion of this name can't
                     //   run between them and have its ID published again after its cleanup.
                     return!
-                        lookupUnderNameGate
-                            nameLookupGate
-                            [
-                                repositoryNameKey ownerId organizationId repositoryName
-                            ]
-                            (fun () ->
-                                task {
-                                    // Another lookup may have published this name while this one waited.
-                                    match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
-                                    | Some repositoryGuid -> return Some repositoryGuid
-                                    | None -> return! lookupRepositoryIdByName ownerId organizationId repositoryName correlationId
-                                })
-        }
-
-    /// Checks whether a branch has been deleted by querying the actor, and updates the MemoryCache with the result.
-    let branchIsDeleted (branchId: string) repositoryId correlationId =
-        task {
-            let branchGuid = Guid.Parse(branchId)
-            let branchActorProxy = Branch.CreateActorProxy branchGuid repositoryId correlationId
-
-            let! isDeleted = branchActorProxy.IsDeleted correlationId
-
-            if isDeleted then
-                memoryCache.CreateDeletedBranchIdEntry branchGuid MemoryCache.DoesNotExist
-                return Some branchId
-            else
-                memoryCache.CreateDeletedBranchIdEntry branchGuid MemoryCache.Exists
-                return None
+                        lookupUnderNameGate nameLookupGate [ repositoryNameKey ownerId organizationId repositoryName ] (fun () ->
+                            task {
+                                // Another lookup may have published this name while this one waited.
+                                match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
+                                | Some repositoryGuid -> return Some repositoryGuid
+                                | None -> return! lookupRepositoryIdByName ownerId organizationId repositoryName correlationId
+                            })
         }
 
     /// Checks whether a branch exists by querying the actor, and updates the MemoryCache with the result.
@@ -1794,7 +1620,6 @@ module Services =
                                     .WithParameter("@partitionKey", repositoryId)
 
                             use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
-                            //logToConsole $"QueryDefinition in resolveBranchId:{Environment.NewLine}{printQueryDefinition queryDefinition}"
 
                             let! row = firstStoredRow iterator
 
@@ -1821,27 +1646,27 @@ module Services =
                         | MongoDB -> return None
         }
 
-    /// Creates a CosmosDB SQL WHERE clause that includes or excludes deleted entities.
-    let includeDeletedEntitiesClause includeDeletedEntities =
+    /// Exclude children with more logical deletes than undeletes before Cosmos applies TOP.
+    let private childVisibilityClause (undeletedCondition: string) includeDeletedEntities =
         if includeDeletedEntities then
-            // If includeDeletedEntities is true, we don't need to filter out deleted entities.
             String.Empty
         else
-            // We're checking to see if:
-            //  (count of logicalDeletes) = (count of undeletes)
-            //
-            //  Usually, of course, both counts are 0, but it's not as simple as checking if there's a delete event.
-            //  We can tell if an entity is deleted by checking those counts.
-            """
+            $"""
             AND (
             (SELECT VALUE COUNT(1)
                 FROM c JOIN e in c.State
                 WHERE IS_DEFINED(e.Event.logicalDeleted)) <=
             (SELECT VALUE COUNT(1)
                 FROM c JOIN e in c.State
-                WHERE IS_DEFINED(e.Event.undeleted))
+                WHERE {undeletedCondition})
             )
             """
+
+    /// Preserve the existing Branch queries, including child discovery during Branch deletion.
+    let includeDeletedEntitiesClause includeDeletedEntities = childVisibilityClause "IS_DEFINED(e.Event.undeleted)" includeDeletedEntities
+
+    /// Organization and Repository store the fieldless Undeleted case as the string "undeleted".
+    let private organizationOrRepositoryClause includeDeletedEntities = childVisibilityClause "e.Event = 'undeleted'" includeDeletedEntities
 
     /// Gets a list of organizations for the specified owner.
     let getOrganizations (ownerId: OwnerId) (maxCount: int) includeDeleted =
@@ -1864,7 +1689,7 @@ module Services =
                                 WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
-                                    {includeDeletedEntitiesClause includeDeleted}
+                                    {organizationOrRepositoryClause includeDeleted}
                                 """
                             )
                                 .WithParameter("@maxCount", maxCount)
@@ -1877,11 +1702,9 @@ module Services =
                         while iterator.HasMoreResults do
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let eventsForAllOrganizations = results.Resource
 
@@ -1890,23 +1713,21 @@ module Services =
                                 let organizationDto =
                                     eventsForOneOrganization.State
                                     |> Seq.fold
-                                        (fun organizationDto organizationEvent ->
-                                            organizationDto
-                                            |> OrganizationDto.UpdateDto organizationEvent)
+                                        (fun organizationDto organizationEvent -> organizationDto |> OrganizationDto.UpdateDto organizationEvent)
                                         OrganizationDto.Default
 
                                 organizations.Add(organizationDto))
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            (indexMetrics.Length >= 2)
+                            && (requestCharge.Length >= 2)
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
                 finally
@@ -1914,70 +1735,54 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
-            return
-                organizations
-                    .OrderBy(fun o -> o.OrganizationName)
-                    .ToArray()
+            return organizations.OrderBy(fun o -> o.OrganizationName).ToArray()
         }
 
-    /// Checks if the specified organization name is unique for the specified owner.
-    let organizationNameIsUnique<'T> (ownerId: string) (organizationName: string) (correlationId: CorrelationId) =
+    /// Checks the current name of each Organization under this Owner, including logically deleted Organizations.
+    let organizationNameIsUnique<'T> (ownerId: string) (organizationName: string) (renamingId: OrganizationId option) (correlationId: CorrelationId) =
         task {
             match actorStateStorageProvider with
             | Unknown -> return Ok false
             | AzureCosmosDb ->
                 try
-                    let organizations = List<OrganizationDto>()
-
+                    // The first event identifies the Owner, but later NameSet events can replace the created name.
                     let queryDefinition =
                         QueryDefinition(
                             """
                             SELECT c.State
                             FROM c
-                            WHERE (STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
-                                OR STRINGEQUALS(c.State[0].Event.setName.organizationName, @organizationName, true))
-                                AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                            WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                 AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
-                            .WithParameter("@organizationName", organizationName)
                             .WithParameter("@ownerId", ownerId)
                             .WithParameter("@grainType", StateName.Organization)
                             .WithParameter("@partitionKey", StateName.Organization)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
 
-                    while iterator.HasMoreResults do
-                        let! result = iterator.ReadNextAsync()
-                        let eventsForAllOrganizations = result.Resource
+                    options.PartitionKey <- PartitionKeyBuilder().Add(StateName.Organization).Add(StateName.Organization).Build()
 
-                        eventsForAllOrganizations
-                        |> Seq.iter (fun eventsForOneOrganization ->
-                            let organizationDto =
-                                eventsForOneOrganization.State
-                                |> Seq.fold
-                                    (fun organizationDto organizationEvent ->
-                                        organizationDto
-                                        |> OrganizationDto.UpdateDto organizationEvent)
-                                    OrganizationDto.Default
+                    use iterator = cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition, requestOptions = options)
+                    let mutable held = false
 
-                            organizations.Add(organizationDto))
+                    while not held && iterator.HasMoreResults do
+                        let! page = iterator.ReadNextAsync()
 
-                    let organizationWithName =
-                        organizations.FirstOrDefault(
-                            (fun o -> String.Equals(o.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase)),
-                            OrganizationDto.Default
-                        )
+                        held <-
+                            page.Resource
+                            |> Seq.exists (fun history ->
+                                let current =
+                                    history.State
+                                    |> Array.fold (fun dto event -> OrganizationDto.UpdateDto event dto) OrganizationDto.Default
 
-                    if String.IsNullOrEmpty(organizationWithName.OrganizationName) then
-                        // The organization name is unique.
-                        return Ok true
-                    else
-                        // The organization name is not unique.
-                        return Ok false
-                with
-                | ex -> return Error $"{ExceptionResponse.Create ex}"
+                                not (renamingId |> Option.contains current.OrganizationId)
+                                && String.Equals(current.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase))
+
+                    return Ok(not held)
+                with ex ->
+                    return Error $"{ExceptionResponse.Create ex}"
             | MongoDB -> return Ok false
         }
 
@@ -1994,14 +1799,9 @@ module Services =
         |> Seq.exists (fun repositoryEvents ->
             let repositoryDto =
                 repositoryEvents
-                |> Array.fold
-                    (fun repositoryDto repositoryEvent ->
-                        repositoryDto
-                        |> RepositoryDto.UpdateDto repositoryEvent)
-                    RepositoryDto.Default
+                |> Array.fold (fun repositoryDto repositoryEvent -> repositoryDto |> RepositoryDto.UpdateDto repositoryEvent) RepositoryDto.Default
 
-            Some repositoryDto.RepositoryId
-            <> excludedRepositoryId
+            Some repositoryDto.RepositoryId <> excludedRepositoryId
             && String.Equals(repositoryDto.RepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase))
 
     /// Checks whether no repository in the organization other than excludedRepositoryId holds the specified name.
@@ -2019,8 +1819,10 @@ module Services =
                 try
                     let repositoryEventHistories = List<RepositoryEvent array>()
 
-                    // Reads every repository the organization has, deleted ones included, because a stored record's first
-                    // event holds only its created name; the current name is known only after folding all its events.
+                    // Reads every repository the organization has, logically deleted ones included, because a stored record's
+                    // first event holds only its created name; the current name is known only after folding all its events.
+                    // A permanently deleted repository's small record has a blank created name and holds no name, so the
+                    // query leaves it out (#1319).
                     let queryDefinition =
                         QueryDefinition(
                             """
@@ -2028,6 +1830,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                                AND c.State[0].Event.created.repositoryName != ''
                                 AND c.PartitionKey2 = @grainType
                             """
                         )
@@ -2044,8 +1847,8 @@ module Services =
                         |> Seq.iter (fun eventsForOneRepository -> repositoryEventHistories.Add(eventsForOneRepository.State))
 
                     return Ok(not (repositoryNameIsHeld excludedRepositoryId repositoryName repositoryEventHistories))
-                with
-                | ex -> return Error $"{ExceptionResponse.Create ex}"
+                with ex ->
+                    return Error $"{ExceptionResponse.Create ex}"
             | MongoDB -> return Ok false
         }
 
@@ -2084,7 +1887,7 @@ module Services =
                                 FROM c
                                 WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    {includeDeletedEntitiesClause includeDeleted}
+                                    {organizationOrRepositoryClause includeDeleted}
                                     AND c.PartitionKey2 = @grainType
                                 """
                             )
@@ -2098,11 +1901,9 @@ module Services =
                         while iterator.HasMoreResults do
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let eventsForAllRepositories = results.Resource
 
@@ -2111,23 +1912,21 @@ module Services =
                                 let repositoryDto =
                                     eventsForOneRepository.State
                                     |> Array.fold
-                                        (fun repositoryDto repositoryEvent ->
-                                            repositoryDto
-                                            |> RepositoryDto.UpdateDto repositoryEvent)
+                                        (fun repositoryDto repositoryEvent -> repositoryDto |> RepositoryDto.UpdateDto repositoryEvent)
                                         RepositoryDto.Default
 
                                 repositories.Add(repositoryDto))
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            (indexMetrics.Length >= 2)
+                            && (requestCharge.Length >= 2)
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
                 finally
@@ -2135,10 +1934,7 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
-            return
-                repositories
-                    .OrderBy(fun r -> r.RepositoryName)
-                    .ToArray()
+            return repositories.OrderBy(fun r -> r.RepositoryName).ToArray()
         }
 
     /// Coordinates is not deleted reference logic for the Services workflow.
@@ -2188,16 +1984,16 @@ module Services =
         && (referenceDto.Visibility = ResourceVisibility.Public
             || referenceDto.Ownership = ResourceOwnership.RepositoryOwned)
 
-    /// Checks whether a terminal promotion reference can publish public branch/base authority for the supplied workflow.
+    /// Checks whether a PromotionSet may build on a Promotion. Every set builds on what its receiving Branch publishes, so
+    /// the Branch and the set agree on the current Promotion. A private contributor-owned set can also build on its own
+    /// creator's private Promotions.
     let internal terminalPromotionVisibleToPromotionSet (promotionSetDto: Grace.Types.PromotionSet.PromotionSetDto) (referenceDto: ReferenceDto) =
-        isEffectivePromotionBaseCandidate referenceDto
-        && (match referenceDto.Visibility, referenceDto.Ownership, promotionSetDto.Visibility, promotionSetDto.Ownership with
-            | ResourceVisibility.Public, _, _, _ -> true
-            | ResourceVisibility.Private, ResourceOwnership.ContributorOwned, ResourceVisibility.Private, ResourceOwnership.ContributorOwned ->
-                match referenceDto.CreatorUserId, promotionSetDto.CreatorUserId with
-                | Some referenceCreator, Some promotionSetCreator -> referenceCreator = promotionSetCreator
-                | _ -> false
-            | _ -> false)
+        terminalPromotionCanPublishBranchAuthority referenceDto
+        || (isEffectivePromotionBaseCandidate referenceDto
+            && promotionSetDto.Visibility = ResourceVisibility.Private
+            && promotionSetDto.Ownership = ResourceOwnership.ContributorOwned
+            && promotionSetDto.CreatorUserId.IsSome
+            && referenceDto.CreatorUserId = promotionSetDto.CreatorUserId)
 
     /// Attempts to load latest effective promotion reference visible to the supplied PromotionSet workflow.
     let internal tryGetLatestEffectivePromotionReferenceForPromotionSet
@@ -2216,9 +2012,7 @@ module Services =
         correlationId
         (row: DirectoryVersionEventValue)
         =
-        if isNull (box row)
-           || isNull row.State
-           || row.State.Length = 0 then
+        if isNull (box row) || isNull row.State || row.State.Length = 0 then
             raise (InvalidDataException "DirectoryVersion source is missing Created data.")
 
         let created =
@@ -2228,10 +2022,12 @@ module Services =
                 | DirectoryVersionEventType.Created directory -> Some directory
                 | _ -> None)
 
-        if created.Length <> 1
-           || (match row.State[0].Event with
-               | DirectoryVersionEventType.Created _ -> false
-               | _ -> true) then
+        if
+            created.Length <> 1
+            || (match row.State[0].Event with
+                | DirectoryVersionEventType.Created _ -> false
+                | _ -> true)
+        then
             raise (InvalidDataException "DirectoryVersion source must start with exactly one Created event.")
 
         let directory =
@@ -2239,13 +2035,15 @@ module Services =
              |> Array.fold (fun dto event -> DirectoryVersionDto.UpdateDto event dto) DirectoryVersionDto.Default)
                 .DirectoryVersion
 
-        if isNull (box directory)
-           || directory.DirectoryVersionId = Guid.Empty
-           || directory.CreatedAt = Constants.DefaultTimestamp
-           || directory.OwnerId <> scope.OwnerId
-           || directory.OrganizationId <> scope.OrganizationId
-           || directory.RepositoryId <> scope.RepositoryId
-           || isNull directory.Files then
+        if
+            isNull (box directory)
+            || directory.DirectoryVersionId = Guid.Empty
+            || directory.CreatedAt = Constants.DefaultTimestamp
+            || directory.OwnerId <> scope.OwnerId
+            || directory.OrganizationId <> scope.OrganizationId
+            || directory.RepositoryId <> scope.RepositoryId
+            || isNull directory.Files
+        then
             raise (InvalidDataException "DirectoryVersion source is incomplete or does not match the requested scope.")
 
         directory.Files
@@ -2266,7 +2064,7 @@ module Services =
             | FileContentReferenceType.FileManifest, Some manifest ->
                 match validateManifest correlationId file manifest with
                 | Error error -> raise (InvalidDataException error.Error)
-                | Ok () -> struct ("manifest", manifest.StoragePoolId, manifest.ManifestAddress), manifest.Size
+                | Ok() -> struct ("manifest", manifest.StoragePoolId, manifest.ManifestAddress), manifest.Size
             | _ -> raise (InvalidDataException "DirectoryVersion contains an inconsistent content reference."))
 
     /// Counts distinct declarations to exhaustion, using the existing manifest validator and caller cancellation.
@@ -2293,9 +2091,7 @@ module Services =
                 while index < rows.Length do
                     cancellationToken.ThrowIfCancellationRequested()
 
-                    use entries =
-                        (directoryVersionDeclarations validateManifest scope correlationId rows[index])
-                            .GetEnumerator()
+                    use entries = (directoryVersionDeclarations validateManifest scope correlationId rows[index]).GetEnumerator()
 
                     while entries.MoveNext() do
                         cancellationToken.ThrowIfCancellationRequested()
@@ -2335,8 +2131,7 @@ module Services =
         requireFields [ "State" ] document
         let state = document.GetProperty "State"
 
-        if state.ValueKind <> JsonValueKind.Array
-           || state.GetArrayLength() = 0 then
+        if state.ValueKind <> JsonValueKind.Array || state.GetArrayLength() = 0 then
             raise (InvalidDataException "DirectoryVersion source is missing Created data.")
 
         let first = state[0]
@@ -2362,14 +2157,7 @@ module Services =
 
         files.EnumerateArray()
         |> Seq.iter (fun file ->
-            requireFields
-                [
-                    "RelativePath"
-                    "Sha256Hash"
-                    "Blake3Hash"
-                    "ContentReference"
-                ]
-                file
+            requireFields [ "RelativePath"; "Sha256Hash"; "Blake3Hash"; "ContentReference" ] file
 
             requireFields [ "ReferenceType"; "Manifest" ] (file.GetProperty "ContentReference")
             let mutable size = Unchecked.defaultof<JsonElement>
@@ -2377,15 +2165,14 @@ module Services =
 
             if
                 file.TryGetProperty("Size", &size)
-                && (size.ValueKind <> JsonValueKind.Number
-                    || not (size.TryGetInt64(&bytes)))
+                && (size.ValueKind <> JsonValueKind.Number || not (size.TryGetInt64(&bytes)))
             then
                 raise (InvalidDataException "DirectoryVersion file Size must be an integer or omitted for zero."))
 
         try
             JsonSerializer.Deserialize<DirectoryVersionEventValue>(document.GetRawText(), Constants.JsonSerializerOptions)
-        with
-        | :? JsonException as error -> raise (InvalidDataException("DirectoryVersion source could not be decoded.", error))
+        with :? JsonException as error ->
+            raise (InvalidDataException("DirectoryVersion source could not be decoded.", error))
 
     /// Enumerates only the configured repository partition and DirectoryVersion grain without provisioning storage.
     let internal readDirectoryVersionSizeFromContainer (container: Container) validateManifest (scope: UsageScope) correlationId cancellationToken =
@@ -2405,11 +2192,7 @@ module Services =
                         task {
                             let! page = iterator.ReadNextAsync token
 
-                            return
-                                page.Resource
-                                |> Seq.map decodeDirectoryVersionSizeDocument
-                                |> Seq.toArray,
-                                iterator.HasMoreResults
+                            return page.Resource |> Seq.map decodeDirectoryVersionSizeDocument |> Seq.toArray, iterator.HasMoreResults
                         })
                     scope
                     correlationId
@@ -2455,19 +2238,12 @@ module Services =
                 let content = description.GetProperty "TextContent"
 
                 if content.ValueKind <> JsonValueKind.Null then
-                    requireFields
-                        [
-                            "TextContentId"
-                            "Blake3Hash"
-                            "Utf8ByteLength"
-                        ]
-                        content
+                    requireFields [ "TextContentId"; "Blake3Hash"; "Utf8ByteLength" ] content
 
         requireFields [ "State" ] document
         let state = document.GetProperty "State"
 
-        if state.ValueKind <> JsonValueKind.Array
-           || state.GetArrayLength() = 0 then
+        if state.ValueKind <> JsonValueKind.Array || state.GetArrayLength() = 0 then
             raise (InvalidDataException "WorkItem source is missing Created data.")
 
         state.EnumerateArray()
@@ -2481,15 +2257,7 @@ module Services =
             let mutable payload = Unchecked.defaultof<JsonElement>
 
             if event.TryGetProperty("created", &payload) then
-                requireFields
-                    [
-                        "workItemId"
-                        "ownerId"
-                        "organizationId"
-                        "repositoryId"
-                        "description"
-                    ]
-                    payload
+                requireFields [ "workItemId"; "ownerId"; "organizationId"; "repositoryId"; "description" ] payload
 
                 requireDescription true (payload.GetProperty "description")
             elif
@@ -2500,8 +2268,8 @@ module Services =
 
         try
             JsonSerializer.Deserialize<Grace.Types.WorkItem.WorkItemEvent array>(state.GetRawText(), Grace.Shared.Constants.JsonSerializerOptions)
-        with
-        | :? JsonException as error -> raise (InvalidDataException("WorkItem source could not be decoded.", error))
+        with :? JsonException as error ->
+            raise (InvalidDataException("WorkItem source could not be decoded.", error))
 
     /// Validates the document's Created authority and returns all retained description references, including superseded content.
     let private textContentDeclarations (scope: UsageScope) (events: Grace.Types.WorkItem.WorkItemEvent array) =
@@ -2520,7 +2288,7 @@ module Services =
             raise (InvalidDataException "WorkItem source must contain exactly one Created event.")
 
         match events[0].Event with
-        | Grace.Types.WorkItem.WorkItemEventType.Created (workItemId, _, ownerId, organizationId, repositoryId, _, _) when
+        | Grace.Types.WorkItem.WorkItemEventType.Created(workItemId, _, ownerId, organizationId, repositoryId, _, _) when
             workItemId <> Guid.Empty
             && ownerId = scope.OwnerId
             && organizationId = scope.OrganizationId
@@ -2532,22 +2300,16 @@ module Services =
         events
         |> Seq.choose (fun event ->
             match event.Event with
-            | Grace.Types.WorkItem.WorkItemEventType.Created (_, _, _, _, _, _, description) -> description
+            | Grace.Types.WorkItem.WorkItemEventType.Created(_, _, _, _, _, _, description) -> description
             | Grace.Types.WorkItem.WorkItemEventType.DescriptionSet description ->
-                if
-                    isNull (box description)
-                    || description.TextContent.IsNone
-                then
+                if isNull (box description) || description.TextContent.IsNone then
                     raise (InvalidDataException "A retained description set is missing its TextContent reference.")
 
                 Some description
             | Grace.Types.WorkItem.WorkItemEventType.DescriptionCleared description -> Some description
             | _ -> None)
         |> Seq.map (fun description ->
-            if
-                isNull (box description)
-                || description.DescriptionId = Guid.Empty
-            then
+            if isNull (box description) || description.DescriptionId = Guid.Empty then
                 raise (InvalidDataException "WorkItem source contains an invalid description identity.")
 
             description.TextContent)
@@ -2573,9 +2335,7 @@ module Services =
                 while index < rows.Length do
                     cancellationToken.ThrowIfCancellationRequested()
 
-                    use entries =
-                        (textContentDeclarations scope rows[index])
-                            .GetEnumerator()
+                    use entries = (textContentDeclarations scope rows[index]).GetEnumerator()
 
                     while entries.MoveNext() do
                         cancellationToken.ThrowIfCancellationRequested()
@@ -2625,11 +2385,7 @@ module Services =
                         task {
                             let! page = iterator.ReadNextAsync token
 
-                            return
-                                page.Resource
-                                |> Seq.map decodeTextContentSizeDocument
-                                |> Seq.toArray,
-                                iterator.HasMoreResults
+                            return page.Resource |> Seq.map decodeTextContentSizeDocument |> Seq.toArray, iterator.HasMoreResults
                         })
                     scope
                     cancellationToken
@@ -2669,28 +2425,26 @@ module Services =
             raise (InvalidDataException "Artifact State must be an array.")
 
         for snapshot in state.EnumerateArray() do
-            for name in
-                [
-                    "ArtifactId"
-                    "OwnerId"
-                    "OrganizationId"
-                    "RepositoryId"
-                ] do
+            for name in [ "ArtifactId"; "OwnerId"; "OrganizationId"; "RepositoryId" ] do
                 let value = require name snapshot
                 let mutable id = Guid.Empty
 
-                if value.ValueKind <> JsonValueKind.String
-                   || not (value.TryGetGuid(&id))
-                   || id = Guid.Empty then
+                if
+                    value.ValueKind <> JsonValueKind.String
+                    || not (value.TryGetGuid(&id))
+                    || id = Guid.Empty
+                then
                     raise (InvalidDataException "Artifact source identity is invalid.")
 
             for name in [ "Size"; "CreatedAtUnixTimeTicks" ] do
                 let value = require name snapshot
                 let mutable number = 0L
 
-                if value.ValueKind <> JsonValueKind.Number
-                   || not (value.TryGetInt64(&number))
-                   || (name = "Size" && number < 0L) then
+                if
+                    value.ValueKind <> JsonValueKind.Number
+                    || not (value.TryGetInt64(&number))
+                    || (name = "Size" && number < 0L)
+                then
                     raise (InvalidDataException "Artifact declaration is invalid.")
 
             for name in [ "Event"; "BlobPath" ] do
@@ -2704,20 +2458,20 @@ module Services =
 
         try
             JsonSerializer.Deserialize<Grace.Types.Artifact.ArtifactEvent array>(state.GetRawText(), Constants.JsonSerializerOptions)
-        with
-        | :? JsonException as error -> raise (InvalidDataException("Artifact source could not be decoded.", error))
+        with :? JsonException as error ->
+            raise (InvalidDataException("Artifact source could not be decoded.", error))
 
     /// Projects one surviving stream and rejects a change of identity or scope inside it.
     let internal projectArtifactSize (scope: UsageScope) (events: Grace.Types.Artifact.ArtifactEvent array) =
-        if isNull events then raise (InvalidDataException "Artifact State is missing.")
+        if isNull events then
+            raise (InvalidDataException "Artifact State is missing.")
 
         if events.Length = 0 then
             None
         else
             let first = events[0]
 
-            if first.Event
-               <> Grace.Types.Artifact.ArtifactEventNames.Created then
+            if first.Event <> Grace.Types.Artifact.ArtifactEventNames.Created then
                 raise (InvalidDataException "Artifact stream must start with Created.")
 
             let mutable projected = Grace.Types.Artifact.ArtifactMetadata.Default
@@ -2725,39 +2479,38 @@ module Services =
             for index in 0 .. events.Length - 1 do
                 let snapshot = events[index]
 
-                if snapshot.ArtifactId = Guid.Empty
-                   || snapshot.ArtifactId <> first.ArtifactId
-                   || snapshot.OwnerId <> scope.OwnerId
-                   || snapshot.OrganizationId <> scope.OrganizationId
-                   || snapshot.RepositoryId <> scope.RepositoryId
-                   || snapshot.BlobPath <> first.BlobPath
-                   || snapshot.CreatedAtUnixTimeTicks
-                      <> first.CreatedAtUnixTimeTicks
-                   || snapshot.Size < 0L then
+                if
+                    snapshot.ArtifactId = Guid.Empty
+                    || snapshot.ArtifactId <> first.ArtifactId
+                    || snapshot.OwnerId <> scope.OwnerId
+                    || snapshot.OrganizationId <> scope.OrganizationId
+                    || snapshot.RepositoryId <> scope.RepositoryId
+                    || snapshot.BlobPath <> first.BlobPath
+                    || snapshot.CreatedAtUnixTimeTicks <> first.CreatedAtUnixTimeTicks
+                    || snapshot.Size < 0L
+                then
                     raise (InvalidDataException "Artifact stream identity or scope conflicts.")
 
                 if
-                    not
-                        (
-                            List.contains
-                                snapshot.Event
-                                [
-                                    Grace.Types.Artifact.ArtifactEventNames.Created
-                                    Grace.Types.Artifact.ArtifactEventNames.LogicalDeleted
-                                    Grace.Types.Artifact.ArtifactEventNames.Undeleted
-                                    Grace.Types.Artifact.ArtifactEventNames.BlobDeleted
-                                    Grace.Types.Artifact.ArtifactEventNames.WorkItemLinkRemoved
-                                ]
-                        )
-                    || (index > 0
-                        && snapshot.Event = Grace.Types.Artifact.ArtifactEventNames.Created)
+                    not (
+                        List.contains
+                            snapshot.Event
+                            [
+                                Grace.Types.Artifact.ArtifactEventNames.Created
+                                Grace.Types.Artifact.ArtifactEventNames.LogicalDeleted
+                                Grace.Types.Artifact.ArtifactEventNames.Undeleted
+                                Grace.Types.Artifact.ArtifactEventNames.BlobDeleted
+                                Grace.Types.Artifact.ArtifactEventNames.WorkItemLinkRemoved
+                            ]
+                    )
+                    || (index > 0 && snapshot.Event = Grace.Types.Artifact.ArtifactEventNames.Created)
                 then
                     raise (InvalidDataException "Artifact event order is invalid.")
 
                 try
                     projected <- Grace.Types.Artifact.ArtifactMetadata.UpdateDto snapshot projected
-                with
-                | :? ArgumentException as error -> raise (InvalidDataException("Artifact snapshot contains an invalid metadata value.", error))
+                with :? ArgumentException as error ->
+                    raise (InvalidDataException("Artifact snapshot contains an invalid metadata value.", error))
 
             Some projected
 
@@ -2787,9 +2540,11 @@ module Services =
                     | Some artifact ->
                         match distinct.TryGetValue artifact.ArtifactId with
                         | true, previous ->
-                            if previous.Size <> artifact.Size
-                               || previous.BlobPath <> artifact.BlobPath
-                               || previous.CreatedAt <> artifact.CreatedAt then
+                            if
+                                previous.Size <> artifact.Size
+                                || previous.BlobPath <> artifact.BlobPath
+                                || previous.CreatedAt <> artifact.CreatedAt
+                            then
                                 raise (InvalidDataException "Repeated Artifact identity conflicts.")
                         | _ ->
                             total <- Checked.op_Addition total artifact.Size
@@ -2802,11 +2557,39 @@ module Services =
             return total, int64 distinct.Count, started, getCurrentInstant ()
         }
 
-    /// Queries every Artifact document in the existing repository partition, including empty State shells.
-    let internal readArtifactSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
+    /// Recognizes the item the Orleans Cosmos provider keeps after `ClearStateAsync`: no `State` property, and exactly the
+    /// identity the provider writes for that Artifact. The query has already matched both partition values.
+    /// `providerDocumentId` returns the provider's own document id for an Artifact.
+    let private isClearedArtifactDocument (providerDocumentId: ArtifactId -> string) (document: JsonElement) =
+        /// Requires one top-level string to equal the provider's value exactly.
+        let matches (name: string) (expected: string) =
+            let mutable value = Unchecked.defaultof<JsonElement>
+
+            document.TryGetProperty(name, &value)
+            && value.ValueKind = JsonValueKind.String
+            && String.Equals(value.GetString(), expected, StringComparison.Ordinal)
+
+        let mutable value = Unchecked.defaultof<JsonElement>
+        let mutable artifactId = Guid.Empty
+
+        document.ValueKind = JsonValueKind.Object
+        && not (document.TryGetProperty("State", &value))
+        && document.TryGetProperty("PartitionKey3", &value)
+        && value.ValueKind = JsonValueKind.String
+        && Guid.TryParse(value.GetString(), &artifactId)
+        && artifactId <> Guid.Empty
+        && matches "PartitionKey3" (artifactId.ToString "N")
+        && matches "GrainType" Grace.Actors.Constants.StateName.Artifact
+        && matches "id" (providerDocumentId artifactId)
+
+    /// Queries every Artifact document in the existing repository partition. Records that cleanup cleared hold no events;
+    /// the selected identity tells them from items that are missing their `State`.
+    let internal readArtifactSizeFromContainer (container: Container) providerDocumentId (scope: UsageScope) cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition(
+                    "SELECT c.id, c.GrainType, c.PartitionKey3, c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
+                )
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.Artifact)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
@@ -2822,7 +2605,11 @@ module Services =
 
                             return
                                 page.Resource
-                                |> Seq.map decodeArtifactSizeDocument
+                                |> Seq.map (fun document ->
+                                    if isClearedArtifactDocument providerDocumentId document then
+                                        Array.empty
+                                    else
+                                        decodeArtifactSizeDocument document)
                                 |> Seq.toArray,
                                 iterator.HasMoreResults
                         })
@@ -2831,18 +2618,19 @@ module Services =
         }
 
     /// Selects actor storage before acquiring a container for retained Artifact declarations.
-    let internal readArtifactSizeWith provider getContainer scope (cancellationToken: CancellationToken) =
+    let internal readArtifactSizeWith provider getContainer providerDocumentId scope (cancellationToken: CancellationToken) =
         task {
             match provider with
             | AzureCosmosDb ->
                 cancellationToken.ThrowIfCancellationRequested()
-                return! readArtifactSizeFromContainer (getContainer ()) scope cancellationToken
+                return! readArtifactSizeFromContainer (getContainer ()) providerDocumentId scope cancellationToken
             | MongoDB
             | Unknown -> return raise (NotSupportedException "Artifact size diagnosis is not supported by the configured actor state storage provider.")
         }
 
     /// Reads retained Artifact declarations through the configured provider until exhaustion, cancellation or failure.
-    let readArtifactSize scope cancellationToken = readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) scope cancellationToken
+    let readArtifactSize providerDocumentId scope cancellationToken =
+        readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) providerDocumentId scope cancellationToken
 
     /// Returns root directory version by directory version id data from Services storage or actor state.
     let internal getRootDirectoryVersionByDirectoryVersionId (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) correlationId =
@@ -2883,11 +2671,9 @@ module Services =
                           && directoryVersion.DirectoryVersionId = DirectoryVersionId.Empty do
                         let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                        indexMetrics.Append($"{results.IndexMetrics}, ")
-                        |> ignore
+                        indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                        requestCharge.Append($"{results.RequestCharge:F3}, ")
-                        |> ignore
+                        requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                         let eventsForAllDirectories = results.Resource |> Seq.toArray
                         let mutable index = 0
@@ -2897,19 +2683,18 @@ module Services =
                             let directoryVersionDto =
                                 eventsForAllDirectories[index].State
                                 |> Array.fold
-                                    (fun directoryVersionDto directoryEvent ->
-                                        directoryVersionDto
-                                        |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                    (fun directoryVersionDto directoryEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryEvent)
                                     DirectoryVersionDto.Default
 
                             directoryVersion <- directoryVersionDto.DirectoryVersion
                             index <- index + 1
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -2918,8 +2703,7 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
-            if directoryVersion.DirectoryVersionId
-               <> DirectoryVersionId.Empty then
+            if directoryVersion.DirectoryVersionId <> DirectoryVersionId.Empty then
                 return Some directoryVersion
             else
                 return None
@@ -2975,6 +2759,49 @@ module Services =
 
         referencePageSource iterator (fun () -> readPage iterator)
 
+    /// Opens a newest-first Reference query for a reader that stops once it has its answer. The first page is small. If the
+    /// reader needs more, for example past a long run of deleted Saves, the query continues from the first page's
+    /// continuation token at the default page size, so a long run doesn't cost one request for every ten rows.
+    let internal openLatestReferenceQuery
+        (repositoryId: RepositoryId)
+        (readPage: FeedIterator<ReferenceEventValue> -> Task<FeedResponse<ReferenceEventValue>>)
+        (queryDefinition: QueryDefinition)
+        =
+        let iterator =
+            ref (
+                cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                    queryDefinition,
+                    requestOptions = routeToRepositoryPartition latestReferenceFirstPageOptions repositoryId
+                )
+            )
+
+        let isFirstPage = ref true
+        let firstPageToken = ref String.Empty
+
+        /// Reads the next page, reopening the query at the default page size before the second one.
+        let readNextPage () =
+            task {
+                if isFirstPage.Value then
+                    let! results = readPage iterator.Value
+                    isFirstPage.Value <- false
+                    firstPageToken.Value <- results.ContinuationToken
+                    return results
+                else
+                    if not (String.IsNullOrEmpty firstPageToken.Value) then
+                        iterator.Value <-
+                            cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                                queryDefinition,
+                                continuationToken = firstPageToken.Value,
+                                requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+                            )
+
+                        firstPageToken.Value <- String.Empty
+
+                    return! readPage iterator.Value
+            }
+
+        { referencePageSource iterator.Value readNextPage with HasMoreResults = fun () -> iterator.Value.HasMoreResults }
+
     /// Reads every page a source has, so a boundary second is never cut short by page size.
     let internal readAllReferencePagesAsync (source: ReferencePageSource) =
         task {
@@ -2992,11 +2819,7 @@ module Services =
 
     /// Formats a whole second exactly as the first 19 characters of the stored Metadata.Timestamp text.
     let internal recordedSecondPrefix (unixSeconds: int64) =
-        NodaTime
-            .Text
-            .InstantPattern
-            .CreateWithInvariantCulture("uuuu'-'MM'-'dd'T'HH':'mm':'ss")
-            .Format(Instant.FromUnixTimeSeconds(unixSeconds))
+        NodaTime.Text.InstantPattern.CreateWithInvariantCulture("uuuu'-'MM'-'dd'T'HH':'mm':'ss").Format(Instant.FromUnixTimeSeconds(unixSeconds))
 
     /// Reports whether one Reference is newer than another, breaking exact recorded-time ties by ReferenceId.
     let internal isNewerReference (candidate: ReferenceDto) (current: ReferenceDto) =
@@ -3006,10 +2829,7 @@ module Services =
 
     /// Orders References newest first by recorded creation time, breaking exact ties by ReferenceId so results are deterministic.
     let internal sortNewestFirst (references: ReferenceDto seq) =
-        references
-            .OrderByDescending(fun referenceDto -> referenceDto.CreatedAt)
-            .ThenByDescending(fun referenceDto -> referenceDto.ReferenceId)
-            .ToArray()
+        references.OrderByDescending(fun referenceDto -> referenceDto.CreatedAt).ThenByDescending(fun referenceDto -> referenceDto.ReferenceId).ToArray()
 
     /// Selects the newest maxCount References for a bounded reader, then keeps the ones the reader returns, oldest first.
     ///
@@ -3048,12 +2868,7 @@ module Services =
                     }
 
             // Callers receive the selected References oldest first, as they always have.
-            return
-                selected
-                    .Where(keep)
-                    .OrderBy(fun referenceDto -> referenceDto.CreatedAt)
-                    .ThenBy(fun referenceDto -> referenceDto.ReferenceId)
-                    .ToArray()
+            return selected.Where(keep).OrderBy(fun referenceDto -> referenceDto.CreatedAt).ThenBy(fun referenceDto -> referenceDto.ReferenceId).ToArray()
         }
 
     /// Finds the newest Reference that qualifies, reading a source ordered by the stored timestamp text DESC.
@@ -3075,8 +2890,7 @@ module Services =
                 while not finished && index < page.Length do
                     let referenceDto = page[index]
 
-                    if newest.IsSome
-                       && recordedSecond referenceDto < boundarySecond then
+                    if newest.IsSome && recordedSecond referenceDto < boundarySecond then
                         finished <- true
                     else
                         let couldBeNewest =
@@ -3128,14 +2942,10 @@ module Services =
                     let referenceDto = page[index]
                     let rowSecond = recordedSecond referenceDto
 
-                    if
-                        referenceTypes
-                        |> Array.forall (isSettled rowSecond)
-                    then
+                    if referenceTypes |> Array.forall (isSettled rowSecond) then
                         finished <- true
                     elif
-                        referenceTypes
-                        |> Array.contains referenceDto.ReferenceType
+                        referenceTypes |> Array.contains referenceDto.ReferenceType
                         && not (isSettled rowSecond referenceDto.ReferenceType)
                     then
                         let couldBeNewest =
@@ -3146,106 +2956,55 @@ module Services =
                         if couldBeNewest && qualifies referenceDto then
                             newest[referenceDto.ReferenceType] <- referenceDto
 
-                            boundarySeconds[referenceDto.ReferenceType] <- match boundarySeconds.TryGetValue referenceDto.ReferenceType with
-                                                                           | true, boundarySecond -> min boundarySecond rowSecond
-                                                                           | false, _ -> rowSecond
+                            boundarySeconds[referenceDto.ReferenceType] <-
+                                match boundarySeconds.TryGetValue referenceDto.ReferenceType with
+                                | true, boundarySecond -> min boundarySecond rowSecond
+                                | false, _ -> rowSecond
 
                     index <- index + 1
 
             return newest :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
-    /// Gets a list of references that match a provided SHA-256 hash.
-    let getReferencesBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) (maxCount: int) =
+    /// Finds the newest qualifying Reference of each given type in a source that ends after its newest maxCount rows, and
+    /// returns the types those rows don't settle. Fewer rows than maxCount are every row there is, so they settle every
+    /// type, including one with no qualifying row. Otherwise a type is settled only by a Reference from a later second than
+    /// the oldest row: the limit may have cut that second short, and an older Reference of a type not found may exist.
+    let internal findNewestReferenceOfEachTypeWithinLimitAsync
+        (maxCount: int)
+        (qualifies: ReferenceDto -> bool)
+        (referenceTypes: ReferenceType array)
+        (source: ReferencePageSource)
+        =
         task {
-            match actorStateStorageProvider with
-            | Unknown -> return Array.empty<ReferenceDto>
-            | AzureCosmosDb ->
-                let indexMetrics = stringBuilderPool.Get()
-                let requestCharge = stringBuilderPool.Get()
+            let! rows = readAllReferencePagesAsync source
+            let unread = ref (rows.Length > 0)
 
-                try
-                    let readPage (iterator: FeedIterator<ReferenceEventValue>) =
-                        task {
-                            let! results = iterator.ReadNextAsync()
+            let rowsRead =
+                {
+                    HasMoreResults = fun () -> unread.Value
+                    ReadNextAsync =
+                        fun () ->
+                            unread.Value <- false
+                            Task.FromResult rows
+                }
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+            let! newest = findNewestQualifyingReferenceOfEachTypeAsync qualifies referenceTypes rowsRead
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+            if rows.Length < maxCount then
+                return newest, Array.empty
+            else
+                let oldestSecond = rows |> Array.map recordedSecond |> Array.min
 
-                            return results
-                        }
+                let settled =
+                    newest
+                    |> Seq.filter (fun (KeyValue(_, referenceDto)) -> recordedSecond referenceDto > oldestSecond)
+                    |> Dictionary<ReferenceType, ReferenceDto>
 
-                    let topQuery =
-                        QueryDefinition(
-                            """
-                            SELECT TOP @maxCount c.State
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Metadata.Timestamp DESC
-                            """
-                        )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@sha256Hash", sha256Hash)
-                            .WithParameter("@branchId", branchId)
-                            .WithParameter("@grainType", StateName.Reference)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let boundaryQuery (boundarySecond: string) =
-                        QueryDefinition(
-                            """
-                            SELECT c.State
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                                AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)
-                            """
-                        )
-                            .WithParameter("@sha256Hash", sha256Hash)
-                            .WithParameter("@branchId", branchId)
-                            .WithParameter("@grainType", StateName.Reference)
-                            .WithParameter("@partitionKey", repositoryId)
-                            .WithParameter("@boundarySecond", boundarySecond)
-
-                    let! references =
-                        selectNewestReferencesAsync maxCount isNotDeletedReference (openReferenceQuery repositoryId readPage topQuery) (fun boundarySecond ->
-                            openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
-
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
-                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                        |> ignore
-
-                    return references
-                finally
-                    stringBuilderPool.Return(indexMetrics)
-                    stringBuilderPool.Return(requestCharge)
-            | MongoDB -> return Array.empty<ReferenceDto>
-        }
-
-    /// Resolves a reference by its SHA-256 hash.
-    let getReferenceResolutionBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) =
-        task {
-            let! references = getReferencesBySha256Hash repositoryId branchId sha256Hash maxVersionHashPrefixResolutionMatches
-            return resolveScopedVersionHashPrefix sha256Hash (fun (referenceDto: ReferenceDto) -> referenceDto.Sha256Hash) references
-        }
-
-    /// Gets a reference by its SHA-256 hash.
-    let getReferenceBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) =
-        task {
-            let! resolution = getReferenceResolutionBySha256Hash repositoryId branchId sha256Hash
-            return tryGetUniqueVersionHashPrefixMatch resolution
+                return
+                    settled :> IReadOnlyDictionary<ReferenceType, ReferenceDto>,
+                    referenceTypes
+                    |> Array.filter (fun referenceType -> not (settled.ContainsKey referenceType))
         }
 
     /// Gets a list of references for a given branch.
@@ -3260,14 +3019,11 @@ module Services =
                 try
                     let readPage (iterator: FeedIterator<ReferenceEventValue>) =
                         task {
-                            addTiming TimingFlag.BeforeStorageQuery "getReferences" correlationId
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3305,15 +3061,14 @@ module Services =
                             .WithParameter("@boundarySecond", boundarySecond)
 
                     let! references =
-                        selectNewestReferencesAsync
-                            maxCount
-                            (fun _ -> true)
-                            (openReferenceQuery repositoryId readPage topQuery)
-                            (fun boundarySecond -> openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
+                        selectNewestReferencesAsync maxCount (fun _ -> true) (openReferenceQuery repositoryId readPage topQuery) (fun boundarySecond ->
+                            openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
 
-                    if indexMetrics.Length >= 2
-                       && requestCharge.Length >= 2
-                       && Activity.Current <> null then
+                    if
+                        indexMetrics.Length >= 2
+                        && requestCharge.Length >= 2
+                        && Activity.Current <> null
+                    then
                         Activity.Current.SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                         |> ignore
 
@@ -3414,8 +3169,7 @@ module Services =
                 //    $"In Services.deleteAllFromCosmosDBThatMatch(): batch duration (s): {duration_s:F3}; batch requests/second: {rps:F3}; failed.Count: {failed.Count}; totalRequestCharge: {float totalRequestCharge / 1000.0:F2}; totalRecordsDeleted: {totalRecordsDeleted}; overall duration (m): {overall_duration_s / 60.0:F3}; overall requests/second: {overallRps:F3}."
 
                 return failed
-            with
-            | ex ->
+            with ex ->
                 failed.Add((ExceptionResponse.Create ex).``exception``)
                 return failed
 #else
@@ -3466,15 +3220,11 @@ module Services =
                 try
                     let readPage (iterator: FeedIterator<ReferenceEventValue>) =
                         task {
-                            addTiming TimingFlag.BeforeStorageQuery "getReferencesByType" correlationId
                             let! results = iterator.ReadNextAsync()
-                            addTiming TimingFlag.AfterStorageQuery "getReferencesByType" correlationId
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3516,17 +3266,15 @@ module Services =
                             .WithParameter("@boundarySecond", boundarySecond)
 
                     let! references =
-                        selectNewestReferencesAsync
-                            maxCount
-                            (fun _ -> true)
-                            (openReferenceQuery repositoryId readPage topQuery)
-                            (fun boundarySecond -> openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
+                        selectNewestReferencesAsync maxCount (fun _ -> true) (openReferenceQuery repositoryId readPage topQuery) (fun boundarySecond ->
+                            openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
 
-                    if indexMetrics.Length >= 2
-                       && requestCharge.Length >= 2
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        indexMetrics.Length >= 2
+                        && requestCharge.Length >= 2
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3542,65 +3290,6 @@ module Services =
     let getCommits = getReferencesByType ReferenceType.Commit
     let getCheckpoints = getReferencesByType ReferenceType.Checkpoint
     let getSaves = getReferencesByType ReferenceType.Save
-    let getTags = getReferencesByType ReferenceType.Tag
-    let getExternals = getReferencesByType ReferenceType.External
-    let getRebases = getReferencesByType ReferenceType.Rebase
-
-    /// Returns latest reference data from Services storage or actor state.
-    let getLatestReference repositoryId branchId =
-        task {
-            match actorStateStorageProvider with
-            | Unknown -> return None
-            | AzureCosmosDb ->
-                let indexMetrics = stringBuilderPool.Get()
-                let requestCharge = stringBuilderPool.Get()
-
-                try
-                    let readPage (iterator: FeedIterator<ReferenceEventValue>) =
-                        task {
-                            let! results = iterator.ReadNextAsync()
-
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
-
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
-
-                            return results
-                        }
-
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT c.State
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Metadata.Timestamp DESC
-                            """
-                        )
-                            .WithParameter("@branchId", branchId)
-                            .WithParameter("@grainType", StateName.Reference)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
-
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
-                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                        |> ignore
-
-                    return latestReference
-                finally
-                    stringBuilderPool.Return(indexMetrics)
-                    stringBuilderPool.Return(requestCharge)
-            | MongoDB -> return None
-        }
 
     /// Gets the latest reference for a given ReferenceType in a branch.
     let getLatestReferenceByReferenceTypes (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
@@ -3656,12 +3345,10 @@ module Services =
                                             let! latestReference =
                                                 findNewestQualifyingReferenceAsync
                                                     isNotDeletedReference
-                                                    (openReferenceQuery repositoryId readPage queryDefinition)
+                                                    (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                                             match latestReference with
-                                            | Some referenceDto ->
-                                                referenceDtos.TryAdd(referenceType, referenceDto)
-                                                |> ignore
+                                            | Some referenceDto -> referenceDtos.TryAdd(referenceType, referenceDto) |> ignore
                                             | None -> ()
                                         }
                                     ))
@@ -3678,11 +3365,12 @@ module Services =
                             for r in requestChargeBag do
                                 requestChargeSb.Append($"{r}, ") |> ignore
 
-                            if (indexMetricsSb.Length >= 2)
-                               && (requestChargeSb.Length >= 2)
-                               && Activity.Current <> null then
-                                Activity
-                                    .Current
+                            if
+                                (indexMetricsSb.Length >= 2)
+                                && (requestChargeSb.Length >= 2)
+                                && Activity.Current <> null
+                            then
+                                Activity.Current
                                     .SetTag("indexMetrics", $"{indexMetricsSb.Remove(indexMetricsSb.Length - 2, 2)}")
                                     .SetTag("requestCharge", $"{requestChargeSb.Remove(requestChargeSb.Length - 2, 2)}")
                                 |> ignore
@@ -3696,10 +3384,13 @@ module Services =
                 return referenceDtos :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
-    /// Gets the newest live Reference of each given type in a branch through one query over all of them, newest first.
-    /// The query reads pages until each type's newest is settled, so a type with no live Reference reads every Reference
-    /// of the given types on the branch. An empty type list opens no query.
-    let getLatestReferenceOfEachTypeInOneQuery (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
+    /// Gets the newest live Reference of each given type in a branch through one query over all of them, newest first, and
+    /// the types the query didn't settle. An empty type list opens no query.
+    ///
+    /// With a maxCount, the query reads at most that many References, and the caller must read the unsettled types another
+    /// way. Without one, it reads pages until each type's newest is settled and leaves none unsettled, so a type with no
+    /// live Reference reads every Reference of the given types on the branch.
+    let getLatestReferenceOfEachTypeInOneQuery (maxCount: int option) (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
         task {
             match actorStateStorageProvider with
             | AzureCosmosDb when referenceTypes.Length > 0 ->
@@ -3711,11 +3402,9 @@ module Services =
                         task {
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3726,10 +3415,12 @@ module Services =
                         |> Array.mapi (fun index _ -> $"STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType{index}, true)")
                         |> String.concat " OR "
 
+                    let limit = if maxCount.IsSome then "TOP @maxCount " else String.Empty
+
                     let scopedDefinition =
                         QueryDefinition(
                             $"""
-                            SELECT c.State
+                            SELECT {limit}c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND ({typeFilter})
@@ -3751,16 +3442,30 @@ module Services =
                             scopedDefinition
 
                     let! latestReferences =
-                        findNewestQualifyingReferenceOfEachTypeAsync
-                            isNotDeletedReference
-                            referenceTypes
-                            (openReferenceQuery repositoryId readPage queryDefinition)
+                        match maxCount with
+                        | Some maxCount ->
+                            findNewestReferenceOfEachTypeWithinLimitAsync
+                                maxCount
+                                isNotDeletedReference
+                                referenceTypes
+                                (openReferenceQuery repositoryId readPage (queryDefinition.WithParameter("@maxCount", maxCount)))
+                        | None ->
+                            task {
+                                let! newest =
+                                    findNewestQualifyingReferenceOfEachTypeAsync
+                                        isNotDeletedReference
+                                        referenceTypes
+                                        (openReferenceQuery repositoryId readPage queryDefinition)
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                                return newest, Array.empty
+                            }
+
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3769,11 +3474,17 @@ module Services =
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
-            | _ -> return Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+            | _ -> return (Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>), Array.empty
         }
 
-    /// Gets the latest reference for a given ReferenceType in a branch.
-    let getLatestReferenceByType (referenceType: ReferenceType) (repositoryId: RepositoryId) (branchId: BranchId) =
+    /// Reads newest-first pages for one Reference type, optionally restricted to an exact Tag name.
+    let private readLatestReference
+        (referenceType: ReferenceType)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (tagName: string option)
+        (search: ReferencePageSource -> Task<ReferenceDto option>)
+        =
         task {
             match actorStateStorageProvider with
             | Unknown -> return None
@@ -3786,22 +3497,27 @@ module Services =
                         task {
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
 
+                    let nameFilter =
+                        if tagName.IsSome then
+                            "AND STRINGEQUALS(c.State[0].Event.created.ReferenceText, @tagName, true)"
+                        else
+                            String.Empty
+
                     let queryDefinition =
                         QueryDefinition(
-                            """
+                            $"""
                             SELECT c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
+                                {nameFilter}
                                 AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
@@ -3812,13 +3528,17 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
+                    tagName
+                    |> Option.iter (fun name -> queryDefinition.WithParameter("@tagName", name) |> ignore)
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    let! latestReference = search (openLatestReferenceQuery repositoryId readPage queryDefinition)
+
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3829,6 +3549,27 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> return None
         }
+
+    /// Gets the latest reference for a given ReferenceType in a branch.
+    let getLatestReferenceByType referenceType repositoryId branchId =
+        readLatestReference referenceType repositoryId branchId None (findNewestQualifyingReferenceAsync isNotDeletedReference)
+
+    /// Continue past hidden and deleted matches until the newest visible Tag's entire second has been read.
+    let internal findNewestNamedTagAsync name canObserve source =
+        findNewestQualifyingReferenceWithAsync
+            (fun reference ->
+                if
+                    isNotDeletedReference reference
+                    && String.Equals(reference.ReferenceText, name, StringComparison.OrdinalIgnoreCase)
+                then
+                    canObserve reference
+                else
+                    Task.FromResult(false))
+            source
+
+    /// Restrict the storage query before paging so unrelated Tags never occupy the requested window.
+    let getLatestNamedTag repositoryId branchId name canObserve =
+        readLatestReference ReferenceType.Tag repositoryId branchId (Some name) (findNewestNamedTagAsync name canObserve)
 
     /// Gets the latest promotion from a branch using a caller-supplied authority predicate.
     let getLatestPromotionByPredicate (repositoryId: RepositoryId) (branchId: BranchId) referenceIsVisible =
@@ -3844,11 +3585,9 @@ module Services =
                         task {
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3872,16 +3611,15 @@ module Services =
 
                     let! latestPromotion =
                         findNewestQualifyingReferenceAsync
-                            (fun referenceDto ->
-                                isNotDeletedReference referenceDto
-                                && referenceIsVisible referenceDto)
-                            (openReferenceQuery repositoryId readPage queryDefinition)
+                            (fun referenceDto -> isNotDeletedReference referenceDto && referenceIsVisible referenceDto)
+                            (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3896,10 +3634,6 @@ module Services =
     /// Gets the latest terminal promotion that can publish branch/base authority.
     let getLatestPromotion (repositoryId: RepositoryId) (branchId: BranchId) =
         getLatestPromotionByPredicate repositoryId branchId terminalPromotionCanPublishBranchAuthority
-
-    /// Gets the latest terminal promotion visible to the supplied PromotionSet workflow.
-    let getLatestPromotionForPromotionSet (promotionSetDto: Grace.Types.PromotionSet.PromotionSetDto) =
-        getLatestPromotionByPredicate promotionSetDto.RepositoryId promotionSetDto.TargetBranchId (terminalPromotionVisibleToPromotionSet promotionSetDto)
 
     /// The most Promotion References findLatestPromotion reads in one page.
     let internal promotionPageSize = 100
@@ -3919,11 +3653,9 @@ module Services =
                         task {
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3953,11 +3685,12 @@ module Services =
 
                     let! latestPromotion = search (referencePageSource iterator (fun () -> readPage iterator))
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3975,15 +3708,6 @@ module Services =
     /// Gets the latest checkpoint from a branch.
     let getLatestCheckpoint = getLatestReferenceByType ReferenceType.Checkpoint
 
-    /// Gets the latest save from a branch.
-    let getLatestSave = getLatestReferenceByType ReferenceType.Save
-
-    /// Gets the latest tag from a branch.
-    let getLatestTag = getLatestReferenceByType ReferenceType.Tag
-
-    /// Gets the latest external from a branch.
-    let getLatestExternal = getLatestReferenceByType ReferenceType.External
-
     /// Gets the latest rebase from a branch.
     let getLatestRebase = getLatestReferenceByType ReferenceType.Rebase
 
@@ -3993,7 +3717,6 @@ module Services =
         (repositoryId: RepositoryId)
         (project: ReferenceEvent array -> Task<'T>)
         (queryDefinition: QueryDefinition)
-        (timingName: string)
         (correlationId: CorrelationId)
         =
         task {
@@ -4014,15 +3737,11 @@ module Services =
                         )
 
                     while iterator.HasMoreResults do
-                        addTiming TimingFlag.BeforeStorageQuery timingName correlationId
                         let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-                        addTiming TimingFlag.AfterStorageQuery timingName correlationId
 
-                        indexMetrics.Append($"{results.IndexMetrics}, ")
-                        |> ignore
+                        indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                        requestCharge.Append($"{results.RequestCharge:F3}, ")
-                        |> ignore
+                        requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                         let eventsForAllReferences = results.Resource |> Seq.toArray
                         let mutable index = 0
@@ -4032,11 +3751,12 @@ module Services =
                             references.Add(projected)
                             index <- index + 1
 
-                    if indexMetrics.Length >= 2
-                       && requestCharge.Length >= 2
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        indexMetrics.Length >= 2
+                        && requestCharge.Length >= 2
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -4049,8 +3769,8 @@ module Services =
 
     /// Runs one Repository-scoped Reference query and projects every matching Reference, deleted ones included, so the
     /// caller decides what a deletion means.
-    let private queryReferenceDtos (repositoryId: RepositoryId) (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
-        queryReferences repositoryId projectReferenceEvents queryDefinition timingName correlationId
+    let private queryReferenceDtos (repositoryId: RepositoryId) (queryDefinition: QueryDefinition) (correlationId: CorrelationId) =
+        queryReferences repositoryId projectReferenceEvents queryDefinition correlationId
 
     /// Projects one Reference's stored events together with the CorrelationId of the request that created it, read from
     /// its Created event's metadata.
@@ -4110,7 +3830,7 @@ module Services =
                     definition.WithParameter($"@referenceType{index}", getDiscriminatedUnionCaseName referenceType))
                 scopedDefinition
 
-        queryReferences repositoryId projectReferenceWithCreatedCorrelationId queryDefinition "getReferencesCreatedAtOrAfter" correlationId
+        queryReferences repositoryId projectReferenceWithCreatedCorrelationId queryDefinition correlationId
 
     /// Gets a branch's References whose root is the given DirectoryVersion, deleted ones included.
     let getReferencesByDirectoryVersionId
@@ -4135,7 +3855,54 @@ module Services =
                 .WithParameter("@grainType", StateName.Reference)
                 .WithParameter("@partitionKey", repositoryId)
 
-        queryReferenceDtos repositoryId queryDefinition "getReferencesByDirectoryVersionId" correlationId
+        queryReferenceDtos repositoryId queryDefinition correlationId
+
+    /// Gets a branch's References whose root hashes start with every prefix given, deleted ones included. At least one
+    /// prefix must be given; an empty one doesn't filter. A Reference records the hashes of its root DirectoryVersion, which
+    /// the Reference actor checks when it creates the Reference and which never change, so this finds every Reference whose
+    /// root matches without reading the branch's other References.
+    let getReferencesByRootHashPrefix
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        (correlationId: CorrelationId)
+        =
+        let hashFilters =
+            [|
+                "Sha256Hash", "@sha256Hash", string sha256Hash
+                "Blake3Hash", "@blake3Hash", string blake3Hash
+            |]
+            |> Array.filter (fun (_, _, prefix) -> not (String.IsNullOrEmpty prefix))
+
+        if hashFilters.Length = 0 then
+            invalidArg (nameof sha256Hash) "At least one hash prefix is required."
+
+        let hashFilter =
+            hashFilters
+            |> Array.map (fun (property, parameter, _) -> $"STARTSWITH(c.State[0].Event.created.{property}, {parameter}, true)")
+            |> String.concat " AND "
+
+        let scopedDefinition =
+            QueryDefinition(
+                $"""
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND {hashFilter}
+                    AND c.PartitionKey2 = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        let queryDefinition =
+            hashFilters
+            |> Array.fold (fun (definition: QueryDefinition) (_, parameter, prefix) -> definition.WithParameter(parameter, prefix)) scopedDefinition
+
+        queryReferenceDtos repositoryId queryDefinition correlationId
 
     /// Counts the storage work one request's DirectoryVersion visibility check does, so the request can log it. The
     /// storage helpers below add their queries, pages, rows and request charge; the server adds its actor reads.
@@ -4186,20 +3953,14 @@ module Services =
     let private routeToRepositoryState (repositoryId: RepositoryId) (stateName: string) =
         let routed = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
 
-        routed.PartitionKey <-
-            PartitionKeyBuilder()
-                .Add(string repositoryId)
-                .Add(stateName)
-                .Build()
+        routed.PartitionKey <- PartitionKeyBuilder().Add(string repositoryId).Add(stateName).Build()
 
         routed
 
     /// Names one query parameter per value, as `@prefix0, @prefix1, ...`, and adds the values to the query.
     let private addListParameters (queryDefinition: QueryDefinition) (prefix: string) (values: string array) =
         values
-        |> Array.iteri (fun index value ->
-            queryDefinition.WithParameter($"@{prefix}{index}", value)
-            |> ignore)
+        |> Array.iteri (fun index value -> queryDefinition.WithParameter($"@{prefix}{index}", value) |> ignore)
 
     /// The parameter list text `addListParameters` fills.
     let private parameterList (prefix: string) (count: int) = String.Join(", ", Array.init count (fun index -> $"@{prefix}{index}"))
@@ -4286,9 +4047,7 @@ module Services =
 
                 let readPage token =
                     task {
-                        addTiming TimingFlag.BeforeStorageQuery "readParentDirectoryVersionIds" correlationId
                         let! page = readCosmosPageAsync iterator token
-                        addTiming TimingFlag.AfterStorageQuery "readParentDirectoryVersionIds" correlationId
                         return page
                     }
 
@@ -4354,9 +4113,7 @@ module Services =
                 addListParameters queryDefinition "directory" (directoryIds |> Array.map string)
 
                 match filter with
-                | ObservableWithoutBranchAuthority (Some callerUserId) ->
-                    queryDefinition.WithParameter("@callerUserId", callerUserId)
-                    |> ignore
+                | ObservableWithoutBranchAuthority(Some callerUserId) -> queryDefinition.WithParameter("@callerUserId", callerUserId) |> ignore
                 | OnBranches branchIds -> addListParameters queryDefinition "branch" (branchIds |> Array.map string)
                 | _ -> ()
 
@@ -4385,9 +4142,7 @@ module Services =
 
                 let readPage token =
                     task {
-                        addTiming TimingFlag.BeforeStorageQuery "scanReferencesOnDirectoryVersions" correlationId
                         let! page = readCosmosPageAsync iterator token
-                        addTiming TimingFlag.AfterStorageQuery "scanReferencesOnDirectoryVersions" correlationId
                         return page
                     }
 
@@ -4440,11 +4195,7 @@ module Services =
                         page.Resource
                         |> Seq.map (fun row ->
                             (row.State
-                             |> Array.fold
-                                 (fun dto directoryEvent ->
-                                     dto
-                                     |> DirectoryVersionDto.UpdateDto directoryEvent)
-                                 DirectoryVersionDto.Default)
+                             |> Array.fold (fun dto directoryEvent -> dto |> DirectoryVersionDto.UpdateDto directoryEvent) DirectoryVersionDto.Default)
                                 .DirectoryVersion)
                         |> Seq.toArray
 
@@ -4452,9 +4203,7 @@ module Services =
 
                 let readPage token =
                     task {
-                        addTiming TimingFlag.BeforeStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
                         let! page = readCosmosPageAsync iterator token
-                        addTiming TimingFlag.AfterStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
                         return page
                     }
 
@@ -4480,7 +4229,7 @@ module Services =
                 .WithParameter("@grainType", StateName.Reference)
                 .WithParameter("@partitionKey", repositoryId)
 
-        queryReferences repositoryId returnTask queryDefinition "getReferenceHistories" correlationId
+        queryReferences repositoryId returnTask queryDefinition correlationId
 
     /// Resolves persisted branch identities through BranchActor.Get so every public query uses the normalized projection contract.
     let private getPublicBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
@@ -4540,9 +4289,7 @@ module Services =
                 use iterator = cosmosContainer.GetItemQueryIterator<int>(queryDefinition, requestOptions = queryRequestOptions)
 
                 while not found && iterator.HasMoreResults do
-                    addTiming TimingFlag.BeforeStorageQuery "repositoryHasLiveBranch" correlationId
                     let! results = iterator.ReadNextAsync()
-                    addTiming TimingFlag.AfterStorageQuery "repositoryHasLiveBranch" correlationId
                     found <- results.Count > 0
 
                 return found
@@ -4586,31 +4333,27 @@ module Services =
                         let iterator = cosmosContainer.GetItemQueryIterator<BranchIdValue>(queryDefinition, requestOptions = queryRequestOptions)
 
                         while iterator.HasMoreResults do
-                            addTiming TimingFlag.BeforeStorageQuery "getBranches" correlationId
                             let! results = iterator.ReadNextAsync()
-                            addTiming TimingFlag.AfterStorageQuery "getBranches" correlationId
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let branchIdValues = results.Resource
 
                             for branchIdValue in branchIdValues do
                                 branchIds.Add(branchIdValue.branchId)
 
-                        if indexMetrics.Length >= 2
-                           && requestCharge.Length >= 2
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            indexMetrics.Length >= 2
+                            && requestCharge.Length >= 2
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
                 finally
@@ -4627,235 +4370,7 @@ module Services =
             let! branchIds = getBranchIds ownerId organizationId repositoryId maxCount includeDeleted correlationId
             let! branches = getPublicBranchDtos repositoryId branchIds correlationId
 
-            return
-                branches
-                    .OrderBy(fun branchDto -> branchDto.UpdatedAt)
-                    .ToArray()
-        }
-
-    let private getDirectoryVersionResolutionByHashPrefix
-        (hashFieldName: string)
-        (repositoryId: RepositoryId)
-        (hashPrefix: string)
-        (getHash: DirectoryVersion -> string)
-        correlationId
-        =
-        task {
-            let directoryVersions = List<DirectoryVersion>()
-
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                let indexMetrics = stringBuilderPool.Get()
-                let requestCharge = stringBuilderPool.Get()
-
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            $"""
-                            SELECT TOP @maxCount c.State
-                            FROM c
-                            WHERE STARTSWITH(c.State[0].Event.created.{hashFieldName}, @hashPrefix, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
-                            """
-                        )
-                            .WithParameter("@maxCount", maxVersionHashPrefixResolutionMatches)
-                            .WithParameter("@hashPrefix", hashPrefix)
-                            .WithParameter("@grainType", StateName.DirectoryVersion)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    try
-                        let iterator = cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                        while iterator.HasMoreResults do
-                            let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
-
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
-
-                            let eventsForAllDirectories = results.Resource
-
-                            eventsForAllDirectories
-                            |> Seq.iter (fun eventsForOneDirectory ->
-                                let directoryVersionDto =
-                                    eventsForOneDirectory.State
-                                    |> Array.fold
-                                        (fun directoryVersionDto directoryEvent ->
-                                            directoryVersionDto
-                                            |> DirectoryVersionDto.UpdateDto directoryEvent)
-                                        DirectoryVersionDto.Default
-
-                                directoryVersions.Add(directoryVersionDto.DirectoryVersion))
-
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
-                                .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                                .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                            |> ignore
-                    with
-                    | ex ->
-                        log.LogError(
-                            ex,
-                            "{CurrentInstant}: Exception in Services.getDirectoryVersionResolutionByHashPrefix(). HashFieldName: {hashFieldName}; QueryDefinition: {queryDefinition}",
-                            getCurrentInstantExtended (),
-                            hashFieldName,
-                            (serialize queryDefinition)
-                        )
-                finally
-                    stringBuilderPool.Return(indexMetrics)
-                    stringBuilderPool.Return(requestCharge)
-            | MongoDB -> ()
-
-            return resolveScopedVersionHashPrefix hashPrefix getHash directoryVersions
-        }
-
-    /// Resolves a DirectoryVersion by searching using a Sha256Hash value.
-    let getDirectoryVersionResolutionBySha256Hash (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) correlationId =
-        getDirectoryVersionResolutionByHashPrefix
-            (nameof DirectoryVersion.Default.Sha256Hash)
-            repositoryId
-            sha256Hash
-            (fun directoryVersion -> directoryVersion.Sha256Hash)
-            correlationId
-
-    /// Gets a DirectoryVersion by searching using a Sha256Hash value.
-    let getDirectoryVersionBySha256Hash (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) correlationId =
-        task {
-            let! resolution = getDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
-
-    /// Resolves a DirectoryVersion by searching using a Blake3Hash value.
-    let getDirectoryVersionResolutionByBlake3Hash (repositoryId: RepositoryId) (blake3Hash: Blake3Hash) correlationId =
-        getDirectoryVersionResolutionByHashPrefix
-            (nameof DirectoryVersion.Default.Blake3Hash)
-            repositoryId
-            blake3Hash
-            (fun directoryVersion -> directoryVersion.Blake3Hash)
-            correlationId
-
-    /// Gets a DirectoryVersion by searching using a Blake3Hash value.
-    let getDirectoryVersionByBlake3Hash (repositoryId: RepositoryId) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let! resolution = getDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
-
-    /// Returns directory version resolution by hash prefixes data from Services storage or actor state.
-    let private getDirectoryVersionResolutionByHashPrefixes (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let directoryVersions = List<DirectoryVersion>()
-
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                let indexMetrics = stringBuilderPool.Get()
-                let requestCharge = stringBuilderPool.Get()
-
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            $"""
-                            SELECT TOP @maxCount c.State
-                            FROM c
-                            WHERE STARTSWITH(c.State[0].Event.created.{nameof DirectoryVersion.Default.Blake3Hash}, @blake3Hash, true)
-                                AND STARTSWITH(c.State[0].Event.created.{nameof DirectoryVersion.Default.Sha256Hash}, @sha256Hash, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
-                            """
-                        )
-                            .WithParameter("@maxCount", maxVersionHashPrefixResolutionMatches)
-                            .WithParameter("@sha256Hash", sha256Hash)
-                            .WithParameter("@blake3Hash", blake3Hash)
-                            .WithParameter("@grainType", StateName.DirectoryVersion)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    try
-                        let iterator = cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                        while iterator.HasMoreResults do
-                            let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
-
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
-
-                            let eventsForAllDirectories = results.Resource
-
-                            eventsForAllDirectories
-                            |> Seq.iter (fun eventsForOneDirectory ->
-                                let directoryVersionDto =
-                                    eventsForOneDirectory.State
-                                    |> Array.fold
-                                        (fun directoryVersionDto directoryEvent ->
-                                            directoryVersionDto
-                                            |> DirectoryVersionDto.UpdateDto directoryEvent)
-                                        DirectoryVersionDto.Default
-
-                                directoryVersions.Add(directoryVersionDto.DirectoryVersion))
-
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
-                                .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                                .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                            |> ignore
-                    with
-                    | ex ->
-                        log.LogError(
-                            ex,
-                            "{CurrentInstant}: Exception in Services.getDirectoryVersionResolutionByHashPrefixes(). QueryDefinition: {queryDefinition}",
-                            getCurrentInstantExtended (),
-                            (serialize queryDefinition)
-                        )
-                finally
-                    stringBuilderPool.Return(indexMetrics)
-                    stringBuilderPool.Return(requestCharge)
-            | MongoDB -> ()
-
-            return
-                resolveScopedVersionHashPrefixes
-                    sha256Hash
-                    (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Sha256Hash)
-                    blake3Hash
-                    (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Blake3Hash)
-                    directoryVersions
-        }
-
-    /// Returns directory version resolution by hash query data from Services storage or actor state.
-    let getDirectoryVersionResolutionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            if
-                not (String.IsNullOrEmpty(string blake3Hash))
-                && not (String.IsNullOrEmpty(string sha256Hash))
-            then
-                return! getDirectoryVersionResolutionByHashPrefixes repositoryId sha256Hash blake3Hash correlationId
-            elif not (String.IsNullOrEmpty(string blake3Hash)) then
-                return! getDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
-            elif not (String.IsNullOrEmpty(string sha256Hash)) then
-                return! getDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
-            else
-                return NoMatches
-        }
-
-    /// Returns directory version by hash query data from Services storage or actor state.
-    let getDirectoryVersionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let! resolution = getDirectoryVersionResolutionByHashQuery repositoryId sha256Hash blake3Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
+            return branches.OrderBy(fun branchDto -> branchDto.UpdatedAt).ToArray()
         }
 
     /// Gets the most recent DirectoryVersion with HashesValidated = true by RelativePath.
@@ -4891,11 +4406,9 @@ module Services =
                     while iterator.HasMoreResults do
                         let! results = iterator.ReadNextAsync()
 
-                        indexMetrics.Append($"{results.IndexMetrics}, ")
-                        |> ignore
+                        indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                        requestCharge.Append($"{results.RequestCharge:F3}, ")
-                        |> ignore
+                        requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                         let eventsForAllDirectories = results.Resource
 
@@ -4904,18 +4417,17 @@ module Services =
                             let directoryVersionDto =
                                 eventsForOneDirectory.State
                                 |> Array.fold
-                                    (fun directoryVersionDto directoryEvent ->
-                                        directoryVersionDto
-                                        |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                    (fun directoryVersionDto directoryEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryEvent)
                                     DirectoryVersionDto.Default
 
                             directoryVersion <- directoryVersionDto.DirectoryVersion)
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -4924,8 +4436,10 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
-            if directoryVersion.DirectoryVersionId
-               <> DirectoryVersion.Default.DirectoryVersionId then
+            if
+                directoryVersion.DirectoryVersionId
+                <> DirectoryVersion.Default.DirectoryVersionId
+            then
                 return Some directoryVersion
             else
                 return None
@@ -4971,11 +4485,9 @@ module Services =
                         while iterator.HasMoreResults do
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let eventsForAllDirectories = results.Resource
 
@@ -4984,23 +4496,21 @@ module Services =
                                 let directoryVersionDto =
                                     eventsForOneDirectory.State
                                     |> Array.fold
-                                        (fun directoryVersionDto directoryEvent ->
-                                            directoryVersionDto
-                                            |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                        (fun directoryVersionDto directoryEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryEvent)
                                         DirectoryVersionDto.Default
 
                                 directoryVersions.Add(directoryVersionDto.DirectoryVersion))
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            (indexMetrics.Length >= 2)
+                            && (requestCharge.Length >= 2)
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         let parameters =
                             queryDefinition.GetQueryParameters()
                             |> Seq.fold (fun (state: StringBuilder) (struct (k, v)) -> state.Append($"{k} = {v}; ")) (StringBuilder())
@@ -5033,13 +4543,6 @@ module Services =
             (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Sha256Hash)
             correlationId
 
-    /// Gets a Root DirectoryVersion by searching using a Sha256Hash value.
-    let getRootDirectoryVersionBySha256Hash (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) correlationId =
-        task {
-            let! resolution = getRootDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
-
     /// Resolves a Root DirectoryVersion by searching using a Blake3Hash value.
     let getRootDirectoryVersionResolutionByBlake3Hash (repositoryId: RepositoryId) (blake3Hash: Blake3Hash) correlationId =
         getRootDirectoryVersionResolutionByHashPrefix
@@ -5048,13 +4551,6 @@ module Services =
             blake3Hash
             (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Blake3Hash)
             correlationId
-
-    /// Gets a Root DirectoryVersion by searching using a Blake3Hash value.
-    let getRootDirectoryVersionByBlake3Hash (repositoryId: RepositoryId) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let! resolution = getRootDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
 
     /// Returns root directory version resolution by hash prefixes data from Services storage or actor state.
     let private getRootDirectoryVersionResolutionByHashPrefixes repositoryId (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
@@ -5098,11 +4594,9 @@ module Services =
                         while iterator.HasMoreResults do
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let eventsForAllDirectories = results.Resource
 
@@ -5111,23 +4605,21 @@ module Services =
                                 let directoryVersionDto =
                                     eventsForOneDirectory.State
                                     |> Array.fold
-                                        (fun directoryVersionDto directoryEvent ->
-                                            directoryVersionDto
-                                            |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                        (fun directoryVersionDto directoryEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryEvent)
                                         DirectoryVersionDto.Default
 
                                 directoryVersions.Add(directoryVersionDto.DirectoryVersion))
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            (indexMetrics.Length >= 2)
+                            && (requestCharge.Length >= 2)
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         log.LogError(
                             ex,
                             "{CurrentInstant}: Exception in Services.getRootDirectoryVersionResolutionByHashPrefixes(). QueryDefinition: {queryDefinition}",
@@ -5188,9 +4680,10 @@ module Services =
                             targets.Add referenceDto.DirectoryId |> ignore
 
                 if targets.Count = 1 then
-                    match candidates
-                          |> Array.tryFind (fun candidate -> targets.Contains candidate.DirectoryVersionId)
-                        with
+                    match
+                        candidates
+                        |> Array.tryFind (fun candidate -> targets.Contains candidate.DirectoryVersionId)
+                    with
                     | Some target -> return UniqueMatch target
                     | None -> return resolution
                 else
@@ -5240,9 +4733,7 @@ module Services =
 
                 let readPage (iterator: FeedIterator<ReferenceEventValue>) =
                     task {
-                        addTiming TimingFlag.BeforeStorageQuery "getLiveReferenceTargets" correlationId
                         let! results = iterator.ReadNextAsync()
-                        addTiming TimingFlag.AfterStorageQuery "getLiveReferenceTargets" correlationId
                         return results
                     }
 
@@ -5272,13 +4763,6 @@ module Services =
             return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
         }
 
-    /// Returns root directory version by hash query data from Services storage or actor state.
-    let getRootDirectoryVersionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let! resolution = getRootDirectoryVersionResolutionByHashQuery repositoryId sha256Hash blake3Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
-
     /// Gets a Root DirectoryVersion by searching using a Sha256Hash value.
     let getRootDirectoryVersionByReferenceId (repositoryId: RepositoryId) (referenceId: ReferenceId) correlationId =
         task {
@@ -5289,58 +4773,15 @@ module Services =
             return! getRootDirectoryVersionByDirectoryVersionId repositoryId referenceDto.DirectoryId correlationId
         }
 
-    /// Checks if all of the supplied DirectoryVersionIds exist.
-    let directoryVersionIdsExist (repositoryId: RepositoryId) (directoryVersionIds: IEnumerable<DirectoryVersionId>) correlationId =
-        task {
-            match actorStateStorageProvider with
-            | Unknown -> return false
-            | AzureCosmosDb ->
-                let mutable requestCharge = 0.0
-                let mutable allExist = true
-                let directoryVersionIdQueue = Queue<DirectoryVersionId>(directoryVersionIds)
-
-                while directoryVersionIdQueue.Count > 0 && allExist do
-                    let directoryVersionId = directoryVersionIdQueue.Dequeue()
-
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT c.State
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.DirectoryVersionId, @directoryVersionId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
-                            .WithParameter("@directoryVersionId", $"{directoryVersionId}")
-                            .WithParameter("@grainType", StateName.DirectoryVersion)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let iterator = cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    while iterator.HasMoreResults do
-                        let! results = iterator.ReadNextAsync()
-                        requestCharge <- requestCharge + results.RequestCharge
-
-                        if not <| results.Resource.Any() then allExist <- false
-
-                Activity
-                    .Current
-                    .SetTag("allExist", $"{allExist}")
-                    .SetTag("totalRequestCharge", $"{requestCharge}")
-                |> ignore
-
-                return allExist
-            | MongoDB -> return false
-        }
-
     /// Gets a list of ReferenceDtos based on ReferenceIds. The list is returned in the same order as the supplied ReferenceIds.
     let getReferencesByReferenceId (repositoryId: RepositoryId) (referenceIds: IEnumerable<ReferenceId>) (maxCount: int) (correlationId: CorrelationId) =
         task {
             let referenceIds = referenceIds |> Seq.toArray
 
-            if referenceIds
-               |> Array.exists (fun referenceId -> referenceId = ReferenceId.Empty) then
+            if
+                referenceIds
+                |> Array.exists (fun referenceId -> referenceId = ReferenceId.Empty)
+            then
                 invalidArg (nameof referenceIds) "ReferenceId.Empty cannot be queried as a public Reference."
 
             let referenceDtos = List<ReferenceDto>()
@@ -5369,10 +4810,7 @@ module Services =
                         referenceIds.Distinct()
                         |> Seq.iteri (fun i referenceId -> queryText.Append($"@referenceId{i},") |> ignore)
                         // Then we remove the last comma and close the parenthesis.
-                        queryText
-                            .Remove(queryText.Length - 1, 1)
-                            .Append(")")
-                        |> ignore
+                        queryText.Remove(queryText.Length - 1, 1).Append(")") |> ignore
 
                         // Create the query definition.
                         let queryDefinition =
@@ -5383,11 +4821,7 @@ module Services =
 
                         // Add a .WithParameter for each referenceId.
                         referenceIds.Distinct()
-                        |> Seq.iteri (fun i referenceId ->
-                            queryDefinition.WithParameter($"@referenceId{i}", $"{referenceId}")
-                            |> ignore)
-
-                        //logToConsole $"In getReferencesByReferenceId(): QueryText:{Environment.NewLine}{printQueryDefinition queryDefinition}."
+                        |> Seq.iteri (fun i referenceId -> queryDefinition.WithParameter($"@referenceId{i}", $"{referenceId}") |> ignore)
 
                         // Execute the query.
                         let iterator =
@@ -5402,14 +4836,10 @@ module Services =
                         let queryResults = Dictionary<ReferenceId, ReferenceDto>()
 
                         while iterator.HasMoreResults do
-                            addTiming TimingFlag.BeforeStorageQuery "getReferencesByReferenceId" correlationId
                             let! results = iterator.ReadNextAsync()
-                            addTiming TimingFlag.AfterStorageQuery "getReferencesByReferenceId" correlationId
                             requestCharge <- requestCharge + results.RequestCharge
 
-                            clientElapsedTime <-
-                                clientElapsedTime
-                                + results.Diagnostics.GetClientElapsedTime()
+                            clientElapsedTime <- clientElapsedTime + results.Diagnostics.GetClientElapsedTime()
 
                             let eventsForAllReferences = results.Resource |> Seq.toArray
                             let mutable index = 0
@@ -5426,8 +4856,7 @@ module Services =
                             if queryResults.ContainsKey(referenceId) then
                                 referenceDtos.Add(queryResults[referenceId]))
 
-                        Activity
-                            .Current
+                        Activity.Current
                             .SetTag("referenceDtos.Count", $"{referenceDtos.Count}")
                             .SetTag("clientElapsedTime", $"{clientElapsedTime}")
                             .SetTag("totalRequestCharge", $"{requestCharge}")
@@ -5480,86 +4909,20 @@ module Services =
                         |> Seq.iter (fun branchIdValue -> matchingBranchIds.Add(branchIdValue.branchId))
 
                 if Activity.Current <> null then
-                    Activity
-                        .Current
-                        .SetTag("branchDtos.Count", $"{matchingBranchIds.Count}")
-                        .SetTag("totalRequestCharge", $"{requestCharge}")
+                    Activity.Current.SetTag("branchDtos.Count", $"{matchingBranchIds.Count}").SetTag("totalRequestCharge", $"{requestCharge}")
                     |> ignore
             | MongoDB -> ()
 
             let! branchDtos = getPublicBranchDtos repositoryId matchingBranchIds correlationId
 
-            return
-                branchDtos
-                    .OrderBy(fun branchDto -> branchDto.BranchName)
-                    .ToArray()
+            return branchDtos.OrderBy(fun branchDto -> branchDto.BranchName).ToArray()
         }
 
-    /// Gets a list of child BranchDtos for a given parent branch.
-    let getChildBranches (repositoryId: RepositoryId) (parentBranchId: BranchId) (maxCount: int) includeDeleted correlationId =
-        task {
-            let childBranchIds = List<BranchId>()
 
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                let mutable requestCharge = 0.0
-
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            $"""
-                            SELECT TOP @maxCount c.State[0].Event.created.branchId
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.parentBranchId, @parentBranchId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                                {includeDeletedEntitiesClause includeDeleted}
-                            """
-                        )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@parentBranchId", $"{parentBranchId}")
-                            .WithParameter("@grainType", StateName.Branch)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let iterator = cosmosContainer.GetItemQueryIterator<BranchIdValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    while iterator.HasMoreResults do
-                        addTiming TimingFlag.BeforeStorageQuery "getChildBranches" correlationId
-                        let! results = iterator.ReadNextAsync()
-                        addTiming TimingFlag.AfterStorageQuery "getChildBranches" correlationId
-                        requestCharge <- requestCharge + results.RequestCharge
-
-                        results.Resource
-                        |> Seq.iter (fun branchIdValue -> childBranchIds.Add(branchIdValue.branchId))
-
-                    if (Activity.Current <> null) then
-                        Activity
-                            .Current
-                            .SetTag("childBranches.Count", $"{childBranchIds.Count}")
-                            .SetTag("totalRequestCharge", $"{requestCharge}")
-                        |> ignore
-                with
-                | ex ->
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Error in getChildBranches. CorrelationId: {correlationId}.",
-                        getCurrentInstantExtended (),
-                        correlationId
-                    )
-            | MongoDB -> ()
-
-            let! childBranches = getPublicBranchDtos repositoryId childBranchIds correlationId
-
-            return
-                childBranches
-                    .OrderBy(fun branchDto -> branchDto.BranchName)
-                    .ToArray()
-        }
-
-    /// The Orleans document id includes a prefix. The third key contains the grain GUID.
+    /// The Orleans document id includes a prefix. The third key contains the grain GUID, then '+' and the parent's ID when the
+    /// grain has one.
     let private grainGuid (value: ActorIdValue) =
-        match Guid.TryParse value.id with
+        match Guid.TryParse(value.id.Split('+')[0]) with
         | true, id when id <> Guid.Empty -> Some id
         | _ -> None
 
@@ -5663,17 +5026,14 @@ module Services =
 
     /// Retain only matching live sets until successful exhaustion permits notification dispatch.
     let internal collectValidationSets eligible previous (rows: ValidationSetDto list) =
-        (rows
-         |> List.filter (fun dto -> dto.DeletedAt.IsNone && eligible dto))
+        (rows |> List.filter (fun dto -> dto.DeletedAt.IsNone && eligible dto))
         @ previous
 
     /// Keep one representative per required name and version, preserving newest-first precedence.
     let internal collectRequirements branch previous (rows: ValidationSetDto list) =
         let current =
             rows
-            |> List.filter (fun dto ->
-                dto.DeletedAt.IsNone
-                && dto.TargetBranchId = branch)
+            |> List.filter (fun dto -> dto.DeletedAt.IsNone && dto.TargetBranchId = branch)
             |> List.collect (fun dto ->
                 dto.Validations
                 |> List.filter (fun v -> v.RequiredForApply)
@@ -5688,9 +5048,7 @@ module Services =
     /// Share one Repository scan between the two caller-specific folds.
     let private foldValidationSets (repositoryId: RepositoryId) fold correlationId =
         /// Read the current state, including any deletion.
-        let load id =
-            (ValidationSet.CreateActorProxy id repositoryId correlationId)
-                .Get correlationId
+        let load id = (ValidationSet.CreateActorProxy id repositoryId correlationId).Get correlationId
 
         readValidations (validationSetQuery repositoryId) (matchesValidationSet repositoryId) load fold []
 
@@ -5731,9 +5089,7 @@ module Services =
     /// Keep only outstanding requirements, independent of the number or order of results.
     let getMissingValidations repositoryId promotionSetId attempt required correlationId =
         /// Load the immutable result for the projected grain.
-        let load id =
-            (ValidationResult.CreateActorProxy id repositoryId correlationId)
-                .Get correlationId
+        let load id = (ValidationResult.CreateActorProxy id repositoryId correlationId).Get correlationId
 
         readValidations
             (validationResultQuery repositoryId promotionSetId attempt)
@@ -5766,8 +5122,7 @@ module Services =
                     use iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
                     let! row = firstStoredRow iterator
                     return Option.bind grainGuid row
-                with
-                | ex ->
+                with ex ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Error in getWorkItemIdByNumber. CorrelationId: {correlationId}; RepositoryId: {repositoryId}; WorkItemNumber: {workItemNumber}.",
@@ -5781,7 +5136,9 @@ module Services =
             | MongoDB -> return None
         }
 
-    /// Gets a list of reminders for a repository, with optional filtering.
+    /// Gets the earliest maxCount reminders for a repository in time order, with optional filtering. dueAfter and dueBefore
+    /// include a reminder due exactly then. A failed read raises its exception, so a caller never mistakes it for an empty or
+    /// complete list.
     let getReminders
         (graceIds: GraceIds)
         (maxCount: int)
@@ -5792,7 +5149,18 @@ module Services =
         (correlationId: CorrelationId)
         =
         task {
+            ArgumentOutOfRangeException.ThrowIfNegative(maxCount, nameof maxCount)
             let reminders = List<ReminderDto>()
+
+            // ReminderTime is stored as ISO 8601 text without trailing zeros. As text, "05Z" sorts after "05.5Z", so text order is
+            // time order between seconds but not within one.
+
+            /// Writes a time as ReminderTime is stored, without the Z. Text in this form sorts in time order.
+            let comparableTime (instant: Instant) = NodaTime.Text.InstantPattern.ExtendedIso.Format(instant).TrimEnd('Z')
+
+            /// Writes a time's whole second. As text, every stored time within that second is at least this text with its Z
+            /// replaced by a period, and at most this text.
+            let wholeSecond (instant: Instant) = NodaTime.Text.InstantPattern.General.Format(instant)
 
             match actorStateStorageProvider with
             | Unknown -> ()
@@ -5801,113 +5169,124 @@ module Services =
                 let requestCharge = stringBuilderPool.Get()
 
                 try
-                    try
-                        // Build the query dynamically based on provided filters
-                        let queryBuilder = StringBuilder()
+                    // Build the query dynamically based on provided filters
+                    let queryBuilder = StringBuilder()
 
-                        queryBuilder.Append(
-                            """
-                            SELECT TOP @maxCount c.State.Reminder
-                            FROM c
-                            WHERE STRINGEQUALS(c.State.Reminder.OwnerId, @ownerId, true)
-                                AND STRINGEQUALS(c.State.Reminder.OrganizationId, @organizationId, true)
-                                AND STRINGEQUALS(c.State.Reminder.RepositoryId, @repositoryId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
+                    queryBuilder.Append(
+                        """
+                        SELECT c.State.Reminder
+                        FROM c
+                        WHERE STRINGEQUALS(c.State.Reminder.OwnerId, @ownerId, true)
+                            AND STRINGEQUALS(c.State.Reminder.OrganizationId, @organizationId, true)
+                            AND STRINGEQUALS(c.State.Reminder.RepositoryId, @repositoryId, true)
+                            AND c.PartitionKey2 = @grainType
+                            AND c.PartitionKey = @partitionKey
+                        """
+                    )
+                    |> ignore
+
+                    // Add optional filters
+                    if
+                        reminderTypeFilter.IsSome
+                        && not (String.IsNullOrEmpty(reminderTypeFilter.Value))
+                    then
+                        queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ReminderType, @reminderType, true)")
                         |> ignore
 
-                        // Add optional filters
-                        if
-                            reminderTypeFilter.IsSome
-                            && not (String.IsNullOrEmpty(reminderTypeFilter.Value))
-                        then
-                            queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ReminderType, @reminderType, true)")
-                            |> ignore
-
-                        if
-                            actorNameFilter.IsSome
-                            && not (String.IsNullOrEmpty(actorNameFilter.Value))
-                        then
-                            queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ActorName, @actorName, true)")
-                            |> ignore
-
-                        if dueAfter.IsSome then
-                            queryBuilder.Append(" AND c.State.Reminder.ReminderTime >= @dueAfter")
-                            |> ignore
-
-                        if dueBefore.IsSome then
-                            queryBuilder.Append(" AND c.State.Reminder.ReminderTime <= @dueBefore")
-                            |> ignore
-
-                        queryBuilder.Append(" ORDER BY c.State.Reminder.ReminderTime ASC")
+                    if actorNameFilter.IsSome && not (String.IsNullOrEmpty(actorNameFilter.Value)) then
+                        queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ActorName, @actorName, true)")
                         |> ignore
 
-                        let queryDefinition =
-                            QueryDefinition(queryBuilder.ToString())
-                                .WithParameter("@maxCount", maxCount)
-                                .WithParameter("@ownerId", graceIds.OwnerIdString)
-                                .WithParameter("@organizationId", graceIds.OrganizationIdString)
-                                .WithParameter("@repositoryId", graceIds.RepositoryIdString)
-                                .WithParameter("@grainType", StateName.Reminder)
-                                .WithParameter("@partitionKey", StateName.Reminder)
+                    // Each due filter has two conditions. The first compares the stored text, so Cosmos DB can use its index to leave out
+                    // the other seconds. The second is exact but can't use the index, because of REPLACE.
+                    if dueAfter.IsSome then
+                        queryBuilder
+                            .Append(" AND c.State.Reminder.ReminderTime >= @dueAfterSecond")
+                            .Append(" AND REPLACE(c.State.Reminder.ReminderTime, \"Z\", \"\") >= @dueAfter")
+                        |> ignore
 
-                        // Add optional parameters
-                        if
-                            reminderTypeFilter.IsSome
-                            && not (String.IsNullOrEmpty(reminderTypeFilter.Value))
-                        then
-                            queryDefinition.WithParameter("@reminderType", reminderTypeFilter.Value)
-                            |> ignore
+                    if dueBefore.IsSome then
+                        queryBuilder
+                            .Append(" AND c.State.Reminder.ReminderTime <= @dueBeforeSecond")
+                            .Append(" AND REPLACE(c.State.Reminder.ReminderTime, \"Z\", \"\") <= @dueBefore")
+                        |> ignore
 
-                        if
-                            actorNameFilter.IsSome
-                            && not (String.IsNullOrEmpty(actorNameFilter.Value))
-                        then
-                            queryDefinition.WithParameter("@actorName", actorNameFilter.Value)
-                            |> ignore
+                    queryBuilder.Append(" ORDER BY c.State.Reminder.ReminderTime ASC") |> ignore
 
-                        if dueAfter.IsSome then
-                            queryDefinition.WithParameter("@dueAfter", dueAfter.Value.ToUnixTimeTicks())
-                            |> ignore
+                    let queryDefinition =
+                        QueryDefinition(queryBuilder.ToString())
+                            .WithParameter("@ownerId", graceIds.OwnerIdString)
+                            .WithParameter("@organizationId", graceIds.OrganizationIdString)
+                            .WithParameter("@repositoryId", graceIds.RepositoryIdString)
+                            .WithParameter("@grainType", StateName.Reminder)
+                            .WithParameter("@partitionKey", StateName.Reminder)
 
-                        if dueBefore.IsSome then
-                            queryDefinition.WithParameter("@dueBefore", dueBefore.Value.ToUnixTimeTicks())
-                            |> ignore
+                    // Add optional parameters
+                    if
+                        reminderTypeFilter.IsSome
+                        && not (String.IsNullOrEmpty(reminderTypeFilter.Value))
+                    then
+                        queryDefinition.WithParameter("@reminderType", reminderTypeFilter.Value)
+                        |> ignore
 
-                        let iterator = cosmosContainer.GetItemQueryIterator<ReminderValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    if actorNameFilter.IsSome && not (String.IsNullOrEmpty(actorNameFilter.Value)) then
+                        queryDefinition.WithParameter("@actorName", actorNameFilter.Value) |> ignore
 
-                        while iterator.HasMoreResults do
-                            let! results = iterator.ReadNextAsync()
+                    if dueAfter.IsSome then
+                        queryDefinition
+                            .WithParameter("@dueAfterSecond", (wholeSecond dueAfter.Value).Replace('Z', '.'))
+                            .WithParameter("@dueAfter", comparableTime dueAfter.Value)
+                        |> ignore
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                    if dueBefore.IsSome then
+                        queryDefinition
+                            .WithParameter("@dueBeforeSecond", wholeSecond dueBefore.Value)
+                            .WithParameter("@dueBefore", comparableTime dueBefore.Value)
+                        |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                    use iterator = cosmosContainer.GetItemQueryIterator<ReminderValue>(queryDefinition, requestOptions = queryRequestOptions)
 
-                            let reminderValues = results.Resource
+                    // TOP could cut through a second and drop its earliest reminders. Read until a reminder from a later second than
+                    // the last one wanted, then put them in time order and keep the first maxCount.
+                    let mutable haveEarliest = maxCount = 0
 
-                            reminderValues
-                            |> Seq.iter (fun reminderValue -> reminders.Add(reminderValue.Reminder))
+                    /// The whole second in which the reminder at `index` is due.
+                    let secondOf index = reminders[index].ReminderTime.ToUnixTimeSeconds()
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
-                                .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                                .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                            |> ignore
-                    with
-                    | ex ->
-                        log.LogError(
-                            ex,
-                            "{CurrentInstant}: Error in getReminders. CorrelationId: {correlationId}.",
-                            getCurrentInstantExtended (),
-                            correlationId
-                        )
+                    while not haveEarliest && iterator.HasMoreResults do
+                        let! results = iterator.ReadNextAsync()
+
+                        indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
+
+                        requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
+
+                        let reminderValues = results.Resource
+
+                        reminderValues
+                        |> Seq.iter (fun reminderValue -> reminders.Add(reminderValue.Reminder))
+
+                        haveEarliest <-
+                            reminders.Count > maxCount
+                            && secondOf (reminders.Count - 1) > secondOf (maxCount - 1)
+
+                    let earliest =
+                        reminders
+                        |> Seq.sortBy (fun reminder -> reminder.ReminderTime)
+                        |> Seq.truncate maxCount
+                        |> Seq.toArray
+
+                    reminders.Clear()
+                    reminders.AddRange(earliest)
+
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
+                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
+                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
+                        |> ignore
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -5958,24 +5337,6 @@ module Services =
         | :? string as s -> s
         | _ -> String.Empty
 
-    /// Gets the ActorName from an Orleans grain's RequestContext.
-    let getActorName () =
-        match RequestContext.Get(Constants.ActorNameProperty) with
-        | :? string as s -> s
-        | _ -> String.Empty
-
-    /// Gets the CurrentCommand from an Orleans grain's RequestContext.
-    let getCurrentCommand () =
-        match RequestContext.Get(Constants.CurrentCommandProperty) with
-        | :? string as s -> s
-        | _ -> String.Empty
-
-    /// Gets the OrganizationId from an Orleans grain's RequestContext.
-    let getOrganizationId () =
-        match RequestContext.Get(nameof OrganizationId) with
-        | :? OrganizationId as organizationId -> organizationId
-        | _ -> Guid.Empty
-
     /// Gets the RepositoryId that the caller's actor proxy set in the Orleans RequestContext. A missing value raises,
     ///   because an empty RepositoryId would silently read and write state in the wrong partition.
     let getRepositoryId () =
@@ -6019,11 +5380,13 @@ module StateWriteOutcome =
             let intended = List<'Event>(state.State)
             do! state.ReadStateAsync()
 
-            if state.RecordExists
-               && not (String.IsNullOrEmpty state.Etag)
-               && state.Etag <> originalEtag
-               && not (isNull state.State)
-               && state.State.Count >= intended.Count then
+            if
+                state.RecordExists
+                && not (String.IsNullOrEmpty state.Etag)
+                && state.Etag <> originalEtag
+                && not (isNull state.State)
+                && state.State.Count >= intended.Count
+            then
                 return Known
             else
                 state.State <- intended
@@ -6047,6 +5410,6 @@ module StateWriteOutcome =
                     try
                         do! state.WriteStateAsync()
                         return Known
-                    with
-                    | :? Orleans.Storage.InconsistentStateException -> return! refreshAsync state originalEtag
+                    with :? Orleans.Storage.InconsistentStateException ->
+                        return! refreshAsync state originalEtag
         }

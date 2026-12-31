@@ -70,15 +70,6 @@ module AgentCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let promptOrigin =
-            new Option<string>(
-                "--prompt-origin",
-                [| "--promptOrigin" |],
-                Required = false,
-                Description = "Optional prompt origin metadata.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let addSummaryPromotionSetId =
             new Option<string>(
                 "--promotion-set-id",
@@ -89,14 +80,20 @@ module AgentCommand =
             )
 
         let agentId =
-            new Option<string>("--agent-id", [| "--agentId" |], Required = true, Description = "The agent ID <Guid>.", Arity = ArgumentArity.ExactlyOne)
+            new Option<string>(
+                "--agent-id",
+                [| "--agentId" |],
+                Required = false,
+                Description = "The agent ID <Guid> to save. Requires --display-name.",
+                Arity = ArgumentArity.ExactlyOne
+            )
 
         let displayName =
             new Option<string>(
                 "--display-name",
                 [| "--displayName" |],
-                Required = true,
-                Description = "The agent display name.",
+                Required = false,
+                Description = "The agent display name to save. Requires --agent-id.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -241,9 +238,11 @@ module AgentCommand =
     let private tryParseGuid (value: string) (errorMessage: string) (parseResult: ParseResult) =
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace(value)
-           || Guid.TryParse(value, &parsed) = false
-           || parsed = Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace(value)
+            || Guid.TryParse(value, &parsed) = false
+            || parsed = Guid.Empty
+        then
             Error(GraceError.Create errorMessage (getCorrelationId parseResult))
         else
             Ok parsed
@@ -254,10 +253,7 @@ module AgentCommand =
 
         if String.IsNullOrWhiteSpace(value) then
             Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.InvalidWorkItemId) (getCorrelationId parseResult))
-        elif
-            Guid.TryParse(value, &parsedGuid)
-            && parsedGuid <> Guid.Empty
-        then
+        elif Guid.TryParse(value, &parsedGuid) && parsedGuid <> Guid.Empty then
             Ok(parsedGuid.ToString())
         else
             let mutable parsedNumber = 0L
@@ -291,8 +287,7 @@ module AgentCommand =
 
     /// Ensures required command context is present.
     let private ensureRepositoryContextIsAvailable (parseResult: ParseResult) =
-        if configurationFileExists ()
-           || hasRepositoryContextOption parseResult then
+        if configurationFileExists () || hasRepositoryContextOption parseResult then
             Ok()
         else
             Error(
@@ -303,10 +298,7 @@ module AgentCommand =
 
     /// Ensures required command context is present.
     let private ensureRepositoryContextIsComplete (graceIds: GraceIds) (parseResult: ParseResult) =
-        if
-            graceIds.OwnerId = Guid.Empty
-            && String.IsNullOrWhiteSpace(graceIds.OwnerName)
-        then
+        if graceIds.OwnerId = Guid.Empty && String.IsNullOrWhiteSpace(graceIds.OwnerName) then
             Error(GraceError.Create (getErrorMessage OwnerError.EitherOwnerIdOrOwnerNameRequired) (getCorrelationId parseResult))
         elif
             graceIds.OrganizationId = Guid.Empty
@@ -348,8 +340,7 @@ module AgentCommand =
                     let state = deserialize<LocalAgentSessionState> fileContent
                     let normalizedState = if isNull (box state) then localAgentSessionStateDefault else state
                     Ok(stateFilePath, normalizedState)
-        with
-        | ex ->
+        with ex ->
             Error(
                 GraceError.Create
                     ($"Unable to read local agent session state from {stateFilePath}. Run `grace agent bootstrap --agent-id <Guid> --display-name <Name>` to reset local state. Details: {ex.Message}")
@@ -361,26 +352,22 @@ module AgentCommand =
         let correlationId = getCorrelationId parseResult
 
         try
-            Directory.CreateDirectory(Path.GetDirectoryName(stateFilePath))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(stateFilePath)) |> ignore
 
             File.WriteAllText(stateFilePath, serialize state)
             Ok()
-        with
-        | ex -> Error(GraceError.Create ($"Unable to write local agent session state to {stateFilePath}: {ex.Message}") correlationId)
+        with ex ->
+            Error(GraceError.Create ($"Unable to write local agent session state to {stateFilePath}: {ex.Message}") correlationId)
 
     /// Evaluates has bootstrapped identity against parsed options and command state.
     let private hasBootstrappedIdentity (state: LocalAgentSessionState) =
         not <| String.IsNullOrWhiteSpace(state.AgentId)
-        && not
-           <| String.IsNullOrWhiteSpace(state.AgentDisplayName)
+        && not <| String.IsNullOrWhiteSpace(state.AgentDisplayName)
 
     /// Evaluates has active session against parsed options and command state.
     let private hasActiveSession (state: LocalAgentSessionState) =
-        not
-        <| String.IsNullOrWhiteSpace(state.ActiveSessionId)
-        || not
-           <| String.IsNullOrWhiteSpace(state.ActiveWorkItemIdOrNumber)
+        not <| String.IsNullOrWhiteSpace(state.ActiveSessionId)
+        || not <| String.IsNullOrWhiteSpace(state.ActiveWorkItemIdOrNumber)
 
     /// Combines an operation prefix and correlation id into the local agent operation id.
     let private createDefaultOperationId (prefix: string) (correlationId: string) = $"{prefix}:{correlationId}"
@@ -434,29 +421,17 @@ module AgentCommand =
 
     /// Writes operation summary data through the CLI output contract.
     let private writeOperationSummary (parseResult: ParseResult) (result: AgentSessionOperationResult) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let lifecycleState = getDiscriminatedUnionCaseName result.Session.LifecycleState
             AnsiConsole.MarkupLine($"[green]{Markup.Escape(result.Message)}[/]")
 
-            if
-                not
-                <| String.IsNullOrWhiteSpace(result.Session.SessionId)
-            then
+            if not <| String.IsNullOrWhiteSpace(result.Session.SessionId) then
                 AnsiConsole.MarkupLine($"[bold]Session:[/] {Markup.Escape(result.Session.SessionId)}")
 
-            if
-                not
-                <| String.IsNullOrWhiteSpace(result.Session.WorkItemIdOrNumber)
-            then
+            if not <| String.IsNullOrWhiteSpace(result.Session.WorkItemIdOrNumber) then
                 AnsiConsole.MarkupLine($"[bold]Work Item:[/] {Markup.Escape(result.Session.WorkItemIdOrNumber)}")
 
-            if
-                not
-                <| String.IsNullOrWhiteSpace(result.OperationId)
-            then
+            if not <| String.IsNullOrWhiteSpace(result.OperationId) then
                 AnsiConsole.MarkupLine($"[bold]Operation:[/] {Markup.Escape(result.OperationId)}")
 
             AnsiConsole.MarkupLine($"[bold]State:[/] {Markup.Escape(lifecycleState)}")
@@ -496,21 +471,18 @@ module AgentCommand =
     let private tryReadFileContent (filePath: string) (displayName: string) (parseResult: ParseResult) =
         try
             Ok(File.ReadAllText(filePath))
-        with
-        | ex -> Error(GraceError.Create ($"Failed to read {displayName} file '{filePath}': {ex.Message}") (getCorrelationId parseResult))
+        with ex ->
+            Error(GraceError.Create ($"Failed to read {displayName} file '{filePath}': {ex.Message}") (getCorrelationId parseResult))
 
     /// Adds options or child commands to a command definition.
     let private addSummaryHandler (parseResult: ParseResult) =
         task {
-            if verbose parseResult then printParseResult parseResult
+            if verbose parseResult then
+                printParseResult parseResult
 
             let graceIds = parseResult |> getNormalizedIdsAndNames
             let workItemIdRaw = parseResult.GetValue(Options.addSummaryWorkItemId)
             let summaryFilePath = parseResult.GetValue(Options.summaryFile)
-
-            let promptOrigin =
-                tryGetOptionString parseResult Options.promptOrigin
-                |> Option.defaultValue String.Empty
 
             let promotionSetIdOption = tryGetOptionString parseResult Options.addSummaryPromotionSetId
 
@@ -532,11 +504,6 @@ module AgentCommand =
                         && not <| File.Exists(promptFilePath)
                     then
                         return Error(GraceError.Create $"Prompt file does not exist: {promptFilePath}" (getCorrelationId parseResult))
-                    elif
-                        not (String.IsNullOrWhiteSpace(promptOrigin))
-                        && String.IsNullOrWhiteSpace(promptFilePath)
-                    then
-                        return Error(GraceError.Create "Prompt origin can only be provided when --prompt-file is provided." (getCorrelationId parseResult))
                     else
                         match tryNormalizePromotionSetId promotionSetIdOption parseResult with
                         | Error error -> return Error error
@@ -564,7 +531,6 @@ module AgentCommand =
                                                      String.Empty
                                                  else
                                                      inferMimeType promptFilePath),
-                                            PromptOrigin = promptOrigin,
                                             PromotionSetId = promotionSetId,
                                             OwnerId = graceIds.OwnerIdString,
                                             OwnerName = graceIds.OwnerName,
@@ -609,10 +575,7 @@ module AgentCommand =
                                                 PromotionSetId = promotionSetIdResult
                                             }
 
-                                        if
-                                            not (parseResult |> json)
-                                            && not (parseResult |> silent)
-                                        then
+                                        if not (parseResult |> json) && not (parseResult |> silent) then
                                             AnsiConsole.MarkupLine(
                                                 $"[green]Linked AgentSummary artifact[/] {Markup.Escape(result.SummaryArtifactId)} [green]to work item[/] {Markup.Escape(workItem)}"
                                             )
@@ -634,15 +597,15 @@ module AgentCommand =
                                         return Ok(GraceReturnValue.Create result graceIds.CorrelationId)
         }
 
-    /// Routes the bootstrap command from parsed options through validation, the SDK call, and result rendering.
-    let private bootstrapHandler (parseResult: ParseResult) =
+    /// Saves the agent's identity in the local agent session state.
+    let private saveIdentityHandler (parseResult: ParseResult) =
         task {
             let correlationId = getCorrelationId parseResult
             let stateFilePath = getLocalStateFilePath ()
 
             let existingState =
                 match tryReadLocalState parseResult with
-                | Ok (_, state) -> state
+                | Ok(_, state) -> state
                 | Error _ -> localAgentSessionStateDefault
 
             let agentIdRaw =
@@ -742,7 +705,7 @@ module AgentCommand =
                         | Ok promotionSetId ->
                             match tryReadLocalState parseResult with
                             | Error error -> return Error error
-                            | Ok (stateFilePath, state) ->
+                            | Ok(stateFilePath, state) ->
                                 match ensureBootstrapped parseResult state with
                                 | Error error -> return Error error
                                 | Ok _ ->
@@ -860,7 +823,7 @@ module AgentCommand =
                 | Ok _ ->
                     match tryReadLocalState parseResult with
                     | Error error -> return Error error
-                    | Ok (stateFilePath, state) ->
+                    | Ok(stateFilePath, state) ->
                         match ensureBootstrapped parseResult state with
                         | Error error -> return Error error
                         | Ok _ ->
@@ -880,8 +843,7 @@ module AgentCommand =
                             | Ok requestedWorkItemId ->
                                 if
                                     hasActiveSession state
-                                    && not
-                                       <| String.IsNullOrWhiteSpace(requestedSessionId)
+                                    && not <| String.IsNullOrWhiteSpace(requestedSessionId)
                                     && not (state.ActiveSessionId.Equals(requestedSessionId, StringComparison.OrdinalIgnoreCase))
                                 then
                                     return
@@ -892,8 +854,7 @@ module AgentCommand =
                                         )
                                 elif
                                     hasActiveSession state
-                                    && not
-                                       <| String.IsNullOrWhiteSpace(requestedWorkItemId)
+                                    && not <| String.IsNullOrWhiteSpace(requestedWorkItemId)
                                     && not (state.ActiveWorkItemIdOrNumber.Equals(requestedWorkItemId, StringComparison.OrdinalIgnoreCase))
                                 then
                                     return
@@ -990,7 +951,7 @@ module AgentCommand =
                 | Ok _ ->
                     match tryReadLocalState parseResult with
                     | Error error -> return Error error
-                    | Ok (stateFilePath, state) ->
+                    | Ok(stateFilePath, state) ->
                         match ensureBootstrapped parseResult state with
                         | Error error -> return Error error
                         | Ok _ ->
@@ -1010,8 +971,7 @@ module AgentCommand =
                             | Ok requestedWorkItemId ->
                                 if
                                     hasActiveSession state
-                                    && not
-                                       <| String.IsNullOrWhiteSpace(requestedSessionId)
+                                    && not <| String.IsNullOrWhiteSpace(requestedSessionId)
                                     && not (state.ActiveSessionId.Equals(requestedSessionId, StringComparison.OrdinalIgnoreCase))
                                 then
                                     return
@@ -1022,8 +982,7 @@ module AgentCommand =
                                         )
                                 elif
                                     hasActiveSession state
-                                    && not
-                                       <| String.IsNullOrWhiteSpace(requestedWorkItemId)
+                                    && not <| String.IsNullOrWhiteSpace(requestedWorkItemId)
                                     && not (state.ActiveWorkItemIdOrNumber.Equals(requestedWorkItemId, StringComparison.OrdinalIgnoreCase))
                                 then
                                     return
@@ -1045,10 +1004,7 @@ module AgentCommand =
                                         else
                                             requestedWorkItemId
 
-                                    if
-                                        String.IsNullOrWhiteSpace(sessionId)
-                                        && String.IsNullOrWhiteSpace(workItemId)
-                                    then
+                                    if String.IsNullOrWhiteSpace(sessionId) && String.IsNullOrWhiteSpace(workItemId) then
                                         return
                                             Error(
                                                 GraceError.Create
@@ -1119,7 +1075,49 @@ module AgentCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Executes the bootstrap command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Prints the guide for agents. When the options give an agent identity, saves that first.
+    let private bootstrapHandler (parseResult: ParseResult) =
+        task {
+            let correlationId = getCorrelationId parseResult
+
+            /// Prints the guide in the text output modes, and returns it with the identity result.
+            let guideResult configuration (identity: AgentSessionOperationResult) =
+                let guide = AgentGuide.build configuration
+
+                // Spectre.Console would wrap the commands to the console width, so write the guide as plain text.
+                if not (parseResult |> json) && not (parseResult |> silent) then
+                    Console.Out.WriteLine(guide)
+
+                let result: AgentGuide.BootstrapResult =
+                    {
+                        Guide = guide
+                        Session = identity.Session
+                        Message = identity.Message
+                        OperationId = identity.OperationId
+                        WasIdempotentReplay = identity.WasIdempotentReplay
+                    }
+
+                Ok(GraceReturnValue.Create result correlationId)
+
+            /// Saves the identity when the options give one, then adds the guide.
+            let run configuration =
+                task {
+                    if isNull (parseResult.GetResult(Options.agentId)) then
+                        return guideResult configuration AgentSessionOperationResult.Default
+                    else
+                        match! saveIdentityHandler parseResult with
+                        | Ok saved -> return guideResult configuration saved.ReturnValue
+                        | Error error -> return Error error
+                }
+
+            match tryCurrent () with
+            | Ok configuration -> return! run (Some configuration)
+            | Error(ConfigurationFileNotFound _) -> return! run None
+            | Error(ConfigurationFileMalformed(path, message)) ->
+                return Error(GraceError.Create $"Could not read the Grace configuration file '{path}'. {message}" correlationId)
+        }
+
+    /// Renders the local guide and any requested identity update in the selected output format.
     type Bootstrap() =
         inherit AsynchronousCommandLineAction()
 
@@ -1163,6 +1161,20 @@ module AgentCommand =
                 return result |> renderOutput parseResult
             }
 
+    /// Rejects a partial agent identity, so bootstrap never prints the guide while ignoring an identity option.
+    let private requireCompleteIdentity (commandResult: CommandResult) =
+        /// Checks whether the user typed the option.
+        let isGiven (option: Option) =
+            let result = commandResult.GetResult(option)
+            not (isNull result) && not result.Implicit
+
+        if commandResult.Command.Options |> Seq.exists isGiven then
+            let required: Option list = [ Options.agentId; Options.displayName ]
+
+            for option in required do
+                if not (isGiven option) then
+                    commandResult.AddError($"Option '{option.Name}' is required.")
+
     let Build =
         /// Adds options or child commands to a command definition.
         let addCommonOptions (command: Command) =
@@ -1177,11 +1189,12 @@ module AgentCommand =
         let agentCommand = new Command("agent", Description = "Agent workflow commands.")
 
         let bootstrapCommand =
-            new Command("bootstrap", Description = "Bootstrap local agent identity for deterministic session workflows.")
+            new Command("bootstrap", Description = "Print a short guide to using Grace here. Can also save the agent's identity.")
             |> addOption Options.agentId
             |> addOption Options.displayName
             |> addOption Options.bootstrapSource
 
+        bootstrapCommand.Validators.Add(requireCompleteIdentity)
         bootstrapCommand.Action <- new Bootstrap()
 
         let workCommand = new Command("work", Description = "Manage agent work sessions.")
@@ -1223,7 +1236,6 @@ module AgentCommand =
             |> addOption Options.addSummaryWorkItemId
             |> addOption Options.summaryFile
             |> addOption Options.promptFile
-            |> addOption Options.promptOrigin
             |> addOption Options.addSummaryPromotionSetId
             |> addCommonOptions
 

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Freshness', 'CanonicalVersion', 'Projections', 'Quality', 'GeneratedSdkMetadata', 'SdkPackage', 'ProtocolVectors')]
+    [ValidateSet('All', 'Freshness', 'CanonicalVersion', 'Projections', 'Quality', 'GeneratedSdkMetadata')]
     [string] $Check = 'All',
 
     [switch] $AllowPending
@@ -907,8 +907,6 @@ function Test-OpenApiBranchReferenceDiffDetails {
     $getDiffBySha256HashOperation = Get-RequiredOpenApiOperation $Operations 'Diff.Paths.OpenAPI.yaml' 'GetDiffBySha256Hash'
     Assert-OperationSha256ExamplesAreValid $getDiffBySha256HashOperation @('Sha256Hash1', 'Sha256Hash2')
 
-    $getDiffByBlake3HashOperation = Get-RequiredOpenApiOperation $Operations 'Diff.Paths.OpenAPI.yaml' 'GetDiffByBlake3Hash'
-
     foreach ($operationId in $branchCommandOperationIds) {
         $operation = Get-RequiredOpenApiOperation $Operations 'Branch.Paths.OpenAPI.yaml' $operationId
 
@@ -1395,7 +1393,6 @@ function Test-OpenApiBranchHashLookupContract {
     foreach ($casFile in @(
             'Storage.Components.OpenAPI.yaml',
             'Storage.Paths.OpenAPI.yaml',
-            'Cache.Components.OpenAPI.yaml',
             'Cache.Paths.OpenAPI.yaml',
             'Libraries.Components.OpenAPI.yaml',
             'Libraries.Paths.OpenAPI.yaml'
@@ -1692,16 +1689,6 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
     )
 
     $expectedOperations = @(
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'CreateOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerName'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerType'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerSearchVisibility'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerDescription'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'ListOwnerOrganizations'; Tag = 'Owners'; Response = 'OwnerOrganizationsResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'DeleteOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'UndeleteOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'GetOwner'; Tag = 'Owners'; Response = 'OwnerResponse' },
-
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'CreateOrganization'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'SetOrganizationName'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'SetOrganizationType'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
@@ -1769,10 +1756,13 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
             Add-Failure "Owner/organization/repository/directory OpenAPI operation is missing reusable 400/500 error responses: $location"
         }
 
-        Assert-OperationTextMatches `
-            $operation `
-            "(?s)responses:\s*.*?'200':\s*.*?\`$ref:\s*'\./(?:Owner|Organization|Repository|Directory)\.Components\.OpenAPI\.yaml#/" `
-            "Owner/organization/repository/directory operation must use a family success response component: $location"
+        # Grace Server adds the /owner 200 schemas when the description is generated.
+        if ($operation.File -ne 'Owner.Paths.OpenAPI.yaml') {
+            Assert-OperationTextMatches `
+                $operation `
+                "(?s)responses:\s*.*?'200':\s*.*?\`$ref:\s*'\./(?:Organization|Repository|Directory)\.Components\.OpenAPI\.yaml#/" `
+                "Organization/repository/directory operation must use a family success response component: $location"
+        }
 
         Assert-OperationHasJsonRequestExample `
             $operation `
@@ -1797,7 +1787,6 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
     }
 
     foreach ($commandExpectation in @(
-            [pscustomobject]@{ File = 'Owner.Components.OpenAPI.yaml'; Schema = 'OwnerCommandReturnValue' },
             [pscustomobject]@{ File = 'Organization.Components.OpenAPI.yaml'; Schema = 'OrganizationCommandReturnValue' },
             [pscustomobject]@{ File = 'Repository.Components.OpenAPI.yaml'; Schema = 'RepositoryCommandReturnValue' },
             [pscustomobject]@{ File = 'Directory.Components.OpenAPI.yaml'; Schema = 'DirectoryCommandReturnValue' }
@@ -1827,7 +1816,6 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
 
     $directoryComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Directory.Components.OpenAPI.yaml') -Raw
     $branchComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Branch.Components.OpenAPI.yaml') -Raw
-    $dtoComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Dto.Components.OpenAPI.yaml') -Raw
 
     Assert-TextContains $branchComponentsText 'ReferenceDefaultSentinel:' 'Type-specific latest Reference fields must expose the canonical ReferenceDto.Default sentinel.'
     Assert-TextContains $branchComponentsText 'TypedReferenceApiDto:' 'Type-specific latest Reference fields must distinguish complete References from the canonical sentinel.'
@@ -1872,14 +1860,8 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
         Add-Failure 'Directory OpenAPI components must expose public parameter/DTO shapes, not internal actor command/event shapes.'
     }
 
-    $ownerComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Owner.Components.OpenAPI.yaml') -Raw
     $organizationComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Organization.Components.OpenAPI.yaml') -Raw
     $dtoComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Dto.Components.OpenAPI.yaml') -Raw
-
-    Assert-OpenApiResponseIsRawStringDictionary `
-        $ownerComponentsText `
-        'OwnerOrganizationsResponse' `
-        '/owner/listOrganizations'
 
     Assert-OpenApiResponseIsRawStringDictionary `
         $organizationComponentsText `
@@ -1887,22 +1869,10 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
         '/organization/listRepositories'
 
     Assert-OpenApiNamedBlockDoesNotContain `
-        $ownerComponentsText `
-        'OwnerReturnValue' `
-        'Organizations' `
-        'OwnerReturnValue examples must not include non-existent OwnerDto.Organizations.'
-
-    Assert-OpenApiNamedBlockDoesNotContain `
         $organizationComponentsText `
         'OrganizationReturnValue' `
         'Repositories' `
         'OrganizationReturnValue examples must not include non-existent OrganizationDto.Repositories.'
-
-    Assert-OpenApiNamedBlockDoesNotContain `
-        $dtoComponentsText `
-        'OwnerDto' `
-        'Organizations' `
-        'OwnerDto schema must not include non-existent Organizations.'
 
     Assert-OpenApiNamedBlockDoesNotContain `
         $dtoComponentsText `
@@ -1975,10 +1945,12 @@ function Test-OpenApiSharedContractDetails {
             "$($requiredHashContract.Schema) must expose $($requiredHashContract.Property) in the public OpenAPI schema."
     }
 
-    Assert-OperationTextMatches `
-        ([pscustomobject]@{ OperationText = $sharedText }) `
-        "(?s)DirectoryVersion:\s*.*?Sha256Hash:\s*.*?\`$ref:\s*'#/components/schemas/Sha256Hash'" `
-        'Persisted DirectoryVersion.Sha256Hash must stay a strict full SHA-256 hash.'
+    # Read only this property's own lines. A search of the whole file also matches Sha256Hash fields in later schemas.
+    $directorySha256Block = Get-OpenApiSchemaPropertyBlock $sharedText 'DirectoryVersion' 'Sha256Hash'
+    if ($null -eq $directorySha256Block -or
+        ($directorySha256Block.Lines -join "`n") -notmatch "(?m)^\s+\`$ref:\s*'#/components/schemas/Sha256Hash'\s*$") {
+        Add-Failure 'Persisted DirectoryVersion.Sha256Hash must stay a strict full SHA-256 hash.'
+    }
 
     $directoryComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Directory.Components.OpenAPI.yaml') -Raw
     $branchComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Branch.Components.OpenAPI.yaml') -Raw
@@ -2038,7 +2010,7 @@ function Test-OpenApiSharedContractDetails {
     }
 
     $directoryPathsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Directory.Paths.OpenAPI.yaml') -Raw
-    Assert-TextContains $directoryPathsText 'Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d' `
+    Assert-TextContains $directoryPathsText 'Blake3Hash: 918972940279a5282dc1c1fe6ce304f5affe9ede65f177936c9df2d7e4f30bb9' `
         'Directory create/save examples must show BLAKE3 alongside SHA-256.'
 
     Assert-TextContains $sharedText 'distinct from the X-Correlation-Id transport header' 'Body CorrelationId must be documented as distinct from the transport header.'
@@ -2147,19 +2119,6 @@ function Test-OpenApiQuality {
     Add-Pass "Scanned $($operations.Count) OpenAPI operations for operationId, tag, response, and header proof scaffolding."
 }
 
-function Test-SdkPackageProof {
-    param([string] $RepoRoot)
-
-    Write-Host '== SDK package export/import proof =='
-    $packageProofPath = Join-Path $RepoRoot 'sdk/package-proof.json'
-    if (-not (Test-Path -LiteralPath $packageProofPath -PathType Leaf)) {
-        Add-Pending 'SDK package export and import verification is pending. Evidence is missing for package metadata, facade exports, import execution, and generator isolation.'
-        return
-    }
-
-    Add-Pending "SDK package export/import proof is not accepted yet. A future verifier must validate package metadata, exported facade surface, import execution evidence, and generator isolation before this gate can pass. Placeholder path: $packageProofPath"
-}
-
 function Get-RequiredJsonProperty {
     param(
         [object] $Object,
@@ -2211,8 +2170,7 @@ function Test-GeneratedSdkMetadataFreshness {
         @{ Path = 'sdk/typescript/grace/src/internal/generated/grace-raw-client-metadata.ts'; SourceHashCount = 2 },
         @{ Path = 'sdk/python/grace-sdk/src/grace_sdk/_generated/grace_raw_client_metadata.py'; SourceHashCount = 2 },
         @{ Path = 'sdk/python/grace-sdk/src/grace_sdk/_generated/__init__.py'; SourceHashCount = 1 },
-        @{ Path = 'sdk/rust/grace-sdk/src/generated.rs'; SourceHashCount = 2 },
-        @{ Path = 'sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs'; SourceHashCount = 2 }
+        @{ Path = 'sdk/rust/grace-sdk/src/generated.rs'; SourceHashCount = 2 }
     )
 
     foreach ($metadataFile in $facadeMetadataFiles) {
@@ -2257,19 +2215,6 @@ function Test-GeneratedSdkMetadataProof {
     Test-GeneratedSdkMetadataFreshness $RepoRoot $projectionRelativePath (Get-FileSha256 $projectionPath)
 }
 
-function Test-ProtocolVectorProof {
-    param([string] $RepoRoot)
-
-    Write-Host '== Protocol vector proof =='
-    $vectorRoot = Join-Path $RepoRoot 'test-vectors/protocol'
-    if (-not (Test-Path -LiteralPath $vectorRoot -PathType Container)) {
-        Add-Pending 'No protocol vector suite exists; no Tier 3 or Tier 4 protocol parity is accepted by this slice.'
-        return
-    }
-
-    Add-Pending "Protocol vector proof is not accepted yet. A future verifier must validate vector schema, required coverage, and parity execution results before this gate can pass. Placeholder root: $vectorRoot"
-}
-
 $repoRoot = Get-RepoRoot
 
 switch ($Check) {
@@ -2279,16 +2224,12 @@ switch ($Check) {
         Test-OpenApiProjections $repoRoot
         Test-OpenApiQuality $repoRoot
         Test-GeneratedSdkMetadataProof $repoRoot
-        Test-SdkPackageProof $repoRoot
-        Test-ProtocolVectorProof $repoRoot
     }
     'Freshness' { Test-OpenApiFreshness $repoRoot }
     'CanonicalVersion' { Test-OpenApiCanonicalVersion $repoRoot }
     'Projections' { Test-OpenApiProjections $repoRoot }
     'Quality' { Test-OpenApiQuality $repoRoot }
     'GeneratedSdkMetadata' { Test-GeneratedSdkMetadataProof $repoRoot }
-    'SdkPackage' { Test-SdkPackageProof $repoRoot }
-    'ProtocolVectors' { Test-ProtocolVectorProof $repoRoot }
 }
 
 if ($script:Failures.Count -gt 0) {

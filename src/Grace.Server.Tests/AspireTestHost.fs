@@ -16,6 +16,7 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.Data.Common
+open System.ComponentModel
 open System.Diagnostics
 open System.IO
 open System.Net
@@ -23,6 +24,7 @@ open System.Net.Sockets
 open System.Net.Http
 open System.Net.Security
 open System.Runtime.ExceptionServices
+open System.Runtime.InteropServices
 open System.Security.Cryptography.X509Certificates
 open System.Text
 open System.Text.Json
@@ -86,7 +88,7 @@ module AspireTestHost =
     let private redisResourceName = "redis"
     let private sqlServerResourceName = "operations-sql"
 
-    /// Raised when Grace.Server can't start because the SQL Server container exited.
+    /// Raised when the SQL Server container exits during test startup.
     type internal SqlServerExitedException(message: string, innerException: exn) =
         inherit Exception(message, innerException)
 
@@ -185,7 +187,7 @@ module AspireTestHost =
     /// Stops the active test-only description-clear listener before a subsequent test creates a fresh listener for the same run port.
     let private stopDescriptionClearPreAppendTestGate () =
         match sharedDescriptionClearPreAppendTestGate with
-        | Some (_, listener) ->
+        | Some(_, listener) ->
             sharedDescriptionClearPreAppendTestGate <- None
             listener.Stop()
         | None -> ()
@@ -214,6 +216,10 @@ module AspireTestHost =
     let private getTimeout (local: TimeSpan) (ci: TimeSpan) = if isCi then ci else local
 
     let private defaultWaitTimeout = getTimeout (TimeSpan.FromMinutes(5.0)) (TimeSpan.FromMinutes(3.0))
+
+    // Allow one more minute after the first progress report, the same time we allow for collecting its logs.
+    let private startReportTimeout = TimeSpan.FromMinutes 1.0
+    let private dependencyWaitTimeout = defaultWaitTimeout + startReportTimeout
 
     /// Defines log progress behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let private logProgress (message: string) =
@@ -284,8 +290,7 @@ module AspireTestHost =
     let private tryFindResourceByName (app: DistributedApplication) (resourceName: string) =
         let model = app.Services.GetRequiredService<DistributedApplicationModel>()
 
-        model.Resources
-        |> Seq.tryFind (fun resource -> resource.Name = resourceName)
+        model.Resources |> Seq.tryFind (fun resource -> resource.Name = resourceName)
 
     /// Gets endpoint name from the running test server.
     let private getEndpointName (app: DistributedApplication) (resourceName: string) =
@@ -298,9 +303,7 @@ module AspireTestHost =
             endpoints
             |> List.tryFind (fun endpoint -> endpoint.EndpointAnnotation.UriScheme.Equals(scheme, StringComparison.OrdinalIgnoreCase))
 
-        match byScheme "http"
-              |> Option.orElseWith (fun () -> byScheme "https")
-            with
+        match byScheme "http" |> Option.orElseWith (fun () -> byScheme "https") with
         | Some endpoint -> endpoint.EndpointAnnotation.Name
         | None ->
             match endpoints with
@@ -316,19 +319,14 @@ module AspireTestHost =
             let executionContext = DistributedApplicationExecutionContext(DistributedApplicationOperation.Run)
 
             let! configuration =
-                ExecutionConfigurationBuilder
-                    .Create(resource)
-                    .WithEnvironmentVariablesConfig()
-                    .BuildAsync(executionContext, logger, CancellationToken.None)
+                ExecutionConfigurationBuilder.Create(resource).WithEnvironmentVariablesConfig().BuildAsync(executionContext, logger, CancellationToken.None)
 
-            if not (isNull configuration.Exception) then raise configuration.Exception
+            if not (isNull configuration.Exception) then
+                raise configuration.Exception
 
             let env = configuration.EnvironmentVariables
 
-            return
-                env
-                |> Seq.map (fun kvp -> kvp.Key, string kvp.Value)
-                |> Map.ofSeq
+            return env |> Seq.map (fun kvp -> kvp.Key, string kvp.Value) |> Map.ofSeq
         }
 
     /// Defines describe resource state behavior for the surrounding tests used by the server integration aspire Test Host scenario.
@@ -351,8 +349,7 @@ module AspireTestHost =
                         else
                             report.ExceptionText
 
-                    $"{report.Name}={status}: {description} {exceptionText}"
-                        .Trim())
+                    $"{report.Name}={status}: {description} {exceptionText}".Trim())
                 |> String.concat "; "
 
             $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthReports=[{healthReports}]"
@@ -376,10 +373,7 @@ module AspireTestHost =
             use cts = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
 
             let logs =
-                app
-                    .Services
-                    .GetRequiredService<DistributedApplicationModel>()
-                    .Resources
+                app.Services.GetRequiredService<DistributedApplicationModel>().Resources
                 |> Seq.find (fun resource -> resource.Name = resourceName)
                 |> loggerService.GetAllAsync
 
@@ -399,11 +393,7 @@ module AspireTestHost =
                     else
                         keepGoing <- false
             finally
-                enumerator
-                    .DisposeAsync()
-                    .AsTask()
-                    .GetAwaiter()
-                    .GetResult()
+                enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult()
 
             return lines |> Seq.toList
         }
@@ -411,24 +401,26 @@ module AspireTestHost =
     /// Captures process result values used by the test suite.
     type internal ProcessResult = { ExitCode: int option; StdOut: string; StdErr: string; TimedOut: bool; Error: string option }
 
+    /// Labels what a process wrote to each of its streams, and leaves out a stream it wrote nothing to.
+    let private formatProcessOutput (result: ProcessResult) =
+        [
+            if not (String.IsNullOrWhiteSpace result.StdOut) then
+                $"stdout:{Environment.NewLine}{result.StdOut.TrimEnd()}"
+            if not (String.IsNullOrWhiteSpace result.StdErr) then
+                $"stderr:{Environment.NewLine}{result.StdErr.TrimEnd()}"
+        ]
+        |> String.concat Environment.NewLine
+
     /// Formats a failed process result with its bounded diagnostics.
     let private formatProcessFailure (label: string) (result: ProcessResult) =
         if result.TimedOut then
-            $"{label} timed out."
+            match result.Error with
+            | Some detail -> $"{label} timed out. {detail}"
+            | None -> $"{label} timed out."
         else
-            let exitCode =
-                result.ExitCode
-                |> Option.map string
-                |> Option.defaultValue "<unknown>"
+            let exitCode = result.ExitCode |> Option.map string |> Option.defaultValue "<unknown>"
 
-            let details =
-                [
-                    if not (String.IsNullOrWhiteSpace result.StdOut) then
-                        $"stdout:{Environment.NewLine}{result.StdOut.TrimEnd()}"
-                    if not (String.IsNullOrWhiteSpace result.StdErr) then
-                        $"stderr:{Environment.NewLine}{result.StdErr.TrimEnd()}"
-                ]
-                |> String.concat Environment.NewLine
+            let details = formatProcessOutput result
 
             match result.Error with
             | Some errorMessage -> $"{label} failed: {errorMessage}"
@@ -439,7 +431,9 @@ module AspireTestHost =
     module internal FixtureLifecycle =
 
         /// Rejects any process result that does not prove a successful command exit.
-        let requireProcessSuccess label result = if result.ExitCode <> Some 0 then invalidOp (formatProcessFailure label result)
+        let requireProcessSuccess label result =
+            if result.ExitCode <> Some 0 then
+                invalidOp (formatProcessFailure label result)
 
         /// Attempts application disposal and Docker cleanup before reporting all lifecycle failures.
         let cleanupAsync (disposeAsync: unit -> Task<unit>) (cleanupDockerAsync: unit -> Task<unit>) =
@@ -448,20 +442,92 @@ module AspireTestHost =
 
                 try
                     do! disposeAsync ()
-                with
-                | ex -> failures.Add ex
+                with ex ->
+                    failures.Add ex
 
                 try
                     do! cleanupDockerAsync ()
-                with
-                | ex -> failures.Add ex
+                with ex ->
+                    failures.Add ex
 
                 if failures.Count > 0 then
                     raise (AggregateException("The isolated Aspire measurement host did not clean up completely.", failures))
             }
 
-    /// Runs process with the configured test context.
-    let private runProcessAsync (fileName: string) (arguments: string) (timeout: TimeSpan) =
+    /// The Windows calls that let one command own every process it starts.
+    module private JobObjects =
+
+        /// Creates a job object. Its handle isn't inherited, so only this process can use it.
+        [<DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)>]
+        extern nativeint CreateJobObjectW(nativeint attributes, string name)
+
+        /// Puts a process in a job. Every process it starts from then on is in the job too.
+        [<DllImport("kernel32.dll", SetLastError = true)>]
+        extern bool AssignProcessToJobObject(nativeint job, nativeint proc)
+
+        /// Stops every process in a job, and no other.
+        [<DllImport("kernel32.dll", SetLastError = true)>]
+        extern bool TerminateJobObject(nativeint job, uint32 exitCode)
+
+        /// Closes a job's handle.
+        [<DllImport("kernel32.dll", SetLastError = true)>]
+        extern bool CloseHandle(nativeint handle)
+
+    /// Starts one command and stops the processes that belong to it. On Windows the command joins a job of its own before
+    /// it runs, so the job holds everything it starts, even after the parent in between has exited. Nothing is looked up by
+    /// name or process id. Linux can't start a process suspended and has no job, and a child whose parent has exited can only
+    /// be named by an id that may belong to someone else by then. There only the processes .NET can still reach from the
+    /// command are stopped.
+    type private OwnedCommand(proc: Process) =
+        let job =
+            if OperatingSystem.IsWindows() then
+                JobObjects.CreateJobObjectW(0n, null)
+            else
+                0n
+
+        do
+            if OperatingSystem.IsWindows() && job = 0n then
+                raise (Win32Exception(Marshal.GetLastWin32Error()))
+
+        /// Starts the command, and reports whether it started. A command that can't join its job never runs.
+        member _.Start() =
+            if OperatingSystem.IsWindows() then
+                proc.StartInfo.StartSuspended <- true
+
+            let started = proc.Start()
+
+            if started && OperatingSystem.IsWindows() then
+                try
+                    if not (JobObjects.AssignProcessToJobObject(job, proc.Handle)) then
+                        raise (Win32Exception(Marshal.GetLastWin32Error()))
+
+                    proc.SafeHandle.Resume()
+                with _ ->
+                    proc.Kill()
+                    reraise ()
+
+            started
+
+        /// Asks the system to stop the command and the processes that belong to it.
+        member _.Stop() =
+            if OperatingSystem.IsWindows() then
+                JobObjects.TerminateJobObject(job, 1u) |> ignore
+            else
+                try
+                    proc.Kill(true)
+                with _ ->
+                    ()
+
+        interface IDisposable with
+            /// Stops whatever is still in the job, then closes it.
+            member this.Dispose() =
+                if OperatingSystem.IsWindows() then
+                    this.Stop()
+                    JobObjects.CloseHandle job |> ignore
+
+    /// Runs a process and captures everything it writes. If it hasn't exited and closed both of its streams within
+    /// `timeout`, stops it and the processes that belong to it, and says so if something still holds a stream open.
+    let internal runProcessAsync (fileName: string) (arguments: string) (timeout: TimeSpan) =
         task {
             try
                 let startInfo = ProcessStartInfo(fileName, arguments)
@@ -472,27 +538,38 @@ module AspireTestHost =
 
                 use proc = new Process()
                 proc.StartInfo <- startInfo
+                use command = new OwnedCommand(proc)
 
-                if not (proc.Start()) then
+                if not (command.Start()) then
                     return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = false; Error = Some "Failed to start process." }
                 else
-                    let waitTask = proc.WaitForExitAsync()
-                    let! completed = Task.WhenAny(waitTask, Task.Delay(timeout))
+                    // Read while the process runs. One that fills a pipe nobody reads waits forever.
+                    let stdOut = proc.StandardOutput.ReadToEndAsync()
+                    let stdErr = proc.StandardError.ReadToEndAsync()
+                    let finished = Task.WhenAll(stdOut, stdErr, proc.WaitForExitAsync())
+                    let! completed = Task.WhenAny(finished, Task.Delay(timeout))
 
-                    if completed <> waitTask then
-                        try
-                            proc.Kill(true)
-                        with
-                        | _ -> ()
+                    if completed <> finished then
+                        command.Stop()
 
-                        return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = true; Error = None }
+                        // The streams close once every process that holds them has gone.
+                        let! closed = Task.WhenAny(finished, Task.Delay(TimeSpan.FromSeconds(5.0)))
+
+                        let leftover =
+                            if closed = finished then
+                                None
+                            else
+                                Some "A process it started still has its output open."
+
+                        return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = true; Error = leftover }
                     else
-                        let! stdOut = proc.StandardOutput.ReadToEndAsync()
-                        let! stdErr = proc.StandardError.ReadToEndAsync()
+                        do! finished
+                        let! stdOut = stdOut
+                        let! stdErr = stdErr
 
                         return { ExitCode = Some proc.ExitCode; StdOut = stdOut; StdErr = stdErr; TimedOut = false; Error = None }
-            with
-            | ex -> return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = false; Error = Some ex.Message }
+            with ex ->
+                return { ExitCode = None; StdOut = ""; StdErr = ""; TimedOut = false; Error = Some ex.Message }
         }
 
     /// Tries to resolve get environment value without failing the caller.
@@ -505,13 +582,7 @@ module AspireTestHost =
     module internal TestRunResources =
 
         /// The container name prefixes the AppHost gives test emulators; each test container ends in `-{runId}`.
-        let containerPrefixes =
-            [
-                "cosmosdb-emulator"
-                "azurite"
-                "redis"
-                "operations-sql"
-            ]
+        let containerPrefixes = [ "cosmosdb-emulator"; "azurite"; "redis"; "operations-sql" ]
 
         /// The test host that owns a run. A process id means something only in the process-id space it came from, and
         /// one Docker engine can serve test hosts from several: Windows and each WSL distribution share Docker Desktop.
@@ -519,10 +590,7 @@ module AspireTestHost =
 
         /// Shortens a description of a process-id space to the 8 hex characters a run id carries.
         let processScopeOf (identity: string) =
-            Convert
-                .ToHexString(Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes identity))
-                .Substring(0, 8)
-                .ToLowerInvariant()
+            Convert.ToHexString(Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes identity)).Substring(0, 8).ToLowerInvariant()
 
         /// Describes this test host's process-id space. On Linux that is the PID namespace for this boot, so WSL
         /// distributions and containers differ from each other and from Windows. A Linux host that can't read its
@@ -532,19 +600,14 @@ module AspireTestHost =
                 let tryRead (read: unit -> string) =
                     try
                         read ()
-                    with
-                    | _ -> null
+                    with _ ->
+                        null
 
                 let pidNamespace = tryRead (fun () -> FileInfo("/proc/self/ns/pid").LinkTarget)
 
-                let bootId =
-                    tryRead (fun () ->
-                        File
-                            .ReadAllText("/proc/sys/kernel/random/boot_id")
-                            .Trim())
+                let bootId = tryRead (fun () -> File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim())
 
-                if String.IsNullOrEmpty pidNamespace
-                   || String.IsNullOrEmpty bootId then
+                if String.IsNullOrEmpty pidNamespace || String.IsNullOrEmpty bootId then
                     $"linux/unknown/{Guid.NewGuid():N}"
                 else
                     $"linux/{pidNamespace}/{bootId}"
@@ -605,9 +668,7 @@ module AspireTestHost =
         let startRun () : TestRun =
             {
                 Id = newRunId (currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
-                RemoveContainersByName =
-                    Environment.GetEnvironmentVariable "GRACE_TEST_DOCKER_CLEANUP"
-                    <> "0"
+                RemoveContainersByName = Environment.GetEnvironmentVariable "GRACE_TEST_DOCKER_CLEANUP" <> "0"
             }
 
     /// The Docker cleanup and Azure topic calls a run makes, so offline tests can record them instead of making them.
@@ -646,8 +707,8 @@ module AspireTestHost =
 
                     if not (String.IsNullOrWhiteSpace result.StdOut) then
                         Console.WriteLine($"Docker cleanup: removed {name}.")
-                with
-                | ex -> failures.Add ex
+                with ex ->
+                    failures.Add ex
 
             if failures.Count > 0 then
                 raise (AggregateException("One or more Grace integration containers could not be removed.", failures))
@@ -660,8 +721,8 @@ module AspireTestHost =
                 if Directory.Exists folder then
                     Directory.Delete(folder, true)
                     Console.WriteLine($"Test run cleanup: removed {folder}.")
-            with
-            | ex -> Console.WriteLine($"Test run cleanup: could not remove {folder}: {ex.Message}")
+            with ex ->
+                Console.WriteLine($"Test run cleanup: could not remove {folder}: {ex.Message}")
 
     /// Removes this run's leftover containers by name when asked, then deletes its folder even if Docker failed.
     let private cleanupTestRunAsync (operations: RunOperations) (run: TestRun) (removeContainers: bool) =
@@ -703,8 +764,8 @@ module AspireTestHost =
                         try
                             let! logLines = getResourceLogsAsync app name
                             return formatLogTail $"[{name}] {describeResourceState notificationService name}" logLines 50
-                        with
-                        | ex -> return $"[{name}]: failed to capture logs ({ex.Message})"
+                        with ex ->
+                            return $"[{name}]: failed to capture logs ({ex.Message})"
                     })
                 |> Seq.toArray
 
@@ -712,14 +773,13 @@ module AspireTestHost =
             return snapshots |> String.concat Environment.NewLine
         }
 
-    /// Tries to resolve get docker diagnostics without failing the caller.
-    let private tryGetDockerDiagnosticsAsync () =
+    /// Lists the containers Docker knows and the last 200 log lines of each container that `runId` owns. `runDockerAsync`
+    /// runs one Docker CLI command, given its arguments and its time limit.
+    let internal describeDockerContainersAsync (runDockerAsync: string -> TimeSpan -> Task<ProcessResult>) (runId: string option) =
         task {
-            let! psResult = runProcessAsync "docker" "ps -a --format \"{{.ID}} {{.Names}}\"" (TimeSpan.FromSeconds(10.0))
+            let! psResult = runDockerAsync "ps -a --format \"{{.ID}} {{.Names}}\"" (TimeSpan.FromSeconds(10.0))
 
-            if psResult.TimedOut
-               || psResult.ExitCode <> Some 0
-               || psResult.Error.IsSome then
+            if psResult.TimedOut || psResult.ExitCode <> Some 0 || psResult.Error.IsSome then
                 return formatProcessFailure "Docker ps" psResult
             else
                 let lines = psResult.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
@@ -743,15 +803,12 @@ module AspireTestHost =
 
                     // Attach only this run's container logs; other worktrees' runs may share the Docker host.
                     let ownContainers =
-                        match tryGetEnvironmentValue "GRACE_TEST_RUN_ID" with
+                        match runId with
                         | None -> [||]
                         | Some runId ->
-                            let ownNames =
-                                TestRunResources.ownedBy runId (containers |> Seq.map snd)
-                                |> set
+                            let ownNames = TestRunResources.ownedBy runId (containers |> Seq.map snd) |> set
 
-                            containers
-                            |> Array.filter (fun (_, name) -> ownNames.Contains name)
+                            containers |> Array.filter (fun (_, name) -> ownNames.Contains name)
 
                     let containers = ownContainers |> Array.truncate 10
 
@@ -759,16 +816,15 @@ module AspireTestHost =
                         containers
                         |> Array.map (fun (id, name) ->
                             task {
-                                let! logResult = runProcessAsync "docker" $"logs --tail 200 {id}" (TimeSpan.FromSeconds(15.0))
+                                let! logResult = runDockerAsync $"logs --tail 200 {id}" (TimeSpan.FromSeconds(15.0))
 
-                                if logResult.TimedOut
-                                   || logResult.ExitCode <> Some 0
-                                   || logResult.Error.IsSome then
+                                if logResult.TimedOut || logResult.ExitCode <> Some 0 || logResult.Error.IsSome then
                                     return formatProcessFailure $"Docker logs ({name})" logResult
-                                else if String.IsNullOrWhiteSpace logResult.StdOut then
-                                    return $"Docker logs ({name}): <empty>"
                                 else
-                                    return $"Docker logs ({name}):{Environment.NewLine}{logResult.StdOut.TrimEnd()}"
+                                    // Docker writes what a container wrote to stderr to its own stderr.
+                                    match formatProcessOutput logResult with
+                                    | "" -> return $"Docker logs ({name}): <empty>"
+                                    | output -> return $"Docker logs ({name}):{Environment.NewLine}{output}"
                             })
 
                     let! logBlocks = Task.WhenAll(tasks)
@@ -776,6 +832,9 @@ module AspireTestHost =
                     let containersSummary = String.Join(Environment.NewLine, lines)
                     return $"Docker containers:{Environment.NewLine}{containersSummary}{Environment.NewLine}{String.Join(Environment.NewLine, logBlocks)}"
         }
+
+    /// Describes the containers on this machine, with the logs of the current run's containers.
+    let private tryGetDockerDiagnosticsAsync () = describeDockerContainersAsync (runProcessAsync "docker") (tryGetEnvironmentValue "GRACE_TEST_RUN_ID")
 
     let private waitForResourceHealthyWithProgressContextAsync
         (notificationService: ResourceNotificationService)
@@ -789,8 +848,7 @@ module AspireTestHost =
                 let! _ = notificationService.WaitForResourceHealthyAsync(resourceName, ct)
                 logProgress (formatResourceHealthWaitHealthyProgress resourceName restartContext)
                 ()
-            with
-            | ex ->
+            with ex ->
                 // Health reports, inner exceptions and resource logs can contain other tests' data.
                 raise (Exception($"{resourceName} failed to start. Health wait failed ({ex.GetType().Name})."))
         }
@@ -807,9 +865,10 @@ module AspireTestHost =
             else
                 connectionString.Split(';', StringSplitOptions.RemoveEmptyEntries)
                 |> Array.map (fun part ->
-                    match sensitivePrefixes
-                          |> List.tryFind (fun prefix -> part.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                        with
+                    match
+                        sensitivePrefixes
+                        |> List.tryFind (fun prefix -> part.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    with
                     | Some prefix -> $"{prefix}***"
                     | None -> part)
                 |> String.concat ";"
@@ -840,8 +899,8 @@ module AspireTestHost =
                     match parsed.TryGetValue name with
                     | true, value when not (String.IsNullOrWhiteSpace(string value)) -> Some(string value)
                     | _ -> None)
-            with
-            | :? ArgumentException -> []
+            with :? ArgumentException ->
+                []
 
         /// Hides secrets in logs before they reach the test output, which is public in CI. It hides every key and password
         /// in Grace.Server's settings wherever the text repeats it, then the value of any other setting of that kind.
@@ -865,9 +924,7 @@ module AspireTestHost =
                 "<missing>"
             else
                 try
-                    let endpoint =
-                        (ServiceBusConnectionStringProperties.Parse connectionString)
-                            .Endpoint
+                    let endpoint = (ServiceBusConnectionStringProperties.Parse connectionString).Endpoint
 
                     if isNull endpoint then
                         "<invalid>"
@@ -879,21 +936,11 @@ module AspireTestHost =
 
         /// Defines redact storage connection string behavior for the surrounding tests used by the server integration aspire Test Host scenario.
         let redactStorageConnectionString (connectionString: string) =
-            redactConnectionStringSegments
-                [
-                    "AccountKey="
-                    "SharedAccessSignature="
-                ]
-                connectionString
+            redactConnectionStringSegments [ "AccountKey="; "SharedAccessSignature=" ] connectionString
 
         /// Defines redact cosmos connection string behavior for the surrounding tests used by the server integration aspire Test Host scenario.
         let redactCosmosConnectionString (connectionString: string) =
-            redactConnectionStringSegments
-                [
-                    "AccountKey="
-                    "SharedAccessSignature="
-                ]
-                connectionString
+            redactConnectionStringSegments [ "AccountKey="; "SharedAccessSignature=" ] connectionString
 
         /// Formats env diagnostics for diagnostics.
         let formatEnvDiagnostics (env: Map<string, string>) =
@@ -916,24 +963,15 @@ module AspireTestHost =
             ]
             |> List.map (fun key ->
                 if key.Equals(Constants.EnvironmentVariables.AzureCosmosDBConnectionString, StringComparison.OrdinalIgnoreCase) then
-                    let value =
-                        env
-                        |> Map.tryFind key
-                        |> Option.defaultValue String.Empty
+                    let value = env |> Map.tryFind key |> Option.defaultValue String.Empty
 
                     $"{key}={redactCosmosConnectionString value}"
                 else if key.Equals(Constants.EnvironmentVariables.AzureStorageConnectionString, StringComparison.OrdinalIgnoreCase) then
-                    let value =
-                        env
-                        |> Map.tryFind key
-                        |> Option.defaultValue String.Empty
+                    let value = env |> Map.tryFind key |> Option.defaultValue String.Empty
 
                     $"{key}={redactStorageConnectionString value}"
                 else if key.Equals(Constants.EnvironmentVariables.AzureServiceBusConnectionString, StringComparison.OrdinalIgnoreCase) then
-                    let value =
-                        env
-                        |> Map.tryFind key
-                        |> Option.defaultValue String.Empty
+                    let value = env |> Map.tryFind key |> Option.defaultValue String.Empty
 
                     $"ServiceBusEndpoint={describeServiceBusEndpoint value}"
                 else
@@ -957,7 +995,12 @@ module AspireTestHost =
                 describe "AzureCosmosDBConnectionString" Constants.EnvironmentVariables.AzureCosmosDBConnectionString redactCosmosConnectionString
             ]
 
-        /// Reads the last 50 lines of the newest Grace.Server log file, or None when there is none to read.
+        /// Opens a log for reading that Grace.Server may still have open for writing.
+        let internal openLiveLog (path: string) =
+            new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete))
+
+        /// Reads the last 50 lines of the newest Grace.Server log file, or None when there is no file. A file that can't be
+        /// read is reported by the kind of error alone.
         let tryGetLatestLogTail (logDirectory: string) =
             try
                 if Directory.Exists(logDirectory) then
@@ -969,7 +1012,12 @@ module AspireTestHost =
                     match latest with
                     | None -> None
                     | Some path ->
-                        let lines = File.ReadAllLines(path)
+                        use reader = openLiveLog path
+
+                        let lines =
+                            Seq.initInfinite (fun _ -> reader.ReadLine())
+                            |> Seq.takeWhile (not << isNull)
+                            |> Seq.toArray
 
                         let tail =
                             lines
@@ -979,8 +1027,8 @@ module AspireTestHost =
                         Some($"Latest Grace.Server log: {path}{Environment.NewLine}{tail}")
                 else
                     None
-            with
-            | _ -> None
+            with ex ->
+                Some $"The latest Grace.Server log could not be read ({ex.GetType().Name})."
 
         /// Formats the failure raised when Grace.Server never reports healthy: its state, its environment, the last 20
         /// lines of its resource logs, and the tail of its newest log file.
@@ -1058,8 +1106,7 @@ module AspireTestHost =
             task {
                 try
                     return! wait ()
-                with
-                | ex ->
+                with ex ->
                     let! failure = describeFailure ex
                     return raise failure
             }
@@ -1079,10 +1126,7 @@ module AspireTestHost =
         /// Gets missing startup keys from the running test server.
         let getMissingStartupKeys (env: Map<string, string>) =
             getRequiredStartupKeys ()
-            |> List.filter (fun key ->
-                env
-                |> Map.tryFind key
-                |> Option.forall String.IsNullOrWhiteSpace)
+            |> List.filter (fun key -> env |> Map.tryFind key |> Option.forall String.IsNullOrWhiteSpace)
 
     /// Requires env and fails the test when missing.
     let private requireEnv (resourceName: string) (key: string) (env: Map<string, string>) =
@@ -1128,7 +1172,7 @@ module AspireTestHost =
     /// Tries to resolve get endpoint name for target port without failing the caller.
     let private tryGetEndpointNameForTargetPort (app: DistributedApplication) (resourceName: string) (targetPort: int) =
         match tryFindResourceByName app resourceName with
-        | Some (:? IResourceWithEndpoints as resourceWithEndpoints) ->
+        | Some(:? IResourceWithEndpoints as resourceWithEndpoints) ->
             resourceWithEndpoints.GetEndpoints()
             |> Seq.tryFind (fun endpoint ->
                 endpoint.EndpointAnnotation.TargetPort.HasValue
@@ -1161,8 +1205,7 @@ module AspireTestHost =
                 |> Option.defaultWith (fun () -> getEndpointName app resourceName)
 
             Some(app.GetEndpoint(resourceName, endpointName))
-        with
-        | ex ->
+        with ex ->
             Console.WriteLine($"Unable to resolve runtime endpoint for {resourceName}: {ex.Message}")
             None
 
@@ -1190,9 +1233,7 @@ module AspireTestHost =
             let mutable configuredUri = Unchecked.defaultof<Uri>
 
             if Uri.TryCreate(configuredEndpoint, UriKind.Absolute, &configuredUri) then
-                let endpoint =
-                    runtimeEndpoint.ToString().TrimEnd('/')
-                    + configuredUri.AbsolutePath
+                let endpoint = runtimeEndpoint.ToString().TrimEnd('/') + configuredUri.AbsolutePath
 
                 if not (endpoint.Equals(configuredEndpoint, StringComparison.OrdinalIgnoreCase)) then
                     Console.WriteLine($"Azurite blob endpoint adjusted from {configuredEndpoint} to {endpoint}.")
@@ -1370,10 +1411,7 @@ module AspireTestHost =
             task {
                 match run with
                 | None -> ()
-                | Some run when
-                    mayHaveContainers
-                    && not run.RemoveContainersByName
-                    ->
+                | Some run when mayHaveContainers && not run.RemoveContainersByName ->
                     Console.WriteLine($"Test run cleanup: kept {Program.GetTestRunStateRoot run.Id} because Aspire disposal failed.")
                 | Some run -> do! cleanupTestRunAsync operations run (app.IsSome && run.RemoveContainersByName)
             }
@@ -1384,7 +1422,7 @@ module AspireTestHost =
             task {
                 match topic with
                 | None -> ()
-                | Some (connection, name) -> do! operations.DeleteTopicAsync connection name
+                | Some(connection, name) -> do! operations.DeleteTopicAsync connection name
             }
 
         FixtureLifecycle.cleanupAsync cleanupHost cleanupTopic
@@ -1394,8 +1432,7 @@ module AspireTestHost =
         task {
             try
                 do! cleanupHostAndTopicAsync operations app (Some run) topic
-            with
-            | cleanupFailure ->
+            with cleanupFailure ->
                 raise (
                     AggregateException(
                         "Grace test-host startup failed and its isolated resources did not clean up completely.",
@@ -1428,8 +1465,10 @@ module AspireTestHost =
         task {
             if String.IsNullOrWhiteSpace connectionString then
                 return ()
-            else if String.IsNullOrWhiteSpace databaseName
-                    || String.IsNullOrWhiteSpace containerName then
+            else if
+                String.IsNullOrWhiteSpace databaseName
+                || String.IsNullOrWhiteSpace containerName
+            then
                 return ()
             else
                 let isLocalCosmos =
@@ -1455,10 +1494,7 @@ module AspireTestHost =
                 let mutable ready = false
                 let endpoint = tryGetCosmosEndpointUri connectionString
 
-                let endpointText =
-                    endpoint
-                    |> Option.map string
-                    |> Option.defaultValue "<missing>"
+                let endpointText = endpoint |> Option.map string |> Option.defaultValue "<missing>"
 
                 let redactedConnectionString = redactCosmosConnectionString connectionString
 
@@ -1476,8 +1512,8 @@ module AspireTestHost =
                                     try
                                         let! logLines = getResourceLogsAsync app resourceName
                                         return formatLogTail $"{resourceName} logs" logLines 80
-                                    with
-                                    | ex -> return $"{resourceName} logs: <failed to capture ({ex.Message})>"
+                                    with ex ->
+                                        return $"{resourceName} logs: <failed to capture ({ex.Message})>"
                                 }
 
                             return $"{resourceName}: {details}{Environment.NewLine}{logDetails}"
@@ -1505,24 +1541,15 @@ module AspireTestHost =
                         | Some endpointUri when isLocalCosmos ->
                             let probeUri = Uri(endpointUri, "_explorer/emulator.pem")
 
-                            use! response =
-                                probeClient
-                                    .GetAsync(probeUri)
-                                    .WaitAsync(perCallTimeout)
+                            use! response = probeClient.GetAsync(probeUri).WaitAsync(perCallTimeout)
 
                             ()
                         | _ -> ()
 
-                        let! _ =
-                            client
-                                .ReadAccountAsync()
-                                .WaitAsync(perCallTimeout)
+                        let! _ = client.ReadAccountAsync().WaitAsync(perCallTimeout)
 
                         if isLocalCosmos then
-                            let! database =
-                                client
-                                    .CreateDatabaseIfNotExistsAsync(databaseName)
-                                    .WaitAsync(perCallTimeout)
+                            let! database = client.CreateDatabaseIfNotExistsAsync(databaseName).WaitAsync(perCallTimeout)
 
                             let requiredContainers =
                                 seq {
@@ -1530,17 +1557,13 @@ module AspireTestHost =
 
                                     yield!
                                         Program.LibraryContainers
-                                        |> Seq.map (fun (KeyValue (name, partitionKeyPaths)) -> name, partitionKeyPaths)
+                                        |> Seq.map (fun (KeyValue(name, partitionKeyPaths)) -> name, partitionKeyPaths)
                                 }
 
                             for requiredContainerName, partitionKeyPaths in requiredContainers do
                                 let properties = ContainerProperties(requiredContainerName, partitionKeyPaths :> IReadOnlyList<string>)
 
-                                let! response =
-                                    database
-                                        .Database
-                                        .CreateContainerIfNotExistsAsync(properties)
-                                        .WaitAsync(perCallTimeout)
+                                let! response = database.Database.CreateContainerIfNotExistsAsync(properties).WaitAsync(perCallTimeout)
 
                                 let actualPaths = response.Resource.PartitionKeyPaths |> Seq.toArray
 
@@ -1555,30 +1578,19 @@ module AspireTestHost =
 
                         ready <- true
                         logProgress $"Cosmos emulator ready after {sw.Elapsed.TotalSeconds:n1}s."
-                    with
-                    | ex ->
+                    with ex ->
                         lastError <- formatExceptionChain ex
                         Console.WriteLine($"Cosmos readiness attempt {attempt} failed: {lastError}")
                         do! Task.Delay(TimeSpan.FromSeconds(1.0))
         }
 
-    /// Waits for for grace server HTTP ready to become observable in the test host.
+    /// Waits until Grace.Server answers its health check. At the deadline, raises one timeout with the last answer or error.
     let internal waitForGraceServerHttpReadyAsync (client: HttpClient) (ct: CancellationToken) =
         task {
             let perRequestTimeout = getTimeout (TimeSpan.FromSeconds(10.0)) (TimeSpan.FromSeconds(20.0))
             let sw = Stopwatch.StartNew()
             let mutable attempt = 0
             let mutable lastError = String.Empty
-
-            /// Defines delay behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-            let delayAsync () =
-                task {
-                    try
-                        do! Task.Delay(TimeSpan.FromSeconds(1.0), ct)
-                    with
-                    | :? OperationCanceledException when ct.IsCancellationRequested ->
-                        raise (TimeoutException($"Timed out waiting for Grace.Server HTTP readiness. Last error: {lastError}"))
-                }
 
             Console.WriteLine($"Waiting for Grace.Server HTTP readiness at {client.BaseAddress}...")
 
@@ -1601,13 +1613,16 @@ module AspireTestHost =
                         ready <- true
                     else
                         lastError <- $"Status {(int response.StatusCode)} {response.StatusCode}"
-                        do! delayAsync ()
                 with
-                | :? OperationCanceledException when ct.IsCancellationRequested ->
-                    raise (TimeoutException($"Timed out waiting for Grace.Server HTTP readiness. Last error: {lastError}"))
-                | ex ->
-                    lastError <- ex.Message
-                    do! delayAsync ()
+                | :? OperationCanceledException when ct.IsCancellationRequested -> ()
+                | ex -> lastError <- ex.Message
+
+                // The check at the top of the loop reports the deadline, whether it passes here or during the request.
+                if not ready then
+                    try
+                        do! Task.Delay(TimeSpan.FromSeconds(1.0), ct)
+                    with :? OperationCanceledException when ct.IsCancellationRequested ->
+                        ()
         }
 
     /// Reports whether Aspire last saw Grace.Server in a state it doesn't leave on its own.
@@ -1643,8 +1658,8 @@ module AspireTestHost =
 
                 try
                     do! Task.Delay(TimeSpan.FromMilliseconds(250.0), ct)
-                with
-                | :? OperationCanceledException -> ()
+                with :? OperationCanceledException ->
+                    ()
 
                 address <- tryReadListenAddress addressFile
 
@@ -1662,10 +1677,7 @@ module AspireTestHost =
             then
                 invalidOp "A peer requires a hosted run with dynamic ports."
 
-            let peer =
-                builder
-                    .CreateResourceBuilder(primary)
-                    .ApplicationBuilder.AddDotnetProject("grace-server-peer", "../Grace.Server/Grace.Server.fsproj")
+            let peer = builder.CreateResourceBuilder(primary).ApplicationBuilder.AddDotnetProject("grace-server-peer", "../Grace.Server/Grace.Server.fsproj")
 
             for annotation in primary.Annotations do
                 match annotation with
@@ -1677,16 +1689,9 @@ module AspireTestHost =
 
             let lease = Program.GetOrleansPortLease(runId + "-peer")
 
-            let temp =
-                Directory
-                    .CreateDirectory(
-                        Path.Combine(Program.GetIsolatedRunTempDirectory(runId), "peer")
-                    )
-                    .FullName
+            let temp = Directory.CreateDirectory(Path.Combine(Program.GetIsolatedRunTempDirectory(runId), "peer")).FullName
 
-            let file =
-                Program.GetGraceServerListenAddressFile(runId)
-                + ".peer"
+            let file = Program.GetGraceServerListenAddressFile(runId) + ".peer"
 
             peer
                 .WithEnvironment("TEMP", temp)
@@ -1697,8 +1702,69 @@ module AspireTestHost =
                 .WithEnvironment(Constants.EnvironmentVariables.GraceListenAddressFile, file)
                 .WithEnvironment(Constants.EnvironmentVariables.GraceLogDirectory, Path.Combine(Program.GetTestRunLogDirectory(runId), "peer"))
                 .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
-                    context.EnvironmentVariables[ "ASPNETCORE_URLS" ] <- Program.GetGraceServerTestListenUrl file)
+                    context.EnvironmentVariables["ASPNETCORE_URLS"] <- Program.GetGraceServerTestListenUrl file)
             |> ignore
+
+    /// Fails a resource's start if a dependency exits after reaching Running or never becomes healthy. All health
+    /// dependencies of that resource share one deadline, including SQL Server and its database.
+    ///
+    /// Call this before the application is built. Aspire runs these handlers in order and adds its own WaitFor handler when
+    /// it starts. Cancel only the health wait. Canceling StartAsync can let cleanup run while Aspire still creates
+    /// containers. Keep the first timeout for this attempt because Aspire can report only FailedToStart to the caller.
+    let internal guardDependencyWaits (timeout: TimeSpan) (builder: IDistributedApplicationBuilder) =
+        let expired = TaskCompletionSource<TimeoutException>()
+
+        builder.Eventing.Subscribe<BeforeResourceStartedEvent>(fun (starting: BeforeResourceStartedEvent) (ct: CancellationToken) ->
+            task {
+                let dependencies =
+                    starting.Resource.Annotations
+                    |> Seq.choose (function
+                        | :? WaitAnnotation as wait when wait.WaitType = WaitType.WaitUntilHealthy -> Some wait.Resource.Name
+                        | _ -> None)
+                    |> Seq.toArray
+
+                if dependencies.Length > 0 then
+                    let notifications = starting.Services.GetRequiredService<ResourceNotificationService>()
+                    use deadline = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                    deadline.CancelAfter(timeout)
+
+                    for name in dependencies do
+                        try
+                            let! _ = notifications.WaitForResourceHealthyAsync(name, WaitBehavior.StopOnResourceUnavailable, deadline.Token)
+                            deadline.Token.ThrowIfCancellationRequested()
+                        with ex when
+                            deadline.IsCancellationRequested
+                            && not ct.IsCancellationRequested
+                            && ((ex :? OperationCanceledException) || (ex :? DistributedApplicationException)) ->
+                            let resource = starting.Resource.Name
+
+                            let failure =
+                                TimeoutException(
+                                    $"AppHost startup timed out after {timeout.TotalSeconds:n0}s. '{resource}' waited for '{name}' to become healthy.",
+                                    ex
+                                )
+
+                            // Don't wait for StartAsync to return before naming the stalled wait.
+                            if expired.TrySetResult(failure) then
+                                logProgress failure.Message
+
+                            raise failure
+            }
+            :> Task)
+        |> ignore
+
+        fun () ->
+            if expired.Task.IsCompletedSuccessfully then
+                raise expired.Task.Result
+
+    /// SQL Server can exit while the test host collects logs after a timeout. Only an exit without a timeout can retry.
+    let internal raiseServerStartFailure (checkTimeout: unit -> unit) notifications message ex =
+        checkTimeout ()
+
+        if hasExited notifications sqlServerResourceName then
+            raise (SqlServerExitedException(message, ex))
+        else
+            raise (Exception(message, ex))
 
     /// Describes a readiness failure with Grace.Server's Aspire state and logs and this run's container diagnostics.
     let private describeStartupFailure app notificationService resourceName env =
@@ -1722,24 +1788,16 @@ module AspireTestHost =
     /// Removes terminal control sequences and every other control character except tabs and line endings. A lone carriage
     /// return, which would let a line overwrite itself, becomes a line ending.
     let private removeTerminalControls (text: string) =
-        let plain =
-            terminalSequence
-                .Replace(text, String.Empty)
-                .Replace("\r\n", "\n")
-                .Replace('\r', '\n')
+        let plain = terminalSequence.Replace(text, String.Empty).Replace("\r\n", "\n").Replace('\r', '\n')
 
-        Regex
-            .Replace(plain, @"[\p{Cc}-[\t\n]]", String.Empty)
-            .Replace("\n", Environment.NewLine)
+        Regex.Replace(plain, @"[\p{Cc}-[\t\n]]", String.Empty).Replace("\n", Environment.NewLine)
 
     /// Describes a resource's state while Aspire is still starting it. A health check's description and exception can hold
     /// anything, including a secret this process can't recognize, so only its name and status are included.
-    let private describeStartingResource (notificationService: ResourceNotificationService) (resourceName: string) =
-        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
-
-        if notificationService.TryGetCurrentState(resourceName, &resourceEvent) then
-            let snapshot = resourceEvent.Snapshot
-
+    let internal describeStartingResource (states: Map<string, CustomResourceSnapshot>) (resource: IResource) =
+        match states.TryFind resource.Name with
+        | None -> "State unavailable."
+        | Some snapshot ->
             let healthChecks =
                 snapshot.HealthReports
                 |> Seq.map (fun report ->
@@ -1747,9 +1805,31 @@ module AspireTestHost =
                     $"{report.Name}={status}")
                 |> String.concat "; "
 
-            $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthChecks=[{healthChecks}]"
-        else
-            "State unavailable."
+            // An exited dependency already has its own startup failure and cleanup path.
+            let runningUnhealthy name =
+                match states.TryFind name with
+                | Some dependency ->
+                    not (isNull dependency.State)
+                    && dependency.State.Text = KnownResourceStates.Running
+                    && dependency.HealthStatus = Nullable Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+                | None -> false
+
+            let dependencies =
+                if
+                    not (isNull snapshot.State)
+                    && (snapshot.State.Text = KnownResourceStates.Starting
+                        || snapshot.State.Text = KnownResourceStates.Waiting)
+                then
+                    resource.Annotations
+                    |> Seq.choose (function
+                        | :? WaitAnnotation as wait when wait.WaitType = WaitType.WaitUntilHealthy && runningUnhealthy wait.Resource.Name ->
+                            Some $"; Health dependency [{wait.Resource.Name}] is Running/Unhealthy"
+                        | _ -> None)
+                    |> String.concat ""
+                else
+                    ""
+
+            $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthChecks=[{healthChecks}]{dependencies}"
 
     /// Describes the logs of every resource and the status of this run's containers while Aspire is still starting them.
     /// Grace.Server's settings can't be read yet, so the secrets to hide come from the topic's connection string and
@@ -1796,8 +1876,8 @@ module AspireTestHost =
                         try
                             let! lines = readLogsAsync app resource.Name
                             return formatLogTail $"[{resource.Name}] log" lines 50
-                        with
-                        | ex -> return $"[{resource.Name}] log: could not be read ({ex.GetType().Name})."
+                        with ex ->
+                            return $"[{resource.Name}] log: could not be read ({ex.GetType().Name})."
                     })
                 |> Task.WhenAll
 
@@ -1810,9 +1890,19 @@ module AspireTestHost =
                 |> FixtureDiagnostics.redactSecrets secrets
         }
 
-    /// Starts the Aspire application. A start waits without a limit, for example for SQL Server to become healthy before
-    /// Grace.Server launches, so one that is still running after `reportAfter` is described once. It isn't stopped: a slow
-    /// start can still succeed, and the hang limit in validate.ps1 ends a run that never does.
+    /// Keep the application alive while a timed-out diagnostic reader still uses it.
+    let internal finishStartAsync (start: Task) (reader: Task) =
+        task {
+            try
+                do! reader
+            with _ ->
+                // The report already handled the failure or reported its deadline.
+                ()
+
+            do! start
+        }
+
+    /// Reports a slow start once and still awaits Aspire and any diagnostic reader.
     let internal startApplicationAsync
         operations
         (readLogsAsync: DistributedApplication -> string -> Task<string list>)
@@ -1826,6 +1916,15 @@ module AspireTestHost =
         task {
             // On another thread, so a start that blocks its caller is reported too.
             let start = Task.Run(fun () -> app.StartAsync())
+            let mutable reader = Task.CompletedTask
+
+            // A closed progress stream must not let cleanup run before startup finishes.
+            let report message =
+                try
+                    report message
+                with _ ->
+                    ()
+
             use finished = new CancellationTokenSource()
             let! first = Task.WhenAny(start, Task.Delay(reportAfter, finished.Token))
             finished.Cancel()
@@ -1835,9 +1934,21 @@ module AspireTestHost =
                     let model = app.Services.GetRequiredService<DistributedApplicationModel>()
                     let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
 
+                    // Read each snapshot once so the report uses the same status wherever a resource appears.
+                    let snapshots =
+                        model.Resources
+                        |> Seq.choose (fun resource ->
+                            let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+                            if notifications.TryGetCurrentState(resource.Name, &resourceEvent) then
+                                Some(resource.Name, resourceEvent.Snapshot)
+                            else
+                                None)
+                        |> Map.ofSeq
+
                     let states =
                         model.Resources
-                        |> Seq.map (fun resource -> $"[{resource.Name}] {describeStartingResource notifications resource.Name}")
+                        |> Seq.map (fun resource -> $"[{resource.Name}] {describeStartingResource snapshots resource}")
                         |> String.concat Environment.NewLine
 
                     // The states name what the start is waiting for, so they are written before anything that can fail.
@@ -1846,16 +1957,15 @@ module AspireTestHost =
                     |> FixtureDiagnostics.redactSecrets (Map.ofList [ "service-bus", serviceBusConnection ])
                     |> report
 
-                    let! details =
-                        Task
-                            .Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
-                            .WaitAsync(TimeSpan.FromMinutes 1.0)
+                    let reading = Task.Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
+                    reader <- reading
+                    let! details = reading.WaitAsync(startReportTimeout)
 
                     report details
-                with
-                | ex -> report $"The unfinished start could not be described completely ({ex.GetType().Name})."
+                with ex ->
+                    report $"The unfinished start could not be described completely ({ex.GetType().Name})."
 
-            do! start
+            do! finishStartAsync start reader
         }
 
     /// Wait for the peer using its own Aspire state and logs, including on restart.
@@ -1875,9 +1985,75 @@ module AspireTestHost =
                     })
         }
 
+    /// Keep ownership of late startup work until it is safe to dispose the application.
+    type internal StartupLifetime() =
+        let mutable pending = Task.CompletedTask
+        let mutable cleanup = Task.CompletedTask
+
+        /// Completes when the failed run no longer has work in flight.
+        member _.Cleanup = cleanup
+
+        /// Bound the caller's wait without cancelling resource creation.
+        member _.StartAsync(start: Task, timeout: TimeSpan) =
+            task {
+                pending <- start
+
+                use timer = new CancellationTokenSource()
+                let! first = Task.WhenAny(start, Task.Delay(timeout, timer.Token))
+                timer.Cancel()
+
+                if not (obj.ReferenceEquals(first, start)) then
+                    raise (TimeoutException("Timed out waiting for Aspire AppHost StartAsync or its startup report. Cleanup will wait for both to finish."))
+
+                do! start
+            }
+
+        /// Dispose once, after startup settles. Only a completed cleanup may allow a SQL retry.
+        member _.FailAsync(fail: unit -> Task<'T>, timeout: TimeSpan, failure: exn) =
+            task {
+                let deferred = not pending.IsCompleted
+
+                let work =
+                    Task.Run<'T>(fun () ->
+                        task {
+                            try
+                                do! pending
+                            with _ ->
+                                ()
+
+                            return! fail ()
+                        })
+
+                cleanup <- work
+
+                work.ContinueWith(fun (finished: Task<'T>) -> finished.Exception |> ignore)
+                |> ignore
+
+                if deferred then
+                    return raise failure
+                else
+                    use timer = new CancellationTokenSource()
+                    let! first = Task.WhenAny(work :> Task, Task.Delay(timeout, timer.Token))
+                    timer.Cancel()
+
+                    if not (obj.ReferenceEquals(first, work)) then
+                        return raise (TimeoutException("Timed out waiting for failed Aspire AppHost cleanup.", failure))
+                    else
+                        return! work
+            }
+
+    /// Prevent another attempt from changing the run environment during deferred cleanup.
+    let private unfinishedRuns = System.Collections.Concurrent.ConcurrentDictionary<Task, unit>()
+
     /// Starts one new test host, and cleans up everything it created if it fails to start. Each call owns a new run, with
     /// its own cleanup choice, application and topic.
     let private startHostOnceAsync (operations: RunOperations) withPeer (bootstrapUserId: string) =
+        Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
+
+        if not unfinishedRuns.IsEmpty then
+            invalidOp "A previous Aspire AppHost startup or cleanup is still pending."
+
+        let lifetime = StartupLifetime()
         let run = TestRunResources.startRun ()
         let runId = run.Id
         let mutable appToCleanup: DistributedApplication option = None
@@ -1937,10 +2113,8 @@ module AspireTestHost =
                     let name = Constants.EnvironmentVariables.GraceContributorOwnedWorkEnabled
 
                     match contributorOwnedWorkEnabledAtStart with
-                    | Some enabled -> context.EnvironmentVariables[ name ] <- (if enabled then "true" else "false")
-                    | None ->
-                        context.EnvironmentVariables.Remove(name)
-                        |> ignore)
+                    | Some enabled -> context.EnvironmentVariables[name] <- (if enabled then "true" else "false")
+                    | None -> context.EnvironmentVariables.Remove(name) |> ignore)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
@@ -1954,10 +2128,17 @@ module AspireTestHost =
             |> ignore
 
             configurePeer builder graceServerResource runId withPeer
+            let checkTimeout = guardDependencyWaits dependencyWaitTimeout builder
             let! app = builder.BuildAsync()
             appToCleanup <- Some app
             logProgress "starting Aspire AppHost resources."
-            do! startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
+
+            try
+                let start = startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
+                do! lifetime.StartAsync(start, dependencyWaitTimeout + startReportTimeout)
+            finally
+                checkTimeout ()
+
             logProgress "Aspire AppHost started; waiting for resources."
 
             let notificationService = app.Services.GetRequiredService<ResourceNotificationService>()
@@ -2031,8 +2212,7 @@ module AspireTestHost =
 
             try
                 do! waitForResourceHealthyAsync notificationService graceServerResourceName cts.Token
-            with
-            | ex ->
+            with ex ->
                 let details = describeResourceState notificationService graceServerResourceName
                 let! logLines = getResourceLogsAsync app graceServerResourceName
                 // Grace.Server also fails to start when a resource it waits for fails, so this shows every resource.
@@ -2046,19 +2226,14 @@ module AspireTestHost =
 
                 let message = FixtureDiagnostics.formatStartupFailure details env logLines
 
-                if hasExited notificationService sqlServerResourceName then
-                    raise (SqlServerExitedException(message, ex))
-                else
-                    raise (Exception(message, ex))
+                raiseServerStartFailure checkTimeout notificationService message ex
 
             let describeHttpReadinessFailureAsync = describeStartupFailure app notificationService graceServerResourceName env
 
             // A test run's Grace.Server binds port 0 and records the address it bound; fixed ports use the Aspire endpoint.
             let! endpointUri =
                 task {
-                    match env
-                          |> Map.tryFind Constants.EnvironmentVariables.GraceListenAddressFile
-                        with
+                    match env |> Map.tryFind Constants.EnvironmentVariables.GraceListenAddressFile with
                     | Some addressFile when not (String.IsNullOrWhiteSpace addressFile) ->
                         return!
                             FixtureDiagnostics.waitWithReadinessDiagnosticsAsync describeHttpReadinessFailureAsync (fun () ->
@@ -2071,10 +2246,7 @@ module AspireTestHost =
                 new HttpClient(
                     new SharedServerUnreadyGuard(
                         (fun () -> sharedServerUnready),
-                        app
-                            .Services
-                            .GetRequiredService<IHttpMessageHandlerFactory>()
-                            .CreateHandler()
+                        new PublishedAnswerCheck(app.Services.GetRequiredService<IHttpMessageHandlerFactory>().CreateHandler())
                     ),
                     disposeHandler = false
                 )
@@ -2144,24 +2316,44 @@ module AspireTestHost =
             task {
                 try
                     return! startupTask
-                with
-                | startupFailure ->
+                with startupFailure ->
                     resetDescriptionClearPreAppendTestGate ()
 
-                    return! failStartupAsync operations run appToCleanup topicToCleanup startupFailure
+                    let fail () = failStartupAsync operations run appToCleanup topicToCleanup startupFailure
+
+                    try
+                        return! lifetime.FailAsync(fail, startReportTimeout, startupFailure)
+                    finally
+                        let cleanup = lifetime.Cleanup
+
+                        if not cleanup.IsCompleted then
+                            unfinishedRuns.TryAdd(cleanup, ()) |> ignore
+
+                            cleanup.ContinueWith(fun (finished: Task) -> unfinishedRuns.TryRemove finished |> ignore)
+                            |> ignore
             }
 
     /// Starts a host, and once more when SQL Server exited during startup. SQL Server 2025 sometimes crashes while its
     /// container starts on a busy machine (https://github.com/microsoft/mssql-docker/issues/977). A failed cleanup wraps
     /// that failure in an AggregateException, so a second host never starts beside what the first one left behind.
-    let internal retryOnceAfterSqlServerExitAsync (startOnceAsync: unit -> Task<TestHostState>) =
+    let internal retryOnceAfterSqlServerExitAsync (startOnceAsync: unit -> Task<'T>) =
         task {
             try
                 return! startOnceAsync ()
-            with
-            | :? SqlServerExitedException ->
+            with :? SqlServerExitedException ->
                 logProgress "SQL Server exited while it was starting. Starting a new test host once more."
                 return! startOnceAsync ()
+        }
+
+    /// Start the SQL-only diagnostic and wait for its database.
+    let internal startOperationsAsync (notifications: ResourceNotificationService) (start: unit -> Task) (ct: CancellationToken) =
+        task {
+            try
+                do! start ()
+                let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
+                return ()
+            with :? DistributedApplicationException as ex when not ct.IsCancellationRequested && hasExited notifications sqlServerResourceName ->
+                raise (SqlServerExitedException("SQL Server exited while starting the Operations database.", ex))
         }
 
     /// Starts a new test host with the given Docker and Azure operations.
@@ -2202,7 +2394,7 @@ module AspireTestHost =
     /// Stops a completed description-clear test gate without allowing a stale test to clear a newer listener.
     let releaseDescriptionClearPreAppendTestGate (listener: TcpListener) =
         match sharedDescriptionClearPreAppendTestGate with
-        | Some (_, activeListener) when Object.ReferenceEquals(activeListener, listener) -> stopDescriptionClearPreAppendTestGate ()
+        | Some(_, activeListener) when Object.ReferenceEquals(activeListener, listener) -> stopDescriptionClearPreAppendTestGate ()
         | _ -> listener.Stop()
 
     /// Starts a fresh host owned only by an explicitly selected measurement fixture.
@@ -2254,14 +2446,13 @@ module AspireTestHost =
                     try
                         do! prepare ()
                         return None
-                    with
-                    | error -> return Some error
+                    with error ->
+                        return Some error
                 }
 
             try
                 do! start ()
-            with
-            | startError ->
+            with startError ->
                 match preparationError with
                 | Some error -> raise (AggregateException("Offline preparation and server recovery failed.", error, startError))
                 | None -> raise startError
@@ -2285,8 +2476,7 @@ module AspireTestHost =
 
             try
                 return! restart progress
-            with
-            | failure ->
+            with failure ->
                 if not progress.Ready then
                     recordUnready
                         $"Grace.Server restart failed before HTTP readiness: phase={progress.Phase}; elapsed={elapsed.Elapsed.TotalSeconds:n1}s; {describeState ()}."
@@ -2297,16 +2487,19 @@ module AspireTestHost =
 
     /// The Aspire resource states named in diagnostics. Any other state text is reported as "other".
     let private knownResourceStates =
-        set [ KnownResourceStates.Running
-              KnownResourceStates.Starting
-              KnownResourceStates.Stopping
-              KnownResourceStates.Exited
-              KnownResourceStates.Finished
-              KnownResourceStates.FailedToStart
-              KnownResourceStates.NotStarted
-              KnownResourceStates.Waiting
-              KnownResourceStates.RuntimeUnhealthy
-              "Unknown" ]
+        set
+            [
+                KnownResourceStates.Running
+                KnownResourceStates.Starting
+                KnownResourceStates.Stopping
+                KnownResourceStates.Exited
+                KnownResourceStates.Finished
+                KnownResourceStates.FailedToStart
+                KnownResourceStates.NotStarted
+                KnownResourceStates.Waiting
+                KnownResourceStates.RuntimeUnhealthy
+                "Unknown"
+            ]
 
     /// Formats typed resource state facts: a known state name, the health status, the exit code, and whether Aspire
     /// recorded a stop time.
@@ -2316,15 +2509,9 @@ module AspireTestHost =
             elif knownResourceStates.Contains state then state
             else "other"
 
-        let healthName =
-            health
-            |> Option.map string
-            |> Option.defaultValue "none"
+        let healthName = health |> Option.map string |> Option.defaultValue "none"
 
-        let exitCodeText =
-            exitCode
-            |> Option.map string
-            |> Option.defaultValue "none"
+        let exitCodeText = exitCode |> Option.map string |> Option.defaultValue "none"
 
         let stopTimestamp = if stopped then "present" else "none"
         $"state={stateName}; health={healthName}; exitCode={exitCodeText}; stopTimestamp={stopTimestamp}"
@@ -2359,7 +2546,9 @@ module AspireTestHost =
                 /// Logs why a restart left Grace.Server unready, and keeps later fixtures off the shared host it left behind.
                 let recordUnready (reason: string) =
                     logProgress reason
-                    if isShared then sharedServerUnready <- Some reason
+
+                    if isShared then
+                        sharedServerUnready <- Some reason
 
                 /// Runs the restart, marking each phase and the moment HTTP readiness is observed.
                 let restartBody (progress: RestartProgress) =
@@ -2375,15 +2564,11 @@ module AspireTestHost =
 
                             if
                                 not (notificationService.TryGetCurrentState(graceServerResourceName, &beforeStop))
-                                || beforeStop.Snapshot.State.Text
-                                   <> KnownResourceStates.Running
+                                || beforeStop.Snapshot.State.Text <> KnownResourceStates.Running
                             then
                                 invalidOp "Shared offline preparation requires a running Grace.Server before the stop command."
 
-                        let events =
-                            notificationService
-                                .WatchAsync(cts.Token)
-                                .GetAsyncEnumerator(cts.Token)
+                        let events = notificationService.WatchAsync(cts.Token).GetAsyncEnumerator(cts.Token)
 
                         let mutable preparationError: exn option = None
 
@@ -2436,18 +2621,14 @@ module AspireTestHost =
                                             && not (String.Equals(resourceState, "Unknown", StringComparison.OrdinalIgnoreCase))
                                             && not (String.Equals(resourceState, KnownResourceStates.Running, StringComparison.Ordinal))
 
-                                        let hasKnownNonHealthyStatus =
-                                            resourceEvent.Snapshot.HealthStatus.HasValue
-                                            && not isHealthy
+                                        let hasKnownNonHealthyStatus = resourceEvent.Snapshot.HealthStatus.HasValue && not isHealthy
 
                                         let isStopped =
                                             resourceState = KnownResourceStates.Exited
                                             || resourceState = KnownResourceStates.Finished
                                             || resourceState = KnownResourceStates.NotStarted
 
-                                        if offlinePreparation.IsSome
-                                           && not offlineCompleted
-                                           && isStopped then
+                                        if offlinePreparation.IsSome && not offlineCompleted && isStopped then
                                             nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
                                             logProgress $"Grace.Server observed stopped for '{normalizedRestartContext}'; preparing offline scenarios."
 
@@ -2473,8 +2654,7 @@ module AspireTestHost =
                                             preparationError <- error
                                             offlineCompleted <- true
 
-                                        if hasNamedNonRunningState
-                                           || hasKnownNonHealthyStatus then
+                                        if hasNamedNonRunningState || hasKnownNonHealthyStatus then
                                             if nonReadyEvent.IsNone then
                                                 nonReadyEvent <- Some(DateTimeOffset.UtcNow, resourceEvent)
                                         elif
@@ -2485,7 +2665,8 @@ module AspireTestHost =
                                         then
                                             healthyEvent <- Some resourceEvent
 
-                                    if healthyEvent.IsNone then nextResourceEvent <- events.MoveNextAsync().AsTask()
+                                    if healthyEvent.IsNone then
+                                        nextResourceEvent <- events.MoveNextAsync().AsTask()
 
                                 let resourceEventObservedAt = DateTimeOffset.UtcNow
                                 let resourceState = healthyEvent.Value.Snapshot.HealthStatus.Value.ToString()
@@ -2523,8 +2704,7 @@ module AspireTestHost =
                                         ResourceState = resourceState
                                         HttpReadyObservedAt = httpReadyObservedAt
                                     }
-                            with
-                            | recoveryError ->
+                            with recoveryError ->
                                 match preparationError with
                                 | Some error ->
                                     return
@@ -2533,11 +2713,7 @@ module AspireTestHost =
                                         )
                                 | None -> return raise recoveryError
                         finally
-                            events
-                                .DisposeAsync()
-                                .AsTask()
-                                .GetAwaiter()
-                                .GetResult()
+                            events.DisposeAsync().AsTask().GetAwaiter().GetResult()
                     }
 
                 return! failClosedUnlessReadyAsync recordUnready (fun () -> describeGraceServerStateFacts notificationService) restartBody
@@ -2652,10 +2828,7 @@ module AspireTestHost =
 
                 let postCommandEventTask =
                     task {
-                        use enumerator =
-                            notificationService
-                                .WatchAsync(cts.Token)
-                                .GetAsyncEnumerator(cts.Token)
+                        use enumerator = notificationService.WatchAsync(cts.Token).GetAsyncEnumerator(cts.Token)
 
                         let mutable observed: ResourceEvent option = None
 
@@ -2683,8 +2856,7 @@ module AspireTestHost =
                     task {
                         try
                             return! commandService.ExecuteCommandAsync(redisResourceName, KnownResourceCommands.RestartCommand, cts.Token)
-                        with
-                        | ex ->
+                        with ex ->
                             cts.Cancel()
                             return raise ex
                     }
@@ -2789,7 +2961,7 @@ module AspireTestHost =
                     /// Tries to resolve match owner created without failing the caller.
                     let tryMatchOwnerCreated (ownerEvent: Owner.OwnerEvent) =
                         match ownerEvent.Event with
-                        | Owner.OwnerEventType.Created (createdOwnerId, _) when hasParsedOwnerId && createdOwnerId = parsedOwnerId -> true
+                        | Owner.OwnerEventType.Created(createdOwnerId, _) when hasParsedOwnerId && createdOwnerId = parsedOwnerId -> true
                         | _ -> false
 
                     let matchesOwnerCreated =
@@ -2797,15 +2969,15 @@ module AspireTestHost =
                             match JsonSerializer.Deserialize<Events.GraceEvent>(body, Constants.JsonSerializerOptions) with
                             | Events.GraceEvent.OwnerEvent ownerEvent -> tryMatchOwnerCreated ownerEvent
                             | _ -> false
-                        with
-                        | _ ->
+                        with _ ->
                             try
                                 let ownerEvent = JsonSerializer.Deserialize<Owner.OwnerEvent>(body, Constants.JsonSerializerOptions)
                                 tryMatchOwnerCreated ownerEvent
-                            with
-                            | _ -> false
+                            with _ ->
+                                false
 
-                    if matchesOwnerCreated then found <- Some message
+                    if matchesOwnerCreated then
+                        found <- Some message
 
             return found.Value
         }
@@ -2823,11 +2995,7 @@ module AspireTestHost =
             try
                 do! sender.SendMessageAsync(message, cts.Token)
             finally
-                sender
-                    .DisposeAsync()
-                    .AsTask()
-                    .GetAwaiter()
-                    .GetResult()
+                sender.DisposeAsync().AsTask().GetAwaiter().GetResult()
         }
 
     /// Defines send grace event behavior for the surrounding tests used by the server integration aspire Test Host scenario.
@@ -2839,14 +3007,14 @@ module AspireTestHost =
             message.Subject <- "GraceEvent"
             message.CorrelationId <- metadata.CorrelationId
             message.MessageId <- $"{metadata.CorrelationId}-{Guid.NewGuid():N}"
-            message.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName graceEvent
+            message.ApplicationProperties["graceEventType"] <- getDiscriminatedUnionFullName graceEvent
 
             let metadataProperties = metadata.Properties |> Seq.toArray
             let mutable index = 0
 
             while index < metadataProperties.Length do
                 let property = metadataProperties[index]
-                message.ApplicationProperties[ property.Key ] <- property.Value
+                message.ApplicationProperties[property.Key] <- property.Value
                 index <- index + 1
 
             do! sendServiceBusMessageAsync state message
@@ -2888,8 +3056,7 @@ module AspireTestHost =
                     let graceEvent = JsonSerializer.Deserialize<Events.GraceEvent>(body, Constants.JsonSerializerOptions)
 
                     if predicate graceEvent then Some graceEvent else None
-                with
-                | _ ->
+                with _ ->
                     Console.WriteLine("Could not deserialize or evaluate a GraceEvent on the Service Bus test subscription.")
                     None
 
@@ -2952,8 +3119,8 @@ module AspireTestHost =
                     let graceEvent = JsonSerializer.Deserialize<Events.GraceEvent>(message.Body.ToArray(), Constants.JsonSerializerOptions)
 
                     if predicate graceEvent then Some(graceEvent, message) else None
-                with
-                | _ -> None
+                with _ ->
+                    None
 
             let! found =
                 ServiceBusReceiveBudget.receiveUntilAsync
@@ -3002,28 +3169,23 @@ module AspireTestHost =
                     Host
                         .CreateDefaultBuilder()
                         .UseOrleansClient(fun clientBuilder ->
-                            clientBuilder.Configure<ClusterOptions> (fun (options: ClusterOptions) ->
+                            clientBuilder.Configure<ClusterOptions>(fun (options: ClusterOptions) ->
                                 options.ClusterId <- clusterId
                                 options.ServiceId <- serviceId)
                             |> ignore
 
                             match gateway with
                             | Some port ->
-                                clientBuilder.UseStaticClustering(
-                                    [|
-                                        IPEndPoint(IPAddress.Loopback, port)
-                                    |]
-                                )
+                                clientBuilder.UseStaticClustering([| IPEndPoint(IPAddress.Loopback, port) |])
                                 |> ignore
                             | None ->
-                                clientBuilder.UseAzureStorageClustering (fun (options: Orleans.Clustering.AzureStorage.AzureStorageGatewayOptions) ->
+                                clientBuilder.UseAzureStorageClustering(fun (options: Orleans.Clustering.AzureStorage.AzureStorageGatewayOptions) ->
                                     options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
                                 |> ignore
 
                             // The same codecs the silo registers, so grain results carrying NodaTime values decode here.
-                            clientBuilder.Services.AddSerializer (fun serializerBuilder ->
-                                serializerBuilder.AddNodaTimeSerializers()
-                                |> ignore
+                            clientBuilder.Services.AddSerializer(fun serializerBuilder ->
+                                serializerBuilder.AddNodaTimeSerializers() |> ignore
 
                                 serializerBuilder.AddJsonSerializer(
                                     isSupported =
@@ -3078,36 +3240,17 @@ module AspireTestHost =
 
         state.App.GetEndpoint(redisResourceName, endpointName)
 
-    /// Returns the latest Grace.Server file-log tail for focused Aspire failure diagnostics.
-    let getGraceServerFileLogAsync (state: TestHostState) =
-        task {
-            let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
-
-            let configuredDirectory =
-                env
-                |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-
-            return
-                configuredDirectory
-                |> Option.bind FixtureDiagnostics.tryGetLatestLogTail
-                |> Option.defaultValue "No Grace.Server log file captured."
-        }
-
     /// Locate the newest server log without retaining a sorted list of files.
     let tryGetGraceServerLogPathAsync (state: TestHostState) =
         task {
             let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
 
-            match env
-                  |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-                with
+            match env |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory with
             | Some directory when Directory.Exists directory ->
                 let files = DirectoryInfo(directory).EnumerateFiles("*.log")
                 let latest = System.Linq.Enumerable.MaxBy(files, (fun file -> file.LastWriteTimeUtc))
 
-                return
-                    Option.ofObj latest
-                    |> Option.map (fun file -> file.FullName)
+                return Option.ofObj latest |> Option.map (fun file -> file.FullName)
             | _ -> return None
         }
 
@@ -3118,8 +3261,7 @@ module AspireTestHost =
 
             match path with
             | Some path ->
-                use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
-                use reader = new StreamReader(stream)
+                use reader = FixtureDiagnostics.openLiveLog path
                 let! text = reader.ReadToEndAsync()
                 return text.Split('\n') |> Array.toList
             | None -> return []
@@ -3168,17 +3310,13 @@ module AspireTestHost =
                     let! _ =
                         container.ReadItemAsync<JsonElement>(
                             key.ItemId,
-                            PartitionKeyBuilder()
-                                .Add(key.PartitionKey)
-                                .Add("ExactRelationship")
-                                .Add(key.ItemId)
-                                .Build(),
+                            PartitionKeyBuilder().Add(key.PartitionKey).Add("ExactRelationship").Add(key.ItemId).Build(),
                             cancellationToken = CancellationToken.None
                         )
 
                     found <- true
-                with
-                | :? CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.NotFound -> do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                with :? CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.NotFound ->
+                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
 
             if not found then
                 Assert.Fail($"Timed out waiting for the exact relationship after {within.TotalSeconds:n0} seconds.")

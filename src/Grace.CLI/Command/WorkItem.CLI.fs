@@ -122,6 +122,15 @@ module WorkItemCommand =
         let stdin = new Option<bool>("--stdin", Required = false, Description = "Read attachment content from standard input.", Arity = ArgumentArity.ZeroOrOne)
 
         let attachmentType =
+            let types =
+                [|
+                    AttachmentType.Summary
+                    AttachmentType.Prompt
+                    AttachmentType.Notes
+                |]
+
+            let comparer = StringComparer.OrdinalIgnoreCase
+
             let option =
                 new Option<AttachmentType>(
                     "--type",
@@ -132,15 +141,17 @@ module WorkItemCommand =
 
             option.CustomParser <-
                 Func<ArgumentResult, AttachmentType> (fun argumentResult ->
-                    match argumentResult.Tokens[0].Value with
-                    | "summary" -> AttachmentType.Summary
-                    | "prompt" -> AttachmentType.Prompt
-                    | "notes" -> AttachmentType.Notes
-                    | value ->
+                    let value = argumentResult.Tokens[0].Value
+
+                    match types
+                          |> Array.tryFind (fun kind -> comparer.Equals(kind.Label, value))
+                        with
+                    | Some kind -> kind
+                    | None ->
                         argumentResult.AddError($"Argument '{value}' not recognized. Must be one of: summary, prompt, notes.")
                         Unchecked.defaultof<AttachmentType>)
 
-            option.AcceptOnlyFromAmong([| "summary"; "prompt"; "notes" |])
+            option.AcceptOnlyFromAmong(comparer, types |> Array.map (fun kind -> kind.Label))
 
         let latest =
             new Option<bool>(
@@ -225,10 +236,10 @@ module WorkItemCommand =
         let promotionSetId = new Argument<string>("promotion-set-id", Description = "Promotion set ID <Guid>.")
 
     /// Defines structured data exchanged by CLI helpers.
-    type private AttachmentInput = { Bytes: byte array; MimeType: string }
+    type internal AttachmentInput = { Bytes: byte array; MimeType: string }
 
     /// Defines structured data exchanged by CLI helpers.
-    type private AttachmentResult = { WorkItem: string; ArtifactId: ArtifactId; ArtifactType: string }
+    type internal AttachmentResult = { WorkItem: string; ArtifactId: ArtifactId; ArtifactType: string }
 
     /// Defines structured data exchanged by CLI helpers.
     type private AttachmentDownloadResult = { WorkItem: string; ArtifactId: ArtifactId; AttachmentType: string; OutputFile: string; Size: int64 }
@@ -267,13 +278,16 @@ module WorkItemCommand =
                 Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.InvalidWorkItemId) (getCorrelationId parseResult))
 
     /// Submits a work-item creation request while keeping Spectre progress output in sync.
-    let private createWorkItemWithProgress (parameters: Parameters.WorkItem.CreateWorkItemParameters) =
+    let private createWorkItemWithProgress
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (parameters: Parameters.WorkItem.CreateWorkItemParameters)
+        =
         progress
             .Columns(progressColumns)
             .StartAsync(fun progressContext ->
                 task {
                     let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                    let! result = WorkItem.Create(parameters)
+                    let! result = createWorkItem parameters
                     t0.Increment(100.0)
                     return result
                 })
@@ -415,8 +429,17 @@ module WorkItemCommand =
         }
 
     /// Routes the create handler command from parsed options through validation, the SDK call, and result rendering.
-    let private createHandlerImpl (parseResult: ParseResult) =
-        if parseResult |> verbose then printParseResult parseResult
+    let private createHandlerImpl
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        : Task<GraceResult<string>>
+        =
+        if
+            parseResult |> verbose
+            && not (parseResult |> json)
+        then
+            printParseResult parseResult
+
         let graceIds = parseResult |> getNormalizedIdsAndNames
 
         let title = parseResult.GetValue(Options.title)
@@ -429,9 +452,12 @@ module WorkItemCommand =
                 |> Option.ofObj
                 |> Option.defaultValue String.Empty
 
-            let workItemId =
+            let suppliedWorkItemId =
                 parseResult.GetValue(Options.workItemId)
                 |> Option.ofObj
+
+            let workItemId =
+                suppliedWorkItemId
                 |> Option.defaultValue (Guid.NewGuid().ToString())
 
             let parameters =
@@ -448,19 +474,43 @@ module WorkItemCommand =
                     CorrelationId = graceIds.CorrelationId
                 )
 
-            if parseResult |> hasOutput then
-                createWorkItemWithProgress parameters
-            else
-                WorkItem.Create(parameters)
+            task {
+                let! result =
+                    if
+                        parseResult |> hasOutput
+                        && not (parseResult |> json)
+                    then
+                        createWorkItemWithProgress createWorkItem parameters
+                    else
+                        createWorkItem parameters
 
-    /// Routes the create command from parsed options through validation, the SDK call, and result rendering.
-    let private createHandler (parseResult: ParseResult) =
+                // The user has no other way to learn a generated ID. JSON output already carries it in the server's Properties.
+                if
+                    Result.isOk result
+                    && suppliedWorkItemId.IsNone
+                    && not (parseResult |> json)
+                    && not (parseResult |> silent)
+                then
+                    AnsiConsole.MarkupLine($"[bold]WorkItemId:[/] {Markup.Escape(workItemId)}")
+
+                return result
+            }
+
+    /// Runs WorkItem creation with an injected server call so tests can check its output without a server.
+    let internal createHandlerWith
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        : Task<GraceResult<string>>
+        =
         task {
             try
-                return! createHandlerImpl parseResult
+                return! createHandlerImpl createWorkItem parseResult
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
+
+    /// Routes the create command from parsed options through validation, the SDK call, and result rendering.
+    let private createHandler (parseResult: ParseResult) = createHandlerWith WorkItem.Create parseResult
 
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
     type Create() =
@@ -477,7 +527,12 @@ module WorkItemCommand =
     let private showHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if
+                    parseResult |> verbose
+                    && not (parseResult |> json)
+                then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
 
@@ -500,7 +555,10 @@ module WorkItemCommand =
 
                     match result with
                     | Ok graceReturnValue ->
-                        if parseResult |> hasOutput then
+                        if
+                            parseResult |> hasOutput
+                            && not (parseResult |> json)
+                        then
                             let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
                             AnsiConsole.Write(jsonText)
                             AnsiConsole.WriteLine()
@@ -810,8 +868,14 @@ module WorkItemCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes canonical attachment creation through input validation, upload, linking, and result rendering once.
-    let private attachmentsAddHandler (parseResult: ParseResult) =
+    /// Runs attachment creation with injected server calls so tests can check each request without a server.
+    let internal attachmentsAddHandlerWith
+        (getWorkItem: Parameters.WorkItem.GetWorkItemParameters -> Task<GraceResult<WorkItemDto>>)
+        (createAndUpload: GraceIds -> WorkItemId -> ArtifactType -> AttachmentInput -> Task<Result<ArtifactId, GraceError>>)
+        (linkArtifact: Parameters.WorkItem.LinkArtifactParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        : Task<GraceResult<AttachmentResult>>
+        =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
@@ -826,18 +890,21 @@ module WorkItemCommand =
                         Parameters.WorkItem.GetWorkItemParameters(
                             WorkItemId = workItem,
                             OwnerId = graceIds.OwnerIdString,
+                            OwnerName = graceIds.OwnerName,
                             OrganizationId = graceIds.OrganizationIdString,
+                            OrganizationName = graceIds.OrganizationName,
                             RepositoryId = graceIds.RepositoryIdString,
+                            RepositoryName = graceIds.RepositoryName,
                             CorrelationId = graceIds.CorrelationId
                         )
 
-                    match! WorkItem.Get(getParameters) with
+                    match! tryGetAttachmentInput parseResult with
                     | Error error -> return Error error
-                    | Ok workItemResult ->
-                        match! tryGetAttachmentInput parseResult with
+                    | Ok attachmentInput ->
+                        match! getWorkItem getParameters with
                         | Error error -> return Error error
-                        | Ok attachmentInput ->
-                            match! createAndUploadArtifact graceIds workItemResult.ReturnValue.WorkItemId attachmentType.ArtifactType attachmentInput with
+                        | Ok workItemResult ->
+                            match! createAndUpload graceIds workItemResult.ReturnValue.WorkItemId attachmentType.ArtifactType attachmentInput with
                             | Error error -> return Error error
                             | Ok artifactId ->
                                 let linkParameters =
@@ -853,7 +920,7 @@ module WorkItemCommand =
                                         CorrelationId = graceIds.CorrelationId
                                     )
 
-                                match! WorkItem.LinkArtifact(linkParameters) with
+                                match! linkArtifact linkParameters with
                                 | Error error -> return Error error
                                 | Ok _ ->
                                     let result = { WorkItem = workItem; ArtifactId = artifactId; ArtifactType = attachmentType.Label }
@@ -870,6 +937,10 @@ module WorkItemCommand =
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
+
+    /// Routes canonical attachment creation through input validation, upload, linking, and result rendering once.
+    let private attachmentsAddHandler (parseResult: ParseResult) =
+        attachmentsAddHandlerWith WorkItem.Get createAndUploadArtifact WorkItem.LinkArtifact parseResult
 
     /// Executes canonical attachment creation by binding one typed command to the generic workflow.
     type AttachmentsAdd() =
@@ -1139,8 +1210,11 @@ module WorkItemCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes recoverable attachment deletion through the aligned SDK contract.
-    let private attachmentsDeleteHandler (parseResult: ParseResult) =
+    /// Runs attachment deletion with an injected server call so tests can check the request without a server.
+    let internal attachmentsDeleteHandlerWith
+        (deleteAttachment: Parameters.WorkItem.DeleteWorkItemAttachmentParameters -> Task<GraceResult<ArtifactDeletionResult>>)
+        (parseResult: ParseResult)
+        =
         task {
             let graceIds = parseResult |> getNormalizedIdsAndNames
             let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
@@ -1156,12 +1230,15 @@ module WorkItemCommand =
                         ArtifactId = artifactId,
                         DeleteReason = deleteReason,
                         OwnerId = graceIds.OwnerIdString,
+                        OwnerName = graceIds.OwnerName,
                         OrganizationId = graceIds.OrganizationIdString,
+                        OrganizationName = graceIds.OrganizationName,
                         RepositoryId = graceIds.RepositoryIdString,
+                        RepositoryName = graceIds.RepositoryName,
                         CorrelationId = graceIds.CorrelationId
                     )
 
-                let! result = WorkItem.DeleteAttachment(parameters)
+                let! result = deleteAttachment parameters
 
                 match result with
                 | Ok value when
@@ -1176,6 +1253,9 @@ module WorkItemCommand =
                 return result
         }
 
+    /// Routes recoverable attachment deletion through the aligned SDK contract.
+    let private attachmentsDeleteHandler (parseResult: ParseResult) = attachmentsDeleteHandlerWith WorkItem.DeleteAttachment parseResult
+
     /// Executes the attachment delete command through the asynchronous CLI action boundary.
     type AttachmentsDelete() =
         inherit AsynchronousCommandLineAction()
@@ -1187,8 +1267,11 @@ module WorkItemCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes attachment recovery through the aligned SDK contract.
-    let private attachmentsUndeleteHandler (parseResult: ParseResult) =
+    /// Runs attachment recovery with an injected server call so tests can check the request without a server.
+    let internal attachmentsUndeleteHandlerWith
+        (undeleteAttachment: Parameters.WorkItem.UndeleteWorkItemAttachmentParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        =
         task {
             let graceIds = parseResult |> getNormalizedIdsAndNames
             let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
@@ -1202,12 +1285,15 @@ module WorkItemCommand =
                         WorkItemId = workItem,
                         ArtifactId = artifactId,
                         OwnerId = graceIds.OwnerIdString,
+                        OwnerName = graceIds.OwnerName,
                         OrganizationId = graceIds.OrganizationIdString,
+                        OrganizationName = graceIds.OrganizationName,
                         RepositoryId = graceIds.RepositoryIdString,
+                        RepositoryName = graceIds.RepositoryName,
                         CorrelationId = graceIds.CorrelationId
                     )
 
-                let! result = WorkItem.UndeleteAttachment(parameters)
+                let! result = undeleteAttachment parameters
 
                 match result with
                 | Ok _ when
@@ -1219,6 +1305,9 @@ module WorkItemCommand =
 
                 return result
         }
+
+    /// Routes attachment recovery through the aligned SDK contract.
+    let private attachmentsUndeleteHandler (parseResult: ParseResult) = attachmentsUndeleteHandlerWith WorkItem.UndeleteAttachment parseResult
 
     /// Executes the attachment undelete command through the asynchronous CLI action boundary.
     type AttachmentsUndelete() =

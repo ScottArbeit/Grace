@@ -243,6 +243,9 @@
               format: int32
               minimum: 1
               example: 50
+            TagName:
+              type: string
+              description: Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
     AnnotateParameters:
       description: Parameters for the /branch/annotate endpoint.
       allOf:
@@ -413,11 +416,13 @@
         CreatedAt:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
         UpdatedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
       required:
@@ -445,7 +450,7 @@
         DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
         Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
         Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-        ReferenceType: Save
+        ReferenceType: save
         ReferenceText: Current branch reference
         Links: []
         CreatedAt: '2026-06-04T18:15:00Z'
@@ -490,7 +495,7 @@
           enum: ['']
         ReferenceType:
           type: string
-          enum: [Save]
+          enum: [save]
         ReferenceText:
           type: string
           enum: ['']
@@ -534,7 +539,7 @@
         DirectoryId: 00000000-0000-0000-0000-000000000000
         Sha256Hash: ''
         Blake3Hash: ''
-        ReferenceType: Save
+        ReferenceType: save
         ReferenceText: ''
         Links: []
         CreatedAt: '2000-01-01T00:00:00Z'
@@ -601,11 +606,13 @@
         CreatedAt:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
         UpdatedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
       required:
@@ -705,7 +712,7 @@
           DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
           Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
           Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-          ReferenceType: Commit
+          ReferenceType: commit
           ReferenceText: Capture release candidate.
           CreatedAt: '2026-06-04T18:15:00Z'
         EventTime: '2026-06-04T18:15:00Z'
@@ -912,7 +919,7 @@
             DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
             Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
             Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-            ReferenceType: Commit
+            ReferenceType: commit
             ReferenceText: Capture release candidate.
             CreatedAt: '2026-06-04T18:15:00Z'
         EventTime: '2026-06-04T18:15:00Z'
@@ -943,6 +950,13 @@
         Text:
           type: string
       required: [LineNumber, Text]
+    ReferenceTypeName:
+      description: >-
+        ReferenceType name in an annotation. Annotations carry the name as text, so it is PascalCase here and camelCase
+        in ReferenceType.
+      type: string
+      enum: [Promotion, Commit, Checkpoint, Save, Tag, External, Rebase]
+      example: Commit
     AnnotationSourceReference:
       description: Reference that contributed annotation source rows.
       type: object
@@ -952,7 +966,7 @@
         ReferenceId:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
         ReferenceType:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceType'
+          $ref: '#/ReferenceTypeName'
         ReferenceText:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceText'
         DirectoryVersionId:
@@ -1024,7 +1038,7 @@
         ReferenceTypeFilter:
           type: array
           items:
-            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceType'
+            $ref: '#/ReferenceTypeName'
         MaxReferences:
           type: integer
           format: int32
@@ -1108,7 +1122,8 @@
         every field of the route's bound parameter type, including fields its request schema does not list, under a
         "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or
         parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId,
-        OrganizationId, RepositoryId, BranchId, and the request Path as strings.
+        OrganizationId, RepositoryId, BranchId, and the request Path as strings. When /branch/getVersion finds a
+        version, it adds the selected ReferenceId as a string. When no version matches, it omits ReferenceId.
       type: object
       additionalProperties:
         type: [string, boolean, 'null']

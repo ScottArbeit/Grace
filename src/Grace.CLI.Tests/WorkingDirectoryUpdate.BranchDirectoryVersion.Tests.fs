@@ -35,13 +35,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             member _.OpenReadAsync(path, _) = Task.FromResult(new MemoryStream(bytesByPath[string path], writable = false) :> Stream)
             member _.Dispose() = ()
 
-    /// Supplies prepared content for a target graph containing directories but no files.
-    type private EmptyReader() =
-        interface WorkingDirectoryUpdateContracts.IPreparedContentReader with
-            member _.FilePaths = Seq.empty
-            member _.OpenReadAsync(_, _) = Task.FromException<Stream>(InvalidOperationException("Directory-only content has no file stream."))
-            member _.Dispose() = ()
-
     /// Computes both supported content hashes for deterministic fixture bytes.
     let private hashes (bytes: byte array) =
         let sha256 =
@@ -181,10 +174,10 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
         | None, [] -> ()
         | Some failure, [] -> ExceptionDispatchInfo.Capture(failure).Throw()
         | _ ->
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 match primary with
                 | None
-                | Some (:? ResultStateException) -> () // NUnit has already recorded its own assertion results.
+                | Some(:? ResultStateException) -> () // NUnit has already recorded its own assertion results.
                 | Some failure -> Assert.Fail(string failure)
 
                 for followUp in followUps do
@@ -214,15 +207,14 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
                 configuration.ConfigurationDirectory <- configuration.GraceDirectory
 
-                Directory.CreateDirectory(configuration.ConfigurationDirectory)
-                |> ignore
+                Directory.CreateDirectory(configuration.ConfigurationDirectory) |> ignore
 
                 saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, GraceConfigFileName)) configuration
                 resetConfiguration ()
                 Services.parseResult <- GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)
                 Some(action root (Current())), None
-            with
-            | failure -> None, Some failure
+            with failure ->
+                None, Some failure
 
         // Teardown failures are reported after any failure from the test body instead of replacing it.
         let teardownFailures =
@@ -236,13 +228,13 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     Environment.CurrentDirectory <- originalDirectory
                     resetConfiguration ()
                     SqliteConnection.ClearAllPools()
-                    if Directory.Exists(root) then Directory.Delete(root, true)
+
+                    if Directory.Exists(root) then
+                        Directory.Delete(root, true)
+
                     []
-            with
-            | teardownFailure ->
-                [
-                    $"Repository teardown also failed: {teardownFailure}"
-                ]
+            with teardownFailure ->
+                [ $"Repository teardown also failed: {teardownFailure}" ]
 
         failWithFollowUps failure teardownFailures
         Option.get result
@@ -286,7 +278,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 target
             |> required
 
-        WorkingDirectoryUpdateContracts.Request.create target operation prepared $"{Guid.NewGuid():N}"
+        WorkingDirectoryUpdateContracts.Request.create target operation prepared
         |> required,
         manifest,
         [| targetRoot |]
@@ -351,14 +343,11 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
         let sha256, blake3 = hashes bytes
 
         let manifest =
-            WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(
-                                                                          RelativePath directoryPath
-                                                                      )
-                                                                      WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                          RelativePath filePath,
-                                                                          sha256,
-                                                                          blake3
-                                                                      ) ]
+            WorkingDirectoryUpdateContracts.PreparedManifest.create
+                [
+                    WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath directoryPath)
+                    WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(RelativePath filePath, sha256, blake3)
+                ]
             |> required
 
         let prepared =
@@ -382,7 +371,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 target
             |> required
 
-        WorkingDirectoryUpdateContracts.Request.create target operation prepared $"{Guid.NewGuid():N}"
+        WorkingDirectoryUpdateContracts.Request.create target operation prepared
         |> required,
         manifest,
         metadata
@@ -417,27 +406,21 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 directoryRequest configuration targetStatus [| targetRoot; targetChild |] "selected" "selected/content.txt" selectedBytes
 
             let missingFileManifest =
-                WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(
-                                                                              RelativePath "selected"
-                                                                          ) ]
+                WorkingDirectoryUpdateContracts.PreparedManifest.create
+                    [
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "selected")
+                    ]
                 |> required
 
             let sha256, blake3 = hashes selectedBytes
 
             let extraFileManifest =
-                WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(
-                                                                              RelativePath "selected"
-                                                                          )
-                                                                          WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                              RelativePath "selected/content.txt",
-                                                                              sha256,
-                                                                              blake3
-                                                                          )
-                                                                          WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                              RelativePath "unexpected.txt",
-                                                                              sha256,
-                                                                              blake3
-                                                                          ) ]
+                WorkingDirectoryUpdateContracts.PreparedManifest.create
+                    [
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "selected")
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(RelativePath "selected/content.txt", sha256, blake3)
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(RelativePath "unexpected.txt", sha256, blake3)
+                    ]
                 |> required
 
             let alteredChild =
@@ -454,13 +437,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     targetChild.Size
                     (targetChild.LastWriteTimeUtc.AddSeconds(1.0))
 
-            let alteredFile =
-                { targetChild.Files[0] with
-                    LastWriteTimeUtc =
-                        targetChild
-                            .Files[ 0 ]
-                            .LastWriteTimeUtc.AddSeconds(1.0)
-                }
+            let alteredFile = { targetChild.Files[0] with LastWriteTimeUtc = targetChild.Files[0].LastWriteTimeUtc.AddSeconds(1.0) }
 
             let childWithAlteredFile =
                 LocalDirectoryVersion.CreateWithHashes
@@ -483,8 +460,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
             rejected [| targetRoot; alteredChild |]
 
-            rejected [| targetRoot
-                        childWithAlteredFile |]
+            rejected [| targetRoot; childWithAlteredFile |]
 
             WorkingDirectoryUpdateContracts.ResolvedTargetGraph.create acceptedPhase selection target targetStatus matchingMetadata missingFileManifest
             |> Result.isError
@@ -498,8 +474,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             |> Result.isOk
             |> should equal true
 
-            File.Exists(Path.Combine(root, "selected", "content.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "selected", "content.txt")) |> should equal false
 
             LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
             |> fun task -> task.GetAwaiter().GetResult()
@@ -639,8 +614,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ -> ()
                 | outcome -> Assert.Fail($"Expected UpdateIncomplete, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal true
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal true
 
             let retryRequest, retryManifest, retryMetadata = request configuration targetStatus targetRoot "selected.txt" selectedBytes
 
@@ -685,8 +659,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile currentStatus
             |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
-            Directory.CreateDirectory(Path.Combine(root, "nested"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "nested")) |> ignore
 
             let freshRequest, freshManifest, freshMetadata =
                 directoryRequest configuration targetStatus [| targetRoot; targetChild |] "nested" "nested/file.txt" targetBytes
@@ -757,8 +730,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ -> ()
                 | outcome -> Assert.Fail($"Expected interrupted UpdateIncomplete, got {outcome}.")
 
-            Directory.Exists(Path.Combine(root, "nested"))
-            |> should equal true
+            Directory.Exists(Path.Combine(root, "nested")) |> should equal true
 
             File.ReadAllBytes(Path.Combine(root, "nested", "file.txt"))
             |> should equal targetBytes
@@ -825,7 +797,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     (WorkingDirectoryUpdateContracts.Request.preparedContent request)
                     "branch-event-v1:1"
                     false
-                    "resume-connect"
                     CancellationToken.None
                     injection
                 |> fun task -> task.GetAwaiter().GetResult()
@@ -856,23 +827,19 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
                 File.Exists(extraPath) |> should equal false
 
-                File.ReadAllBytes(filePath)
-                |> should equal targetBytes
+                File.ReadAllBytes(filePath) |> should equal targetBytes
 
-                persistedRootId
-                |> should equal targetStatus.RootDirectoryId
+                persistedRootId |> should equal targetStatus.RootDirectoryId
             else
                 match outcome with
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected Rejected, got {outcome}.")
 
-                File.ReadAllBytes(extraPath)
-                |> should equal extraBytes
+                File.ReadAllBytes(extraPath) |> should equal extraBytes
 
                 File.Exists(filePath) |> should equal false
 
-                persistedRootId
-                |> should equal currentStatus.RootDirectoryId)
+                persistedRootId |> should equal currentStatus.RootDirectoryId)
 
     /// Proves contradictory valid marker evidence is rejected and retained without working-tree mutation.
     [<Test>]
@@ -886,7 +853,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
             let updateRequest, manifest, metadata = request configuration targetStatus targetRoot "selected.txt" selectedBytes
-            let target = WorkingDirectoryUpdateContracts.Request.target updateRequest
 
             let contradictoryTarget =
                 WorkingDirectoryUpdateContracts.Target.create
@@ -936,8 +902,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected contradictory marker rejection, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false
 
             File.ReadAllText(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal markerBefore)
@@ -988,8 +953,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
                 |> fun task -> task.GetAwaiter().GetResult()
 
-            persisted.RootDirectoryId
-            |> should equal currentStatus.RootDirectoryId)
+            persisted.RootDirectoryId |> should equal currentStatus.RootDirectoryId)
 
     /// Proves a later hash switch replaces only the prior terminal Branch row and adopts its owned marker residue.
     [<Test>]
@@ -1052,11 +1016,9 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
                 | outcome -> Assert.Fail($"Expected later Updated, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "first.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "first.txt")) |> should equal false
 
-            File.ReadAllBytes(Path.Combine(root, "second.txt"))
-            |> should equal secondBytes
+            File.ReadAllBytes(Path.Combine(root, "second.txt")) |> should equal secondBytes
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal false
@@ -1121,8 +1083,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal false
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false)
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false)
 
     /// Proves same-kind tracked byte drift is rejected by accepted BLAKE3 prefix identity before overwrite.
     [<Test>]
@@ -1163,8 +1124,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected same-kind byte-drift Rejected, got {outcome}.")
 
-            File.ReadAllBytes(Path.Combine(root, "selected.txt"))
-            |> should equal driftBytes
+            File.ReadAllBytes(Path.Combine(root, "selected.txt")) |> should equal driftBytes
 
             let scope =
                 WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId root
@@ -1240,14 +1200,12 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ when actionIndex > 0 -> ()
                 | outcome -> Assert.Fail($"The update reported {outcome} after somebody edited '{editedPath}'.")
 
-            File.ReadAllBytes(Path.Combine(root, editedPath))
-            |> should equal edit
+            File.ReadAllBytes(Path.Combine(root, editedPath)) |> should equal edit
 
             if actionIndex = 0 then
                 for path, bytes in accepted do
                     if path <> editedPath then
-                        File.ReadAllBytes(Path.Combine(root, path))
-                        |> should equal bytes
+                        File.ReadAllBytes(Path.Combine(root, path)) |> should equal bytes
 
             LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
             |> fun task -> task.GetAwaiter().GetResult()
@@ -1296,8 +1254,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
                 |> fun task -> task.GetAwaiter().GetResult()
 
-            persisted.RootDirectoryId
-            |> should equal targetStatus.RootDirectoryId
+            persisted.RootDirectoryId |> should equal targetStatus.RootDirectoryId
 
             LocalStateDb.isDirectoryVersionInObjectCache configuration.GraceStatusFile targetStatus.RootDirectoryId
             |> fun task -> task.GetAwaiter().GetResult()
@@ -1340,8 +1297,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
             let completedAfterReplay = timestampCommand.ExecuteScalar() :?> int64
 
-            completedAfterReplay
-            |> should equal completedBeforeReplay
+            completedAfterReplay |> should equal completedBeforeReplay
 
             File.ReadAllText(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal markerBeforeReplay)
@@ -1387,15 +1343,13 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal false
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false
 
             let persisted =
                 LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
                 |> fun task -> task.GetAwaiter().GetResult()
 
-            persisted.RootDirectoryId
-            |> should equal newerStatus.RootDirectoryId)
+            persisted.RootDirectoryId |> should equal newerStatus.RootDirectoryId)
 
     /// Proves every exact-marker identity drift after publication rejects without removing another invocation's marker.
     [<TestCase("attempt")>]
@@ -1474,8 +1428,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected post-publication marker-drift Rejected, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false
 
             let publishedFile = metadata[0].Files |> Seq.head
 
@@ -1486,8 +1439,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     Services.getLocalObjectCacheFileName publishedFile.RelativePath publishedFile.Sha256Hash publishedFile.Blake3Hash
                 )
 
-            File.ReadAllBytes(objectPath)
-            |> should equal bytes
+            File.ReadAllBytes(objectPath) |> should equal bytes
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal true)
@@ -1510,8 +1462,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     BeforeAction =
                         fun index ->
                             if index = 0 then
-                                Directory.CreateDirectory(Path.Combine(root, "selected.txt"))
-                                |> ignore
+                                Directory.CreateDirectory(Path.Combine(root, "selected.txt")) |> ignore
                 }
 
             WorkingDirectoryUpdate.BranchDirectoryVersion.run
@@ -1536,11 +1487,9 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal false
 
-            Directory.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal true
+            Directory.Exists(Path.Combine(root, "selected.txt")) |> should equal true
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false)
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false)
 
     /// Proves terminal replay waits for an active mutation and cannot return stale terminal facts after the lease advances.
     /// The worker coordination waits (hook entry, hook release, the replay check and the worker joins) are bounded; setup
@@ -1550,197 +1499,182 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
     let ``terminal replay serializes behind active DirectoryVersion mutation`` () =
         let workersInUse: (unit -> string option) ref = ref (fun () -> None)
 
-        withRepoReleasedBy
-            (fun () -> workersInUse.Value())
-            (fun root configuration ->
-                let firstBytes = Encoding.UTF8.GetBytes("first selected hash version")
-                let secondBytes = Encoding.UTF8.GetBytes("second selected hash version")
-                let initialStatus, _ = status configuration (Guid.NewGuid()) None
-                let firstStatus, firstRoot = status configuration (Guid.NewGuid()) (Some("first.txt", firstBytes))
-                let secondStatus, secondRoot = status configuration (Guid.NewGuid()) (Some("second.txt", secondBytes))
+        withRepoReleasedBy (fun () -> workersInUse.Value()) (fun root configuration ->
+            let firstBytes = Encoding.UTF8.GetBytes("first selected hash version")
+            let secondBytes = Encoding.UTF8.GetBytes("second selected hash version")
+            let initialStatus, _ = status configuration (Guid.NewGuid()) None
+            let firstStatus, firstRoot = status configuration (Guid.NewGuid()) (Some("first.txt", firstBytes))
+            let secondStatus, secondRoot = status configuration (Guid.NewGuid()) (Some("second.txt", secondBytes))
 
-                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
-                |> fun task -> task.GetAwaiter().GetResult() |> ignore
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
-                let firstRequest, firstManifest, firstMetadata = request configuration firstStatus firstRoot "first.txt" firstBytes
+            let firstRequest, firstManifest, firstMetadata = request configuration firstStatus firstRoot "first.txt" firstBytes
 
+            WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                firstRequest
+                initialStatus
+                firstStatus
+                firstMetadata
+                firstManifest
+                root
+                configuration.GraceStatusFile
+                CancellationToken.None
+                WorkingDirectoryUpdate.BranchDirectoryVersion.none
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> function
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | outcome -> Assert.Fail($"Expected first Updated, got {outcome}.")
+
+            let secondRequest, secondManifest, secondMetadata = request configuration secondStatus secondRoot "second.txt" secondBytes
+            // Not disposed: a worker that outlives its bounded join may still signal or wait on them.
+            let hookEntered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let releaseMutation = new ManualResetEventSlim(false)
+            let bound = TimeSpan.FromSeconds(30.0)
+            let testThread = Environment.CurrentManagedThreadId
+            let replayTask: Task<WorkingDirectoryUpdateContracts.Outcome> ref = ref null
+            let replayCheck: exn option option ref = ref None
+
+            // Starts the replay while the second worker holds the lease at action 1 and proves the replay waits for it.
+            let checkReplayWaits () =
+                replayCheck.Value <-
+                    Some(
+                        try
+                            let replayRequest, replayManifest, replayMetadata = request configuration firstStatus firstRoot "first.txt" firstBytes
+
+                            replayTask.Value <-
+                                WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                                    replayRequest
+                                    firstStatus
+                                    firstStatus
+                                    replayMetadata
+                                    replayManifest
+                                    root
+                                    configuration.GraceStatusFile
+                                    CancellationToken.None
+                                    WorkingDirectoryUpdate.BranchDirectoryVersion.none
+
+                            replayTask.Value.Wait(200) |> should equal false
+                            None
+                        with failure ->
+                            Some failure
+                    )
+
+            let injection =
+                { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
+                    BeforeAction =
+                        fun index ->
+                            if index = 1 then
+                                hookEntered.TrySetResult() |> ignore
+
+                                // run reached action 1 without an incomplete await, so this is the test thread, the only
+                                // thread that releases the hook: check the replay here instead of blocking.
+                                if Environment.CurrentManagedThreadId = testThread then
+                                    checkReplayWaits ()
+                                elif not (releaseMutation.Wait(bound)) then
+                                    invalidOp "The test never released the blocked DirectoryVersion mutation."
+                }
+
+            // Starts inline, as before: everything up to run's first incomplete await, including the marker flush and
+            // object publication's configuration read, runs on this thread before any coordination timer starts.
+            let secondTask =
                 WorkingDirectoryUpdate.BranchDirectoryVersion.run
-                    firstRequest
-                    initialStatus
+                    secondRequest
                     firstStatus
-                    firstMetadata
-                    firstManifest
+                    secondStatus
+                    secondMetadata
+                    secondManifest
                     root
                     configuration.GraceStatusFile
                     CancellationToken.None
-                    WorkingDirectoryUpdate.BranchDirectoryVersion.none
-                |> fun task -> task.GetAwaiter().GetResult()
-                |> function
-                    | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
-                    | outcome -> Assert.Fail($"Expected first Updated, got {outcome}.")
+                    injection
 
-                let secondRequest, secondManifest, secondMetadata = request configuration secondStatus secondRoot "second.txt" secondBytes
-                // Not disposed: a worker that outlives its bounded join may still signal or wait on them.
-                let hookEntered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-                let releaseMutation = new ManualResetEventSlim(false)
-                let bound = TimeSpan.FromSeconds(30.0)
-                let testThread = Environment.CurrentManagedThreadId
-                let replayTask: Task<WorkingDirectoryUpdateContracts.Outcome> ref = ref null
-                let replayCheck: exn option option ref = ref None
+            // Teardown takes this snapshot once, at its own gate, and uses it for both its cleanup decision and its report.
+            workersInUse.Value <-
+                fun () ->
+                    match
+                        [ "second", (secondTask :> Task); "replay", (replayTask.Value :> Task) ]
+                        |> List.filter (fun (_, worker) -> not (isNull worker) && not worker.IsCompleted)
+                        |> List.map fst
+                    with
+                    | [] -> None
+                    | running ->
+                        let workers, pronoun =
+                            match running with
+                            | [ name ] -> $"The {name} DirectoryVersion worker was", "It"
+                            | names -> $"""The {String.Join(" and ", names)} DirectoryVersion workers were""", "They"
 
-                // Starts the replay while the second worker holds the lease at action 1 and proves the replay waits for it.
-                let checkReplayWaits () =
-                    replayCheck.Value <-
                         Some(
-                            try
-                                let replayRequest, replayManifest, replayMetadata = request configuration firstStatus firstRoot "first.txt" firstBytes
-
-                                replayTask.Value <-
-                                    WorkingDirectoryUpdate.BranchDirectoryVersion.run
-                                        replayRequest
-                                        firstStatus
-                                        firstStatus
-                                        replayMetadata
-                                        replayManifest
-                                        root
-                                        configuration.GraceStatusFile
-                                        CancellationToken.None
-                                        WorkingDirectoryUpdate.BranchDirectoryVersion.none
-
-                                replayTask.Value.Wait(200) |> should equal false
-                                None
-                            with
-                            | failure -> Some failure
+                            $"{workers} still running at teardown. {pronoun} can continue in this shared test host, so later tests may be "
+                            + $"affected; left '{root}', its SQLite pools and this test's Grace configuration in place."
                         )
 
-                let injection =
-                    { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
-                        BeforeAction =
-                            fun index ->
-                                if index = 1 then
-                                    hookEntered.TrySetResult() |> ignore
+            // Waits a bounded time for a worker to finish; a faulted worker has finished and reports its fault below.
+            let joined (worker: Task) =
+                isNull worker
+                || (try
+                        worker.Wait(bound)
+                    with :? AggregateException ->
+                        true)
 
-                                    // run reached action 1 without an incomplete await, so this is the test thread, the only
-                                    // thread that releases the hook: check the replay here instead of blocking.
-                                    if Environment.CurrentManagedThreadId = testThread then
-                                        checkReplayWaits ()
-                                    elif not (releaseMutation.Wait(bound)) then
-                                        invalidOp "The test never released the blocked DirectoryVersion mutation."
-                    }
+            let failureInFlight =
+                try
+                    if Option.isNone replayCheck.Value then
+                        match Task.WaitAny([| hookEntered.Task; secondTask :> Task |], bound) with
+                        | 0 -> checkReplayWaits ()
+                        | 1 ->
+                            let outcome =
+                                if secondTask.IsCompletedSuccessfully then
+                                    $" with {secondTask.Result}"
+                                else
+                                    $" as {secondTask.Status}"
 
-                // Starts inline, as before: everything up to run's first incomplete await, including the marker flush and
-                // object publication's configuration read, runs on this thread before any coordination timer starts.
-                let secondTask =
-                    WorkingDirectoryUpdate.BranchDirectoryVersion.run
-                        secondRequest
-                        firstStatus
-                        secondStatus
-                        secondMetadata
-                        secondManifest
-                        root
-                        configuration.GraceStatusFile
-                        CancellationToken.None
-                        injection
+                            Assert.Fail($"The second DirectoryVersion worker finished{outcome} before it reached action 1.")
+                        | _ -> Assert.Fail($"The second DirectoryVersion worker did not reach action 1 within {bound.TotalSeconds:N0} s.")
 
-                // Teardown takes this snapshot once, at its own gate, and uses it for both its cleanup decision and its report.
-                workersInUse.Value <-
-                    fun () ->
-                        match [
-                                  "second", (secondTask :> Task)
-                                  "replay", (replayTask.Value :> Task)
-                              ]
-                              |> List.filter (fun (_, worker) -> not (isNull worker) && not worker.IsCompleted)
-                              |> List.map fst
-                            with
-                        | [] -> None
-                        | running ->
-                            let workers, pronoun =
-                                match running with
-                                | [ name ] -> $"The {name} DirectoryVersion worker was", "It"
-                                | names -> $"""The {String.Join(" and ", names)} DirectoryVersion workers were""", "They"
+                    replayCheck.Value |> Option.defaultValue None
+                with failure ->
+                    Some failure
 
-                            Some(
-                                $"{workers} still running at teardown. {pronoun} can continue in this shared test host, so later tests may be "
-                                + $"affected; left '{root}', its SQLite pools and this test's Grace configuration in place."
-                            )
+            // Join both workers before withRepo may clear SQLite pools or delete the repository; a missed join fails the test.
+            releaseMutation.Set()
+            let secondJoined = joined secondTask
+            let replayJoined = joined replayTask.Value
 
-                // Waits a bounded time for a worker to finish; a faulted worker has finished and reports its fault below.
-                let joined (worker: Task) =
-                    isNull worker
-                    || (try
-                            worker.Wait(bound)
-                        with
-                        | :? AggregateException -> true)
+            // Reads both workers before asserting anything, so one worker's failure cannot hide the other's fault.
+            let workerReport
+                name
+                (worker: Task<WorkingDirectoryUpdateContracts.Outcome>)
+                (expected: WorkingDirectoryUpdateContracts.Outcome -> string option)
+                =
+                if isNull worker || not worker.IsCompleted then
+                    None
+                elif worker.IsFaulted then
+                    Some $"The {name} DirectoryVersion worker faulted: {worker.Exception.GetBaseException()}"
+                elif worker.IsCanceled then
+                    Some $"The {name} DirectoryVersion worker was canceled."
+                else
+                    expected worker.Result
 
-                let failureInFlight =
-                    try
-                        if Option.isNone replayCheck.Value then
-                            match
-                                Task.WaitAny
-                                    (
-                                        [|
-                                            hookEntered.Task
-                                            secondTask :> Task
-                                        |],
-                                        bound
-                                    )
-                                with
-                            | 0 -> checkReplayWaits ()
-                            | 1 ->
-                                let outcome =
-                                    if secondTask.IsCompletedSuccessfully then
-                                        $" with {secondTask.Result}"
-                                    else
-                                        $" as {secondTask.Status}"
+            let workerReports =
+                [
+                    workerReport "second" secondTask (function
+                        | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> None
+                        | outcome -> Some $"Expected second Updated, got {outcome}.")
+                    workerReport "replay" replayTask.Value (function
+                        | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ -> Some "Replay returned Unchanged from stale terminal facts."
+                        | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> None
+                        | outcome -> Some $"Expected superseded replay Rejected, got {outcome}.")
+                ]
+                |> List.choose id
 
-                                Assert.Fail($"The second DirectoryVersion worker finished{outcome} before it reached action 1.")
-                            | _ -> Assert.Fail($"The second DirectoryVersion worker did not reach action 1 within {bound.TotalSeconds:N0} s.")
+            let joinReports =
+                if secondJoined && replayJoined then
+                    []
+                else
+                    [ $"A DirectoryVersion worker missed its {bound.TotalSeconds:N0} s join." ]
 
-                        replayCheck.Value |> Option.defaultValue None
-                    with
-                    | failure -> Some failure
-
-                // Join both workers before withRepo may clear SQLite pools or delete the repository; a missed join fails the test.
-                releaseMutation.Set()
-                let secondJoined = joined secondTask
-                let replayJoined = joined replayTask.Value
-
-                // Reads both workers before asserting anything, so one worker's failure cannot hide the other's fault.
-                let workerReport
-                    name
-                    (worker: Task<WorkingDirectoryUpdateContracts.Outcome>)
-                    (expected: WorkingDirectoryUpdateContracts.Outcome -> string option)
-                    =
-                    if isNull worker || not worker.IsCompleted then
-                        None
-                    elif worker.IsFaulted then
-                        Some $"The {name} DirectoryVersion worker faulted: {worker.Exception.GetBaseException()}"
-                    elif worker.IsCanceled then
-                        Some $"The {name} DirectoryVersion worker was canceled."
-                    else
-                        expected worker.Result
-
-                let workerReports =
-                    [
-                        workerReport "second" secondTask (function
-                            | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> None
-                            | outcome -> Some $"Expected second Updated, got {outcome}.")
-                        workerReport "replay" replayTask.Value (function
-                            | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ -> Some "Replay returned Unchanged from stale terminal facts."
-                            | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> None
-                            | outcome -> Some $"Expected superseded replay Rejected, got {outcome}.")
-                    ]
-                    |> List.choose id
-
-                let joinReports =
-                    if secondJoined && replayJoined then
-                        []
-                    else
-                        [
-                            $"A DirectoryVersion worker missed its {bound.TotalSeconds:N0} s join."
-                        ]
-
-                failWithFollowUps failureInFlight (joinReports @ workerReports))
+            failWithFollowUps failureInFlight (joinReports @ workerReports))
 
     /// Proves cancellation while waiting on the real WDU lease is a non-mutating Rejected outcome with no marker evidence.
     [<Test>]
@@ -1788,8 +1722,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected lease-wait Rejected, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal false
@@ -1840,8 +1773,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected post-publication {drift} rejection, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false)
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false)
 
     /// Proves completion created while objects publish blocks local application before its first filesystem mutation.
     [<Test>]
@@ -1888,8 +1820,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected post-publication completion rejection, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false)
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false)
 
     /// Proves corruption after atomic object publication is detected before final admission can mutate the working tree.
     [<Test>]
@@ -1935,8 +1866,113 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected published-object corruption rejection, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false)
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false)
+
+    /// Switches from a tree with `kept.txt` to one that adds `written.txt`, and returns the paths of both files. The incoming status holds the
+    /// given write time for both files, or else the current time.
+    let private switchKeepingOneFile
+        (configuration: GraceConfiguration)
+        root
+        (incomingWriteTime: DateTime option)
+        (failureInjection: WorkingDirectoryUpdate.BranchDirectoryVersion.FailureInjection)
+        =
+        let kept = "kept.txt", Encoding.UTF8.GetBytes("kept by the switch")
+        let written = "written.txt", Encoding.UTF8.GetBytes("written by the switch")
+        let contents = [| kept; written |]
+        let acceptedStatus, _ = statusWithFiles configuration (Guid.NewGuid()) [| kept |]
+        let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) contents
+
+        match incomingWriteTime with
+        | Some lastWriteTimeUtc ->
+            targetRoot.Files <-
+                targetRoot.Files
+                |> Seq.map (fun file -> { file with LastWriteTimeUtc = lastWriteTimeUtc })
+                |> List<LocalFileVersion>
+        | None -> ()
+
+        File.WriteAllBytes(Path.Combine(root, fst kept), snd kept)
+
+        LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile acceptedStatus
+        |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+        let updateRequest, manifest, metadata = requestWithFiles configuration targetStatus targetRoot contents
+
+        WorkingDirectoryUpdate.BranchDirectoryVersion.run
+            updateRequest
+            acceptedStatus
+            targetStatus
+            metadata
+            manifest
+            root
+            configuration.GraceStatusFile
+            CancellationToken.None
+            failureInjection
+        |> fun task -> task.GetAwaiter().GetResult()
+        |> function
+            | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+            | outcome -> Assert.Fail($"Expected Updated, got {outcome}.")
+
+        contents |> Array.map (fun (path, _) -> Path.Combine(root, path))
+
+    /// Lists the RelativePaths of the changes that the next command's scan finds.
+    let private scannedChanges () =
+        let status = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
+
+        let differences = (Services.scanForDifferences status).GetAwaiter().GetResult()
+
+        Services.wasLastScanForDifferencesSuccessful () |> should equal true
+
+        differences
+        |> Seq.map (fun difference -> string difference.RelativePath)
+        |> Seq.sort
+        |> Seq.toArray
+
+    /// Replaces a file's content with other content of the same size, and gives the file a later write time without waiting for the clock.
+    let private editKeepingSize (path: string) =
+        let lastWriteTimeUtc = File.GetLastWriteTimeUtc path
+        File.WriteAllBytes(path, File.ReadAllBytes path |> Array.rev)
+        File.SetLastWriteTimeUtc(path, lastWriteTimeUtc.AddSeconds 3.)
+
+    /// The switch hashes every file before it saves local status. An edit between those two steps must be found by the next scan.
+    [<Test>]
+    let ``edit made after a switch checked the files is found by the next scan`` () =
+        withRepo (fun root configuration ->
+            let edit point =
+                if point = WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit then
+                    editKeepingSize (Path.Combine(root, "kept.txt"))
+                    editKeepingSize (Path.Combine(root, "written.txt"))
+
+            switchKeepingOneFile configuration root None { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = edit }
+            |> ignore
+
+            scannedChanges () |> should equal [| "kept.txt"; "written.txt" |])
+
+    /// Some file systems keep write times to 1 or 2 seconds (HFS+, FAT) or 10 ms (exFAT). An edit just after the switch can then get the write
+    /// time the file already had. The test gives the files such times itself. The incoming status can already hold that same time, because Watch
+    /// fills in the time on disk for files that a remote update leaves alone.
+    [<TestCase(10_000_000L, false)>]
+    [<TestCase(100_000L, false)>]
+    [<TestCase(10_000_000L, true)>]
+    [<TestCase(100_000L, true)>]
+    let ``edit that a coarse file system clock cannot tell apart is found after a switch`` (clockTicks: int64, incomingStatusHasTime: bool) =
+        withRepo (fun root configuration ->
+            let coarseTime = DateTime(DateTime.UtcNow.Ticks / 10_000_000L * 10_000_000L + clockTicks, DateTimeKind.Utc)
+
+            let useCoarseClock point =
+                if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                    for path in Directory.GetFiles(root, "*.txt") do
+                        File.SetLastWriteTimeUtc(path, coarseTime)
+
+            let incomingWriteTime = if incomingStatusHasTime then Some coarseTime else None
+
+            let paths =
+                switchKeepingOneFile configuration root incomingWriteTime { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = useCoarseClock }
+
+            for path in paths do
+                editKeepingSize path
+                File.SetLastWriteTimeUtc(path, coarseTime)
+
+            scannedChanges () |> should equal [| "kept.txt"; "written.txt" |])
 
     /// Proves a damaged object already in the cache is replaced with the right bytes during a switch, next to an object that was already right.
     [<TestCase("wrong bytes")>]
@@ -1961,8 +1997,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
             /// Puts bytes in the cache under the name of one file's object.
             let cache file (bytes: byte array) =
-                Directory.CreateDirectory(Path.GetDirectoryName(objectPath file))
-                |> ignore
+                Directory.CreateDirectory(Path.GetDirectoryName(objectPath file)) |> ignore
 
                 File.WriteAllBytes(objectPath file, bytes)
 
@@ -1971,9 +2006,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             cache
                 damaged
                 (match damage with
-                 | "wrong bytes" ->
-                     snd damaged
-                     |> Array.map (fun value -> value ^^^ 1uy)
+                 | "wrong bytes" -> snd damaged |> Array.map (fun value -> value ^^^ 1uy)
                  | "truncated" -> Array.truncate 5 (snd damaged)
                  | value -> invalidArg (nameof damage) $"Unsupported damage '{value}'.")
 
@@ -1993,11 +2026,55 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | outcome -> Assert.Fail($"Expected Updated with a damaged cached object, got {outcome}.")
 
             for path, bytes in contents do
-                File.ReadAllBytes(objectPath (path, bytes))
-                |> should equal bytes
+                File.ReadAllBytes(objectPath (path, bytes)) |> should equal bytes
 
-                File.ReadAllBytes(Path.Combine(root, path))
-                |> should equal bytes)
+                File.ReadAllBytes(Path.Combine(root, path)) |> should equal bytes)
+
+    /// Checks that one failed cache write among many rejects the update, writes no working file, and leaves only right objects in the cache when it is listed afterwards.
+    /// It does not prove that every started write had ended when the update returned.
+    [<Test>]
+    let ``failed cache write stops a switch and leaves only right objects`` () =
+        withRepo (fun root configuration ->
+            let contents = Array.init 40 (fun index -> $"file{index:D2}.txt", Encoding.UTF8.GetBytes(String.replicate 8192 $"file {index:D2} "))
+            let acceptedStatus, _ = status configuration (Guid.NewGuid()) None
+            let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) contents
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile acceptedStatus
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+            let updateRequest, manifest, metadata = requestWithFiles configuration targetStatus targetRoot contents
+
+            /// Finds the cached object that holds one file's bytes.
+            let objectPath (path: string, bytes) =
+                let sha256, blake3 = hashes bytes
+                Path.Combine(configuration.ObjectDirectory, path, Services.getLocalObjectCacheFileName (RelativePath path) sha256 blake3)
+
+            // A directory at the object's path makes that one write fail.
+            Directory.CreateDirectory(objectPath contents[10]) |> ignore
+
+            WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                updateRequest
+                acceptedStatus
+                targetStatus
+                metadata
+                manifest
+                root
+                configuration.GraceStatusFile
+                CancellationToken.None
+                WorkingDirectoryUpdate.BranchDirectoryVersion.none
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> function
+                | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
+                | outcome -> Assert.Fail($"Expected Rejected after a failed cache write, got {outcome}.")
+
+            Directory.GetFiles(root, "file*.txt") |> should be Empty
+
+            let expected = contents |> Array.map (fun file -> objectPath file, snd file) |> dict
+
+            for path in Directory.GetFiles(configuration.ObjectDirectory, "*", SearchOption.AllDirectories) do
+                expected.ContainsKey(path) |> should equal true
+
+                File.ReadAllBytes(path) |> should equal expected[path])
 
     /// Proves a committed zero-action update retains the truthful Unchanged outcome when its response is lost.
     [<Test>]
@@ -2118,7 +2195,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 selection
                 resolvedTargetGraph
                 preparedContent
-                "save-admission-stale"
                 CancellationToken.None
                 WorkingDirectoryUpdate.BranchDirectoryVersion.none
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2127,8 +2203,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected stale Save admission rejection, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false)
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false)
 
     /// Proves a selected Reference graph cannot retain a removed descendant from the Save predecessor graph.
     [<Test>]
@@ -2137,12 +2212,9 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             let savedStatus, _, _ = nestedDirectoryStatus configuration "old-parent" "old-parent/child.txt" (Encoding.UTF8.GetBytes("saved child"))
             let selectedStatus, selectedRoot = status configuration (Guid.NewGuid()) (Some("selected.txt", Encoding.UTF8.GetBytes("selected root")))
 
-            let targetStatus =
-                Branch.selectedReferenceTargetStatus savedStatus [| selectedRoot |]
-                |> required
+            let targetStatus = Branch.selectedReferenceTargetStatus savedStatus [| selectedRoot |] |> required
 
-            targetStatus.RootDirectoryId
-            |> should equal selectedStatus.RootDirectoryId
+            targetStatus.RootDirectoryId |> should equal selectedStatus.RootDirectoryId
 
             targetStatus.Index.Keys
             |> Set.ofSeq
@@ -2185,12 +2257,11 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 selection
                 resolvedTargetGraph
                 preparedContent
-                "reference-pending"
                 CancellationToken.None
                 Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Grace.CLI.Command.WorkingDirectoryUpdate.Finalized (Grace.CLI.Command.WorkingDirectoryUpdate.ReferenceTerminal receipt) ->
+                | Grace.CLI.Command.WorkingDirectoryUpdate.Finalized(Grace.CLI.Command.WorkingDirectoryUpdate.ReferenceTerminal receipt) ->
                     WorkingDirectoryUpdateContracts.Receipt.bytesChanged receipt
                     |> should equal true
                 | outcome -> Assert.Fail($"Expected Reference finalization, got {outcome}.")
@@ -2248,14 +2319,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                                 raise (IOException("injected Reference completion rollback"))
                 }
 
-            Grace.CLI.Command.WorkingDirectoryUpdate.run
-                acceptedPhase
-                selection
-                resolvedTargetGraph
-                preparedContent
-                "reference-pending-rollback"
-                CancellationToken.None
-                injection
+            Grace.CLI.Command.WorkingDirectoryUpdate.run acceptedPhase selection resolvedTargetGraph preparedContent CancellationToken.None injection
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
                 | Grace.CLI.Command.WorkingDirectoryUpdate.UpdateIncomplete _ -> ()
@@ -2313,7 +2377,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 selection
                 resolvedTargetGraph
                 preparedContent
-                "reference-pending-cancellation"
                 cancellation.Token
                 Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2321,8 +2384,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | Grace.CLI.Command.WorkingDirectoryUpdate.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected Reference cancellation rejection, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false
 
             let operation =
                 WorkingDirectoryUpdateContracts.Operation.branchSwitchWithSelection configuration.BranchId selection target
@@ -2377,7 +2439,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 selection
                 resolvedTargetGraph
                 preparedContent
-                "reference-pending-accepted-status-mismatch"
                 CancellationToken.None
                 Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2387,8 +2448,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     |> should equal "Local status changed while the selected Reference was being prepared."
                 | outcome -> Assert.Fail($"Expected accepted-status rejection, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false
 
             WorkingDirectoryUpdateContracts.PreparedContent.openRead preparedContent (RelativePath "selected.txt")
             |> Result.isError
@@ -2410,17 +2470,14 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.resumePendingReferenceFinalization CancellationToken.None
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                | Some(WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
                 | outcome -> Assert.Fail($"Expected resumed Reference finalization, got {outcome}.")
 
-            File.ReadAllBytes(selectedPath)
-            |> should equal selectedBytes
+            File.ReadAllBytes(selectedPath) |> should equal selectedBytes
 
-            File.GetLastWriteTimeUtc(selectedPath)
-            |> should equal beforeWrite
+            File.GetLastWriteTimeUtc(selectedPath) |> should equal beforeWrite
 
-            Current().BranchId
-            |> should equal selectedBranchId
+            Current().BranchId |> should equal selectedBranchId
 
             LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2475,14 +2532,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                                 raise (IOException("injected terminal-recording failure"))
                 }
 
-            Grace.CLI.Command.WorkingDirectoryUpdate.run
-                acceptedPhase
-                selection
-                resolvedTargetGraph
-                preparedContent
-                "reference-terminal-recording-restart"
-                CancellationToken.None
-                injection
+            Grace.CLI.Command.WorkingDirectoryUpdate.run acceptedPhase selection resolvedTargetGraph preparedContent CancellationToken.None injection
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
                 | Grace.CLI.Command.WorkingDirectoryUpdate.Finalized _ -> ()
@@ -2491,8 +2541,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             let selectedPath = Path.Combine(root, "selected.txt")
             let beforeRetryWrite = File.GetLastWriteTimeUtc(selectedPath)
 
-            Current().BranchId
-            |> should equal selectedBranchId
+            Current().BranchId |> should equal selectedBranchId
 
             LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2503,14 +2552,12 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.resumePendingReferenceFinalization CancellationToken.None
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                | Some(WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
                 | outcome -> Assert.Fail($"Expected terminal-recording restart to complete, got {outcome}.")
 
-            File.ReadAllBytes(selectedPath)
-            |> should equal selectedBytes
+            File.ReadAllBytes(selectedPath) |> should equal selectedBytes
 
-            File.GetLastWriteTimeUtc(selectedPath)
-            |> should equal beforeRetryWrite
+            File.GetLastWriteTimeUtc(selectedPath) |> should equal beforeRetryWrite
 
             LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2556,17 +2603,14 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 waitingResume
                 |> fun task -> task.GetAwaiter().GetResult()
                 |> function
-                    | Some (WorkingDirectoryUpdateContracts.Outcome.Unchanged _) -> ()
+                    | Some(WorkingDirectoryUpdateContracts.Outcome.Unchanged _) -> ()
                     | outcome -> Assert.Fail($"Expected terminal Reference waiter to return Unchanged, got {outcome}.")
 
-                Current().BranchId
-                |> should equal selectedBranchId
+                Current().BranchId |> should equal selectedBranchId
 
-                File.ReadAllBytes(selectedPath)
-                |> should equal selectedBytes
+                File.ReadAllBytes(selectedPath) |> should equal selectedBytes
 
-                File.GetLastWriteTimeUtc(selectedPath)
-                |> should equal beforeWaiterWrite
+                File.GetLastWriteTimeUtc(selectedPath) |> should equal beforeWaiterWrite
             finally
                 WorkingDirectoryUpdateCoordination.Lease.dispose heldLease)
 
@@ -2585,14 +2629,13 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.resumePendingReferenceFinalization CancellationToken.None
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                | Some(WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
                 | outcome -> Assert.Fail($"Expected exact-marker Reference finalization, got {outcome}.")
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal false
 
-            Current().BranchId
-            |> should equal selectedBranchId
+            Current().BranchId |> should equal selectedBranchId
 
             LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2616,7 +2659,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.resumePendingReferenceFinalization CancellationToken.None
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _) -> ()
+                | Some(WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _) -> ()
                 | outcome -> Assert.Fail($"Expected Windows cleanup failure, got {outcome}.")
 
             File.Exists(markerPath) |> should equal true
@@ -2640,8 +2683,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
             let markerPath = WorkingDirectoryUpdateCoordination.Scope.markerPath scope
 
-            Directory.CreateDirectory(Path.GetDirectoryName(markerPath))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(markerPath)) |> ignore
 
             File.WriteAllText(markerPath, "malformed marker")
             File.WriteAllBytes(Path.Combine(root, "selected.txt"), selectedBytes)
@@ -2649,13 +2691,12 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.resumePendingReferenceFinalization CancellationToken.None
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure)) ->
+                | Some(WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(_, failure)) ->
                     WorkingDirectoryUpdateContracts.Failure.reason failure
                     |> should contain "retained marker evidence"
                 | outcome -> Assert.Fail($"Expected malformed-marker finalization result, got {outcome}.")
 
-            Current().BranchId
-            |> should equal configuration.BranchId
+            Current().BranchId |> should equal configuration.BranchId
 
             File.ReadAllBytes(Path.Combine(root, "selected.txt"))
             |> should equal selectedBytes
@@ -2684,7 +2725,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 Grace.CLI.Command.WorkingDirectoryUpdate.resumePendingReferenceFinalization CancellationToken.None
                 |> fun task -> task.GetAwaiter().GetResult()
                 |> function
-                    | Some (WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure)) ->
+                    | Some(WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(_, failure)) ->
                         WorkingDirectoryUpdateContracts.Failure.reason failure
                         |> should contain "Reference finalization failed"
                     | outcome -> Assert.Fail($"Expected unreadable-configuration finalization result, got {outcome}.")
@@ -2692,8 +2733,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 File.WriteAllText(configurationFile, originalConfiguration)
                 resetConfiguration ()
 
-            File.ReadAllBytes(selectedPath)
-            |> should equal selectedBytes
+            File.ReadAllBytes(selectedPath) |> should equal selectedBytes
 
             LocalStateDb.readWorkingDirectoryUpdateCompletion configuration.GraceStatusFile target operation
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2742,7 +2782,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                         selection
                         resolvedTargetGraph
                         preparedContent
-                        "reference-pending-lease-revalidation"
                         CancellationToken.None
                         Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
@@ -2776,8 +2815,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             finally
                 WorkingDirectoryUpdateCoordination.Lease.dispose heldLease
 
-            File.Exists(Path.Combine(root, "selected.txt"))
-            |> should equal false
+            File.Exists(Path.Combine(root, "selected.txt")) |> should equal false
 
             WorkingDirectoryUpdateContracts.PreparedContent.openRead preparedContent (RelativePath "selected.txt")
             |> Result.isError

@@ -1,34 +1,24 @@
 namespace Grace.Server.Tests
 
-open FSharp.Control
 open FSharpPlus
 open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
-open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
-open System.Net.Http.Json
 open System.Net
 open System.Threading.Tasks
 open System.IO
-open System.Text
 open System.Diagnostics
 open Grace.Types.Common
 open Grace.Types
 open Grace.Types.Library
 open System.Net.Http
-open Grace.Shared.Validation
 
 /// Covers repository scenarios.
 [<Parallelizable(ParallelScope.All)>]
 type Repository() =
-
-    let log =
-        LoggerFactory
-            .Create(fun builder -> builder.AddConsole().AddDebug() |> ignore)
-            .CreateLogger("RepositoryTests")
 
     /// Grant a role on just the Repository under test.
     let grantRepositoryRoleAsync repositoryId user role =
@@ -210,9 +200,6 @@ type Repository() =
         let error = deserialize<GraceError> responseText
         Assert.That(error.Error, Is.EqualTo(getErrorMessage RepositoryError.RepositoryNameAlreadyExists), responseText)
 
-    /// Exposes test context for test diagnostics.
-    member val public TestContext = TestContext.CurrentContext with get, set
-
     /// Verifies a second repository can't take a name its organization already uses, so a name means one repository.
     [<Test>]
     member _.CreateRejectsANameTheOrganizationAlreadyUses() =
@@ -387,11 +374,7 @@ type Repository() =
             Assert.That(error.Error, Is.EqualTo(expected))
             Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
 
-            Assert.That(
-                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
-                |> Seq.head,
-                Is.EqualTo(correlationId)
-            )
+            Assert.That(response.Headers.GetValues(Constants.CorrelationIdHeaderKey) |> Seq.head, Is.EqualTo(correlationId))
         }
 
     /// Verifies repository Reference lookup rejects a mixed list before a real Reference can reach Services.
@@ -422,21 +405,16 @@ type Repository() =
             Assert.That(error.Error, Is.EqualTo(expected))
             Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
 
-            Assert.That(
-                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
-                |> Seq.head,
-                Is.EqualTo(correlationId)
-            )
+            Assert.That(response.Headers.GetValues(Constants.CorrelationIdHeaderKey) |> Seq.head, Is.EqualTo(correlationId))
         }
 
     /// Verifies the set description with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
             let parameters = Parameters.Repository.SetRepositoryDescriptionParameters()
-            let expectedDescription = $"Description set at {getCurrentInstantGeneral ()}."
+            let expectedDescription = $"Description set at {getCurrentInstantExtended ()}."
 
             parameters.Description <- expectedDescription
             parameters.OwnerId <- ownerId
@@ -458,11 +436,10 @@ type Repository() =
 
     /// Verifies the set description with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryDescriptionParameters()
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- "not a guid"
@@ -475,7 +452,6 @@ type Repository() =
 
     /// Verifies the set description with empty description scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithEmptyDescription() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -513,7 +489,6 @@ type Repository() =
 
     /// Verifies the set save days with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSaveDaysWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -534,7 +509,6 @@ type Repository() =
 
     /// Verifies the set save days with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSaveDaysWithInvalidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -554,7 +528,6 @@ type Repository() =
 
     /// Verifies the set checkpoint days with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetCheckpointDaysWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -575,7 +548,6 @@ type Repository() =
 
     /// Verifies the set checkpoint days with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetCheckpointDaysWithInvalidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -595,7 +567,6 @@ type Repository() =
 
     /// Verifies the get branches with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.GetBranchesWithValidValues() =
         task {
             let parameters = Parameters.Repository.GetBranchesParameters()
@@ -611,7 +582,6 @@ type Repository() =
 
     /// Verifies the get branches with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.GetBranchesWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.GetBranchesParameters()
@@ -734,7 +704,6 @@ type Repository() =
 
     /// Verifies the set status with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithValidValues() =
         task {
             let! repo = createRepositoryAsync ()
@@ -756,7 +725,6 @@ type Repository() =
 
     /// Verifies the set status with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryStatusParameters()
@@ -773,7 +741,6 @@ type Repository() =
 
     /// Verifies the set status with empty status scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithEmptyStatus() =
         task {
             let! repo = createRepositoryAsync ()
@@ -793,7 +760,6 @@ type Repository() =
 
     /// Verifies the set visibility with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetVisibilityWithValidValues() =
         task {
             let! repositoryId, before = this.CreateFreshRepositoryForConnectAsync()
@@ -824,7 +790,6 @@ type Repository() =
 
     /// Verifies the set visibility with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetVisibilityWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryVisibilityParameters()
@@ -853,10 +818,7 @@ type Repository() =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-            return
-                (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> body)
-                    .ReturnValue
-                    .Token
+            return (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> body).ReturnValue.Token
         }
 
     /// Creates one repository through the public route and returns it with its default branch.
@@ -881,9 +843,7 @@ type Repository() =
             let! branchBody = branchResponse.Content.ReadAsStringAsync()
             Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchBody)
 
-            let branch =
-                (deserialize<GraceReturnValue<Branch.BranchDto>> branchBody)
-                    .ReturnValue
+            let branch = (deserialize<GraceReturnValue<Branch.BranchDto>> branchBody).ReturnValue
 
             return branch
         }
@@ -931,8 +891,8 @@ type Repository() =
 
                 try
                     Directory.Delete(root, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
         }
 
     /// #1191: real `grace connect` with no selector on a new repository succeeds and leaves only `.grace` in the working copy.
@@ -954,13 +914,11 @@ type Repository() =
                 startInfo.RedirectStandardError <- true
                 startInfo.UseShellExecute <- false
 
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceToken
-                ] <- token
+                startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <- token
 
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceServerUri
-                ] <- graceServerBaseAddress
+                startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
+
+                Grace.CLI.Tests.TestUserDirectory.addTo startInfo
 
                 for argument in
                     [
@@ -1012,6 +970,6 @@ type Repository() =
             finally
                 try
                     Directory.Delete(workingCopy, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
         }

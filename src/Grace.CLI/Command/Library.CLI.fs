@@ -81,36 +81,29 @@ module LibraryCommand =
     let internal getLibraryHandler parseResult =
         task {
             try
-                let parameters =
-                    GetLibraryCatalogParameters()
-                    |> fun value -> applyScope value parseResult
+                let parameters = GetLibraryCatalogParameters() |> fun value -> applyScope value parseResult
 
                 match! Libraries.GetCatalog parameters with
                 | Error error -> return Error error
                 | Ok result ->
                     let requestedPath = parseResult.GetValue Options.libraryPath
 
-                    match
-                        result.ReturnValue.Libraries
-                        |> Array.tryFind (pathsEqual requestedPath)
-                        with
+                    match result.ReturnValue.Libraries |> Array.tryFind (pathsEqual requestedPath) with
                     | Some libraryPath -> return Ok { result with ReturnValue = { result.ReturnValue with Libraries = [| libraryPath |] } }
                     | None -> return Error(GraceError.Create $"Library '{requestedPath}' was not found." (getCorrelationId parseResult))
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Lists the current deterministic Library paths through the remote SDK.
     let internal listLibrariesHandler parseResult =
         task {
             try
-                let parameters =
-                    ListLibrariesParameters()
-                    |> fun value -> applyScope value parseResult
+                let parameters = ListLibrariesParameters() |> fun value -> applyScope value parseResult
 
                 return! Libraries.ListLibraries parameters
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Sends one catalog mutation using explicit inputs or one lookup and one invocation-local operation identity.
@@ -144,9 +137,7 @@ module LibraryCommand =
                         if isNull versionResult || versionResult.Implicit then
                             let! catalog = getCatalog (applyScope (GetLibraryCatalogParameters()) parseResult)
 
-                            return
-                                catalog
-                                |> Result.map (fun result -> result.ReturnValue.Version)
+                            return catalog |> Result.map (fun result -> result.ReturnValue.Version)
                         else
                             return Ok(parseResult.GetValue Options.expectedVersion)
                     }
@@ -154,32 +145,53 @@ module LibraryCommand =
                 match version with
                 | Error error -> return Error error
                 | Ok expectedVersion when addLibrary ->
-                    let parameters =
-                        AddLibraryParameters()
-                        |> fun value -> applyScope value parseResult
+                    let parameters = AddLibraryParameters() |> fun value -> applyScope value parseResult
 
                     parameters.ExpectedVersion <- expectedVersion
                     parameters.LibraryPath <- libraryPath
                     parameters.OperationId <- operationId
                     return! add parameters
                 | Ok expectedVersion ->
-                    let parameters =
-                        RemoveLibraryParameters()
-                        |> fun value -> applyScope value parseResult
+                    let parameters = RemoveLibraryParameters() |> fun value -> applyScope value parseResult
 
                     parameters.ExpectedVersion <- expectedVersion
                     parameters.LibraryPath <- libraryPath
                     parameters.OperationId <- operationId
                     return! remove parameters
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Uses the ordinary SDK once for lookup when needed and once for the requested catalog mutation, without retries.
     let private changeLibraryHandler addLibrary parseResult =
         changeLibraryHandlerWith Guid.NewGuid Libraries.GetCatalog Libraries.AddLibrary Libraries.RemoveLibrary addLibrary parseResult
 
-    /// Dispatches `grace library get <path>` and renders the standard Grace result envelope.
+    /// Prints each Library path on its own line in Normal, Minimal and Verbose output, then renders the reply.
+    let internal renderCatalog (parseResult: ParseResult) (result: GraceResult<LibraryCatalogDto>) =
+        match result with
+        | Ok value when not (json parseResult) && not (silent parseResult) -> value.ReturnValue.Libraries |> Array.iter Console.Out.WriteLine
+        | _ -> ()
+
+        renderOutput parseResult result
+
+    /// Renders an add or remove reply. The server sends a refusal as a successful reply with a Rejected outcome, so this
+    /// returns an error exit code for it. JSON and selected output keep the complete reply. Other formats print the reason.
+    let internal renderCatalogChange addLibrary (parseResult: ParseResult) (result: GraceResult<LibraryCatalogChangeResultDto>) =
+        match result with
+        | Ok value when value.ReturnValue.Outcome = OutcomeKind.Rejected ->
+            if json parseResult then
+                renderOutput parseResult result |> ignore
+                -1
+            else
+                let action = if addLibrary then "added" else "removed"
+
+                let reason = value.ReturnValue.ReasonCode |> Option.defaultValue "The server gave no reason."
+
+                let error = GraceError.Create $"Library '{parseResult.GetValue Options.libraryPath}' was not {action}: {reason}" value.CorrelationId
+                renderOutput parseResult (Error { error with Properties = value.Properties }: GraceResult<LibraryCatalogChangeResultDto>)
+        | _ -> renderOutput parseResult result
+
+    /// Dispatches `grace library get <path>` and prints the matching Library path.
     type GetLibrary() =
         inherit AsynchronousCommandLineAction()
 
@@ -187,10 +199,10 @@ module LibraryCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) =
             task {
                 let! result = getLibraryHandler parseResult
-                return renderOutput parseResult result
+                return renderCatalog parseResult result
             }
 
-    /// Dispatches `grace library list` and renders the standard Grace result envelope.
+    /// Dispatches `grace library list` and prints every Library path.
     type ListLibraries() =
         inherit AsynchronousCommandLineAction()
 
@@ -198,7 +210,7 @@ module LibraryCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) =
             task {
                 let! result = listLibrariesHandler parseResult
-                return renderOutput parseResult result
+                return renderCatalog parseResult result
             }
 
     /// Dispatches `grace library add <path>` and renders its typed accepted, stale, unchanged, or rejected result.
@@ -209,7 +221,7 @@ module LibraryCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) =
             task {
                 let! result = changeLibraryHandler true parseResult
-                return renderOutput parseResult result
+                return renderCatalogChange true parseResult result
             }
 
     /// Dispatches `grace library remove <path>` and renders its typed accepted, stale, unchanged, or rejected result.
@@ -220,7 +232,7 @@ module LibraryCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) =
             task {
                 let! result = changeLibraryHandler false parseResult
-                return renderOutput parseResult result
+                return renderCatalogChange false parseResult result
             }
 
     /// Runs synchronization against the repository configured for this working copy.
@@ -230,12 +242,11 @@ module LibraryCommand =
                 let configuration = Current()
                 let locator = applyScope (GetLibraryCatalogParameters()) parseResult
 
-                if locator.RepositoryId
-                   <> configuration.RepositoryId.ToString("D")
-                   || locator.OwnerId
-                      <> configuration.OwnerId.ToString("D")
-                   || locator.OrganizationId
-                      <> configuration.OrganizationId.ToString("D") then
+                if
+                    locator.RepositoryId <> configuration.RepositoryId.ToString("D")
+                    || locator.OwnerId <> configuration.OwnerId.ToString("D")
+                    || locator.OrganizationId <> configuration.OrganizationId.ToString("D")
+                then
                     invalidOp "Library synchronization must target the configured working-copy repository."
 
                 let! status =
@@ -248,8 +259,8 @@ module LibraryCommand =
                     | _ -> invalidArg (nameof verb) "Unsupported Library synchronization command."
 
                 return Ok(GraceReturnValue.Create status locator.CorrelationId)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Renders `grace library sync` status for people: the participation line, then the latest failure and what to do about it.
@@ -269,22 +280,17 @@ module LibraryCommand =
                     |> Option.map (fun value -> $" at {value}")
                     |> Option.defaultValue ""
 
-                text.AppendLine($"Last error{at}: {error}")
-                |> ignore
+                text.AppendLine($"Last error{at}: {error}") |> ignore
 
                 status.LastErrorPath
-                |> Option.iter (fun path ->
-                    text.AppendLine($"Affected path: {path}")
-                    |> ignore)
+                |> Option.iter (fun path -> text.AppendLine($"Affected path: {path}") |> ignore)
 
                 status.NextStep
                 |> Option.iter (fun step -> text.AppendLine($"Next step: {step}") |> ignore)
             | None -> ()
 
             status.LastSuccessfulSyncAt
-            |> Option.iter (fun value ->
-                text.AppendLine($"Last successful sync: {value}")
-                |> ignore)
+            |> Option.iter (fun value -> text.AppendLine($"Last successful sync: {value}") |> ignore)
 
             text.ToString()
         finally
@@ -318,7 +324,7 @@ module LibraryCommand =
             match result.Outcome with
             | LibrarySynchronization.RenameOutcome.Completed -> $"Library rename completed: '{result.SourcePath}' to '{result.TargetPath}'."
             | LibrarySynchronization.RenameOutcome.Rejected _ -> "Library rename rejected. This request changed no local filenames."
-            | LibrarySynchronization.RenameOutcome.AcceptedButObstructed (Some diagnostic) when diagnostic = LibrarySynchronization.renameCatchingUpDiagnostic ->
+            | LibrarySynchronization.RenameOutcome.AcceptedButObstructed(Some diagnostic) when diagnostic = LibrarySynchronization.renameCatchingUpDiagnostic ->
                 "Library rename accepted by the server; local application is incomplete."
             | LibrarySynchronization.RenameOutcome.AcceptedButObstructed _ ->
                 "Library rename accepted by the server; local application is incomplete. Resolve the obstruction and rerun the same command."
@@ -351,32 +357,24 @@ module LibraryCommand =
 
         let libraryCommand = Command("library", "Manage repository Libraries.")
 
-        let getCommand =
-            Command("get", "Get one configured Library.")
-            |> addScopeOptions
+        let getCommand = Command("get", "Get one configured Library.") |> addScopeOptions
 
         getCommand.Arguments.Add Options.libraryPath
         getCommand.Action <- GetLibrary()
         libraryCommand.Subcommands.Add getCommand
 
-        let listCommand =
-            Command("list", "List Library paths.")
-            |> addScopeOptions
+        let listCommand = Command("list", "List Library paths.") |> addScopeOptions
 
         listCommand.Action <- ListLibraries()
         libraryCommand.Subcommands.Add listCommand
 
-        let addCommand =
-            Command("add", "Add one empty repository-relative Library.")
-            |> addChangeOptions
+        let addCommand = Command("add", "Add one empty repository-relative Library.") |> addChangeOptions
 
         addCommand.Arguments.Add Options.libraryPath
         addCommand.Action <- AddLibrary()
         libraryCommand.Subcommands.Add addCommand
 
-        let removeCommand =
-            Command("remove", "Remove one empty Library.")
-            |> addChangeOptions
+        let removeCommand = Command("remove", "Remove one empty Library.") |> addChangeOptions
 
         removeCommand.Arguments.Add Options.libraryPath
         removeCommand.Action <- RemoveLibrary()
@@ -405,18 +403,13 @@ module LibraryCommand =
                                             cancellationToken
 
                                     return Ok(GraceReturnValue.Create result correlationId)
-                                with
-                                | ex -> return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
+                                with ex ->
+                                    return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
                             }
 
                         match result with
                         | Ok value when not (hasSelect parseResult) ->
-                            let output =
-                                OutputFormat
-                                    .TryParse(
-                                        parseResult.GetValue Grace.CLI.Common.Options.output
-                                    )
-                                    .Value
+                            let output = OutputFormat.TryParse(parseResult.GetValue Grace.CLI.Common.Options.output).Value
 
                             match output with
                             | Normal
@@ -433,11 +426,7 @@ module LibraryCommand =
 
                         return
                             match result with
-                            | Ok result when
-                                result.ReturnValue.Outcome
-                                <> LibrarySynchronization.RenameOutcome.Completed
-                                ->
-                                1
+                            | Ok result when result.ReturnValue.Outcome <> LibrarySynchronization.RenameOutcome.Completed -> 1
                             | _ -> rendered
                     }
             }
@@ -446,14 +435,7 @@ module LibraryCommand =
 
         let syncCommand = Command("sync", "Synchronize Library files in this working copy.")
 
-        for verb in
-            [
-                "enable"
-                "run"
-                "pause"
-                "resume"
-                "status"
-            ] do
+        for verb in [ "enable"; "run"; "pause"; "resume"; "status" ] do
             let command =
                 Command(
                     verb,
@@ -473,12 +455,7 @@ module LibraryCommand =
 
                             match result with
                             | Ok value when not (hasSelect parseResult) ->
-                                let output =
-                                    OutputFormat
-                                        .TryParse(
-                                            parseResult.GetValue Grace.CLI.Common.Options.output
-                                        )
-                                        .Value
+                                let output = OutputFormat.TryParse(parseResult.GetValue Grace.CLI.Common.Options.output).Value
 
                                 match output with
                                 | Normal

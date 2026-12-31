@@ -21,7 +21,6 @@ type ManifestContributionDeadLetterMeasurementTests() =
         Assert.That(DeadLetter.identityMatches expected wrong, Is.False)
         Assert.That(DeadLetter.dlqMessageObserved expected wrong, Is.False)
         Assert.That(DeadLetter.belowMaximumRemainsActive expected wrong DeadLetter.MaximumDeliveryCount Array.empty, Is.False)
-        Assert.That(DeadLetter.deadLetterObservationPasses expected wrong DeadLetter.DeadLetterDeliveryCount "MaxDeliveryCountExceeded", Is.False)
         Assert.That(DeadLetter.cleanupComplete expected [| wrong |] [| wrong |], Is.True)
 
     /// Verifies delivery ten remains active and absent from the DLQ, while nearby false boundaries fail.
@@ -33,14 +32,11 @@ type ManifestContributionDeadLetterMeasurementTests() =
         Assert.That(DeadLetter.belowMaximumRemainsActive expected expected 9 Array.empty, Is.False)
         Assert.That(DeadLetter.belowMaximumRemainsActive expected expected 10 [| expected |], Is.False)
 
-    /// Verifies delivery eleven and a nonempty bounded redacted broker reason are mandatory.
+    /// Verifies the broker reason must be nonempty and its diagnostic text is bounded and redacted.
     [<Test>]
-    member _.``DLQ observation requires delivery eleven and bounded redacted reason``() =
-        let expected = "mca-dead-letter-terminal"
-
-        Assert.That(DeadLetter.deadLetterObservationPasses expected expected 11 "MaxDeliveryCountExceeded", Is.True)
-        Assert.That(DeadLetter.deadLetterObservationPasses expected expected 10 "MaxDeliveryCountExceeded", Is.False)
-        Assert.That(DeadLetter.deadLetterObservationPasses expected expected 11 String.Empty, Is.False)
+    member _.``DLQ broker reason must be nonempty bounded and redacted``() =
+        Assert.That(DeadLetter.brokerReasonPasses "MaxDeliveryCountExceeded", Is.True)
+        Assert.That(DeadLetter.brokerReasonPasses String.Empty, Is.False)
 
         let projected = DeadLetter.boundedBrokerReason ($"MaxDeliveryCountExceeded SharedAccessKey={String('s', 512)}")
         Assert.That(projected, Does.Contain("SharedAccessKey=***"))

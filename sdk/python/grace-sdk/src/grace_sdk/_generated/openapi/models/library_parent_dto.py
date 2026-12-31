@@ -19,7 +19,7 @@ import re  # noqa: F401
 import json
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
 from typing import Optional, Set
 from typing_extensions import Self
@@ -30,8 +30,8 @@ class LibraryParentDto(BaseModel):
     Repository-owned root or directory parent identity.
     """ # noqa: E501
     kind: StrictStr = Field(alias="Kind")
-    library_path: StrictStr = Field(alias="LibraryPath")
-    item_id: UUID = Field(alias="ItemId")
+    library_path: Optional[StrictStr] = Field(alias="LibraryPath")
+    item_id: Optional[UUID] = Field(alias="ItemId")
     __properties: ClassVar[List[str]] = ["Kind", "LibraryPath", "ItemId"]
 
     @field_validator('kind')
@@ -80,6 +80,16 @@ class LibraryParentDto(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if library_path (nullable) is None
+        # and model_fields_set contains the field
+        if self.library_path is None and "library_path" in self.model_fields_set:
+            _dict['LibraryPath'] = None
+
+        # set to None if item_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.item_id is None and "item_id" in self.model_fields_set:
+            _dict['ItemId'] = None
+
         return _dict
 
     @classmethod

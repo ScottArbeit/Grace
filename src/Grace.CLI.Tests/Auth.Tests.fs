@@ -4,7 +4,11 @@ open FsUnit
 open Grace.CLI
 open Grace.CLI.Command
 open Grace.Shared
+open Grace.Shared.Client.Configuration
+open Grace.Shared.Parameters.Auth
+open Grace.Shared.Parameters.Storage
 open Grace.Types
+open Grace.Types.Common
 open NodaTime
 open NUnit.Framework
 open Spectre.Console
@@ -37,7 +41,7 @@ module AuthTests =
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
             setAnsiConsoleOutput standardOutWriter
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)
@@ -45,10 +49,7 @@ module AuthTests =
             setAnsiConsoleOutput originalOut
 
     /// Parses json output for test assertions.
-    let private parseJsonOutput (output: string) =
-        output
-        |> (fun value -> value.Trim())
-        |> JsonDocument.Parse
+    let private parseJsonOutput (output: string) = output |> (fun value -> value.Trim()) |> JsonDocument.Parse
 
     /// Runs the supplied action with env applied.
     let private withEnv (name: string) (value: string option) (action: unit -> unit) =
@@ -115,11 +116,7 @@ module AuthTests =
                 else
                     received.Write(buffer, 0, read)
 
-                    headerEnd <-
-                        received
-                            .ToArray()
-                            .AsSpan()
-                            .IndexOf(headerTerminator)
+                    headerEnd <- received.ToArray().AsSpan().IndexOf(headerTerminator)
 
             if headerEnd >= 0 then
                 let bytes = received.ToArray()
@@ -131,11 +128,10 @@ module AuthTests =
                     |> Array.tryPick (fun line ->
                         let separator = line.IndexOf(':')
 
-                        if separator > 0
-                           && line
-                               .Substring(0, separator)
-                               .Trim()
-                               .Equals(name, StringComparison.OrdinalIgnoreCase) then
+                        if
+                            separator > 0
+                            && line.Substring(0, separator).Trim().Equals(name, StringComparison.OrdinalIgnoreCase)
+                        then
                             Some(line.Substring(separator + 1).Trim())
                         else
                             None)
@@ -147,11 +143,7 @@ module AuthTests =
                     // A chunked body ends with the zero-length chunk followed by an empty trailer line.
                     let chunkedTerminator = Encoding.ASCII.GetBytes("0\r\n\r\n")
 
-                    let mutable complete =
-                        received
-                            .ToArray()
-                            .AsSpan(bodyStart)
-                            .EndsWith(chunkedTerminator)
+                    let mutable complete = received.ToArray().AsSpan(bodyStart).EndsWith(chunkedTerminator)
 
                     while not complete && streamOpen do
                         let! read = stream.ReadAsync(buffer, 0, buffer.Length)
@@ -161,16 +153,9 @@ module AuthTests =
                         else
                             received.Write(buffer, 0, read)
 
-                            complete <-
-                                received
-                                    .ToArray()
-                                    .AsSpan(bodyStart)
-                                    .EndsWith(chunkedTerminator)
+                            complete <- received.ToArray().AsSpan(bodyStart).EndsWith(chunkedTerminator)
                 | _ ->
-                    let contentLength =
-                        tryHeader "Content-Length"
-                        |> Option.map int
-                        |> Option.defaultValue 0
+                    let contentLength = tryHeader "Content-Length" |> Option.map int |> Option.defaultValue 0
 
                     let mutable remaining = contentLength - (bytes.Length - bodyStart)
 
@@ -178,10 +163,14 @@ module AuthTests =
                         let! read = stream.ReadAsync(buffer, 0, min buffer.Length remaining)
 
                         if read = 0 then streamOpen <- false else remaining <- remaining - read
+
+            let requestLine = Encoding.ASCII.GetString(received.ToArray(), 0, headerEnd)
+            return requestLine.Split(' ')[1]
         }
 
-    /// Runs the supplied action with single http response applied.
-    let private withSingleHttpResponse (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
+    /// Records each request path before sending the scripted response.
+    let private withRecordedResponses (statusCode: int) (reasonPhrase: string) (body: string) action =
+        let paths = Collections.Concurrent.ConcurrentQueue<string>()
         use listener = new TcpListener(IPAddress.Loopback, 0)
         use cancellation = new CancellationTokenSource()
         listener.Start()
@@ -191,7 +180,8 @@ module AuthTests =
             task {
                 use client = client
                 use stream = client.GetStream()
-                do! readFullRequestAsync stream
+                let! path = readFullRequestAsync stream
+                paths.Enqueue(path)
                 let bodyBytes = Encoding.UTF8.GetBytes(body)
 
                 let responseHeaders = $"HTTP/1.1 {statusCode} {reasonPhrase}\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n"
@@ -208,10 +198,7 @@ module AuthTests =
             task {
                 if not cancellation.IsCancellationRequested then
                     try
-                        let! client =
-                            listener
-                                .AcceptTcpClientAsync(cancellation.Token)
-                                .AsTask()
+                        let! client = listener.AcceptTcpClientAsync(cancellation.Token).AsTask()
 
                         do! writeResponse client
                         return! serve ()
@@ -225,7 +212,7 @@ module AuthTests =
         let port = (listener.LocalEndpoint :?> IPEndPoint).Port
 
         try
-            withEnv Constants.EnvironmentVariables.GraceServerUri (Some $"http://127.0.0.1:{port}") action
+            action $"http://127.0.0.1:{port}" paths
         finally
             cancellation.Cancel()
             listener.Stop()
@@ -233,14 +220,134 @@ module AuthTests =
             if not (serverTask.Wait(TimeSpan.FromSeconds(5.0))) then
                 Assert.Fail("Timed out waiting for the test HTTP responder to stop.")
 
+    /// Sets the environment URI for tests that only need the response.
+    let private withSingleHttpResponse statusCode reasonPhrase body action =
+        withRecordedResponses statusCode reasonPhrase body (fun uri _ -> withEnv Constants.EnvironmentVariables.GraceServerUri (Some uri) action)
+
+    /// Keeps configuration reads and SDK authentication inside a disposable test directory.
+    let private withServerSelection action =
+        let original = Environment.CurrentDirectory
+        let root = Directory.CreateTempSubdirectory()
+        let token = PersonalAccessToken.formatToken "user-1" (Guid.NewGuid()) (Array.zeroCreate 32)
+
+        try
+            Environment.CurrentDirectory <- root.FullName
+            resetConfiguration ()
+            withEnv Constants.EnvironmentVariables.GraceToken (Some token) action
+        finally
+            resetConfiguration ()
+            Environment.CurrentDirectory <- original
+            root.Delete(true)
+
+    /// Writes the server to graceconfig.json so the caller must load it from disk.
+    let private configureServer uri =
+        let directory = Directory.CreateDirectory(Constants.GraceConfigDirectory)
+        let configuration = GraceConfiguration(ServerUri = uri, ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage)
+        saveConfigFile (Path.Combine(directory.FullName, Constants.GraceConfigFileName)) configuration
+
+    /// Waits for one request so the recorded paths have a known order.
+    let private send (request: Task<_>) = request.GetAwaiter().GetResult() |> ignore
+
+    /// Stops every storage request at the Grace endpoint, before any object storage transfer.
+    [<Test>]
+    let ``Storage requests use the environment server when the Repository names another server`` () =
+        withServerSelection (fun () ->
+            withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
+                configureServer $"{uri}/configured"
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri (Some $" {uri}/override ") (fun () ->
+                    let file = FileVersion.CreateWithHashes (RelativePath "a.txt") (Sha256Hash "sha") (String.replicate 64 "a") String.Empty false 1L
+                    let metadata = GetUploadMetadataForFilesParameters(FileVersions = [| file |])
+
+                    send (Grace.SDK.Storage.GetUploadMetadataForFiles metadata)
+                    send (Grace.SDK.Storage.GetFileFromObjectStorage (GetDownloadUriParameters()) file "download")
+                    send (Grace.SDK.Storage.GetUploadUri(GetUploadUriParameters()))
+                    send (Grace.SDK.Storage.GetDownloadUri(GetDownloadUriParameters()))
+                    send (Grace.SDK.Storage.GetContentBlockUploadUri(GetContentBlockUploadUriParameters()))
+                    send (Grace.SDK.Storage.GetContentBlockDownloadUri(GetContentBlockDownloadUriParameters()))
+                    send (Grace.SDK.Storage.DiscoverContentBlocks(DiscoverContentBlocksParameters()))
+
+                    paths.ToArray()
+                    |> should
+                        equal
+                        [|
+                            "/override/storage/getUploadMetadataForFiles"
+                            "/override/storage/getDownloadUri"
+                            "/override/storage/getUploadUri"
+                            "/override/storage/getDownloadUri"
+                            "/override/storage/getContentBlockUploadUri"
+                            "/override/storage/getContentBlockDownloadUri"
+                            "/override/storage/discoverContentBlocks"
+                        |])))
+
+    /// Exercises the login discovery step without opening a browser or reading a token store.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``Login discovers the configured server or the environment server outside a Repository`` (configured: bool) =
+        withServerSelection (fun () ->
+            withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
+                if configured then
+                    configureServer uri
+
+                let environment = if configured then None else Some uri
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri environment (fun () ->
+                    let result =
+                        Auth.tryGetOidcCliConfigFromServer "login"
+                        |> fun request -> request.GetAwaiter().GetResult()
+
+                    paths.ToArray() |> should equal [| "/authenticate/oidc/config" |]
+
+                    Result.isError result |> should equal true
+
+                    let config: Auth.OidcCliConfig = { Authority = "issuer"; Audience = "api"; ClientId = "cli"; RedirectPort = 1; Scopes = [] }
+
+                    Auth.getTokenStoreNamespace config |> should equal $"issuer|api|cli|{uri}")))
+
+    /// Checks all three token routes when the environment supplies no server.
+    [<Test>]
+    let ``Personal access tokens use the configured server`` () =
+        withServerSelection (fun () ->
+            withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
+                configureServer uri
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
+                    send (Grace.SDK.PersonalAccessToken.Create(CreatePersonalAccessTokenParameters()))
+                    send (Grace.SDK.PersonalAccessToken.List(ListPersonalAccessTokensParameters()))
+                    send (Grace.SDK.PersonalAccessToken.Revoke(RevokePersonalAccessTokenParameters()))
+
+                    paths.ToArray()
+                    |> should
+                        equal
+                        [|
+                            "/authenticate/token/create"
+                            "/authenticate/token/list"
+                            "/authenticate/token/revoke"
+                        |])))
+
+    /// Checks the serialized result after the environment changes during Watch.
+    [<TestCase(" https://override.example.test/grace ", "https://override.example.test/grace")>]
+    [<TestCase(" ", "https://configured.example.test")>]
+    let ``Watch JSON reports the server used for notifications`` (environment: string, expected: string) =
+        withServerSelection (fun () ->
+            configureServer "https://configured.example.test"
+
+            withEnv Constants.EnvironmentVariables.GraceServerUri (Some environment) (fun () ->
+                let server, notifications = Watch.resolveWatchServer ()
+
+                notifications.AbsoluteUri |> should equal $"{expected}/notifications"
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
+                    let dto = Watch.watchResult server true true "done"
+                    use json = JsonDocument.Parse(JsonSerializer.Serialize(dto, Constants.JsonSerializerOptions))
+
+                    json.RootElement.GetProperty("ServerUri").GetString() |> should equal expected)))
+
     /// Asserts that auth status json matches the expected contract.
     let private assertAuthStatusJson (output: string) =
         use document = parseJsonOutput output
 
-        document
-            .RootElement
-            .GetProperty("ReturnValue")
-            .Clone()
+        document.RootElement.GetProperty("ReturnValue").Clone()
 
     /// Determines whether missing or null for test assertions.
     let private isMissingOrNull (root: JsonElement) (name: string) =
@@ -253,8 +360,7 @@ module AuthTests =
         /// Tracks property changes so this scenario can assert the resulting side effect explicitly.
         let mutable property = Unchecked.defaultof<JsonElement>
 
-        root.TryGetProperty(name, &property)
-        |> should equal true
+        root.TryGetProperty(name, &property) |> should equal true
 
         (property.ValueKind = JsonValueKind.True
          || property.ValueKind = JsonValueKind.False)
@@ -310,7 +416,7 @@ module AuthTests =
                 let result = Auth.tryGetAccessToken().GetAwaiter().GetResult()
 
                 match result with
-                | Ok (Some value) -> value |> should equal token
+                | Ok(Some value) -> value |> should equal token
                 | Ok None -> Assert.Fail("Expected GRACE_TOKEN to be returned.")
                 | Error message -> Assert.Fail($"Unexpected error: {message}")))
 
@@ -333,9 +439,7 @@ module AuthTests =
         clearOidcEnv (fun () ->
             withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
                 /// Verifies that the CLI auth scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "authenticate"
-                                                      "status" |]
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "authenticate"; "status" |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
@@ -346,17 +450,13 @@ module AuthTests =
                 let activeSourceIndex = normalized.IndexOf("Active source:")
                 let tokenIndex = normalized.IndexOf("GRACE_TOKEN:")
 
-                authenticatedIndex
-                |> should be (greaterThanOrEqualTo 0)
+                authenticatedIndex |> should be (greaterThanOrEqualTo 0)
 
-                activeSourceIndex
-                |> should be (greaterThan authenticatedIndex)
+                activeSourceIndex |> should be (greaterThan authenticatedIndex)
 
-                tokenIndex
-                |> should be (greaterThan activeSourceIndex)
+                tokenIndex |> should be (greaterThan activeSourceIndex)
 
-                normalized
-                |> should contain "Environment (GRACE_TOKEN)"
+                normalized |> should contain "Environment (GRACE_TOKEN)"
 
                 normalized |> should not' (contain token)))
 
@@ -368,11 +468,7 @@ module AuthTests =
         clearOidcEnv (fun () ->
             withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
                 /// Verifies that the CLI auth scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "authenticate"
-                                                      "status" |]
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "authenticate"; "status" |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
@@ -380,47 +476,28 @@ module AuthTests =
 
                 let returnValue = assertAuthStatusJson standardOut
 
-                returnValue
-                    .GetProperty("Authenticated")
-                    .GetBoolean()
-                |> should equal true
+                returnValue.GetProperty("Authenticated").GetBoolean() |> should equal true
 
-                returnValue.GetProperty("Status").GetString()
-                |> should equal "Authenticated"
+                returnValue.GetProperty("Status").GetString() |> should equal "Authenticated"
 
-                returnValue
-                    .GetProperty("ActiveSource")
-                    .GetString()
+                returnValue.GetProperty("ActiveSource").GetString()
                 |> should equal "Environment (GRACE_TOKEN)"
 
-                returnValue
-                    .GetProperty("Sources")
-                    .GetProperty("GraceToken")
-                    .GetProperty("Valid")
-                    .GetBoolean()
+                returnValue.GetProperty("Sources").GetProperty("GraceToken").GetProperty("Valid").GetBoolean()
                 |> should equal true
 
-                returnValue
-                    .GetProperty("Diagnostics")
-                    .GetArrayLength()
-                |> should equal 0
+                returnValue.GetProperty("Diagnostics").GetArrayLength() |> should equal 0
 
-                isMissingOrNull returnValue "AccessTokenExpiresAt"
-                |> should equal true
+                isMissingOrNull returnValue "AccessTokenExpiresAt" |> should equal true
 
-                isMissingOrNull returnValue "Subject"
-                |> should equal true))
+                isMissingOrNull returnValue "Subject" |> should equal true))
 
     /// Verifies that auth status json reports unauthenticated when no source is available.
     [<Test>]
     let ``auth status json reports unauthenticated when no source is available`` () =
         withoutAuthEnv (fun () ->
             /// Verifies that the CLI auth scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "authenticate"
-                                                  "status" |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "authenticate"; "status" |]
 
             exitCode |> should equal 0
             standardError |> should equal String.Empty
@@ -432,10 +509,7 @@ module AuthTests =
             returnValue.GetProperty("Status").GetString()
             |> should equal "Not authenticated"
 
-            returnValue
-                .GetProperty("ActiveSource")
-                .GetString()
-            |> should equal "None"
+            returnValue.GetProperty("ActiveSource").GetString() |> should equal "None"
 
             let sources = returnValue.GetProperty("Sources")
             let graceToken = sources.GetProperty("GraceToken")
@@ -460,11 +534,7 @@ module AuthTests =
         clearOidcEnv (fun () ->
             withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
                 /// Verifies that the CLI auth scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Json"
-                                                      "authenticate"
-                                                      "status" |]
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "authenticate"; "status" |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
@@ -474,22 +544,15 @@ module AuthTests =
 
                 assertBooleanProperty returnValue "Authenticated" false
 
-                returnValue
-                    .GetProperty("ActiveSource")
-                    .GetString()
+                returnValue.GetProperty("ActiveSource").GetString()
                 |> should equal "Environment (GRACE_TOKEN invalid)"
 
-                let graceToken =
-                    returnValue
-                        .GetProperty("Sources")
-                        .GetProperty("GraceToken")
+                let graceToken = returnValue.GetProperty("Sources").GetProperty("GraceToken")
 
                 assertBooleanProperty graceToken "Present" true
                 assertBooleanProperty graceToken "Valid" false
 
-                returnValue
-                    .GetProperty("Diagnostics")
-                    .GetArrayLength()
+                returnValue.GetProperty("Diagnostics").GetArrayLength()
                 |> should be (greaterThan 0)))
 
     /// Verifies that auth status json reports configured m2 m as unverified and unauthenticated.
@@ -505,10 +568,7 @@ module AuthTests =
                             withEnv Constants.EnvironmentVariables.GraceAuthOidcM2mClientSecret (Some m2mSecret) (fun () ->
                                 /// Verifies that the CLI auth scenario exits with the expected process status.
                                 let exitCode, standardOut, standardError =
-                                    runWithCapturedStdoutAndStderr [| "--output"
-                                                                      "Json"
-                                                                      "authenticate"
-                                                                      "status" |]
+                                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "authenticate"; "status" |]
 
                                 exitCode |> should equal 0
                                 standardError |> should equal String.Empty
@@ -516,31 +576,20 @@ module AuthTests =
 
                                 let returnValue = assertAuthStatusJson standardOut
 
-                                returnValue
-                                    .GetProperty("Authenticated")
-                                    .GetBoolean()
-                                |> should equal false
+                                returnValue.GetProperty("Authenticated").GetBoolean() |> should equal false
 
                                 returnValue.GetProperty("Status").GetString()
                                 |> should equal "Not authenticated"
 
-                                returnValue
-                                    .GetProperty("ActiveSource")
-                                    .GetString()
+                                returnValue.GetProperty("ActiveSource").GetString()
                                 |> should equal "M2M (client credentials)"
 
-                                returnValue
-                                    .GetProperty("Sources")
-                                    .GetProperty("M2m")
-                                    .GetProperty("Configured")
-                                    .GetBoolean()
+                                returnValue.GetProperty("Sources").GetProperty("M2m").GetProperty("Configured").GetBoolean()
                                 |> should equal true
 
-                                isMissingOrNull returnValue "AccessTokenExpiresAt"
-                                |> should equal true
+                                isMissingOrNull returnValue "AccessTokenExpiresAt" |> should equal true
 
-                                isMissingOrNull returnValue "Subject"
-                                |> should equal true))))))
+                                isMissingOrNull returnValue "Subject" |> should equal true))))))
 
     /// Verifies that auth status json keeps stale interactive cache nested when grace token is active.
     [<Test>]
@@ -562,39 +611,23 @@ module AuthTests =
 
         let returnValue = assertSerializedAuthStatusJson status
 
-        returnValue
-            .GetProperty("Authenticated")
-            .GetBoolean()
-        |> should equal true
+        returnValue.GetProperty("Authenticated").GetBoolean() |> should equal true
 
-        returnValue
-            .GetProperty("ActiveSource")
-            .GetString()
+        returnValue.GetProperty("ActiveSource").GetString()
         |> should equal "Environment (GRACE_TOKEN)"
 
-        isMissingOrNull returnValue "AccessTokenExpiresAt"
-        |> should equal true
+        isMissingOrNull returnValue "AccessTokenExpiresAt" |> should equal true
 
-        isMissingOrNull returnValue "Subject"
-        |> should equal true
+        isMissingOrNull returnValue "Subject" |> should equal true
 
-        let interactive =
-            returnValue
-                .GetProperty("Sources")
-                .GetProperty("Interactive")
+        let interactive = returnValue.GetProperty("Sources").GetProperty("Interactive")
 
-        interactive
-            .GetProperty("TokenPresent")
-            .GetBoolean()
-        |> should equal true
+        interactive.GetProperty("TokenPresent").GetBoolean() |> should equal true
 
-        interactive
-            .GetProperty("AccessTokenExpiresAt")
-            .GetString()
+        interactive.GetProperty("AccessTokenExpiresAt").GetString()
         |> should equal "2024-01-01T00:00:00Z"
 
-        interactive.GetProperty("Subject").GetString()
-        |> should equal subject
+        interactive.GetProperty("Subject").GetString() |> should equal subject
 
     /// Verifies that auth status json reports expired interactive cache as unauthenticated.
     [<Test>]
@@ -613,30 +646,19 @@ module AuthTests =
 
         let returnValue = assertSerializedAuthStatusJson status
 
-        returnValue
-            .GetProperty("Authenticated")
-            .GetBoolean()
-        |> should equal false
+        returnValue.GetProperty("Authenticated").GetBoolean() |> should equal false
 
         returnValue.GetProperty("Status").GetString()
         |> should equal "Not authenticated"
 
-        returnValue
-            .GetProperty("ActiveSource")
-            .GetString()
+        returnValue.GetProperty("ActiveSource").GetString()
         |> should equal "Interactive (cached token expired)"
 
-        isMissingOrNull returnValue "AccessTokenExpiresAt"
-        |> should equal true
+        isMissingOrNull returnValue "AccessTokenExpiresAt" |> should equal true
 
-        isMissingOrNull returnValue "Subject"
-        |> should equal true
+        isMissingOrNull returnValue "Subject" |> should equal true
 
-        returnValue
-            .GetProperty("Sources")
-            .GetProperty("Interactive")
-            .GetProperty("AccessTokenExpiresAt")
-            .GetString()
+        returnValue.GetProperty("Sources").GetProperty("Interactive").GetProperty("AccessTokenExpiresAt").GetString()
         |> should equal "2024-01-01T00:00:00Z"
 
     /// Verifies that auth status json promotes fresh interactive cache details when interactive is active.
@@ -658,23 +680,15 @@ module AuthTests =
 
         let returnValue = assertSerializedAuthStatusJson status
 
-        returnValue
-            .GetProperty("Authenticated")
-            .GetBoolean()
-        |> should equal true
+        returnValue.GetProperty("Authenticated").GetBoolean() |> should equal true
 
-        returnValue
-            .GetProperty("ActiveSource")
-            .GetString()
+        returnValue.GetProperty("ActiveSource").GetString()
         |> should equal "Interactive (cached token)"
 
-        returnValue
-            .GetProperty("AccessTokenExpiresAt")
-            .GetString()
+        returnValue.GetProperty("AccessTokenExpiresAt").GetString()
         |> should equal "2024-01-01T02:00:00Z"
 
-        returnValue.GetProperty("Subject").GetString()
-        |> should equal subject
+        returnValue.GetProperty("Subject").GetString() |> should equal subject
 
     /// Verifies that auth whoami reports empty unauthorized body without json parse exception.
     [<Test>]
@@ -682,18 +696,13 @@ module AuthTests =
         withoutAuthEnv (fun () ->
             withSingleHttpResponse 401 "Unauthorized" String.Empty (fun () ->
                 /// Verifies that the CLI auth scenario exits with the expected process status.
-                let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"
-                                                      "Verbose"
-                                                      "authenticate"
-                                                      "whoami" |]
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Verbose"; "authenticate"; "whoami" |]
 
                 exitCode |> should not' (equal 0)
                 standardOut |> should contain "401 Unauthorized"
                 standardOut |> should contain "authenticate/me"
 
-                standardOut
-                |> should not' (contain "JsonException")
+                standardOut |> should not' (contain "JsonException")
 
                 standardOut
                 |> should not' (contain "The input does not contain any JSON tokens")
@@ -710,24 +719,25 @@ module AuthTests =
                 withSingleHttpResponse 401 "Unauthorized" String.Empty (fun () ->
                     /// Verifies that the CLI auth scenario exits with the expected process status.
                     let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Verbose"
-                                                          "authenticate"
-                                                          "token"
-                                                          "create"
-                                                          "--name"
-                                                          "local-dev"
-                                                          "--expires-in"
-                                                          "30d" |]
+                        runWithCapturedStdoutAndStderr
+                            [|
+                                "--output"
+                                "Verbose"
+                                "authenticate"
+                                "token"
+                                "create"
+                                "--name"
+                                "local-dev"
+                                "--expires-in"
+                                "30d"
+                            |]
 
                     exitCode |> should not' (equal 0)
                     standardOut |> should contain "401 Unauthorized"
 
-                    standardOut
-                    |> should contain "authenticate/token/create"
+                    standardOut |> should contain "authenticate/token/create"
 
-                    standardOut
-                    |> should not' (contain "JsonException")
+                    standardOut |> should not' (contain "JsonException")
 
                     standardOut
                     |> should not' (contain "The input does not contain any JSON tokens")

@@ -47,7 +47,6 @@ module ApprovalCommand =
             )
 
         let name = new Option<string>("--name", Required = true, Description = "The approval policy name.", Arity = ArgumentArity.ExactlyOne)
-        let nameOptional = new Option<string>("--name", Required = false, Description = "The approval policy name.", Arity = ArgumentArity.ExactlyOne)
 
         let subject =
             new Option<string>(
@@ -231,7 +230,6 @@ module ApprovalCommand =
         parameters.RepositoryName <- graceIds.RepositoryName
         parameters.TargetBranchId <- targetBranch parseResult
         parameters.CorrelationId <- graceIds.CorrelationId
-        parameters
 
     /// Adds options or child commands to a command definition.
     let private addRequestScope (parameters: #Grace.Shared.Parameters.Approval.ApprovalRequestParameters) (graceIds: GraceIds) (parseResult: ParseResult) =
@@ -243,7 +241,6 @@ module ApprovalCommand =
         parameters.RepositoryName <- graceIds.RepositoryName
         parameters.TargetBranchId <- targetBranch parseResult
         parameters.CorrelationId <- graceIds.CorrelationId
-        parameters
 
     /// Coordinates approval command text behavior for this CLI command path.
     let internal approvalCommandText (requestId: ApprovalRequestId) = $"grace approval request approve --request {requestId}"
@@ -519,7 +516,6 @@ module ApprovalCommand =
         let parameters = createPolicyParameters parseResult
 
         addPolicyScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalPolicy.Create parameters) (renderApprovalPolicy parseResult)
 
@@ -530,7 +526,6 @@ module ApprovalCommand =
         let parameters = Grace.Shared.Parameters.Approval.ListApprovalPoliciesParameters(IncludeDeleted = parseResult.GetValue(Options.includeDeleted))
 
         addPolicyScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalPolicy.List parameters) (renderApprovalPolicies parseResult)
 
@@ -540,7 +535,6 @@ module ApprovalCommand =
         let parameters = Grace.Shared.Parameters.Approval.ShowApprovalPolicyParameters(ApprovalPolicyId = parseResult.GetValue(Options.policyId))
 
         addPolicyScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalPolicy.Show parameters) (renderApprovalPolicy parseResult)
 
@@ -550,7 +544,6 @@ module ApprovalCommand =
         let parameters = updatePolicyParameters parseResult
 
         addPolicyScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalPolicy.Update parameters) (renderApprovalPolicy parseResult)
 
@@ -560,7 +553,6 @@ module ApprovalCommand =
         let parameters = makeParameters (parseResult.GetValue(Options.policyId))
 
         addPolicyScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> sdkCall parameters) (renderApprovalPolicy parseResult)
 
@@ -571,7 +563,6 @@ module ApprovalCommand =
         let parameters = Grace.Shared.Parameters.Approval.EvaluateApprovalPolicyParameters(Subject = parseResult.GetValue(Options.subject))
 
         addPolicyScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalPolicy.Evaluate parameters) (renderApprovalPolicies parseResult)
 
@@ -582,7 +573,6 @@ module ApprovalCommand =
         let parameters = Grace.Shared.Parameters.Approval.ListApprovalRequestsParameters(IncludeTerminal = parseResult.GetValue(Options.includeTerminal))
 
         addRequestScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalRequest.List parameters) (renderApprovalRequests parseResult)
 
@@ -592,7 +582,6 @@ module ApprovalCommand =
         let parameters = Grace.Shared.Parameters.Approval.ShowApprovalRequestParameters(ApprovalRequestId = parseResult.GetValue(Options.requestId))
 
         addRequestScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalRequest.Show parameters) (renderApprovalRequest parseResult)
 
@@ -614,7 +603,6 @@ module ApprovalCommand =
             |> Option.defaultValue String.Empty
 
         addRequestScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalRequest.Approve parameters) (renderApprovalRequest parseResult)
 
@@ -636,7 +624,6 @@ module ApprovalCommand =
             |> Option.defaultValue String.Empty
 
         addRequestScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalRequest.Reject parameters) (renderApprovalRequest parseResult)
 
@@ -646,7 +633,6 @@ module ApprovalCommand =
         let parameters = Grace.Shared.Parameters.Approval.ApprovalRequestHistoryParameters(ApprovalRequestId = parseResult.GetValue(Options.requestId))
 
         addRequestScope parameters graceIds parseResult
-        |> ignore
 
         execute (fun () -> Grace.SDK.ApprovalRequest.History parameters) (renderApprovalRequests parseResult)
 
@@ -668,7 +654,6 @@ module ApprovalCommand =
                 let parameters = Grace.Shared.Parameters.Approval.ShowApprovalRequestParameters(ApprovalRequestId = requestId)
 
                 addRequestScope parameters graceIds parseResult
-                |> ignore
 
                 let! result = showRequest parameters
                 lastResult <- Some result

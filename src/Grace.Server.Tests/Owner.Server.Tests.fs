@@ -1,32 +1,18 @@
 namespace Grace.Server.Tests
 
-open FSharp.Control
-open FSharpPlus
 open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Utilities
-open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
-open System.Net.Http.Json
 open System.Net
-open System.Threading.Tasks
-open System.IO
-open System.Text
-open System.Diagnostics
 open Grace.Types.Common
 open Grace.Types
-open System.Net.Http
 
 /// Captures owner values used by the test suite.
 [<Parallelizable(ParallelScope.All)>]
 type Owner() =
-
-    let log =
-        LoggerFactory
-            .Create(fun builder -> builder.AddConsole().AddDebug() |> ignore)
-            .CreateLogger("Owner.Server.Tests")
 
     /// Builds a deterministic owner for integration setup fixture for the server integration owner assertions.
     let createOwnerAsync () =
@@ -57,6 +43,98 @@ type Owner() =
 
             let returnValue = deserialize<GraceReturnValue<Owner.OwnerDto>> responseText
             return returnValue.ReturnValue
+        }
+
+    /// Builds a create request with a fresh ID so a duplicate can only be a name collision.
+    let newOrganization owner name =
+        let parameters = Parameters.Organization.CreateOrganizationParameters()
+        parameters.OwnerId <- owner
+        parameters.OrganizationId <- $"{Guid.NewGuid()}"
+        parameters.OrganizationName <- name
+        parameters.CorrelationId <- generateCorrelationId ()
+        parameters
+
+    /// Renames by ID so the test does not depend on resolving a former or current name.
+    let renameOrganization (organization: Parameters.Organization.CreateOrganizationParameters) name =
+        let parameters = Parameters.Organization.SetOrganizationNameParameters()
+        parameters.OwnerId <- organization.OwnerId
+        parameters.OrganizationId <- organization.OrganizationId
+        parameters.NewName <- name
+        parameters.CorrelationId <- generateCorrelationId ()
+        parameters
+
+    /// Checks the exact error for a second Organization taking a name this Owner already uses.
+    let expectDuplicateCreateAsync owner name =
+        task {
+            use! response = Client.PostAsync("/organization/create", createJsonContent (newOrganization owner name))
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+            let error = deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(OrganizationError.getErrorMessage OrganizationError.OrganizationNameAlreadyExists), body)
+        }
+
+    /// Requires a successful Organization operation and returns its response for any further checks.
+    let requireOkAsync (path: string) (parameters: obj) =
+        task {
+            use! response = Client.PostAsync(path, createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+            return body
+        }
+
+    /// Create checks the latest name, frees earlier names, and limits the check to this Owner.
+    [<Test>]
+    member _.CreateChecksTheCurrentOrganizationNameWithinTheOwner() =
+        task {
+            let! owner = createOwnerAsync ()
+            let organization = newOrganization owner "original"
+            let! _ = requireOkAsync "/organization/create" organization
+            let! _ = requireOkAsync "/organization/setName" (renameOrganization organization "intermediate")
+            let! _ = requireOkAsync "/organization/setName" (renameOrganization organization "current")
+            do! expectDuplicateCreateAsync owner "CURRENT"
+            let! _ = requireOkAsync "/organization/create" (newOrganization owner "original")
+            let! _ = requireOkAsync "/organization/create" (newOrganization owner "intermediate")
+            let! otherOwner = createOwnerAsync ()
+            let! _ = requireOkAsync "/organization/create" (newOrganization otherOwner "current")
+            ()
+        }
+
+    /// An Organization can keep its name or change its case, and create still treats that name as taken.
+    [<Test>]
+    member _.OrganizationKeepsItsNameAcrossCaseOnlyChanges() =
+        task {
+            let! owner = createOwnerAsync ()
+            let organization = newOrganization owner "sample"
+            let! _ = requireOkAsync "/organization/create" organization
+            do! expectDuplicateCreateAsync owner "sample"
+            let! _ = requireOkAsync "/organization/setName" (renameOrganization organization "sample")
+            let! _ = requireOkAsync "/organization/setName" (renameOrganization organization "Sample")
+            do! expectDuplicateCreateAsync owner "SAMPLE"
+
+            let read = Parameters.Organization.GetOrganizationParameters()
+            read.OwnerId <- owner
+            read.OrganizationId <- organization.OrganizationId
+            read.CorrelationId <- generateCorrelationId ()
+            let! body = requireOkAsync "/organization/get" read
+            let stored = deserialize<GraceReturnValue<Organization.OrganizationDto>> body
+            Assert.That(stored.ReturnValue.OrganizationName, Is.EqualTo("Sample"), body)
+        }
+
+    /// A logically deleted Organization keeps its current name for undelete.
+    [<Test>]
+    member _.CreateRejectsTheCurrentNameOfALogicallyDeletedOrganization() =
+        task {
+            let! owner = createOwnerAsync ()
+            let organization = newOrganization owner "first"
+            let! _ = requireOkAsync "/organization/create" organization
+            let! _ = requireOkAsync "/organization/setName" (renameOrganization organization "reserved")
+            let delete = Parameters.Organization.DeleteOrganizationParameters()
+            delete.OwnerId <- owner
+            delete.OrganizationId <- organization.OrganizationId
+            delete.DeleteReason <- "Check name retention until permanent deletion"
+            delete.CorrelationId <- generateCorrelationId ()
+            let! _ = requireOkAsync "/organization/delete" delete
+            do! expectDuplicateCreateAsync owner "RESERVED"
         }
 
     /// Done when (#1153): `POST /owner/listOrganizations` answers with only the OrganizationId -> OrganizationName map,
@@ -92,7 +170,14 @@ type Owner() =
                 |> Seq.map (fun organization -> organization.Name, organization.Value.GetString())
                 |> List.ofSeq
 
-            Assert.That(organizations, Is.EqualTo [ organizationParameters.OrganizationId, organizationParameters.OrganizationName ], listedText)
+            Assert.That(
+                organizations,
+                Is.EqualTo
+                    [
+                        organizationParameters.OrganizationId, organizationParameters.OrganizationName
+                    ],
+                listedText
+            )
 
             let getParameters = Parameters.Owner.GetOwnerParameters()
             getParameters.OwnerId <- createdOwnerId
@@ -103,17 +188,13 @@ type Owner() =
             Assert.That(openedConnections (), Is.EqualTo 1, "The listing must leave its connection open for the read after it.")
         }
 
-    /// Exposes test context for test diagnostics.
-    member val public TestContext = TestContext.CurrentContext with get, set
-
     /// Verifies the set description with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithValidValues() =
         task {
             let! createdOwnerId = createOwnerAsync ()
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
-            let expectedDescription = $"Description set at {getCurrentInstantGeneral ()}."
+            let expectedDescription = $"Description set at {getCurrentInstantExtended ()}."
 
             parameters.Description <- expectedDescription
             parameters.OwnerId <- createdOwnerId
@@ -129,9 +210,36 @@ type Owner() =
             Assert.That(stored.Description, Is.EqualTo(expectedDescription))
         }
 
+    /// An Owner can be read again after a delete and an undelete.
+    [<Test>]
+    member _.DeletedOwnerCanBeRestored() =
+        task {
+            let! createdOwnerId = createOwnerAsync ()
+
+            let deleteParameters =
+                Parameters.Owner.DeleteOwnerParameters(
+                    OwnerId = createdOwnerId,
+                    Force = true,
+                    DeleteReason = "retired",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! deleted = Client.PostAsync("/owner/delete", createJsonContent deleteParameters)
+            let! deletedBody = deleted.Content.ReadAsStringAsync()
+            Assert.That(deleted.StatusCode, Is.EqualTo(HttpStatusCode.OK), deletedBody)
+
+            let undeleteParameters = Parameters.Owner.UndeleteOwnerParameters(OwnerId = createdOwnerId, CorrelationId = generateCorrelationId ())
+            let! restored = Client.PostAsync("/owner/undelete", createJsonContent undeleteParameters)
+            let! restoredBody = restored.Content.ReadAsStringAsync()
+            Assert.That(restored.StatusCode, Is.EqualTo(HttpStatusCode.OK), restoredBody)
+
+            let! stored = getOwnerAsync createdOwnerId
+            Assert.That(stored.DeletedAt.IsNone, Is.True)
+            do! PublishedAnswerCheck.SaveForSdkDecoders("owner-delete.json", deleted)
+        }
+
     /// Verifies the set type to public scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetTypeToPublic() =
         task {
             let parameters = Parameters.Owner.SetOwnerTypeParameters()
@@ -146,7 +254,6 @@ type Owner() =
 
     /// Verifies the set type to private scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetTypeToPrivate() =
         task {
             let parameters = Parameters.Owner.SetOwnerTypeParameters()
@@ -161,7 +268,6 @@ type Owner() =
 
     /// Verifies the set type to invalid type scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetTypeToInvalidType() =
         task {
             let parameters = Parameters.Owner.SetOwnerTypeParameters()
@@ -175,7 +281,6 @@ type Owner() =
 
     /// Verifies the set type to empty type scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetTypeToEmptyType() =
         task {
             let parameters = Parameters.Owner.SetOwnerTypeParameters()
@@ -189,7 +294,6 @@ type Owner() =
 
     /// Verifies the set description with invalid description scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithInvalidDescription() =
         task {
             let! createdOwnerId = createOwnerAsync ()
@@ -219,12 +323,11 @@ type Owner() =
 
     /// Verifies the set description with invalid owner ID scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithInvalidOwnerId() =
         task {
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
 
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- "this is not an owner id"
 
             let! response = Client.PostAsync("/owner/setDescription", createJsonContent parameters)
@@ -235,7 +338,6 @@ type Owner() =
 
     /// Verifies the set description with empty description scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithEmptyDescription() =
         task {
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
@@ -252,11 +354,10 @@ type Owner() =
 
     /// Verifies the set description with empty owner ID scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithEmptyOwnerId() =
         task {
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- ""
             let! response = Client.PostAsync("/owner/setDescription", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
@@ -267,7 +368,6 @@ type Owner() =
 
     /// Verifies the set search visibility to visible scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSearchVisibilityToVisible() =
         task {
             let! createdOwnerId = createOwnerAsync ()
@@ -287,7 +387,6 @@ type Owner() =
 
     /// Verifies the set search visibility to not visible scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSearchVisibilityToNotVisible() =
         task {
             let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
@@ -302,7 +401,6 @@ type Owner() =
 
     /// Verifies the set search visibility to invalid visibility scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSearchVisibilityToInvalidVisibility() =
         task {
             let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
@@ -316,7 +414,6 @@ type Owner() =
 
     /// Verifies the set search visibility to empty visibility scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSearchVisibilityToEmptyVisibility() =
         task {
             let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
@@ -330,7 +427,6 @@ type Owner() =
 
     /// Verifies the set name to valid name scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetNameToValidName() =
         task {
             let! createdOwnerId = createOwnerAsync ()
@@ -350,7 +446,6 @@ type Owner() =
 
     /// Verifies the set name to invalid name scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetNameToInvalidName() =
         task {
             let parameters = Parameters.Owner.SetOwnerNameParameters()
@@ -364,7 +459,6 @@ type Owner() =
 
     /// Verifies the set name to empty name scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetNameToEmptyName() =
         task {
             let parameters = Parameters.Owner.SetOwnerNameParameters()

@@ -34,6 +34,9 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true'
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -42,39 +45,65 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
-            git diff --check "${GITHUB_BASE_SHA}" HEAD
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            bash scripts/select-pr-fsharp.sh > "$RUNNER_TEMP/fantomas-files"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             git diff --check HEAD~1 HEAD
           fi
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       - name: Markdown lint
         run: npx --yes markdownlint-cli2@0.24.2 '**/*.md' '!LICENSE.md' '!**/bin/**' '!**/obj/**' '!**/node_modules/**'
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
+          dotnet-version: '10.0.x'
+      - name: Restore and test the pinned formatter
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet tool restore
+          pwsh -NoProfile -File scripts/fantomas.ps1 Version
+          pwsh -NoProfile -File scripts/test-fantomas.ps1
       - name: Check Fantomas formatting on changed F# files
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
-            changed_fs=$(git diff --name-only --diff-filter=ACMR "${GITHUB_BASE_SHA}" HEAD -- 'src/**/*.fs' 'src/**/*.fsi' 'src/**/*.fsx' | sed 's|^src/||')
-            if [ -n "${changed_fs}" ]; then
-              dotnet tool restore
-              pushd src >/dev/null
-              mapfile -t files <<< "${changed_fs}"
-              dotnet tool run fantomas --check "${files[@]}"
-              popd >/dev/null
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            pushd src >/dev/null
+            mapfile -d '' -t files < "$RUNNER_TEMP/fantomas-files"
+            for path in "${files[@]}"; do
+              [[ -f $path && ! -L $path ]] || { printf 'Missing or invalid source: %q\n' "$path" >&2; exit 1; }
+              expected=$(git rev-parse --verify "$GITHUB_SHA:src/$path")
+              actual=$(git hash-object --no-filters -- "$path")
+              [[ $actual == "$expected" ]] || { printf 'Source differs from merge: %q\n' "$path" >&2; exit 1; }
+            done
+            if [ "${#files[@]}" -ne 0 ]; then
+              check_status=0
+              pwsh -NoProfile -File ../scripts/fantomas.ps1 Check "${files[@]/#/./}" || check_status=$?
+              if [ "${check_status}" -ne 0 ]; then
+                # Show the edits Fantomas wants in the checked files, then fail with the check's own exit code.
+                echo "Fantomas check failed. Formatting changes for the checked files:"
+                pwsh -NoProfile -File ../scripts/fantomas.ps1 Format "${files[@]/#/./}" || true
+                git --no-pager --literal-pathspecs diff -- "${files[@]}" || true
+                exit "${check_status}"
+              fi
             else
               echo "No changed F# files in this PR."
             fi
+            popd >/dev/null
           else
             echo "Skipping PR-scoped Fantomas check on non-PR trigger."
           fi
-        env:
-          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # If this fails, build src/Grace.Server in Release, run src/OpenAPI/generate-openapi-projections.ps1 and then
+      # sdk/scripts/generate-sdk-clients.ps1 -Mode Generate, and commit what they change.
+      - name: Check that the OpenAPI bundle and projection match their source files
+        run: |
+          pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check Freshness
+          pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check Projections
       - name: Check OpenAPI generated SDK metadata proof
         run: pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check GeneratedSdkMetadata
       # The SDK checks below run on the pull request head commit rather than the merge commit; other events keep the
@@ -288,7 +317,7 @@ jobs:
         if: github.event_name == 'pull_request'
         continue-on-error: true
         shell: pwsh
-        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-$env:TEST_PART.json")
+        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-$env:TEST_PART.json") -DiscoverExplicitUnitTests:($env:TEST_PART -ceq 'unit')
       - name: Upload the test times
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -320,7 +349,7 @@ jobs:
       - name: Run Grace.CLI.Tests with no skips and test storage diagnostic scripts on Windows
         run: |
           $results = Join-Path $env:RUNNER_TEMP "windows-cli"
-          dotnet test src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release --no-build `
+          ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release --no-build `
             --filter "TestCategory!=NonWindows" `
             --logger "trx;LogFileName=windows-cli.trx" --results-directory $results
           $testExit = $LASTEXITCODE
@@ -333,6 +362,9 @@ jobs:
             pwsh -NoProfile -File "./scripts/tests/diagnose-$kind-size.Tests.ps1"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+          pwsh -NoProfile -File ./scripts/tests/repair-manifest-contribution.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # See the same steps in the full job.
       - name: Save the test times
         if: github.event_name == 'pull_request'
@@ -388,10 +420,7 @@ jobs:
       - *build
       - name: Test every non-hosted project
         shell: pwsh
-        run: |
-          # The same projects as the unit part of a pull request.
-          dotnet test (./scripts/test-part.ps1 -Part unit).Target -c Release --no-build --no-restore
-          exit $LASTEXITCODE
+        run: ./scripts/validate.ps1 -Fast -SkipFormat -SkipBuild -Configuration Release
 
   # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main joins main-hosted,
   # under the queue rules in the hosted job's comment. A run that is already stale stops here instead of taking a place

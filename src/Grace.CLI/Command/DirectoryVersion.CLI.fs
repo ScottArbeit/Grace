@@ -9,34 +9,18 @@ open Grace.SDK
 open Grace.Shared
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Client.Theme
-open Grace.Types.Branch
-open Grace.Types.Reference
-open Grace.Shared.Parameters.Branch
 open Grace.Shared.Parameters.DirectoryVersion
 open Grace.Shared.Services
 open Grace.Types.Common
 open Grace.Shared.Utilities
 open Grace.Shared.Validation
 open Grace.Shared.Validation.Errors
-open NodaTime
-open NodaTime.TimeZones
 open Spectre.Console
-open Spectre.Console.Json
 open System
-open System.Collections.Concurrent
-open System.Collections.Generic
 open System.CommandLine
 open System.CommandLine.Invocation
 open System.CommandLine.Parsing
-open System.Globalization
-open System.IO
-open System.IO.Enumeration
-open System.Linq
-open System.Security.Cryptography
 open System.Threading.Tasks
-open System.Text
-open System.Text.Json
-open Grace.Shared.Parameters.Storage
 
 /// Groups the directory version command parser, handlers, and output helpers.
 module DirectoryVersion =
@@ -97,15 +81,6 @@ module DirectoryVersion =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let maxCount =
-            new Option<int>(
-                OptionName.MaxCount,
-                Required = false,
-                Description = "The maximum number of results to return.",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> 30)
-            )
-
         let sha256Hash =
             new Option<String>(
                 OptionName.Sha256Hash,
@@ -115,9 +90,6 @@ module DirectoryVersion =
                 Arity = ArgumentArity.ExactlyOne
             )
             |> HashOptions.addVersionHashValidator HashOptions.Sha256Compatibility OptionName.Sha256Hash
-
-        let includeDeleted =
-            new Option<bool>(OptionName.IncludeDeleted, [| "-d" |], Required = false, Description = "Include deleted branches in the result. [default: false]")
 
         let directoryVersionIdRequired =
             new Option<DirectoryVersionId>(

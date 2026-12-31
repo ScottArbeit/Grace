@@ -64,19 +64,7 @@ module HistoryStorage =
             source: string option
         }
 
-    let private lockBackoffMs =
-        [|
-            25
-            50
-            100
-            150
-            200
-            250
-            300
-            400
-            500
-            750
-        |]
+    let private lockBackoffMs = [| 25; 50; 100; 150; 200; 250; 300; 400; 500; 750 |]
 
     /// Reads history file path from ParseResult, local configuration, or Grace ids.
     let getHistoryFilePath () =
@@ -89,16 +77,14 @@ module HistoryStorage =
         Path.Combine(userGraceDir, "history.lock")
 
     /// Ensures required command context is present.
-    let private ensureHistoryDirectory () =
-        UserConfiguration.ensureUserGraceDirectory ()
-        |> ignore
+    let private ensureHistoryDirectory () = UserConfiguration.ensureUserGraceDirectory () |> ignore
 
     /// Reads grace version from ParseResult, local configuration, or Grace ids.
     let private getGraceVersion () =
         try
             BuildInfo.current().InformationalVersion
-        with
-        | _ -> Constants.CurrentConfigurationVersion
+        with _ ->
+            Constants.CurrentConfigurationVersion
 
     /// Tries to map acquire lock and returns a GraceError instead of throwing on unsupported input.
     let private tryAcquireLock () =
@@ -112,8 +98,8 @@ module HistoryStorage =
                     let stream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
 
                     acquired <- Some stream
-                with
-                | :? IOException -> Thread.Sleep(lockBackoffMs[attempt])
+                with :? IOException ->
+                    Thread.Sleep(lockBackoffMs[attempt])
 
         acquired
 
@@ -148,14 +134,14 @@ module HistoryStorage =
             while (not <| isNull current) && found.IsNone do
                 let configPath = Path.Combine(current.FullName, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
 
-                if File.Exists(configPath) then
+                if RepositorySearch.mayLookFor configPath && File.Exists(configPath) then
                     found <- Some current.FullName
                 else
                     current <- current.Parent
 
             found
-        with
-        | _ -> None
+        with _ ->
+            None
 
     /// Tries to map parse duration and returns a GraceError instead of throwing on unsupported input.
     let tryParseDuration (value: string) =
@@ -183,8 +169,8 @@ module HistoryStorage =
             try
                 let name = DirectoryInfo(root).Name
                 if String.IsNullOrWhiteSpace(name) then None else Some name
-            with
-            | _ -> None
+            with _ ->
+                None
         | _ -> None
 
     /// Evaluates has git metadata against parsed options and command state.
@@ -195,10 +181,7 @@ module HistoryStorage =
     /// Tries to map get git branch and returns a GraceError instead of throwing on unsupported input.
     let private tryGetGitBranch (repoRoot: string option) =
         match repoRoot with
-        | Some root when
-            not <| String.IsNullOrWhiteSpace(root)
-            && hasGitMetadata root
-            ->
+        | Some root when not <| String.IsNullOrWhiteSpace(root) && hasGitMetadata root ->
             try
                 let startInfo = ProcessStartInfo()
                 startInfo.FileName <- "git"
@@ -227,14 +210,14 @@ module HistoryStorage =
                     else
                         try
                             proc.Kill(true)
-                        with
-                        | _ -> ()
+                        with _ ->
+                            ()
 
                         None
                 else
                     None
-            with
-            | _ -> None
+            with _ ->
+                None
         | _ -> None
 
     /// Builds command objects or parameters for execution.
@@ -246,7 +229,8 @@ module HistoryStorage =
 
         if not <| isNull historyConfig.RedactOptionNames then
             for name in historyConfig.RedactOptionNames do
-                if not <| String.IsNullOrWhiteSpace(name) then names.Add(name.Trim()) |> ignore
+                if not <| String.IsNullOrWhiteSpace(name) then
+                    names.Add(name.Trim()) |> ignore
 
         names
 
@@ -258,16 +242,9 @@ module HistoryStorage =
             for pattern in patterns do
                 if not <| String.IsNullOrWhiteSpace(pattern) then
                     try
-                        regexes.Add(
-                            Regex(
-                                pattern,
-                                RegexOptions.Compiled
-                                ||| RegexOptions.CultureInvariant,
-                                TimeSpan.FromSeconds(1.0)
-                            )
-                        )
-                    with
-                    | _ -> ()
+                        regexes.Add(Regex(pattern, RegexOptions.Compiled ||| RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1.0)))
+                    with _ ->
+                        ()
 
         regexes |> Seq.toList
 
@@ -281,10 +258,7 @@ module HistoryStorage =
         while i < redacted.Length do
             let current = redacted[i]
 
-            if
-                not <| String.IsNullOrWhiteSpace(current)
-                && current.StartsWith("--")
-            then
+            if not <| String.IsNullOrWhiteSpace(current) && current.StartsWith("--") then
                 let optionPart = current.Substring(2)
                 let equalsIndex = optionPart.IndexOf('=')
 
@@ -394,22 +368,21 @@ module HistoryStorage =
                                     corrupt <- corrupt + 1
                                 else
                                     entries.Add(entry)
-                            with
-                            | _ -> corrupt <- corrupt + 1
+                            with _ ->
+                                corrupt <- corrupt + 1
 
                         line <- reader.ReadLine()
 
                     result <- { Entries = entries |> Seq.toList; CorruptCount = corrupt }
                     success <- true
-                with
-                | :? IOException ->
+                with :? IOException ->
                     Thread.Sleep(lockBackoffMs[attempts])
                     attempts <- attempts + 1
 
             result
 
-    /// Writes history entries data through the CLI output contract.
-    let private writeHistoryEntries (entries: HistoryEntry list) =
+    /// Replaces the history file with the given lines. The old file stays whole until the new one is flushed to disk.
+    let private writeHistoryLines (lines: string seq) =
         ensureHistoryDirectory ()
         let historyPath = getHistoryFilePath ()
         let tempPath = historyPath + ".tmp"
@@ -422,7 +395,9 @@ module HistoryStorage =
 
             while attempts < lockBackoffMs.Length && not deleted do
                 try
-                    if File.Exists(path) then File.Delete(path)
+                    if File.Exists(path) then
+                        File.Delete(path)
+
                     deleted <- true
                 with
                 | :? IOException
@@ -434,9 +409,8 @@ module HistoryStorage =
             use stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None)
             use writer = new StreamWriter(stream, Encoding.UTF8)
 
-            for entry in entries do
-                let json = JsonSerializer.Serialize(entry, jsonlOptions)
-                writer.WriteLine(json)
+            for line in lines do
+                writer.WriteLine(line)
 
             writer.Flush()
             stream.Flush(true)
@@ -450,8 +424,8 @@ module HistoryStorage =
                     try
                         File.Replace(tempPath, historyPath, backupPath, true)
                         tryDeleteFile backupPath
-                    with
-                    | :? IOException -> File.Move(tempPath, historyPath, true)
+                    with :? IOException ->
+                        File.Move(tempPath, historyPath, true)
                 else
                     File.Move(tempPath, historyPath)
 
@@ -462,77 +436,155 @@ module HistoryStorage =
                 Thread.Sleep(lockBackoffMs[attempts])
                 attempts <- attempts + 1
 
-        if not replaced then tryDeleteFile tempPath
+        if not replaced then
+            tryDeleteFile tempPath
 
-    /// Shapes local command-history prune if needed data for persistence or display.
-    let private pruneIfNeeded (historyConfig: UserConfiguration.HistoryConfiguration) =
+    /// Counts the lines in the history file without parsing them.
+    let private countHistoryLines (historyPath: string) =
+        use stream = new FileStream(historyPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+        let buffer = Array.zeroCreate<byte> 65536
+        let mutable lines = 0
+        let mutable bytesRead = stream.Read(buffer, 0, buffer.Length)
+
+        while bytesRead > 0 do
+            lines <-
+                lines
+                + MemoryExtensions.Count(ReadOnlySpan<byte>(buffer, 0, bytesRead), byte '\n')
+
+            bytesRead <- stream.Read(buffer, 0, buffer.Length)
+
+        lines
+
+    /// Reads the start time of the first undamaged entry in the history file, which is normally the oldest.
+    let private tryReadFirstTimestamp (historyPath: string) =
+        File.ReadLines(historyPath)
+        |> Seq.tryPick (fun line ->
+            try
+                use document = JsonDocument.Parse(line)
+
+                document.RootElement.GetProperty("timestampUtc").Deserialize<Instant>(jsonlOptions)
+                |> Some
+            with _ ->
+                None)
+
+    /// Finds the time before which entries are past the retention period, or None when entries are kept forever.
+    let private tryGetRetentionCutoff (historyConfig: UserConfiguration.HistoryConfiguration) =
+        if historyConfig.RetentionDays > 0 then
+            Some(getCurrentInstant().Minus(Duration.FromDays(float historyConfig.RetentionDays)))
+        else
+            None
+
+    /// Counts the bytes one line takes in the history file, including its line ending.
+    let private lineSize (line: string) = int64 (Encoding.UTF8.GetByteCount(line) + Environment.NewLine.Length)
+
+    /// The size of the byte order mark that starts the history file.
+    let private byteOrderMarkSize = int64 Encoding.UTF8.Preamble.Length
+
+    /// Checks whether a history file holding only this line would be within the size limit.
+    let private fitsSizeLimit (historyConfig: UserConfiguration.HistoryConfiguration) (line: string) =
+        historyConfig.MaxFileBytes <= 0L
+        || byteOrderMarkSize + lineSize line <= historyConfig.MaxFileBytes
+
+    /// Checks whether the history file needs rewriting, without parsing every entry, because this runs at the end of every
+    /// recorded command. Entries can stay up to one day past the retention period, so a history that spans the whole period
+    /// is rewritten at most once a day instead of whenever one more entry expires.
+    ///
+    /// Only the first entry's age is checked, so the first entry must be the oldest. A command that started before every
+    /// recorded one but finished after them breaks that order, and rewriting the file sorts it again. This
+    /// also happens while retention is off, because it can be turned on later.
+    let private needsPruning (historyConfig: UserConfiguration.HistoryConfiguration) (added: HistoryEntry) =
         let historyPath = getHistoryFilePath ()
-        let fileInfo = FileInfo(historyPath)
 
-        let readResult = readHistoryEntries ()
-        let entries = readResult.Entries
+        try
+            (historyConfig.MaxFileBytes > 0L
+             && FileInfo(historyPath).Length > historyConfig.MaxFileBytes)
+            || (historyConfig.MaxEntries > 0
+                && countHistoryLines historyPath > historyConfig.MaxEntries)
+            || (match tryReadFirstTimestamp historyPath with
+                | Some first ->
+                    added.timestampUtc < first
+                    || tryGetRetentionCutoff historyConfig
+                       |> Option.exists (fun cutoff -> first < cutoff.Minus(Duration.FromDays(1.0)))
+                | None -> false)
+        with
+        // Another program has the file open. The next command checks again.
+        | :? IOException ->
+            false
 
-        let retentionCutoff =
-            if historyConfig.RetentionDays > 0 then
-                Some(
-                    getCurrentInstant()
-                        .Minus(Duration.FromDays(float historyConfig.RetentionDays))
-                )
-            else
-                None
+    /// Rewrites the history file, oldest entry first, with the newest entries that fit its limits. When the entries are over
+    /// the entry or size limit, this keeps 90% of that limit, so the following commands don't each have to rewrite the file
+    /// again. The newest entry can use the whole size limit.
+    let private pruneHistory (historyConfig: UserConfiguration.HistoryConfiguration) =
+        let entries = (readHistoryEntries ()).Entries
+        let cutoff = tryGetRetentionCutoff historyConfig
 
-        let retained =
-            match retentionCutoff with
-            | Some cutoff ->
-                entries
-                |> List.filter (fun entry -> entry.timestampUtc >= cutoff)
-            | None -> entries
-
-        let trimmed =
-            if historyConfig.MaxEntries > 0
-               && retained.Length > historyConfig.MaxEntries then
-                retained
-                |> List.sortByDescending (fun entry -> entry.timestampUtc)
-                |> List.truncate historyConfig.MaxEntries
-            else
-                retained
-
-        let trimmedOrdered =
-            trimmed
+        let lines =
+            entries
+            |> List.filter (fun entry -> cutoff |> Option.forall (fun cutoff -> entry.timestampUtc >= cutoff))
             |> List.sortBy (fun entry -> entry.timestampUtc)
+            |> List.map (fun entry -> JsonSerializer.Serialize(entry, jsonlOptions))
+            |> List.filter (fitsSizeLimit historyConfig)
+            |> List.toArray
 
-        let exceedsSize =
-            if historyConfig.MaxFileBytes > 0L then
-                fileInfo.Exists
-                && fileInfo.Length > historyConfig.MaxFileBytes
+        let entriesToKeep =
+            if historyConfig.MaxEntries > 0 && lines.Length > historyConfig.MaxEntries then
+                historyConfig.MaxEntries - historyConfig.MaxEntries / 10
             else
-                false
+                lines.Length
 
-        let exceedsCount =
-            historyConfig.MaxEntries > 0
-            && entries.Length > historyConfig.MaxEntries
+        let bytesToKeep =
+            if
+                historyConfig.MaxFileBytes > 0L
+                && byteOrderMarkSize + Array.sumBy lineSize lines > historyConfig.MaxFileBytes
+            then
+                historyConfig.MaxFileBytes - historyConfig.MaxFileBytes / 10L
+            else
+                Int64.MaxValue
 
-        let exceedsRetention = retained.Length <> entries.Length
+        let newest = lines.Length - 1
+        let mutable first = lines.Length
+        let mutable bytes = byteOrderMarkSize
 
-        if exceedsSize || exceedsCount || exceedsRetention then
-            writeHistoryEntries trimmedOrdered
+        while first > 0
+              && lines.Length - first < entriesToKeep
+              && (first > newest || bytes + lineSize lines[first - 1] <= bytesToKeep) do
+            first <- first - 1
+            bytes <- bytes + lineSize lines[first]
 
-        readResult
+        // The caller has just added an entry, so reading none means the file couldn't be read. Leave it alone.
+        if not entries.IsEmpty then
+            writeHistoryLines lines[first..]
 
-    /// Records append history entry information in the local command-history store.
+    /// Adds one entry to the end of the history file, then prunes the file if it is over a limit. An entry too large for the
+    /// size limit is not recorded.
     let private appendHistoryEntry (entry: HistoryEntry) (historyConfig: UserConfiguration.HistoryConfiguration) =
-        ensureHistoryDirectory ()
-        let historyPath = getHistoryFilePath ()
         let json = JsonSerializer.Serialize(entry, jsonlOptions)
 
-        do
-            use stream = new FileStream(historyPath, FileMode.Append, FileAccess.Write, FileShare.Read)
-            use writer = new StreamWriter(stream, Encoding.UTF8)
-            writer.WriteLine(json)
-            writer.Flush()
-            stream.Flush(true)
+        if fitsSizeLimit historyConfig json then
+            ensureHistoryDirectory ()
+            let historyPath = getHistoryFilePath ()
 
-        pruneIfNeeded historyConfig |> ignore
+            do
+                use stream = new FileStream(historyPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read)
+
+                // A command that was killed while writing leaves a partial last line. End it, so only that entry is lost.
+                let endsMidLine =
+                    stream.Length > 0L
+                    && (stream.Seek(-1L, SeekOrigin.End) |> ignore
+                        stream.ReadByte() <> int '\n')
+
+                stream.Seek(0L, SeekOrigin.End) |> ignore
+                use writer = new StreamWriter(stream, Encoding.UTF8)
+
+                if endsMidLine then
+                    writer.WriteLine()
+
+                writer.WriteLine(json)
+                writer.Flush()
+                stream.Flush(true)
+
+            if needsPruning historyConfig entry then
+                pruneHistory historyConfig
 
     /// Tries to map get top level command and returns a GraceError instead of throwing on unsupported input.
     let private tryGetTopLevelCommand (tokens: string array) =
@@ -545,15 +597,7 @@ module HistoryStorage =
                 else
                     StringComparison.InvariantCulture
 
-            /// Evaluates is option with value against parsed options and command state.
-            let isOptionWithValue (token: string) =
-                token.Equals(OptionName.Output, comparison)
-                || token.Equals("-o", comparison)
-                || token.Equals(OptionName.CorrelationId, comparison)
-                || token.Equals("-c", comparison)
-                || token.Equals(OptionName.Source, comparison)
-
-            /// Shapes local command-history rec data for persistence or display.
+            /// Skips leading options and their values to find the command being recorded.
             let rec loop index =
                 if index >= tokens.Length then
                     None
@@ -563,7 +607,7 @@ module HistoryStorage =
                     if token = "--" then
                         if index + 1 < tokens.Length then Some tokens[index + 1] else None
                     elif token.StartsWith("-", StringComparison.Ordinal) then
-                        let nextIndex = if isOptionWithValue token then index + 2 else index + 1
+                        let nextIndex = if ArgumentText.isOptionWithValue comparison token then index + 2 else index + 1
                         loop nextIndex
                     else
                         Some token
@@ -582,17 +626,11 @@ module HistoryStorage =
         else
             let tokens = if isNull input.argvNormalized then Array.empty else input.argvNormalized
 
-            let commandName =
-                tryGetTopLevelCommand tokens
-                |> Option.defaultValue String.Empty
+            let commandName = tryGetTopLevelCommand tokens |> Option.defaultValue String.Empty
 
             let isHistory = commandName.Equals("history", StringComparison.InvariantCultureIgnoreCase)
 
-            if isHistory
-               && not historyConfig.RecordHistoryCommands then
-                false
-            else
-                true
+            if isHistory && not historyConfig.RecordHistoryCommands then false else true
 
     /// A user configuration read before the command ran, with the file stamp taken before the read.
     type PreloadedUserConfiguration = { Stamp: (int64 * DateTime) option; LoadResult: UserConfiguration.UserConfigurationLoadResult }
@@ -622,8 +660,7 @@ module HistoryStorage =
     let recordInvocationWith (preloaded: PreloadedUserConfiguration option) (input: RecordInput) =
         let loadResult = resolveUserConfiguration preloaded
 
-        if not
-           <| shouldRecord input loadResult.Configuration.History then
+        if not <| shouldRecord input loadResult.Configuration.History then
             None
         else
             let redactedNormalized, redactions = redactArguments input.argvNormalized loadResult.Configuration.History
@@ -663,7 +700,7 @@ module HistoryStorage =
     let tryRecordInvocationWith (preloaded: PreloadedUserConfiguration option) (input: RecordInput) =
         match recordInvocationWith preloaded input with
         | None -> ()
-        | Some (entry, historyConfig) ->
+        | Some(entry, historyConfig) ->
             /// Shapes local command-history on failure data for persistence or display.
             let onFailure () = Console.Error.WriteLine("Grace history: failed to acquire history lock; skipping history recording.")
 
@@ -703,5 +740,4 @@ module HistoryStorage =
         let patterns = historyConfig.DestructiveTokenRegexes
         let regexes = buildRegexes patterns
 
-        regexes
-        |> List.exists (fun regex -> regex.IsMatch(commandLine))
+        regexes |> List.exists (fun regex -> regex.IsMatch(commandLine))
