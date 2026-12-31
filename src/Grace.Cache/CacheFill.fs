@@ -21,12 +21,7 @@ open Grace.Types.Common
 module internal Base64Url =
 
     /// Encodes bytes without padding using the URL-safe alphabet.
-    let encode (bytes: byte array) =
-        Convert
-            .ToBase64String(bytes)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_')
+    let encode (bytes: byte array) = Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 
 /// Owns the one ephemeral Cache process key and its public JWK projection.
 type CacheProcessKey private (key: ECDsa, publicJwk: P256PublicJwk) =
@@ -54,6 +49,7 @@ type CacheProcessKey private (key: ECDsa, publicJwk: P256PublicJwk) =
 type CacheFillError =
     | CapacityExceeded
     | RedemptionFailed
+    | ServerFailed
     | SourceFailed
     | SourceUnavailable
     | IntegrityFailed
@@ -108,11 +104,7 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
             try
                 let! response = httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                 return Some response
-            with
-            | :? OperationCanceledException as ex when
-                timeout.IsCancellationRequested
-                || (ex.InnerException :? TimeoutException)
-                ->
+            with :? OperationCanceledException as ex when timeout.IsCancellationRequested || (ex.InnerException :? TimeoutException) ->
                 return None
         }
 
@@ -179,7 +171,9 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                     CancellationToken.None
                 )
 
-            if not response.IsSuccessStatusCode then
+            if response.StatusCode = HttpStatusCode.InternalServerError then
+                return Error ServerFailed
+            elif not response.IsSuccessStatusCode then
                 return Error RedemptionFailed
             else
                 let! envelope =
@@ -191,8 +185,10 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                     let source = envelope.ReturnValue
                     let artifact = source.Artifact
 
-                    if artifact.RepositoryId <> repositoryId
-                       || artifact.DirectoryVersionId <> directoryVersionId then
+                    if
+                        artifact.RepositoryId <> repositoryId
+                        || artifact.DirectoryVersionId <> directoryVersionId
+                    then
                         return Error RedemptionFailed
                     else
                         let tuple =
@@ -210,10 +206,7 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
     /// Fills one ZIP for a permit. Requests that carry the same permit share one redemption and its result.
     member _.Fill(repositoryId: string, directoryVersionId: string, permit: string, waiterCancellation: CancellationToken) =
         task {
-            let permitIdentity =
-                permit
-                |> Encoding.UTF8.GetBytes
-                |> ContentAddress.computeBlake3Hex
+            let permitIdentity = permit |> Encoding.UTF8.GetBytes |> ContentAddress.computeBlake3Hex
 
             let key = $"{repositoryId}/{directoryVersionId}/{permitIdentity}"
 

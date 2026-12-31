@@ -14,9 +14,7 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 
 /// Identifies the Cache host assembly to ASP.NET Core's in-process test factory.
-type Program =
-    class
-    end
+type Program = class end
 
 /// Carries only the opaque Server permit accepted by the Cache fill route.
 [<CLIMutable>]
@@ -37,6 +35,35 @@ module Host =
 
     /// Creates one redacted typed problem response for the Cache loopback contract.
     let private problem status code detail = Results.Json({ Code = code; Detail = detail }, statusCode = Nullable status)
+
+    /// Read the ZIP only after this request's grant has been validated for its route.
+    let internal authorizeZip (grantValidator: CacheArtifactGrantValidator) authorization route (readZip: Func<DirectoryVersionZipCacheArtifact, IResult>) =
+        task {
+            match! grantValidator.ValidateAsync(authorization, route) with
+            | Error Unauthorized ->
+                return problem StatusCodes.Status401Unauthorized "CacheArtifactGrantUnauthorized" "A valid Cache artifact grant is required."
+            | Error Forbidden ->
+                return problem StatusCodes.Status403Forbidden "CacheArtifactGrantForbidden" "The Cache artifact grant does not authorize this request."
+            | Error ValidationKeyUnavailable ->
+                return problem StatusCodes.Status503ServiceUnavailable "CacheArtifactGrantValidationKeyUnavailable" "The Server validation key is unavailable."
+            | Ok artifact -> return readZip.Invoke artifact
+        }
+
+    /// Map a failed fill to a fixed response without forwarding upstream details.
+    let internal fillError failure =
+        match failure with
+        | CapacityExceeded -> problem StatusCodes.Status429TooManyRequests "CacheFillCapacityExceeded" "Distinct fill capacity is full."
+        | TupleConflict -> problem StatusCodes.Status409Conflict "CacheArtifactConflict" "A conflicting immutable tuple already owns this artifact."
+        | CacheFillError.RecoveryRequired ->
+            problem
+                StatusCodes.Status409Conflict
+                "CacheRecoveryRequired"
+                "The Cache could not store the ZIP. Retry the request. If it still fails, check local Cache storage."
+        | RedemptionFailed -> problem StatusCodes.Status403Forbidden "CachePermitRedemptionFailed" "Grace Server rejected the fill permit."
+        | ServerFailed -> problem StatusCodes.Status502BadGateway "CacheServerFailed" "Grace Server failed to prepare the ZIP."
+        | SourceUnavailable -> problem StatusCodes.Status503ServiceUnavailable "CacheSourceUnavailable" "The approved source is temporarily unavailable."
+        | SourceFailed -> problem StatusCodes.Status502BadGateway "CacheSourceFailed" "The approved source could not be read."
+        | IntegrityFailed -> problem StatusCodes.Status422UnprocessableEntity "CacheIntegrityFailed" "The approved source did not match its artifact."
 
     /// The launch profile in Grace.Cache's launchSettings.json. `dotnet run` names it in DOTNET_LAUNCH_PROFILE.
     [<Literal>]
@@ -75,12 +102,7 @@ module Host =
             if String.IsNullOrWhiteSpace(configuredUrl) then
                 0
             else
-                let urls =
-                    configuredUrl.Split(
-                        ';',
-                        StringSplitOptions.RemoveEmptyEntries
-                        ||| StringSplitOptions.TrimEntries
-                    )
+                let urls = configuredUrl.Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
 
                 match urls with
                 | [| url |] ->
@@ -92,8 +114,7 @@ module Host =
         builder.WebHost.ConfigureKestrel(fun options -> options.Listen(IPAddress.Loopback, listenPort))
         |> ignore
 
-        builder.Services.AddSingleton<HttpClient>(fun _ -> new HttpClient())
-        |> ignore
+        builder.Services.AddSingleton<HttpClient>(fun _ -> new HttpClient()) |> ignore
 
         let databasePath, managedRoot =
             match
@@ -101,7 +122,7 @@ module Host =
                     (fun key -> builder.Configuration[key])
                     (Environment.GetEnvironmentVariable("DOTNET_LAUNCH_PROFILE"))
                     (Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify))
-                with
+            with
             | Ok paths -> paths
             | Error message -> invalidOp message
 
@@ -133,14 +154,8 @@ module Host =
         // A Cache started on port 0 records the port it bound, so whoever started it can reach it.
         match builder.Configuration[Grace.Shared.Constants.EnvironmentVariables.GraceListenAddressFile] with
         | path when not (String.IsNullOrWhiteSpace path) ->
-            app.Lifetime.ApplicationStarted.Register (fun () ->
-                let addresses =
-                    app
-                        .Services
-                        .GetRequiredService<IServer>()
-                        .Features
-                        .Get<IServerAddressesFeature>()
-                        .Addresses
+            app.Lifetime.ApplicationStarted.Register(fun () ->
+                let addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>().Addresses
 
                 Grace.Shared.Utilities.writeListenAddressFile path addresses)
             |> ignore
@@ -150,7 +165,7 @@ module Host =
         let grantValidator = new CacheArtifactGrantValidator(serverUri, httpClient, Func<DateTimeOffset>(fun () -> DateTimeOffset.UtcNow))
         let coordinator = new CacheFillCoordinator(artifacts, processKey, serverUri, httpClient, maxConcurrentFills)
 
-        app.Lifetime.ApplicationStopped.Register (fun () ->
+        app.Lifetime.ApplicationStopped.Register(fun () ->
             (coordinator :> IDisposable).Dispose()
             (grantValidator :> IDisposable).Dispose()
             httpClient.Dispose()
@@ -163,30 +178,20 @@ module Host =
 
         app.MapGet(
             "/repositories/{repositoryId}/directory-version-zips/{directoryVersionId}",
-            Func<string, string, HttpContext, Threading.Tasks.Task<IResult>> (fun repositoryId directoryVersionId context ->
+            Func<string, string, HttpContext, Threading.Tasks.Task<IResult>>(fun repositoryId directoryVersionId context ->
                 task {
                     match Guid.TryParse(repositoryId), Guid.TryParse(directoryVersionId) with
                     | (true, _), (true, _) ->
                         let authorization = string context.Request.Headers.Authorization
                         let route = string context.Request.Path
 
-                        match! grantValidator.ValidateAsync(authorization, route) with
-                        | Error Unauthorized ->
-                            return problem StatusCodes.Status401Unauthorized "CacheArtifactGrantUnauthorized" "A valid Cache artifact grant is required."
-                        | Error Forbidden ->
-                            return
-                                problem StatusCodes.Status403Forbidden "CacheArtifactGrantForbidden" "The Cache artifact grant does not authorize this request."
-                        | Error ValidationKeyUnavailable ->
-                            return
-                                problem
-                                    StatusCodes.Status503ServiceUnavailable
-                                    "CacheArtifactGrantValidationKeyUnavailable"
-                                    "The Server validation key is unavailable."
-                        | Ok artifact ->
+                        let readZip artifact =
                             match CacheArtifactStore.locateForGet artifacts (tupleForArtifact artifact) with
-                            | Ok stream -> return Results.File(stream, "application/zip")
-                            | Error (Rejected message) -> return problem StatusCodes.Status400BadRequest "CacheRequestInvalid" message
-                            | Error _ -> return Results.NotFound()
+                            | Ok stream -> Results.File(stream, "application/zip")
+                            | Error(Rejected message) -> problem StatusCodes.Status400BadRequest "CacheRequestInvalid" message
+                            | Error _ -> Results.NotFound()
+
+                        return! authorizeZip grantValidator authorization route (Func<_, _>(readZip))
                     | _ -> return problem StatusCodes.Status400BadRequest "CacheRequestInvalid" "Repository and directory version identities must be GUIDs."
                 })
         )
@@ -194,38 +199,19 @@ module Host =
 
         app.MapPost(
             "/repositories/{repositoryId}/directory-version-zips/{directoryVersionId}/fill",
-            Func<string, string, CacheFillRequest, HttpContext, Threading.Tasks.Task<IResult>> (fun repositoryId directoryVersionId request context ->
+            Func<string, string, CacheFillRequest, HttpContext, Threading.Tasks.Task<IResult>>(fun repositoryId directoryVersionId request context ->
                 task {
                     if
                         not (fst (Guid.TryParse repositoryId))
                         || not (fst (Guid.TryParse directoryVersionId))
                     then
                         return problem StatusCodes.Status400BadRequest "CacheRequestInvalid" "Repository and directory version identities must be GUIDs."
-                    elif
-                        isNull (box request)
-                        || String.IsNullOrWhiteSpace(request.Permit)
-                    then
+                    elif isNull (box request) || String.IsNullOrWhiteSpace(request.Permit) then
                         return problem StatusCodes.Status400BadRequest "CachePermitInvalid" "A fill permit is required."
                     else
                         match! coordinator.Fill(repositoryId, directoryVersionId, request.Permit, context.RequestAborted) with
                         | Ok _ -> return Results.NoContent()
-                        | Error CapacityExceeded ->
-                            return problem StatusCodes.Status429TooManyRequests "CacheFillCapacityExceeded" "Distinct fill capacity is full."
-                        | Error TupleConflict ->
-                            return problem StatusCodes.Status409Conflict "CacheArtifactConflict" "A conflicting immutable tuple already owns this artifact."
-                        | Error CacheFillError.RecoveryRequired ->
-                            return
-                                problem
-                                    StatusCodes.Status409Conflict
-                                    "CacheRecoveryRequired"
-                                    "The Cache could not store the ZIP. Retry the request. If it still fails, check local Cache storage."
-                        | Error RedemptionFailed ->
-                            return problem StatusCodes.Status403Forbidden "CachePermitRedemptionFailed" "Grace Server rejected the fill permit."
-                        | Error SourceUnavailable ->
-                            return problem StatusCodes.Status503ServiceUnavailable "CacheSourceUnavailable" "The approved source is temporarily unavailable."
-                        | Error SourceFailed -> return problem StatusCodes.Status502BadGateway "CacheSourceFailed" "The approved source could not be read."
-                        | Error IntegrityFailed ->
-                            return problem StatusCodes.Status422UnprocessableEntity "CacheIntegrityFailed" "The approved source did not match its artifact."
+                        | Error failure -> return fillError failure
                 })
         )
         |> ignore
