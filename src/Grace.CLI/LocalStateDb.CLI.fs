@@ -4293,10 +4293,8 @@ module LocalStateDb =
     let private updateSavedBoundaryRoot (connection: SqliteConnection) (repositoryId: RepositoryId, branchId: BranchId, cursor: string) (status: GraceStatus) =
         use command = connection.CreateCommand()
 
-        command.CommandText <-
+        let matchingRoot =
             """
-            UPDATE remote_reference_boundaries
-               SET root_directory_version_id = $id, root_directory_sha256_hash = $sha, root_directory_blake3_hash = $blake, event_cursor = $cursor
              WHERE repository_id = $repository AND branch_id = $branch
                AND (root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash) =
                    (SELECT root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash FROM status_meta WHERE id = 1);
@@ -4307,8 +4305,6 @@ module LocalStateDb =
 
         command.Parameters.AddWithValue("$branch", branchId.ToString()) |> ignore
 
-        command.Parameters.AddWithValue("$cursor", cursor) |> ignore
-
         command.Parameters.AddWithValue("$id", status.RootDirectoryId.ToString())
         |> ignore
 
@@ -4318,7 +4314,29 @@ module LocalStateDb =
         command.Parameters.AddWithValue("$blake", getRootDirectoryBlake3Hash status)
         |> ignore
 
-        command.ExecuteNonQuery() |> ignore
+        // BEGIN IMMEDIATE keeps the matched row stable through the status write.
+        command.CommandText <-
+            "SELECT event_cursor, root_directory_version_id = $id AND root_directory_sha256_hash = $sha AND root_directory_blake3_hash = $blake FROM remote_reference_boundaries"
+            + matchingRoot
+
+        let advance =
+            use reader = command.ExecuteReader()
+
+            if reader.Read() then
+                match Grace.Shared.ReferenceCursor.parse (reader.GetString 0), Grace.Shared.ReferenceCursor.parse cursor with
+                | Ok previous, Ok saved when saved > previous -> true
+                | Ok _, Ok _ when reader.GetBoolean 1 -> false
+                | _ -> invalidOp "The Reference was created, but its replay cursor could not advance the local boundary. Local status was left unchanged."
+            else
+                false
+
+        if advance then
+            command.CommandText <-
+                "UPDATE remote_reference_boundaries SET root_directory_version_id = $id, root_directory_sha256_hash = $sha, root_directory_blake3_hash = $blake, event_cursor = $cursor"
+                + matchingRoot
+
+            command.Parameters.AddWithValue("$cursor", cursor) |> ignore
+            command.ExecuteNonQuery() |> ignore
 
     /// Applies an incremental status mutation, first checking the committed revision when one is expected.
     let private applyStatusIncrementalCore

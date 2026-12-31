@@ -544,7 +544,7 @@ module LocalStateDbTests =
 
 
     /// Reopen after each write to check scope, cursor advancement, stale revisions and transaction rollback.
-    [<TestCase("two"); TestCase("missing"); TestCase("mismatch"); TestCase("rollback"); TestCase("watch"); TestCase("noCursor")>]
+    [<TestCase("two"); TestCase("missing"); TestCase("mismatch"); TestCase("rollback"); TestCase("watch"); TestCase("noCursor"); TestCase("retry")>]
     [<Category("StoppedSave")>]
     let ``stopped Save commits only a matching boundary with status`` (scenario: string) =
         withTempDir (fun _ configuration ->
@@ -567,7 +567,7 @@ module LocalStateDbTests =
                         DirectoryId = status.RootDirectoryId
                         Sha256Hash = status.RootDirectorySha256Hash
                         Blake3Hash = status.RootDirectoryBlake3Hash
-                        EventCursor = "opaque"
+                        EventCursor = "reference-v1:2026-07-24T12:00:01Z"
                     }
 
                 let other = { boundaryFor initial with BranchId = Guid.NewGuid() }
@@ -586,7 +586,13 @@ module LocalStateDbTests =
 
                 for hash in [ "first"; "second" ] do
                     let! revision = LocalStateDb.readLocalStatusRevision path
-                    let saved = statusFor hash
+                    let saved = if scenario = "retry" then initial else statusFor hash
+
+                    let cursor =
+                        if scenario = "retry" then "reference-v1:2026-07-24T12:00:00.9Z"
+                        elif hash = "first" then "reference-v1:2026-07-24T12:00:01.1Z"
+                        else "reference-v1:2026-07-24T12:00:02Z"
+
                     let mutable expected = saved
 
                     if scenario = "watch" then
@@ -604,7 +610,7 @@ module LocalStateDbTests =
                     let response = GraceReturnValue.Create "saved" "synthetic"
 
                     if scenario <> "noCursor" then
-                        response.Properties.Add("ReferenceEventCursor", System.Text.Json.JsonSerializer.SerializeToElement($"cursor-{hash}"))
+                        response.Properties.Add("ReferenceEventCursor", System.Text.Json.JsonSerializer.SerializeToElement(cursor))
 
                     try
                         do! Branch.applyStoppedReferenceStatus path original.RepositoryId original.BranchId revision response saved directories Seq.empty
@@ -633,7 +639,7 @@ module LocalStateDbTests =
                     if scenario = "missing" then
                         Assert.That(stored.IsNone, Is.True)
                     elif scenario = "two" then
-                        Assert.That(stored, Is.EqualTo(Some { boundaryFor saved with EventCursor = $"cursor-{hash}" }))
+                        Assert.That(stored, Is.EqualTo(Some { boundaryFor saved with EventCursor = cursor }))
                     else
                         Assert.That(stored, Is.EqualTo(Some original))
             })
