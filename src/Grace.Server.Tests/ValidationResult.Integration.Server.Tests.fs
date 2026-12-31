@@ -256,6 +256,12 @@ type RequiredCallbackTests() =
                 Assert.That(saved.Output.Status, Is.EqualTo ValidationStatus.Pass)
                 let! recorded = resultIds repository promotion attempt
                 Assert.That(recorded, Is.EqualTo [| resultId |])
+                // Recording a Pass must leave the same attempt waiting for a manual Apply.
+                let! waiting = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionId branchId
+                Assert.That(waiting.Status, Is.EqualTo Grace.Types.PromotionSet.PromotionSetStatus.Ready)
+                Assert.That(waiting.StepsComputationAttempt, Is.EqualTo attempt)
+                let! unapplied = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                Assert.That(unapplied.LatestPromotion.ReferenceId, Is.EqualTo before.LatestPromotion.ReferenceId)
                 let! terminal = EventingIntegrationHelpers.applyVisiblePromotionSetAsync promotion
                 let! applied = BranchServerTestHelpers.getBranchAsync repositoryId branchId
                 Assert.That(applied.LatestPromotion.ReferenceId, Is.EqualTo terminal)

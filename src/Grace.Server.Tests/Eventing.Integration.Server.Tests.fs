@@ -201,7 +201,13 @@ module private EventingIntegrationHelpers =
             let repositoryId = repositoryIds[0]
             let apply = Parameters.PromotionSet.ApplyPromotionSetParameters()
             scopePromotionSet apply repositoryId promotionSetId
-            let! _ = postOkBodyAsync "/promotion-set/apply" apply
+            // An idempotent retry also returns 200. Identify the request that actually applied the set.
+            use request = new HttpRequestMessage(HttpMethod.Post, "/promotion-set/apply")
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, apply.CorrelationId)
+            request.Content <- createJsonContent apply
+            use! response = Client.SendAsync request
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
             let get = Parameters.PromotionSet.GetPromotionSetParameters()
             scopePromotionSet get repositoryId promotionSetId
@@ -221,7 +227,9 @@ module private EventingIntegrationHelpers =
                 (deserialize<GraceReturnValue<PromotionSetEvent array>> eventsBody).ReturnValue
                 |> Array.choose (fun promotionSetEvent ->
                     match promotionSetEvent.Event with
-                    | PromotionSetEventType.Applied terminalReferenceId -> Microsoft.FSharp.Core.Option.Some terminalReferenceId
+                    | PromotionSetEventType.Applied terminalReferenceId ->
+                        Assert.That(promotionSetEvent.Metadata.CorrelationId, Is.EqualTo apply.CorrelationId)
+                        Microsoft.FSharp.Core.Option.Some terminalReferenceId
                     | _ -> Microsoft.FSharp.Core.Option.None)
                 |> Array.exactlyOne
         }
