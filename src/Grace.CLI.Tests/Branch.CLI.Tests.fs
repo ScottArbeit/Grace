@@ -806,6 +806,8 @@ module BranchCommandTests =
                             elif line.Contains(" /fixture-container/target-object?sig=fake ") then
                                 beforeTargetBlobRead ()
                                 200, "application/octet-stream", targetBytes
+                            elif line.StartsWith("GET /healthz ", StringComparison.Ordinal) then
+                                200, "text/plain", Encoding.UTF8.GetBytes("Healthy")
                             elif line.Contains("/branch/Get ") then
                                 branchGetCount <- branchGetCount + 1
                                 200, "application/json", envelope (branchAtRead branchGetCount)
@@ -919,10 +921,109 @@ module BranchCommandTests =
 
         if not (child.WaitForExit(60000)) then
             child.Kill(true)
-            Assert.Fail("Switch or Diff timed out.")
+            Assert.Fail($"CLI timed out: {String.Join(' ', arguments)}")
 
         Assert.That(child.ExitCode, Is.Zero, output.Result + error.Result)
         output.Result
+
+    /// Run the three read-only scans against the same tracked edit, changing only the Repository's Library catalog.
+    let private checkCliScans hasLibrary =
+        let root = Directory.CreateTempSubdirectory("grace-scans-").FullName
+        let originalDir = Environment.CurrentDirectory
+        let originalParseResult = Services.parseResult
+
+        try
+            enterTempBranchSwitchRepo root
+            let config = Current()
+            config.OwnerId <- ownerId
+            config.OrganizationId <- organizationId
+            let child = switchFixtureDirectoryVersion config (Guid.NewGuid()) "vendor" [||] "vendor/private.bin" [| 1uy |]
+            let parent = switchFixtureDirectoryVersion config (Guid.NewGuid()) "." [| child |] "tracked.bin" [| 2uy |]
+
+            let status =
+                Branch.selectedReferenceTargetStatus GraceStatus.Default [| parent; child |]
+                |> Result.defaultWith invalidOp
+
+            (LocalStateDb.replaceStatusSnapshot config.GraceStatusFile status).GetAwaiter().GetResult()
+            |> ignore
+
+            let ordinary = Path.Combine(root, "tracked.bin")
+            File.WriteAllBytes(ordinary, [| 2uy |])
+            File.SetLastWriteTimeUtc(ordinary, parent.Files[0].LastWriteTimeUtc)
+            let vendor = Directory.CreateDirectory(Path.Combine(root, "vendor"))
+            let file = Path.Combine(vendor.FullName, "private.bin")
+            let edit = [| 3uy; 4uy; 5uy |]
+            File.WriteAllBytes(file, edit)
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-1.0))
+            let timestamp = File.GetLastWriteTimeUtc file
+            let libraries = if hasLibrary then [| "vendor" |] else [||]
+
+            withSwitchLoopback libraries (fun _ -> BranchDto.Default) ReferenceDto.Default [||] [||] [||] [||] ignore (fun uri requests _ _ ->
+                config.ServerUri <- uri
+                let path = Path.Combine(config.ConfigurationDirectory, Constants.GraceConfigFileName)
+                saveConfigFile path config
+
+                /// Require each fresh CLI process to load its own catalog and leave the file intact.
+                let read arguments =
+                    let first = requests.Count
+                    let output = runSwitchProcess config uri (Array.append arguments [| "--output"; "Json" |])
+
+                    let routes =
+                        requests
+                        |> Seq.skip first
+                        |> Seq.map (fun line -> line.Split(' ')[1])
+                        |> Seq.toArray
+
+                    TestContext.Out.WriteLine($"{String.Join(' ', arguments)} {String.Join(' ', routes)}")
+                    Assert.That(routes |> Array.filter ((=) "/libraries/catalog/get"), Has.Length.EqualTo 1)
+                    Assert.That(routes, Is.SubsetOf [| "/healthz"; "/libraries/catalog/get"; "/authenticate/oidc/config" |])
+                    Assert.That(File.ReadAllBytes file, Is.EqualTo edit)
+                    Assert.That(File.GetLastWriteTimeUtc file, Is.EqualTo timestamp)
+                    use document = JsonDocument.Parse output
+                    document.RootElement.GetProperty("ReturnValue").Clone()
+
+                let scan = read [| "maintenance"; "scan" |]
+
+                let paths =
+                    scan.GetProperty("Differences").EnumerateArray()
+                    |> Seq.map (fun item -> item.GetProperty("RelativePath").GetString())
+                    |> Seq.toArray
+
+                Assert.That(paths, Is.EqualTo(if hasLibrary then [||] else [| "vendor/private.bin" |]))
+
+                let report = read [| "doctor"; "--check"; "working-tree.scan" |]
+                let check = report.GetProperty("Checks").EnumerateArray() |> Seq.exactlyOne
+                Assert.That(check.GetProperty("Id").GetString(), Is.EqualTo "working-tree.scan")
+                let summary = check.GetProperty("Summary").GetString()
+
+                Assert.That(
+                    summary,
+                    Does.Contain(
+                        if hasLibrary then
+                            "Working tree matches"
+                        else
+                            "1 total, 0 added, 1 changed, 0 deleted"
+                    )
+                )
+
+                // Branch status scans locally for a filtered working copy.
+                config.FilteredReferenceId <- Guid.NewGuid()
+                saveConfigFile path config
+                let branch = read [| "branch"; "status" |]
+                Assert.That(branch.GetString(), Is.EqualTo(if hasLibrary then "No differences" else "vendor/private.bin")))
+        finally
+            resetConfiguration ()
+            Services.parseResult <- originalParseResult
+            Environment.CurrentDirectory <- originalDir
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+
+    /// The catalog excludes an edited file even though the previous local snapshot tracks it.
+    [<Test>]
+    let ``CLI scans omit a tracked Library edit`` () = checkCliScans true
+
+    /// A Repository with no Libraries still reports the same edit through all three commands.
+    [<Test>]
+    let ``CLI scans report a tracked edit without Libraries`` () = checkCliScans false
 
     /// A tracked Library file has local edits and different incoming bytes. Only the ordinary file may change.
     [<TestCase("--sha256-hash")>]
