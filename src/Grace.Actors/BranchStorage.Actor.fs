@@ -41,11 +41,11 @@ module internal BranchStorage =
 
     /// A null value still occupies a required field.
     let private requireFields (value: JsonElement) (names: string list) =
-        if value.ValueKind <> JsonValueKind.Object
-           || (value.EnumerateObject() |> Seq.length)
-              <> names.Length
-           || (names
-               |> List.exists (fun name -> not (fst (value.TryGetProperty name)))) then
+        if
+            value.ValueKind <> JsonValueKind.Object
+            || (value.EnumerateObject() |> Seq.length) <> names.Length
+            || (names |> List.exists (fun name -> not (fst (value.TryGetProperty name))))
+        then
             raise (JsonException("Missing or unknown Branch field."))
 
     /// Simple values use Grace's existing encodings. Case and metadata layouts are defined here.
@@ -62,32 +62,18 @@ module internal BranchStorage =
     let private validateReveal operationId all source =
         match all, source with
         | true, None when not (String.IsNullOrWhiteSpace operationId) -> ()
-        | false, Some id when
-            id <> Guid.Empty
-            && not (String.IsNullOrWhiteSpace operationId)
-            ->
-            ()
+        | false, Some id when id <> Guid.Empty && not (String.IsNullOrWhiteSpace operationId) -> ()
         | _ -> raise (JsonException("Invalid Revealed v1 selection."))
 
     /// Read the metadata shared by v1 cases. Property names inside Properties belong to the caller.
     let private readMetadata (value: JsonElement) : EventMetadata =
-        requireFields
-            value
-            [
-                "Timestamp"
-                "CorrelationId"
-                "Principal"
-                "ClientType"
-                "Properties"
-            ]
+        requireFields value [ "Timestamp"; "CorrelationId"; "Principal"; "ClientType"; "Properties" ]
 
         {
             Timestamp = read (value.GetProperty "Timestamp")
             CorrelationId = read (value.GetProperty "CorrelationId")
             Principal = read (value.GetProperty "Principal")
-            ClientType =
-                optional<string> (value.GetProperty "ClientType")
-                |> Option.map ClientType.CLI
+            ClientType = optional<string>(value.GetProperty "ClientType") |> Option.map ClientType.CLI
             Properties = read (value.GetProperty "Properties")
         }
 
@@ -137,13 +123,7 @@ module internal BranchStorage =
                     field "creatorUserId"
                 )
             | "revealed" ->
-                requireFields
-                    body
-                    [
-                        "operationId"
-                        "revealAllReferences"
-                        "sourceReferenceId"
-                    ]
+                requireFields body [ "operationId"; "revealAllReferences"; "sourceReferenceId" ]
 
                 let operation = field "operationId"
                 let all = field "revealAllReferences"
@@ -151,14 +131,7 @@ module internal BranchStorage =
                 validateReveal operation all source
                 Revealed(operation, all, source)
             | "logicalDeleted" ->
-                requireFields
-                    body
-                    [
-                        "force"
-                        "DeleteReason"
-                        "reassignedChildBranches"
-                        "childrenReassignedTo"
-                    ]
+                requireFields body [ "force"; "DeleteReason"; "reassignedChildBranches"; "childrenReassignedTo" ]
 
                 LogicalDeleted(field "force", field "DeleteReason", field "reassignedChildBranches", optional (body.GetProperty "childrenReassignedTo"))
             | "rebased" -> Rebased(read body)
@@ -209,18 +182,16 @@ module internal BranchStorage =
     /// Created carries the initial Reference as a string. Its v1 field names belong to Branch storage.
     /// Only the reducer and publication use the current domain encoding of that string.
     let private readInitialReference (json: string) : Grace.Types.Reference.ReferenceDto =
-        if isNull json then raise (JsonException("Missing initial Reference."))
+        if isNull json then
+            raise (JsonException("Missing initial Reference."))
+
         let value = JsonElement.Parse json
         checkNames value
 
         if value.ValueKind <> JsonValueKind.Object then
             raise (JsonException("Expected an initial Reference."))
 
-        let remaining =
-            HashSet<string>(
-                value.EnumerateObject()
-                |> Seq.map (fun property -> property.Name)
-            )
+        let remaining = HashSet<string>(value.EnumerateObject() |> Seq.map (fun property -> property.Name))
 
         /// Read one required v1 value without relying on domain record defaults.
         let field (name: string) =
@@ -267,7 +238,8 @@ module internal BranchStorage =
 
     /// Emit only present optional values, retaining the existing string-valued property.
     let private writeInitialReference (dto: Grace.Types.Reference.ReferenceDto) =
-        if isNull (box dto) then raise (JsonException("Null initial Reference."))
+        if isNull (box dto) then
+            raise (JsonException("Null initial Reference."))
 
         let values =
             [
@@ -287,15 +259,22 @@ module internal BranchStorage =
                 yield "Ownership", scalar dto.Ownership
                 yield "CreatedAt", scalar dto.CreatedAt
                 yield "DeleteReason", scalar dto.DeleteReason
-                if dto.CreatorUserId.IsSome then yield "CreatorUserId", scalar dto.CreatorUserId
+                if dto.CreatorUserId.IsSome then
+                    yield "CreatorUserId", scalar dto.CreatorUserId
                 if dto.LastRevealOperationId.IsSome then
                     yield "LastRevealOperationId", scalar dto.LastRevealOperationId
-                if dto.RevealedBy.IsSome then yield "RevealedBy", scalar dto.RevealedBy
-                if dto.RevealedAt.IsSome then yield "RevealedAt", scalar dto.RevealedAt
-                if dto.RevealReason.IsSome then yield "RevealReason", scalar dto.RevealReason
-                if dto.CreatedBy.IsSome then yield "CreatedBy", scalar dto.CreatedBy
-                if dto.UpdatedAt.IsSome then yield "UpdatedAt", scalar dto.UpdatedAt
-                if dto.DeletedAt.IsSome then yield "DeletedAt", scalar dto.DeletedAt
+                if dto.RevealedBy.IsSome then
+                    yield "RevealedBy", scalar dto.RevealedBy
+                if dto.RevealedAt.IsSome then
+                    yield "RevealedAt", scalar dto.RevealedAt
+                if dto.RevealReason.IsSome then
+                    yield "RevealReason", scalar dto.RevealReason
+                if dto.CreatedBy.IsSome then
+                    yield "CreatedBy", scalar dto.CreatedBy
+                if dto.UpdatedAt.IsSome then
+                    yield "UpdatedAt", scalar dto.UpdatedAt
+                if dto.DeletedAt.IsSome then
+                    yield "DeletedAt", scalar dto.DeletedAt
             ]
 
         (fields values).GetRawText()
@@ -309,8 +288,8 @@ module internal BranchStorage =
             |> readInitialReference
             |> Grace.Shared.Utilities.serialize
             |> Some
-        with
-        | :? JsonException -> None
+        with :? JsonException ->
+            None
 
     /// Replace only the nested representation. Leave the caller's metadata and the original JSON untouched.
     let private mapInitialReference event convert (metadata: EventMetadata) =
@@ -331,40 +310,64 @@ module internal BranchStorage =
 
         /// Reference-bearing cases share their argument layout.
         let reference name dto directory sha blake text =
-            fields [ name,
-                     fields [ "referenceDto", scalar dto
-                              "directoryVersionId", scalar directory
-                              "sha256Hash", scalar sha
-                              "blake3Hash", scalar blake
-                              "referenceText", scalar text ] ]
+            fields
+                [
+                    name,
+                    fields
+                        [
+                            "referenceDto", scalar dto
+                            "directoryVersionId", scalar directory
+                            "sha256Hash", scalar sha
+                            "blake3Hash", scalar blake
+                            "referenceText", scalar text
+                        ]
+                ]
 
         match event with
-        | Created (id, name, parent, basedOn, owner, organization, repository, permissions, visibility, ownership, creator) ->
-            fields [ "created",
-                     fields [ "branchId", scalar id
-                              "branchName", scalar name
-                              "parentBranchId", scalar parent
-                              "basedOn", scalar basedOn
-                              "ownerId", scalar owner
-                              "organizationId", scalar organization
-                              "repositoryId", scalar repository
-                              "initialPermissions", scalar permissions
-                              "visibility", scalar visibility
-                              "ownership", scalar ownership
-                              "creatorUserId", scalar creator ] ]
-        | Revealed (operation, all, source) ->
+        | Created(id, name, parent, basedOn, owner, organization, repository, permissions, visibility, ownership, creator) ->
+            fields
+                [
+                    "created",
+                    fields
+                        [
+                            "branchId", scalar id
+                            "branchName", scalar name
+                            "parentBranchId", scalar parent
+                            "basedOn", scalar basedOn
+                            "ownerId", scalar owner
+                            "organizationId", scalar organization
+                            "repositoryId", scalar repository
+                            "initialPermissions", scalar permissions
+                            "visibility", scalar visibility
+                            "ownership", scalar ownership
+                            "creatorUserId", scalar creator
+                        ]
+                ]
+        | Revealed(operation, all, source) ->
             validateReveal operation all source
 
-            fields [ "revealed",
-                     fields [ "operationId", scalar operation
-                              "revealAllReferences", scalar all
-                              "sourceReferenceId", scalar source ] ]
-        | LogicalDeleted (force, reason, reassign, parent) ->
-            fields [ "logicalDeleted",
-                     fields [ "force", scalar force
-                              "DeleteReason", scalar reason
-                              "reassignedChildBranches", scalar reassign
-                              "childrenReassignedTo", scalar parent ] ]
+            fields
+                [
+                    "revealed",
+                    fields
+                        [
+                            "operationId", scalar operation
+                            "revealAllReferences", scalar all
+                            "sourceReferenceId", scalar source
+                        ]
+                ]
+        | LogicalDeleted(force, reason, reassign, parent) ->
+            fields
+                [
+                    "logicalDeleted",
+                    fields
+                        [
+                            "force", scalar force
+                            "DeleteReason", scalar reason
+                            "reassignedChildBranches", scalar reassign
+                            "childrenReassignedTo", scalar parent
+                        ]
+                ]
         | Rebased id -> single "rebased" id
         | NameSet name -> single "nameSet" name
         | VisibilitySet visibility -> single "visibilitySet" visibility
@@ -379,13 +382,13 @@ module internal BranchStorage =
         | PromotionModeSet mode -> single "promotionModeSet" mode
         | ReferenceRemoved id -> single "referenceRemoved" id
         | ParentBranchUpdated id -> single "parentBranchUpdated" id
-        | Assigned (dto, directory, sha, blake, text) -> reference "assigned" dto directory sha blake text
-        | Promoted (dto, directory, sha, blake, text) -> reference "promoted" dto directory sha blake text
-        | Committed (dto, directory, sha, blake, text) -> reference "committed" dto directory sha blake text
-        | Checkpointed (dto, directory, sha, blake, text) -> reference "checkpointed" dto directory sha blake text
-        | Saved (dto, directory, sha, blake, text) -> reference "saved" dto directory sha blake text
-        | Tagged (dto, directory, sha, blake, text) -> reference "tagged" dto directory sha blake text
-        | ExternalCreated (dto, directory, sha, blake, text) -> reference "externalCreated" dto directory sha blake text
+        | Assigned(dto, directory, sha, blake, text) -> reference "assigned" dto directory sha blake text
+        | Promoted(dto, directory, sha, blake, text) -> reference "promoted" dto directory sha blake text
+        | Committed(dto, directory, sha, blake, text) -> reference "committed" dto directory sha blake text
+        | Checkpointed(dto, directory, sha, blake, text) -> reference "checkpointed" dto directory sha blake text
+        | Saved(dto, directory, sha, blake, text) -> reference "saved" dto directory sha blake text
+        | Tagged(dto, directory, sha, blake, text) -> reference "tagged" dto directory sha blake text
+        | ExternalCreated(dto, directory, sha, blake, text) -> reference "externalCreated" dto directory sha blake text
         | PhysicalDeleted -> scalar "physicalDeleted"
         | Undeleted -> scalar "undeleted"
 
@@ -407,10 +410,7 @@ module internal BranchStorage =
 
         let metadata =
             readMetadata (json.GetProperty "Metadata")
-            |> mapInitialReference
-                event
-                (readInitialReference
-                 >> Grace.Shared.Utilities.serialize)
+            |> mapInitialReference event (readInitialReference >> Grace.Shared.Utilities.serialize)
 
         { Event = event; Metadata = metadata }
 
@@ -418,29 +418,28 @@ module internal BranchStorage =
 
     /// Reject missing inputs before Create writes a Reference or deletion changes children, reminders or storage.
     let validateInputs command (metadata: EventMetadata) =
-        if isNull metadata.CorrelationId
-           || isNull metadata.Principal
-           || isNull metadata.Properties then
+        if
+            isNull metadata.CorrelationId
+            || isNull metadata.Principal
+            || isNull metadata.Properties
+        then
             raise (JsonException("Incomplete Branch metadata."))
 
         match metadata.ClientType with
-        | Some (ClientType.CLI version) when isNull version -> raise (JsonException("Null CLI version."))
+        | Some(ClientType.CLI version) when isNull version -> raise (JsonException("Null CLI version."))
         | _ -> ()
 
         match command with
-        | BranchCommand.Create (_, name, _, _, _, _, _, _, permissions, _, _, creator) when
-            isNull name
-            || isNull creator
-            || isNull permissions
-            ->
+        | BranchCommand.Create(_, name, _, _, _, _, _, _, permissions, _, _, creator) when isNull name || isNull creator || isNull permissions ->
             raise (JsonException("Incomplete Branch creation."))
-        | BranchCommand.DeleteLogical (_, null, _, _)
+        | BranchCommand.DeleteLogical(_, null, _, _)
         | BranchCommand.SetName null -> raise (JsonException("Null Branch command field."))
         | _ -> ()
 
     /// Validate the complete entry before mutating actor state. The Cosmos writer reuses this exact JSON.
     let private originalFor (saved: BranchEvent) =
-        if isNull (box saved) then raise (JsonException("Null Branch event."))
+        if isNull (box saved) then
+            raise (JsonException("Null Branch event."))
 
         originals.GetValue(
             saved,
@@ -461,19 +460,25 @@ module internal BranchStorage =
 
                 let client =
                     match metadata.ClientType with
-                    | Some (ClientType.CLI version) when isNull version -> raise (JsonException("Null CLI version."))
-                    | Some (ClientType.CLI version) -> scalar version
+                    | Some(ClientType.CLI version) when isNull version -> raise (JsonException("Null CLI version."))
+                    | Some(ClientType.CLI version) -> scalar version
                     | None -> scalar (null: string)
 
                 let json =
-                    fields [ "Revision", scalar 1
-                             "Event", writeCase entry.Event
-                             "Metadata",
-                             fields [ "Timestamp", scalar metadata.Timestamp
-                                      "CorrelationId", scalar metadata.CorrelationId
-                                      "Principal", scalar metadata.Principal
-                                      "ClientType", client
-                                      "Properties", scalar metadata.Properties ] ]
+                    fields
+                        [
+                            "Revision", scalar 1
+                            "Event", writeCase entry.Event
+                            "Metadata",
+                            fields
+                                [
+                                    "Timestamp", scalar metadata.Timestamp
+                                    "CorrelationId", scalar metadata.CorrelationId
+                                    "Principal", scalar metadata.Principal
+                                    "ClientType", client
+                                    "Properties", scalar metadata.Properties
+                                ]
+                        ]
 
                 decode json |> ignore
                 Original(json)
