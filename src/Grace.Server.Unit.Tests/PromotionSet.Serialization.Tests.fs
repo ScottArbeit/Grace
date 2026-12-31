@@ -112,6 +112,30 @@ type IFirstBlockedRepositoryActor =
 /// Exercises the PromotionSet Get response from event replay through Orleans and API serialization.
 type PromotionSetSerializationTests() =
 
+    /// A stored Blocked event keeps its conflict sample and the three distinct roots used in the comparison.
+    [<Test>]
+    member _.BlockedPromotionSetInputsSurviveGrainStorage() =
+        let inputs: Grace.Actors.PromotionSet.BlockedInputs = { Base = Guid.NewGuid(); Accumulated = Guid.NewGuid(); Incoming = Guid.NewGuid() }
+
+        let details: Grace.Actors.PromotionSet.BlockedDetails =
+            { StepId = Guid.NewGuid(); Paths = [ "src/conflict.fs" ]; TotalCount = 2; Inputs = System.Text.Json.Serialization.Skippable.Include inputs }
+
+        let blocked: Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+            {
+                Event = PromotionSetEventType.Blocked(BinaryConflictRequiresManualOverride, Option.None)
+                Metadata = EventMetadata.New "blocked-storage" "tester"
+                BlockedDetails = System.Text.Json.Serialization.Skippable.Include details
+            }
+
+        let loaded =
+            ActorTestHarness.toCosmosGrainDocument (ResizeArray([ blocked ]))
+            |> ActorTestHarness.fromCosmosGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>
+
+        Assert.That(loaded.Count, Is.EqualTo(1))
+        Assert.That(loaded[0].Event, Is.EqualTo(blocked.Event))
+        Assert.That(loaded[0].BlockedDetails, Is.EqualTo(blocked.BlockedDetails))
+        Assert.That(loaded[0].Metadata.CorrelationId, Is.EqualTo("blocked-storage"))
+
     /// Replacing the inputs clears computed roots from Get while GetEvents keeps the previous computation.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

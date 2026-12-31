@@ -673,6 +673,26 @@ type UploadSessionRestartActorTests() =
                 )
             })
 
+    /// The stored Started event keeps the configured pool, assigned Branch and complete upload descriptor.
+    [<Test>]
+    member _.UploadSessionStartSurvivesGrainStorage() =
+        let descriptor =
+            match start with
+            | UploadSessionCommand.Start value -> { value with BranchId = Some(Guid.NewGuid()) }
+            | _ -> failwith "Expected Start"
+
+        let started: UploadSessionEvent =
+            { Event = UploadSessionEventType.Started descriptor; Metadata = metadata "upload-storage" (Instant.FromUtc(2026, 12, 7, 9, 0)) }
+
+        let loaded =
+            ActorTestHarness.toCosmosGrainDocument (List<UploadSessionEvent>([ started ]))
+            |> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>>
+
+        Assert.That(loaded.Count, Is.EqualTo(1))
+        Assert.That(loaded[0].Event, Is.EqualTo(started.Event))
+        Assert.That(loaded[0].Metadata.CorrelationId, Is.EqualTo("upload-storage"))
+        Assert.That(loaded[0].Metadata.Timestamp, Is.EqualTo(started.Metadata.Timestamp))
+
     /// Rehydrate the Started event and retry its OperationId with a different or omitted Branch.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
