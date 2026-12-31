@@ -24135,6 +24135,63 @@ module WatchTests =
         ({ ReferenceId = referenceId; Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied; Decision = None }
         : Watch.CurrentBranchMaterializationCoordinatorOutcome)
 
+    /// An edit made as soon as Watch announces success must survive replay of the merged Save.
+    [<Test; Category("CurrentBranchCursorReplay")>]
+    let AutomaticRebaseImmediateEdit () =
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "local.txt")
+            File.WriteAllText(path, "original")
+            let merged = replayEvent "merged" 12
+            let other = { merged with Reference = { merged.Reference with ReferenceId = Guid.NewGuid() }; EventCursor = "earlier" }
+            let mutable boundary = replayBoundary "before"
+            let announcements = ResizeArray<string>()
+            use gate = new SemaphoreSlim(1, 1)
+
+            // This is the user's first opportunity to edit after the success message.
+            let completion =
+                Watch.AutomaticRebaseCompletion(fun () ->
+                    announcements.Add boundary.EventCursor
+                    File.WriteAllText(path, "later"))
+
+            let save = merged.Reference
+            completion.Record(save.RepositoryId, save.BranchId, save.ReferenceId)
+            let mutable blocked = true
+
+            let clients: Watch.CurrentBranchReferenceReplayClients =
+                {
+                    ReadBoundary = fun () -> Task.FromResult(Some boundary)
+                    ResolveMissingBoundary = fun _ -> failwith "Lost cursor"
+                    Replay =
+                        fun prior ->
+                            let events = if prior.EventCursor = "before" then [| other; merged |] else [| merged |]
+                            Task.FromResult(Ok(replayReturnValue prior events "through"))
+                    ProcessReference =
+                        fun payload _ ->
+                            if blocked && payload.ReferenceId = save.ReferenceId then
+                                Task.FromResult(
+                                    { appliedReplayOutcome payload.ReferenceId with
+                                        Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
+                                    }
+                                )
+                            else
+                                File.WriteAllText(path, "original")
+                                Task.FromResult(appliedReplayOutcome payload.ReferenceId)
+                    AcknowledgeCursor =
+                        fun prior reference cursor _ ->
+                            boundary <- { prior with EventCursor = cursor }
+                            Task.FromResult(boundary)
+                }
+
+            /// Replay the same interval after the local work that blocked it has drained.
+            let replay () = (Watch.replayCurrentBranchReferenceEventsWithClientsForWatchTests gate (completion.Observe clients) CancellationToken.None).Result
+
+            Assert.That((replay ()).Reason, Is.EqualTo Watch.CurrentBranchReferenceReplayOutcomeReason.EventNotAcknowledged)
+            Assert.That(announcements, Is.Empty)
+            blocked <- false
+            Assert.That((replay ()).ScannedThroughAcknowledged, Is.True)
+            Assert.That(announcements, Is.EquivalentTo [| "merged" |])
+            Assert.That(File.ReadAllText path, Is.EqualTo "later"))
+
     /// Creates a same-root coordinator outcome that acknowledges an event without materializing twice.
     let private sameRootReplayOutcome referenceId (payload: CurrentBranchReferenceNotification) : Watch.CurrentBranchMaterializationCoordinatorOutcome =
         ({

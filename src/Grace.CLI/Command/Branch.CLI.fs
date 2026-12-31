@@ -6366,7 +6366,7 @@ module Branch =
     let internal rebaseWith = rebaseWithInjection WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
     /// Binds the shared workflow to the configured Branch and the parent Promotion selected for this operation.
-    let rebaseHandler (graceIds: GraceIds) (graceStatus: GraceStatus) (referenceId: ReferenceId) =
+    let internal rebaseHandlerWithCompletion completed (graceIds: GraceIds) (graceStatus: GraceStatus) (referenceId: ReferenceId) =
         task {
             let correlationId = graceIds.CorrelationId
             let owner = graceIds.OwnerIdString
@@ -6483,12 +6483,19 @@ module Branch =
                             CreateSaveReference = fun root message -> save (Guid.NewGuid()) root message
                         }
 
+                    // A draft Save precedes application. Only the merged Save belongs to the completion message.
+                    let mutable mergedSave = None
+
+                    let saveMerged id root message =
+                        mergedSave <- Some(branch.RepositoryId, branch.BranchId, id)
+                        save id root message
+
                     let! result =
                         rebaseWith
                             operations
                             (fun id -> getSavedDirectoryVersionsForRootDirectory id correlationId)
                             download
-                            save
+                            saveMerged
                             record
                             referenceId
                             { branch with LatestReference = latest }
@@ -6498,7 +6505,7 @@ module Branch =
 
                     match result with
                     | Ok() ->
-                        AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
+                        completed mergedSave
                         return 0
                     | Error error ->
                         logToAnsiConsole Colors.Error error
@@ -6507,6 +6514,10 @@ module Branch =
                 logToAnsiConsole Colors.Error ex.Message
                 return -1
         }
+
+    /// Reports completion immediately for the standalone command, which has no Watch replay queue.
+    let rebaseHandler graceIds graceStatus referenceId =
+        rebaseHandlerWithCompletion (fun _ -> AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")) graceIds graceStatus referenceId
 
     /// Runs Rebase with the working directory's status and the caller's ReferenceId.
     type Rebase internal (run: GraceIds -> ParseResult -> Task<int>) =

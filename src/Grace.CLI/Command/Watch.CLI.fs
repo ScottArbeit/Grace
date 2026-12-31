@@ -7209,6 +7209,34 @@ module Watch =
                     -> Task<ReferenceMaterializationBoundaryDto>
         }
 
+    /// Keep the success message behind replay of the merged Save. The replay gate serializes both operations.
+    type internal AutomaticRebaseCompletion(announce: unit -> unit) =
+        let mutable pending: (RepositoryId * BranchId * ReferenceId) option = None
+
+        /// A later Rebase supersedes an announcement still waiting on its predecessor.
+        member _.Record(repositoryId, branchId, referenceId) = pending <- Some(repositoryId, branchId, referenceId)
+
+        /// A blocked or failed acknowledgement must leave the message pending for the next replay wake.
+        member _.Observe(clients: CurrentBranchReferenceReplayClients) =
+            { clients with
+                AcknowledgeCursor =
+                    fun prior reference cursor token ->
+                        task {
+                            let! accepted = clients.AcknowledgeCursor prior reference cursor token
+
+                            match reference with
+                            | Some save when
+                                save.ReferenceType = ReferenceType.Save
+                                && pending = Some(save.RepositoryId, save.BranchId, save.ReferenceId)
+                                ->
+                                pending <- None
+                                announce ()
+                            | _ -> ()
+
+                            return accepted
+                        }
+            }
+
     /// Reports whether the coordinator outcome permits the matching eligible event cursor to advance.
     let private currentBranchReplayEventReachedTerminalAcknowledgement (outcome: CurrentBranchMaterializationCoordinatorOutcome) =
         match outcome.Reason, outcome.Decision with
@@ -7867,6 +7895,7 @@ module Watch =
     /// asks for `replayBranchId`, the branch whose registration admitted the wake, when there is one; the call is not
     /// made when Watch's current branch is no longer that branch.
     let private replayCurrentBranchReferenceEventsWhile
+        (completion: AutomaticRebaseCompletion)
         (replayBranchId: BranchId option)
         (wakeStillCurrent: unit -> bool)
         (cancellationToken: CancellationToken)
@@ -7929,7 +7958,12 @@ module Watch =
                         AcknowledgeCursor = acknowledgeCurrentBranchReferenceReplayCursor
                     }
 
-                let! outcome = replayCurrentBranchReferenceEventsWithClients currentBranchReferenceReplayGate wakeStillCurrent clients cancellationToken
+                let! outcome =
+                    replayCurrentBranchReferenceEventsWithClients
+                        currentBranchReferenceReplayGate
+                        wakeStillCurrent
+                        (completion.Observe clients)
+                        cancellationToken
 
                 match outcome.Reason with
                 | CurrentBranchReferenceReplayOutcomeReason.WakeNoLongerCurrent ->
@@ -7949,8 +7983,8 @@ module Watch =
 
     /// Replays for a wake admitted by a completed SignalR registration, only while that registration is still current once
     /// the wake owns the replay gate.
-    let private replayCurrentBranchReferenceEvents (wake: SignalRBranchSubscriptionRefreshAuthority) (cancellationToken: CancellationToken) =
-        replayCurrentBranchReferenceEventsWhile (Some wake.BranchId) (fun () -> signalRReplayWakeStillCurrent wake) cancellationToken
+    let private replayCurrentBranchReferenceEvents completion (wake: SignalRBranchSubscriptionRefreshAuthority) (cancellationToken: CancellationToken) =
+        replayCurrentBranchReferenceEventsWhile completion (Some wake.BranchId) (fun () -> signalRReplayWakeStillCurrent wake) cancellationToken
 
     /// Keep the transition and marker callbacks registered only for the lifetime of this Watch command.
     let internal registerTransitionReplay (token: CancellationToken) replay =
@@ -7965,8 +7999,8 @@ module Watch =
         }
 
     /// The production transition and marker replay wake, admitted by a completed SignalR registration.
-    let private requestRegisteredCurrentBranchReplay cancellationToken =
-        replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken)
+    let private requestRegisteredCurrentBranchReplay completion cancellationToken =
+        replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents completion wake cancellationToken)
         |> ignore
 
     /// Installs a deterministic cursor-replay wake used by marker and transition tests.
@@ -7987,7 +8021,7 @@ module Watch =
 
     /// Runs the composed production missing-boundary, SDK replay, materialization, and cursor-acknowledgement path for hosted acceptance tests.
     let internal replayCurrentBranchReferenceEventsForHostedTests cancellationToken =
-        replayCurrentBranchReferenceEventsWhile None (fun () -> true) cancellationToken
+        replayCurrentBranchReferenceEventsWhile (AutomaticRebaseCompletion(ignore)) None (fun () -> true) cancellationToken
 
     /// Exposes same-branch Reference notification identity matching to Watch tests without opening a HubConnection.
     let internal currentBranchReferenceNotificationTargetsCurrentBranchForWatchTests payload = currentBranchReferenceNotificationTargetsCurrentBranch payload
@@ -10290,7 +10324,10 @@ module Watch =
                     configureLocalObservationCandidateScheduler liveLocalObservationQuietWindow
                     setLocalObservationCandidateSchedulingActive true
 
-                    use transitionReplay = registerTransitionReplay cancellationToken requestRegisteredCurrentBranchReplay
+                    let announce () = AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
+                    let completion = AutomaticRebaseCompletion(announce)
+                    let replayCurrentBranchReferenceEvents = replayCurrentBranchReferenceEvents completion
+                    use transitionReplay = registerTransitionReplay cancellationToken (requestRegisteredCurrentBranchReplay completion)
 
                     // Create the FileSystemWatcher, but don't enable it yet.
                     use rootDirectoryFileSystemWatcher = createFileSystemWatcher operationalConfiguration.RootDirectory
@@ -10475,12 +10512,29 @@ module Watch =
                                         task {
                                             let referenceId = ReferenceId.NewGuid()
 
-                                            let! result = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
+                                            // A notification can arrive before Branch.Save returns. Hold replay until
+                                            // the successful Rebase has identified its merged Save, including BasedOn.
+                                            do! currentBranchReferenceReplayGate.WaitAsync(cancellationToken)
 
-                                            if result <> 0 then
-                                                logToAnsiConsole
-                                                    Colors.Error
-                                                    "Automatic rebase failed. Watch will continue without retrying this notification."
+                                            try
+                                                let completed =
+                                                    function
+                                                    | Some identity -> completion.Record identity
+                                                    | None -> announce ()
+
+                                                let! result =
+                                                    Branch.rebaseHandlerWithCompletion
+                                                        completed
+                                                        (parseResult |> getNormalizedIdsAndNames)
+                                                        currentStatus
+                                                        referenceId
+
+                                                if result <> 0 then
+                                                    logToAnsiConsole
+                                                        Colors.Error
+                                                        "Automatic rebase failed. Watch will continue without retrying this notification."
+                                            finally
+                                                currentBranchReferenceReplayGate.Release() |> ignore
                                         })
                                     envelope)
                                 :> Task
