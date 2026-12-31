@@ -1102,6 +1102,8 @@ module LibrarySynchronizationWindowsServerTests =
                 Grace.CLI.Services.parseResult <- originalParseResult
                 Environment.CurrentDirectory <- originalDirectory
                 resetConfiguration ()
+                // Release the pooled handle from readGraceStatusFile before Windows deletes the working copy.
+                SqliteConnection.ClearAllPools()
                 Directory.Delete(root, true)
         }
 
