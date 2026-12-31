@@ -599,11 +599,12 @@ module Program =
 
         addEnvironmentVariables builder
 
+    /// Adds the user secrets file for Grace Server's own user secrets ID. The type names the assembly that holds the ID.
+    /// Without it, .NET looks in its own core library and silently loads nothing.
+    let internal addUserSecrets (builder: IConfigurationBuilder) = builder.AddUserSecrets<Application.Startup>()
+
     /// Builds the configuration Grace Server starts with, from the real user secrets and environment variables.
     let private buildConfiguration (environment: string) =
-        // The type names the assembly that holds the user secrets ID. Without it, .NET looks in its own core library and
-        // silently loads nothing.
-        let addUserSecrets (builder: IConfigurationBuilder) = builder.AddUserSecrets<Application.Startup>()
         let addEnvironmentVariables (builder: IConfigurationBuilder) = builder.AddEnvironmentVariables()
 
         let builder = addConfigurationSources addUserSecrets addEnvironmentVariables environment (ConfigurationBuilder())
