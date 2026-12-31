@@ -2957,23 +2957,28 @@ module HelpDoesNotReadConfigTests =
             assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
             |> should equal "The command failed.")
 
-    /// A message that looks like help doesn't skip the configuration check, so the command doesn't run without a repository.
+    /// An option's value that looks like help doesn't skip the configuration check, so the command doesn't run without a
+    /// repository.
     [<TestCase("", "commit|-m|-h")>]
     [<TestCase("", "commit|--message|--help")>]
     [<TestCase("-m", "commit|@|--Help")>]
+    [<TestCase("", "commit|-m|text|-o|-h")>]
     let ``a message that looks like help still needs a repository configuration`` (contents: string) (typed: string) =
         withTempDir (fun root ->
             let exitCode, _, _, handlerCalls = runWithResponseFile (fun _ -> 0) root contents typed
             handlerCalls |> should equal 0
             exitCode |> should equal -1)
 
-    /// A real request for help still prints help without running the command, even beside a message that looks like help.
+    /// A real request for help still prints help without running the command, even beside a message that looks like help. So does
+    /// help text that the parser took as a value, when the arguments have a parse error.
     [<TestCase("", "commit|-h", 0)>]
     [<TestCase("", "commit|-m|text|--help", 0)>]
     [<TestCase("", "commit|-m|-h|--help", 0)>]
     [<TestCase("-m", "commit|@|-h|-h", 0)>]
     [<TestCase("--help", "commit|@", 0)>]
     [<TestCase("", "repository|set-record-saves|--record-saves|--help", 1)>]
+    [<TestCase("", "branch|get-commits|--max-count|--help", 1)>]
+    [<TestCase("", "commit|-m|-h|--bogus", 1)>]
     let ``a request for help never runs the command`` (contents: string) (typed: string) (expectedExitCode: int) =
         withTempDir (fun root ->
             let exitCode, standardOut, _, handlerCalls = runWithResponseFile (fun _ -> 0) root contents typed

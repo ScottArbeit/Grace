@@ -451,8 +451,7 @@ module GraceCommand =
                 tryFindAwaitingOption takesArgument tryFind args[index - 1]
                 |> Option.filter (fun _ -> tryFindValueOwner ignoreCase scopes args (index - 1) |> Option.isNone)
 
-    /// Removes text such as the `-oJson` in `-m -oJson`, or the `-h` in `-m -h`, which looks like a request for JSON or help but
-    /// is another option's value.
+    /// Removes text such as the `-oJson` in `-m -oJson`, which looks like a request for JSON but is another option's value.
     ///
     /// A bare `--output`, `-o` or `--select` stays. After an option whose value was left out, as in `--source --output Json`,
     /// the parser takes that name as the value, but the caller still asked for JSON. The value of `--output` stays too.
@@ -1685,11 +1684,11 @@ module GraceCommand =
                         | :? FeedbackSection as feedback -> Some feedback.HelpAction
                         | _ -> None
 
-                    // The parser can reject a help option, as in `--record-saves --help`, so look for the text too. Text such
-                    // as the `-h` in `-m -h` is an option's value, and that command runs as usual.
+                    // A parse error can hide a request for help, as in `--record-saves --help`, so look for the text then. Without
+                    // an error the parser has already found any request, and text such as the `-h` in `-m -h` is an option's value.
                     let hasHelpToken =
-                        withoutOptionLikeValues expandedArgv parseResult
-                        |> Array.exists helpOptions.Contains
+                        parseResult.Errors.Count > 0
+                        && ArgumentText.beforeSeparator expandedArgv |> Array.exists helpOptions.Contains
 
                     let isHelpRequest = helpAction.IsSome || args.Length = 0 || hasHelpToken
 
