@@ -2115,6 +2115,10 @@ module AspireTestHost =
                     match contributorOwnedWorkEnabledAtStart with
                     | Some enabled -> context.EnvironmentVariables[name] <- (if enabled then "true" else "false")
                     | None -> context.EnvironmentVariables.Remove(name) |> ignore)
+                // Leave the Diff container unnamed, so hosted tests use Grace.Server's default.
+                .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
+                    context.EnvironmentVariables.Remove(Constants.EnvironmentVariables.DiffContainerName)
+                    |> ignore)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
@@ -2187,6 +2191,9 @@ module AspireTestHost =
 
             if not (String.Equals(injectedDescriptionClearPreAppendTestGatePort, string descriptionClearPreAppendTestGatePort, StringComparison.Ordinal)) then
                 invalidOp "The Grace.Server test resource did not retain its generated description-clear test gate port."
+
+            if env.ContainsKey Constants.EnvironmentVariables.DiffContainerName then
+                invalidOp "The Grace.Server test resource names a Diff container, so no hosted test would check the default."
 
             for line in FixtureDiagnostics.describeStartupEnvironment env do
                 Console.WriteLine(line)
