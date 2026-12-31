@@ -698,11 +698,15 @@ module JsonOutputRequestTests =
     [<TestCase("-m -o:Json", true)>]
     [<TestCase("-t -OJson", false)>]
     [<TestCase("-t -oJson", true)>]
+    [<TestCase("--required-flag -oJson", true)>]
+    [<TestCase("--optional-flag -OJson", true)>]
     let ``message text that looks like an output option is not a Json request`` (typed: string) (expected: bool) =
         let root, _ = syntheticRoot ()
         root.Options.Add(Option<string>(OptionName.Select))
         root.Options.Add(Option<bool>("--include-deleted", [| "-d" |]))
         root.Options.Add(Option<string>("--tag", [| "-t" |], Arity = ArgumentArity.ZeroOrOne))
+        root.Options.Add(Option<System.Nullable<bool>>("--required-flag", Arity = ArgumentArity.ExactlyOne))
+        root.Options.Add(Option<System.Nullable<bool>>("--optional-flag"))
         let args = [| "--bogus"; yield! typed.Split(' ') |]
         let parsed = root.Parse(args)
         Assert.That(parsed.Errors, Is.Not.Empty)

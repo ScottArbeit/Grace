@@ -2466,11 +2466,12 @@ module HelpDoesNotReadConfigTests =
             GraceCommand.requestsJsonErrors args args parsed |> should equal expectJson)
 
     /// A failure outside dispatch must not add exception details to a response-file selection.
-    [<Test>]
-    let ``response file selection reports an ordinary failure after parsing`` () =
+    [<TestCase("Count")>]
+    [<TestCase("-oJson")>]
+    let ``response file selection reports an ordinary failure after parsing`` (selection: string) =
         withTempDir (fun root ->
             let responseFile = Path.Combine(root, "selection.rsp")
-            File.WriteAllLines(responseFile, [| "--select"; "Count" |])
+            File.WriteAllLines(responseFile, [| "--select"; selection |])
 
             let args =
                 [|
@@ -2488,7 +2489,7 @@ module HelpDoesNotReadConfigTests =
                     "alias"
                     "list"
                     "--select"
-                    "Count"
+                    selection
                     "--source"
                     "-oJson"
                     "--correlation-id"

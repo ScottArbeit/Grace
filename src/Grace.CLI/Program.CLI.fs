@@ -363,9 +363,14 @@ module GraceCommand =
             Seq.append [ option.Name ] option.Aliases
             |> Seq.exists (fun declared -> declared.Equals(name, comparison)))
 
-    /// Checks if an option takes the next argument as its value even when that argument is an option's name. An
-    /// `Option<bool>` never does.
-    let private requiresValue (option: Option) = option.Arity.MinimumNumberOfValues > 0 && option.ValueType <> typeof<bool>
+    /// Checks if an option can take any text as its value. A true/false option takes only `true` or `false`.
+    let private takesText (option: Option) =
+        option.Arity.MaximumNumberOfValues > 0
+        && option.ValueType <> typeof<bool>
+        && option.ValueType <> typeof<Nullable<bool>>
+
+    /// Checks if an option takes the next argument as its value even when that argument is an option's name.
+    let private requiresValue (option: Option) = option.Arity.MinimumNumberOfValues > 0 && takesText option
 
     /// Finds the option at the end of an argument, if it takes the next argument as its value. The argument can be `-m`,
     /// `--message=`, or `-fm` for `-f -m`.
@@ -436,8 +441,7 @@ module GraceCommand =
             /// Checks if an option takes this argument. One whose value is optional takes only text that isn't an option.
             let takesArgument (option: Option) =
                 requiresValue option
-                || option.Arity.MaximumNumberOfValues > 0
-                   && option.ValueType <> typeof<bool>
+                || takesText option
                    && (tryFind arg).IsNone
                    && not (arg.Length > 2 && arg[0] = '-' && arg[1] <> '-' && (tryFind arg[..1]).IsSome)
 
@@ -468,44 +472,43 @@ module GraceCommand =
                |> Option.forall (fun owner -> owner.Name = OptionName.Output))
         |> Array.map snd
 
-    /// The text check also covers malformed input, directly typed --select and failures before parsing finishes. Once
-    /// parsing finishes, it skips text that the parser gave to another option.
-    let private requestsJsonOutput (args: string array) (parseResult: ParseResult) =
-        let options = if isNull parseResult then args else withoutOptionLikeValues args parseResult
-
-        if ArgumentText.requestsJson options then
-            true
-        elif isNull parseResult then
-            false
-        else
-            match Services.getResultByName parseResult OptionName.Output with
-            | null -> false
-            | output ->
-                output.Tokens
-                |> Seq.exists (fun token -> token.Value.Equals("Json", StringComparison.OrdinalIgnoreCase))
-
     /// Chooses how to report an error. `expandedArgs` holds the typed arguments with response files expanded. It shows which
     /// text is an option's value, and the typed ones show whether `--select` came only from a file.
     ///
-    /// The parsed option is present even when the response file omits its value.
-    let private errorOutput (typedArgs: string array) (expandedArgs: string array) parseResult =
+    /// The text check also covers malformed input, directly typed --select and failures before parsing finishes. Once
+    /// parsing finishes, it skips text that the parser gave to another option. The parsed `--select` is present even when the
+    /// response file omits its value.
+    let private errorOutput (typedArgs: string array) (expandedArgs: string array) (parseResult: ParseResult) =
         /// Checks if an argument is `--select`, with or without text attached.
         let isSelect (arg: string) =
             arg.Equals(OptionName.Select, StringComparison.OrdinalIgnoreCase)
             || arg.StartsWith($"{OptionName.Select}=", StringComparison.OrdinalIgnoreCase)
             || arg.StartsWith($"{OptionName.Select}:", StringComparison.OrdinalIgnoreCase)
 
-        let args =
-            if ArgumentText.beforeSeparator typedArgs |> Array.exists isSelect then
+        let selectIsTyped = ArgumentText.beforeSeparator typedArgs |> Array.exists isSelect
+
+        let options =
+            if isNull parseResult then
                 expandedArgs
             else
-                // Keep the positions, because an option's value is found by the argument before it.
-                expandedArgs
-                |> Array.map (fun arg -> if isSelect arg then String.Empty else arg)
+                withoutOptionLikeValues expandedArgs parseResult
+            |> Array.filter (fun arg -> selectIsTyped || not (isSelect arg))
 
-        if requestsJsonOutput args parseResult then
+        /// Checks if the parser gave `Json` to `--output`.
+        let parsedJson () =
+            match Services.getResultByName parseResult OptionName.Output with
+            | null -> false
+            | output ->
+                output.Tokens
+                |> Seq.exists (fun token -> token.Value.Equals("Json", StringComparison.OrdinalIgnoreCase))
+
+        if ArgumentText.requestsJson options then
             RequestedJson
-        elif not (isNull parseResult) && not (isNull (parseResult.GetResult(Options.select))) then
+        elif isNull parseResult then
+            TextErrors
+        elif parsedJson () then
+            RequestedJson
+        elif not (isNull (parseResult.GetResult(Options.select))) then
             ResponseFileSelection
         else
             TextErrors
