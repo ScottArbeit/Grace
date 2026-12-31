@@ -394,73 +394,85 @@ type RetireOnFailedSaveSiloTests() =
             try
                 let timeout = TimeSpan.FromMinutes 2.0
                 use! first = InProcessSilo.Start(timeout, configure = configure)
-                use! second = InProcessSilo.Start(timeout, first, configure = configure)
-                let addresses = [| first.Address; second.Address |]
-                use ready = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-
-                while not (first.KnownSilos.SetEquals addresses && second.KnownSilos.SetEquals addresses) do
-                    do! Task.Delay(50, ready.Token)
 
                 do!
                     ActorTestHarness.withActorContext first.GrainFactory (fun () ->
                         task {
                             // Raw grain factories keep the callers on separate silos. Supply the partition that ActorProxy normally sets.
-                            let repositoryId = Guid.NewGuid()
-                            RequestContext.Set(nameof RepositoryId, repositoryId)
+                            RequestContext.Set(nameof RepositoryId, Guid.NewGuid())
+                            let pending = ResizeArray<string * NextCosmosWrite * Guid * FailedSaveCase>()
+                            let calls = ConcurrentDictionary<GrainId, ConcurrentQueue<SiloAddress>>()
+
+                            InProcessSilo.Incoming <-
+                                Func<_, _>(fun context ->
+                                    match calls.TryGetValue context.TargetId with
+                                    | true, received -> received.Enqueue context.TargetContext.Address.SiloAddress
+                                    | _ -> ()
+
+                                    previousIncoming.Invoke context)
 
                             for kind in [ "Review"; "ValidationResult"; "ValidationSet"; "ApprovalRequest" ] do
                                 for failure in [ RefuseOnce; LoseReplyOnce ] do
                                     let id = Guid.NewGuid()
                                     let writer = caseFor first kind id
-                                    let reader = caseFor second kind id
-                                    let calls = ConcurrentQueue<SiloAddress>()
-
-                                    InProcessSilo.Incoming <-
-                                        Func<_, _>(fun context ->
-                                            if context.TargetId = writer.GrainId then
-                                                calls.Enqueue context.TargetContext.Address.SiloAddress
-
-                                            previousIncoming.Invoke context)
-
+                                    calls[writer.GrainId] <- ConcurrentQueue()
                                     let label = $"{kind} {failure}"
                                     container.Next <- failure
-                                    let! failed = ColdGrainPlacement.onSilo first.Address (fun () -> writer.Send "first")
+                                    let! failed = writer.Send "first"
                                     assertFailed label failed
                                     assertSame Save container.Next $"{label} must reach storage."
+                                    pending.Add(kind, failure, id, writer)
 
-                                    // A failed command can return while Orleans is still unregistering the old activation.
-                                    // Only observe retirement. Requesting it here would mask a missing wrapper.
-                                    let management = first.GrainFactory.GetGrain<IManagementGrain> 0L
-                                    let elapsed = Diagnostics.Stopwatch.StartNew()
-                                    let mutable active = true
+                            // Observe retirement without requesting it. A new caller must not inherit an old routing entry.
+                            let management = first.GrainFactory.GetGrain<IManagementGrain> 0L
+                            let elapsed = Diagnostics.Stopwatch.StartNew()
+                            let mutable active = true
 
-                                    while active do
-                                        let! rows = management.GetDetailedGrainStatistics(null, addresses)
-                                        active <- rows |> Array.exists (fun row -> row.GrainId = writer.GrainId)
+                            while active do
+                                let! rows = management.GetDetailedGrainStatistics(null, [| first.Address |])
+                                active <- rows |> Array.exists (fun row -> calls.ContainsKey row.GrainId)
 
-                                        if active then
-                                            if elapsed.Elapsed > TimeSpan.FromSeconds 15. then
-                                                Assert.Fail $"{label} did not retire the original activation."
+                                if active then
+                                    if elapsed.Elapsed > TimeSpan.FromSeconds 15. then
+                                        Assert.Fail "The storage wrapper did not retire all failed activations."
 
-                                            do! Task.Delay 50
+                                    do! Task.Delay 50
 
-                                    let! recovered = ColdGrainPlacement.onSilo second.Address reader.Read
-                                    assertSame (List.ofArray addresses) (List.ofSeq calls) $"{label} must reload on the other silo."
-                                    let expected = if failure = RefuseOnce then [] else [ "first" ]
-                                    assertSame expected recovered $"{label} must reflect the saved events."
+                            use! second = InProcessSilo.Start(timeout, first, configure = configure)
+                            let addresses = [| first.Address; second.Address |]
+                            use ready = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
 
-                                    if failure = RefuseOnce then
-                                        let before = container.Writes
-                                        let! retry = writer.Send "first"
-                                        assertSucceeded $"{label} must accept the same CorrelationId." retry
-                                        assertSame (before + 1) container.Writes $"{label} must write once on retry."
-                                        let! saved = reader.Read()
-                                        assertSame [ "first" ] saved $"{label} must appear once after retry."
-                                    elif kind = "Review" then
-                                        let! next = reader.Send "next"
-                                        assertSucceeded $"{label} must save with the reloaded ETag." next
-                                        let! saved = reader.Read()
-                                        assertSame [ "first"; "next" ] (List.sort saved) $"{label} must preserve both checkpoints."
+                            for silo in [ first; second ] do
+                                let cluster = silo.GrainFactory.GetGrain<IManagementGrain> 0L
+                                let mutable joined = false
+
+                                while not joined do
+                                    let! hosts = cluster.GetHosts true
+                                    joined <- HashSet(hosts.Keys).SetEquals addresses && silo.KnownSilos.SetEquals addresses
+
+                                    if not joined then
+                                        do! Task.Delay(50, ready.Token)
+
+                            for kind, failure, id, writer in pending do
+                                let label = $"{kind} {failure}"
+                                let reader = caseFor second kind id
+                                let! recovered = ColdGrainPlacement.onSilo second.Address reader.Read
+                                assertSame (List.ofArray addresses) (List.ofSeq calls[writer.GrainId]) $"{label} must reload on the other silo."
+                                let expected = if failure = RefuseOnce then [] else [ "first" ]
+                                assertSame expected recovered $"{label} must reflect the saved events."
+
+                                if failure = RefuseOnce then
+                                    let before = container.Writes
+                                    let! retry = writer.Send "first"
+                                    assertSucceeded $"{label} must accept the same CorrelationId." retry
+                                    assertSame (before + 1) container.Writes $"{label} must write once on retry."
+                                    let! saved = reader.Read()
+                                    assertSame [ "first" ] saved $"{label} must appear once after retry."
+                                elif kind = "Review" then
+                                    let! next = reader.Send "next"
+                                    assertSucceeded $"{label} must save with the reloaded ETag." next
+                                    let! saved = reader.Read()
+                                    assertSame [ "first"; "next" ] (List.sort saved) $"{label} must preserve both checkpoints."
                         })
             finally
                 InProcessSilo.Incoming <- previousIncoming
