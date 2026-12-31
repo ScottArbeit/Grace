@@ -1629,16 +1629,25 @@ module HelpDoesNotReadConfigTests =
         document.RootElement.GetProperty("Error").GetString()
         |> should equal "Limit must be positive."
 
-    /// Deny reads of valid settings while the CLI runs. Windows still allows a mistaken overwrite.
-    [<TestCase("on", "Normal")>]
-    [<TestCase("off", "Normal")>]
-    [<TestCase("on", "Json")>]
-    [<TestCase("off", "Json")>]
-    let ``history reports a locked user configuration without replacing settings`` (command: string, outputMode: string) =
+    /// Run the CLI with malformed JSON or a read lock and check that neither failure replaces the settings.
+    [<TestCase("on", "Normal", "malformed")>]
+    [<TestCase("off", "Normal", "malformed")>]
+    [<TestCase("on", "Normal", "locked")>]
+    [<TestCase("off", "Normal", "locked")>]
+    [<TestCase("on", "Json", "locked")>]
+    [<TestCase("off", "Json", "locked")>]
+    let ``history reports unreadable user settings without replacing the file`` (command: string, outputMode: string, problem: string) =
         withTempDir (fun root ->
             TestUserDirectory.using root (fun () ->
                 let path = Path.Combine(root, "userconfig.json")
-                let original = System.Text.Encoding.UTF8.GetBytes("""{"History":{"MaxEntries":37,"Enabled":true}}""")
+
+                let contents =
+                    match problem with
+                    | "malformed" -> """{"History":{"MaxEntries":37,"Enabled":flase}}"""
+                    | "locked" -> """{"History":{"MaxEntries":37,"Enabled":true}}"""
+                    | _ -> invalidArg (nameof problem) problem
+
+                let original = System.Text.Encoding.UTF8.GetBytes(contents)
                 File.WriteAllBytes(path, original)
 
                 let startInfo =
@@ -1680,8 +1689,14 @@ module HelpDoesNotReadConfigTests =
                 TestUserDirectory.addTo startInfo
 
                 let exitCode, stdout, stderr =
-                    let share = if OperatingSystem.IsWindows() then FileShare.Write else FileShare.None
-                    use held = new FileStream(path, FileMode.Open, FileAccess.Read, share)
+                    // Windows can deny reads while still allowing a mistaken overwrite.
+                    use held =
+                        if problem = "locked" then
+                            let share = if OperatingSystem.IsWindows() then FileShare.Write else FileShare.None
+                            new FileStream(path, FileMode.Open, FileAccess.Read, share)
+                        else
+                            null
+
                     use cli = Diagnostics.Process.Start(startInfo)
                     let output = cli.StandardOutput.ReadToEndAsync()
                     let error = cli.StandardError.ReadToEndAsync()
