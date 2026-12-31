@@ -79,6 +79,11 @@ module ValidationSet =
                         )
             }
 
+        /// The next caller may select a different Repository partition. Retire only a genuinely empty activation.
+        member private this.DeactivateIfUnsaved() =
+            if not state.RecordExists && state.State.Count = 0 then
+                this.DeactivateOnIdle()
+
         interface IValidationSetActor with
             /// Reports whether this ValidationSet actor has persisted state.
             member this.Exists correlationId = not <| validationSet.ValidationSetId.Equals(ValidationSetId.Empty) |> returnTask
@@ -89,6 +94,7 @@ module ValidationSet =
             /// Returns the current ValidationSet actor state snapshot.
             member this.Get correlationId =
                 if validationSet.ValidationSetId = ValidationSetId.Empty then
+                    this.DeactivateIfUnsaved()
                     Option.None
                 else
                     Some validationSet
@@ -109,6 +115,8 @@ module ValidationSet =
                             validationSet.ValidationSetId = ValidationSetId.Empty
                             || validationSet.RepositoryId <> getRepositoryId ()
                             ->
+                            this.DeactivateIfUnsaved()
+
                             return
                                 Error(
                                     GraceError.Create

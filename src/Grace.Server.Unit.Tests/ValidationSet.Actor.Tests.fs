@@ -18,12 +18,18 @@ open System.Threading
 open System.Threading.Tasks
 
 /// Holds a ValidationSet actor's events in memory, and counts the writes the actor asks for.
-type ValidationSetTestState(stored: seq<ValidationSetEvent>) =
+type ValidationSetTestState(stored: seq<ValidationSetEvent>, ?savedEmptyRecord: bool) =
     let storedEvents = List<ValidationSetEvent>(stored)
     let mutable activationEvents = List<ValidationSetEvent>(storedEvents)
 
     /// The number of times the actor wrote its state.
     member val WriteCount = 0 with get, set
+
+    /// Counts explicit reloads after activation.
+    member val ReadCount = 0 with get, set
+
+    /// Records when Orleans would retire this activation.
+    member val Deactivations = PhysicalDeletionTestDeactivations()
 
     /// A copy of the events that were written.
     member _.StoredEvents = List<ValidationSetEvent>(storedEvents)
@@ -34,9 +40,10 @@ type ValidationSetTestState(stored: seq<ValidationSetEvent>) =
             and set value = activationEvents <- value
 
         member _.Etag = null
-        member _.RecordExists = storedEvents.Count > 0
+        member _.RecordExists = storedEvents.Count > 0 || defaultArg savedEmptyRecord false
 
-        member _.ReadStateAsync() =
+        member this.ReadStateAsync() =
+            this.ReadCount <- this.ReadCount + 1
             activationEvents <- List<ValidationSetEvent>(storedEvents)
             Task.CompletedTask
 
@@ -51,15 +58,6 @@ type ValidationSetTestState(stored: seq<ValidationSetEvent>) =
             activationEvents.Clear()
             Task.CompletedTask
 
-/// Stands in for Orleans' grain context, so a directly constructed ValidationSet actor has a grain identity to log.
-type ValidationSetTestGrainContext() =
-    inherit DispatchProxy()
-
-    override _.Invoke(methodInfo, _arguments) =
-        match methodInfo.Name with
-        | "get_GrainId" -> box (GrainId.Create(GrainType.Create("grace-test-validation-set"), GrainIdKeyExtensions.CreateGuidKey(Guid.Empty)))
-        | name -> failwith $"The test grain context doesn't implement {name}."
-
 /// What the ValidationSet actor answered to one command, and what it held and had written afterwards.
 type ValidationSetCommandOutcome =
     { Answer: string; AnswerCorrelationId: string; Exists: bool; IsDeleted: bool; TargetBranchId: Guid; HeldEvents: int; StoredEvents: int; Writes: int }
@@ -72,6 +70,10 @@ module ValidationSetActorChild =
     /// The first argument that sends Program.main here.
     [<Literal>]
     let Command = "validation-set-actor"
+
+    /// Read synthetic snapshots without issuing any commands.
+    [<Literal>]
+    let Lifecycle = "read-lifecycle"
 
     /// Update as the first command, then Create.
     [<Literal>]
@@ -108,13 +110,38 @@ module ValidationSetActorChild =
         task {
             let actor = ValidationSetActor(state)
 
-            typeof<Grain>
-                .GetProperty("GrainContext", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
-                .SetValue(actor, DispatchProxy.Create<IGrainContext, ValidationSetTestGrainContext>())
+            let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
+            let context = DispatchProxy.Create<IGrainContext, PhysicalDeletionTestGrainProxy>()
+            let runtime = DispatchProxy.Create<IGrainRuntime, PhysicalDeletionTestGrainProxy>()
+            (context :?> PhysicalDeletionTestGrainProxy).Deactivations <- state.Deactivations
+            (runtime :?> PhysicalDeletionTestGrainProxy).Deactivations <- state.Deactivations
+            typeof<Grain>.GetProperty("GrainContext", flags).SetValue(actor, context)
+            typeof<Grain>.GetField("<Runtime>k__BackingField", flags).SetValue(actor, runtime)
 
             do! (actor :> IGrainBase).OnActivateAsync(CancellationToken.None)
 
             return actor :> IValidationSetActor
+        }
+
+    /// Only an absent record should release its activation. No read should reload or write storage.
+    let private readLifecycleAsync () =
+        task {
+            let dto = validationSet createdBranchId
+            let created: ValidationSetEvent = { Event = ValidationSetEventType.Created dto; Metadata = EventMetadata.New "saved" "test" }
+
+            for state, expected, requests in
+                [
+                    ValidationSetTestState([ created ]), Some validationSetId, 0
+                    ValidationSetTestState([], savedEmptyRecord = true), None, 0
+                    ValidationSetTestState([]), None, 1
+                ] do
+                let! actor = activateAsync state
+                Assert.That(state.Deactivations.Requests, Is.Zero, "Activation alone must not retire the grain.")
+                let! result = actor.Get "read"
+                Assert.That(result |> Option.map (fun value -> value.ValidationSetId), Is.EqualTo expected)
+                Assert.That(state.ReadCount, Is.Zero)
+                Assert.That(state.WriteCount, Is.Zero)
+                Assert.That(state.Deactivations.Requests, Is.EqualTo requests)
         }
 
     /// Sends one command, and records the answer and the actor's state after it.
@@ -203,6 +230,9 @@ module ValidationSetActorChild =
 
             let outcomes =
                 match scenario with
+                | Lifecycle ->
+                    (readLifecycleAsync ()).GetAwaiter().GetResult()
+                    [||]
                 | UpdateBeforeCreate -> (beforeCreateAsync (ValidationSetCommand.Update(validationSet updatedBranchId))).GetAwaiter().GetResult()
                 | DeleteBeforeCreate -> (beforeCreateAsync (ValidationSetCommand.DeleteLogical(false, "test"))).GetAwaiter().GetResult()
                 | CreateUpdateDelete -> createUpdateDeleteAsync().GetAwaiter().GetResult()
@@ -268,6 +298,10 @@ type ValidationSetActorTests() =
 
         let json = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring("OUTCOME ".Length)))
         JsonSerializer.Deserialize<ValidationSetCommandOutcome array>(json)
+
+    /// A missing record must not keep an empty activation alive for the next caller.
+    [<Test>]
+    member _.ValidationSetReadLifecycle() = runChild ValidationSetActorChild.Lifecycle |> ignore
 
     /// The actor refuses Update and DeleteLogical before Create, holds and writes nothing, and still accepts Create.
     [<TestCase(ValidationSetActorChild.UpdateBeforeCreate)>]
