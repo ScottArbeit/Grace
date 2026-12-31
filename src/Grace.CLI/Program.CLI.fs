@@ -545,7 +545,7 @@ module GraceCommand =
 
     let internal rootHelpSections =
         [
-            { Heading = "Getting started"; CommandNames = [ "authenticate"; "connect"; "config" ] }
+            { Heading = "Getting started"; CommandNames = [ "authenticate"; "connect"; "config"; "doctor" ] }
             { Heading = "Day-to-day development"; CommandNames = [ "branch"; "diff"; "directory-version"; "library"; "watch" ] }
             {
                 Heading = "Review and promotion"
@@ -564,7 +564,7 @@ module GraceCommand =
                     ]
             }
             { Heading = "Administration and authorization"; CommandNames = [ "owner"; "organization"; "repository"; "authorize"; "admin" ] }
-            { Heading = "Local utilities"; CommandNames = [ "doctor"; "history"; "maintenance"; "alias"; "update" ] }
+            { Heading = "Local utilities"; CommandNames = [ "history"; "maintenance"; "alias"; "update" ] }
         ]
 
     let private repositoryHelpSections =
@@ -1503,6 +1503,11 @@ module GraceCommand =
 
                         if not (parseResult |> isGraceDoctor) then
                             LocalStateDb.setVerbose (parseResult |> verbose)
+
+                    use _catalog =
+                        Services.beginLibraryCatalog (fun parameters ->
+                            parameters.CorrelationId <- getCorrelationId parseResult
+                            Services.readLibraryCatalog parameters)
 
                     let helpAction =
                         match parseResult.Action with

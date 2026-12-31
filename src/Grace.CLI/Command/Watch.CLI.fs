@@ -8559,7 +8559,8 @@ module Watch =
             printDifferences differences
 
             // Get an updated Grace Index, and any new DirectoryVersions that were needed to build it.
-            let! (newGraceStatus, newDirectoryVersions) = clients.BuildUpdatedGraceStatus graceStatus differences
+            let statusChanges = changesForStatus (currentLibraries ()) graceStatus differences
+            let! (newGraceStatus, newDirectoryVersions) = clients.BuildUpdatedGraceStatus graceStatus statusChanges
 
             // Log the changes.
             for dv in newDirectoryVersions do
@@ -8694,7 +8695,7 @@ module Watch =
                             | _ -> do! clients.UpdateObjectCache finalOutcome.NewDirectoryVersions
 
                             // Apply incremental changes to the Grace Status DB.
-                            do! clients.ApplyGraceStatusIncremental newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions differences
+                            do! clients.ApplyGraceStatusIncremental newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions statusChanges
 
                             match localReferenceIntent.Value, completedLocalReferenceId with
                             | Some intent, Some referenceId -> localCurrentBranchReferenceEchoLedger.Complete(intent, referenceId)

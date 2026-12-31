@@ -2924,8 +2924,62 @@ module LocalStateDb =
         else
             Blake3Hash String.Empty
 
+    /// Carry the visible source only through the Switch that commits its filtered target.
+    let private switchSource = AsyncLocal<(DirectoryVersionId * string) option>()
+
+    /// Bind the source to this exact projection. Ordinary switches have no source mapping.
+    let internal beginSwitchSource (referenceId: ReferenceId) (original: GraceStatus) (selected: GraceStatus) =
+        let previous = switchSource.Value
+
+        switchSource.Value <-
+            if original.RootDirectoryId = selected.RootDirectoryId then
+                None
+            else
+                let fields =
+                    [|
+                        string selected.RootDirectoryId
+                        string referenceId
+                        string original.RootDirectoryId
+                        string original.RootDirectorySha256Hash
+                        string original.RootDirectoryBlake3Hash
+                    |]
+
+                Some(selected.RootDirectoryId, System.Text.Json.JsonSerializer.Serialize fields)
+
+        { new IDisposable with
+            member _.Dispose() = switchSource.Value <- previous
+        }
+
+    /// A local mapping supplies comparison operands only. The server still checks both inputs.
+    let internal readSwitchSource dbPath (rootId: DirectoryVersionId) =
+        if not (File.Exists dbPath) then
+            None
+        else
+            use connection = openReadOnlyConnection dbPath false
+
+            match tryGetMetaValue connection "FilteredSwitchSource" with
+            | None -> None
+            | Some value ->
+                match System.Text.Json.JsonSerializer.Deserialize<string array>(value) with
+                | [| local; reference; original; sha; blake |] when local = string rootId ->
+                    Some(Guid.Parse reference, Guid.Parse original, Sha256Hash sha, Blake3Hash blake)
+                | [| _; _; _; _; _ |] -> None
+                | _ -> invalidOp "Invalid filtered Switch source metadata."
+
     /// Coordinates local SQLite state for set status meta, including Grace status, object cache, or watch metadata.
     let private setStatusMeta (connection: SqliteConnection) (graceStatus: GraceStatus) =
+        // This runs inside the status transaction, including incremental root changes.
+        match switchSource.Value with
+        | Some(id, value) when id = graceStatus.RootDirectoryId -> setMetaValue connection "FilteredSwitchSource" value
+        | _ ->
+            match tryGetMetaValue connection "FilteredSwitchSource" with
+            | Some value when
+                (System.Text.Json.JsonSerializer.Deserialize<string array>(value))[0]
+                <> string graceStatus.RootDirectoryId
+                ->
+                executeNonQuery connection "DELETE FROM meta WHERE key = 'FilteredSwitchSource';"
+            | _ -> ()
+
         let incomingRootDirectoryBlake3Hash = getRootDirectoryBlake3Hash graceStatus
 
         let statusHasRootIdentity =

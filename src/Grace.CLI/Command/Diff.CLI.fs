@@ -38,6 +38,46 @@ open Grace.Shared.Parameters.Storage
 /// Groups the diff command parser, handlers, and output helpers.
 module Diff =
 
+    /// Project both result collections before display or JSON. A directory hash alone can reflect an excluded child.
+    let private workingTreeResult libraries (diff: DiffDto) =
+        if Array.isEmpty libraries then
+            diff
+        else
+            let comparison =
+                if OperatingSystem.IsWindows() then
+                    StringComparison.OrdinalIgnoreCase
+                else
+                    StringComparison.Ordinal
+
+            let owned = libraryOwnsRelativePath comparison libraries
+
+            let parents =
+                HashSet<string>(
+                    if OperatingSystem.IsWindows() then
+                        StringComparer.OrdinalIgnoreCase
+                    else
+                        StringComparer.Ordinal
+                )
+
+            let directoryChange (change: FileSystemDifference) =
+                change.FileSystemEntryType = FileSystemEntryType.Directory
+                && change.DifferenceType = DifferenceType.Change
+
+            let visible = diff.Differences.FindAll(fun change -> not (owned change.RelativePath))
+
+            for change in visible do
+                if not (directoryChange change) then
+                    let mutable path = (string change.RelativePath).Replace('\\', '/')
+                    parents.Add "." |> ignore
+
+                    while path.Contains "/" do
+                        path <- path.Substring(0, path.LastIndexOf '/')
+                        parents.Add path |> ignore
+
+            let changes = visible.FindAll(fun change -> not (directoryChange change) || parents.Contains(string change.RelativePath))
+            let files = diff.FileDiffs.FindAll(fun file -> not (owned file.RelativePath))
+            { diff with Differences = changes; FileDiffs = files; HasDifferences = changes.Count > 0 || files.Count > 0 }
+
     /// Defines the options parsed by the diff command handlers.
     module private Options =
         let ownerId =
@@ -415,7 +455,7 @@ module Diff =
                                         task {
                                             t0.StartTask()
 
-                                            match! getGraceWatchStatus () with
+                                            match! watchStatusForPublication () with
                                             | Some graceWatchStatus ->
                                                 t0.Value <- 100.0
                                                 t1.Value <- 100.0
@@ -428,7 +468,7 @@ module Diff =
                                                 let! previousGraceStatus = readGraceStatusFile ()
                                                 t0.Value <- 100.0
                                                 t1.StartTask()
-                                                let! differences = scanForDifferences previousGraceStatus
+                                                let! differences = scanForStatusUpdate previousGraceStatus
                                                 stopOnFileErrors fileErrors
                                                 let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                                 stopOnFileErrors fileErrors
@@ -629,6 +669,8 @@ module Diff =
 
                                         t7.StartTask()
 
+                                        let! comparisonId, _, libraries = workingTreeDiffSource rootDirectoryId String.Empty
+
                                         let getDiffParameters =
                                             GetDiffParameters(
                                                 OwnerId = graceIds.OwnerIdString,
@@ -638,14 +680,15 @@ module Diff =
                                                 RepositoryId = graceIds.RepositoryIdString,
                                                 RepositoryName = graceIds.RepositoryName,
                                                 DirectoryVersionId1 = reference.DirectoryId,
-                                                DirectoryVersionId2 = rootDirectoryId,
+                                                DirectoryVersionId2 = comparisonId,
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
                                         let! getDiffResult = Diff.GetDiff(getDiffParameters)
 
                                         match getDiffResult with
-                                        | Ok returnValue -> fetchedDiff.Value <- Some returnValue
+                                        | Ok returnValue ->
+                                            fetchedDiff.Value <- Some { returnValue with ReturnValue = workingTreeResult libraries returnValue.ReturnValue }
                                         | Error error ->
                                             let s = StringExtensions.EscapeMarkup($"{error.Error}")
                                             reportError error $"Error submitting diff: {s}"
@@ -868,7 +911,7 @@ module Diff =
                                         let mutable rootDirectorySha256Hash = Sha256Hash String.Empty
 
                                         // Watch supplies the current root. Otherwise scan the working copy before comparing.
-                                        match! getGraceWatchStatus () with
+                                        match! watchStatusForPublication () with
                                         | Some graceWatchStatus ->
                                             t0.Value <- 100.0
                                             t1.Value <- 100.0
@@ -882,7 +925,7 @@ module Diff =
                                             let! previousGraceStatus = readGraceStatusFile ()
                                             t0.Value <- 100.0
                                             t1.StartTask()
-                                            let! differences = scanForDifferences previousGraceStatus
+                                            let! differences = scanForStatusUpdate previousGraceStatus
                                             stopOnFileErrors fileErrors
                                             let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                             stopOnFileErrors fileErrors
@@ -984,13 +1027,15 @@ module Diff =
 
                                         t6.StartTask()
 
+                                        let! id, sha, libraries = workingTreeDiffSource rootDirectoryId rootDirectorySha256Hash
+
                                         let! result =
                                             match comparison with
-                                            | ById -> compareIds parseResult graceIds rootDirectoryId
-                                            | BySha -> compareHashes parseResult graceIds rootDirectorySha256Hash
+                                            | ById -> compareIds parseResult graceIds id
+                                            | BySha -> compareHashes parseResult graceIds sha
 
                                         match result with
-                                        | Ok returnValue -> fetchedDiff.Value <- Some returnValue.ReturnValue
+                                        | Ok returnValue -> fetchedDiff.Value <- Some(workingTreeResult libraries returnValue.ReturnValue)
                                         | Error error when quietComparison parseResult -> reportComparisonError parseResult error.Error
                                         | Error error when comparison = ById -> logToAnsiConsole Colors.Error $"Error submitting diff: {error.Error}"
                                         | Error error -> logToAnsiConsole Colors.Error $"Failed to get diff by sha256 hash. {error}"

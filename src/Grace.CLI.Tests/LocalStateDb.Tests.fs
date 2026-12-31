@@ -3615,6 +3615,53 @@ module LocalStateDbTests =
         executeScalarInt connection "SELECT COUNT(*) FROM pragma_foreign_key_check;"
         |> should equal 0
 
+    /// Retry a failed completion and reopen SQLite between observations.
+    [<Test>]
+    let ``filtered Switch source commits with status and expires on replacement`` () =
+        withTempDir (fun root configuration ->
+            task {
+                let db = Path.Combine(root, "source.db")
+                let old = switchStatus configuration "a" 1L [||]
+                let original = switchStatus configuration "b" 2L [||]
+                let selected = switchStatus configuration "c" 3L [||]
+
+                let target, operation, details =
+                    completionTargetAndOperation configuration selected.RootDirectoryId selected.RootDirectorySha256Hash selected.RootDirectoryBlake3Hash
+
+                let reference =
+                    match details with
+                    | LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchFinalization(_, id) -> id
+                    | _ -> failwith "Expected Reference"
+
+                do! LocalStateDb.replaceStatusSnapshot db old
+
+                let commit hook =
+                    task {
+                        use _scope = LocalStateDb.beginSwitchSource reference original selected
+
+                        return!
+                            LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit db selected selected.Index.Values details target operation hook
+                    }
+
+                try
+                    let! _ = commit (fun () -> invalidOp "interrupted")
+                    Assert.Fail("Expected rollback")
+                with :? InvalidOperationException as ex ->
+                    Assert.That(ex.Message, Is.EqualTo "interrupted")
+
+                let! before = LocalStateDb.readStatusMeta db
+                Assert.That(before.RootDirectoryId, Is.EqualTo old.RootDirectoryId)
+                Assert.That(LocalStateDb.readSwitchSource db selected.RootDirectoryId, Is.EqualTo None)
+                let! _ = commit ignore
+                let! after = LocalStateDb.readStatusMeta db
+                Assert.That(after.RootDirectoryId, Is.EqualTo selected.RootDirectoryId)
+                let expected = Some(reference, original.RootDirectoryId, original.RootDirectorySha256Hash, original.RootDirectoryBlake3Hash)
+                Assert.That(LocalStateDb.readSwitchSource db selected.RootDirectoryId, Is.EqualTo expected)
+                do! LocalStateDb.replaceStatusSnapshot db old
+                Assert.That(LocalStateDb.readSwitchSource db old.RootDirectoryId, Is.EqualTo None)
+                Assert.That(LocalStateDb.readSwitchSource db selected.RootDirectoryId, Is.EqualTo None)
+            })
+
     /// Stop the child without disposing SQLite connections or running the exception rollback path.
     let internal interruptSwitch repositoryId branchId previousId referenceId beforeCommit =
         task {

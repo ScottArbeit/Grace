@@ -864,6 +864,13 @@ type CacheServerIntegrationTests() =
                                 cacheArguments
 
                         let! elapsed = requireGrace cacheUri token cliServer.Authority workingDirectory arguments
+
+                        let catalogReads =
+                            cliServer.Requests
+                            |> Array.filter (fun request -> request.Path.Equals("/libraries/catalog/get", StringComparison.OrdinalIgnoreCase))
+
+                        Assert.That(catalogReads, Has.Length.EqualTo(1), $"{mode}: Connect reads the Library catalog once.")
+
                         let cliZipDownloads, cliZipBytes = zipReads cliObjectStorage
                         let cacheZipDownloads, cacheZipBytes = zipReads cacheObjectStorage
 
@@ -891,7 +898,7 @@ type CacheServerIntegrationTests() =
                 let! cold, coldFiles = connect "cold" cacheArguments
                 let! warm, warmFiles = connect "warm" cacheArguments
 
-                Assert.That([ direct.CliServerRequests; cold.CliServerRequests; warm.CliServerRequests ], Is.EqualTo([ 7; 7; 7 ]))
+                Assert.That([ direct.CliServerRequests; cold.CliServerRequests; warm.CliServerRequests ], Is.EqualTo([ 8; 8; 8 ]))
 
                 let row (measurement: ConnectMeasurement) =
                     let downloads = measurement.CliZipDownloads + measurement.CacheZipDownloads
