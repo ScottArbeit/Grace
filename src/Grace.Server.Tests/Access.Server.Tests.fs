@@ -1852,8 +1852,9 @@ type EndpointAuthorizationTests() =
                             )
 
                         Assert.That(value empty, Is.True)
-                        let listed = run [ "get-branches" ] |> deserialize<GraceReturnValue<BranchDto array>>
-                        Assert.That(listed.ReturnValue |> Array.map _.BranchId, Is.EqualTo [| branch.BranchId |])
+                        use listed = Text.Json.JsonDocument.Parse(run [ "get-branches" ])
+                        let branches = deserialize<BranchDto array>(listed.RootElement.GetProperty("ReturnValue").GetRawText())
+                        Assert.That(branches |> Array.map _.BranchId, Is.EqualTo [| branch.BranchId |])
 
                         let! selected =
                             Grace.SDK.Repository.GetBranchesByBranchId(
