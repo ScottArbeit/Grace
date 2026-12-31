@@ -20,27 +20,27 @@ pub struct LibraryItemDto {
     /// Opaque repository cursor. Clients must not parse or compare its contents.
     #[serde(rename = "LastChangeCursor")]
     pub last_change_cursor: String,
-    #[serde(rename = "Namespace")]
-    pub namespace: Box<models::LibraryNamespaceDto>,
-    #[serde(rename = "Content")]
-    pub content: Box<models::LibraryContentVersionDto>,
+    #[serde(rename = "Namespace", deserialize_with = "Option::deserialize")]
+    pub namespace: Option<Box<models::LibraryNamespaceDto>>,
+    #[serde(rename = "Content", deserialize_with = "Option::deserialize")]
+    pub content: Option<Box<models::LibraryContentVersionDto>>,
     /// Opaque repository cursor. Clients must not parse or compare its contents.
-    #[serde(rename = "ContentRevision")]
-    pub content_revision: String,
-    #[serde(rename = "Tombstone")]
-    pub tombstone: Box<models::LibraryTombstoneDto>,
+    #[serde(rename = "ContentRevision", deserialize_with = "Option::deserialize")]
+    pub content_revision: Option<String>,
+    #[serde(rename = "Tombstone", deserialize_with = "Option::deserialize")]
+    pub tombstone: Option<Box<models::LibraryTombstoneDto>>,
 }
 
 impl LibraryItemDto {
-    pub fn new(item_id: uuid::Uuid, item_kind: models::LibraryItemKind, last_change_cursor: String, namespace: models::LibraryNamespaceDto, content: models::LibraryContentVersionDto, content_revision: String, tombstone: models::LibraryTombstoneDto) -> LibraryItemDto {
+    pub fn new(item_id: uuid::Uuid, item_kind: models::LibraryItemKind, last_change_cursor: String, namespace: Option<models::LibraryNamespaceDto>, content: Option<models::LibraryContentVersionDto>, content_revision: Option<String>, tombstone: Option<models::LibraryTombstoneDto>) -> LibraryItemDto {
         LibraryItemDto {
             item_id,
             item_kind,
             last_change_cursor,
-            namespace: Box::new(namespace),
-            content: Box::new(content),
+            namespace: if let Some(x) = namespace {Some(Box::new(x))} else {None},
+            content: if let Some(x) = content {Some(Box::new(x))} else {None},
             content_revision,
-            tombstone: Box::new(tombstone),
+            tombstone: if let Some(x) = tombstone {Some(Box::new(x))} else {None},
         }
     }
 }

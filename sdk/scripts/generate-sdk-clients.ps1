@@ -21,8 +21,10 @@ $OpenApiGeneratorJarSha256 = '3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4
 # Spec validation stays on. modelPropertyNaming=original keeps Grace's PascalCase wire names so the generated oneOf
 # decoders match raw JSON keys. The null type mapping keeps 3.1 `type: 'null'` properties from importing a
 # nonexistent Null model.
+# All three clients use the first tag for the SDK class or module. Secondary tags such as Storage are for documentation.
 $TypeScriptGeneratorOptions = @(
     '-g', 'typescript-fetch',
+    '--openapi-normalizer', 'KEEP_ONLY_FIRST_TAG_IN_OPERATION=true',
     '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
     '--additional-properties', 'supportsES6=true,importFileExtension=.js,modelPropertyNaming=original',
     '--type-mappings', 'null=null',
@@ -35,6 +37,7 @@ $TypeScriptGeneratedSourceEntries = @('apis', 'models', 'runtime.ts', 'index.ts'
 # the existing grace-sdk package. Its third-party runtime dependencies are declared in that package's pyproject.toml.
 $PythonGeneratorOptions = @(
     '-g', 'python',
+    '--openapi-normalizer', 'KEEP_ONLY_FIRST_TAG_IN_OPERATION=true',
     '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
     '--additional-properties', 'packageName=grace_sdk._generated.openapi'
 )
@@ -66,6 +69,7 @@ $PythonProjectionTransforms = @(
 # Cargo.lock stay handwritten; the generator's manifest, README, CI files and scripts are not copied.
 $RustGeneratorOptions = @(
     '-g', 'rust',
+    '--openapi-normalizer', 'KEEP_ONLY_FIRST_TAG_IN_OPERATION=true',
     '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
     '--additional-properties', 'packageName=grace_sdk_openapi,library=reqwest,supportAsync=true',
     '--type-mappings', 'null=()',
@@ -121,50 +125,6 @@ function Write-Utf8NoBomLfFile {
     $normalizedText = $Text -replace "`r`n", "`n"
     $encoding = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText($Path, $normalizedText, $encoding)
-}
-
-function Get-CommandVersion {
-    param(
-        [string] $Command,
-        [string[]] $Arguments
-    )
-
-    $resolved = Get-Command $Command -ErrorAction SilentlyContinue
-    if ($null -eq $resolved) {
-        return [ordered]@{
-            command = $Command
-            available = $false
-            version = $null
-        }
-    }
-
-    $versionOutput = & $Command @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
-    $version = ($versionOutput | Select-Object -First 1)
-    if ($null -ne $version) {
-        $version = $version.ToString().Trim()
-    }
-
-    return [ordered]@{
-        command = $Command
-        available = $true
-        version = $version
-        exitCode = $exitCode
-    }
-}
-
-function Write-ToolVersionDiagnostics {
-    param([object[]] $ToolVersions)
-
-    Write-Host 'Observed SDK harness tool versions (diagnostic only; not part of freshness):'
-    foreach ($tool in $ToolVersions) {
-        if ($tool.available) {
-            Write-Host "  $($tool.command): $($tool.version)"
-        }
-        else {
-            Write-Host "  $($tool.command): unavailable"
-        }
-    }
 }
 
 function Get-RelativeRepoPath {
@@ -436,6 +396,27 @@ function Invoke-RustClientGeneration {
 
             $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
             $text = $text -creplace '\bcrate::', "crate::$($RustGeneratedModuleName)::"
+            if ($relative -ceq 'apis/mod.rs') {
+                # Generator 7.22.0 compares response media types case-sensitively. Fold only the type and subtype,
+                # keeping the original header for diagnostics and the response body untouched.
+                $original = @'
+        if content_type.starts_with("application") && content_type.contains("json") {
+            return Self::Json;
+        } else if content_type.starts_with("text/plain") {
+'@
+                $replacement = @'
+        let media_type = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if media_type == "application/json" || (media_type.starts_with("application/") && media_type.ends_with("+json")) {
+            return Self::Json;
+        } else if media_type == "text/plain" {
+'@
+                $original = $original.Replace("`r`n", "`n")
+                if ($text.IndexOf($original, [StringComparison]::Ordinal) -lt 0 -or
+                    $text.IndexOf($original, [StringComparison]::Ordinal) -ne $text.LastIndexOf($original, [StringComparison]::Ordinal)) {
+                    throw 'Expected exactly one Rust response media type classifier in apis/mod.rs.'
+                }
+                $text = $text.Replace($original, $replacement.Replace("`r`n", "`n"))
+            }
             $files[$relative] = $text.TrimEnd("`n") + "`n"
         }
     }
@@ -732,7 +713,6 @@ function Get-OpenApiMetadata {
     $text = Get-Content -LiteralPath $ProjectionPath -Raw
     $openApiVersion = [regex]::Match($text, '(?m)^openapi:\s*[''"]?([^''"\r\n]+)[''"]?\s*$').Groups[1].Value.Trim()
     $apiContractVersion = [regex]::Match($text, '(?m)^\s*version:\s*[''"]?([^''"\r\n]+)[''"]?\s*$').Groups[1].Value.Trim()
-    $title = [regex]::Match($text, '(?m)^\s*title:\s*[''"]?([^''"\r\n]+)[''"]?\s*$').Groups[1].Value.Trim()
     $pathCount = ([regex]::Matches($text, '(?m)^  /')).Count
 
     if ([string]::IsNullOrWhiteSpace($openApiVersion)) {
@@ -746,7 +726,6 @@ function Get-OpenApiMetadata {
     return [ordered]@{
         openApiVersion = $openApiVersion
         apiContractVersion = $apiContractVersion
-        title = $title
         pathCount = $pathCount
     }
 }
@@ -817,25 +796,6 @@ pub(crate) const GENERATOR: &str = "$HarnessName";
 pub(crate) const GENERATOR_VERSION: &str = "$HarnessVersion";
 "@
             kind = 'rust-generated-metadata'
-        },
-        [pscustomobject]@{
-            path = Join-Path $RepoRoot 'sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs'
-            text = @"
-// $banner
-
-namespace Grace.Sdk.Harness.Internal.Generated;
-
-internal static class GraceRawClientMetadata
-{
-    public const string ApiContractVersion = "$($Metadata.apiContractVersion)";
-    public const string OpenApiVersion = "$($Metadata.openApiVersion)";
-    public const string OpenApiProjection = "$ProjectionRelativePath";
-    public const string OpenApiProjectionSha256 = "$ProjectionSha256";
-    public const string Generator = "$HarnessName";
-    public const string GeneratorVersion = "$HarnessVersion";
-}
-"@
-            kind = 'dotnet-generated-metadata'
         }
     )
 }
@@ -856,30 +816,17 @@ if (-not (Test-Path -LiteralPath $projectionPath -PathType Leaf)) {
 $projectionSha256 = Get-FileSha256 $projectionPath
 $metadata = Get-OpenApiMetadata $projectionPath
 $generatedFiles = @(Get-GeneratedFiles $repoRoot $metadata $projectionRelativePath $projectionSha256)
-$toolVersions = @(
-    Get-CommandVersion 'pwsh' @('--version')
-    Get-CommandVersion 'dotnet' @('--version')
-    Get-CommandVersion 'node' @('--version')
-    Get-CommandVersion 'npm' @('--version')
-    Get-CommandVersion 'python' @('--version')
-    Get-CommandVersion 'cargo' @('--version')
-    Get-CommandVersion 'rustc' @('--version')
-)
 
-$reportPath = Join-Path $repoRoot 'sdk/generated/generator-report.json'
 $report = [ordered]@{
     schemaVersion = $HarnessSchemaVersion
     generatedBy = $HarnessName
     generatorVersion = $HarnessVersion
-    generatorPinned = $true
     generatedClientBoundary = 'internal-behind-facades'
     sourceProjection = $projectionRelativePath
     sourceProjectionSha256 = $projectionSha256
     openApiVersion = $metadata.openApiVersion
     apiContractVersion = $metadata.apiContractVersion
     pathCount = $metadata.pathCount
-    toolVersionDiagnostics = 'console-only'
-    toolVersionCommands = @($toolVersions | ForEach-Object { $_.command })
     generatedFiles = @($generatedFiles |
         Where-Object { $_.kind -ne 'generator-report' } |
         ForEach-Object {
@@ -923,7 +870,6 @@ $report = [ordered]@{
 
 $reportJson = $report | ConvertTo-Json -Depth 10
 $generatedFiles[0].text = "$reportJson`n"
-Write-ToolVersionDiagnostics $toolVersions
 
 $typeScriptClientDirectory = Join-Path $repoRoot $TypeScriptGeneratedClientRelativePath
 $pythonClientDirectory = Join-Path $repoRoot $PythonGeneratedClientRelativePath

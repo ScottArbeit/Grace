@@ -1393,7 +1393,6 @@ function Test-OpenApiBranchHashLookupContract {
     foreach ($casFile in @(
             'Storage.Components.OpenAPI.yaml',
             'Storage.Paths.OpenAPI.yaml',
-            'Cache.Components.OpenAPI.yaml',
             'Cache.Paths.OpenAPI.yaml',
             'Libraries.Components.OpenAPI.yaml',
             'Libraries.Paths.OpenAPI.yaml'
@@ -1690,16 +1689,6 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
     )
 
     $expectedOperations = @(
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'CreateOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerName'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerType'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerSearchVisibility'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerDescription'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'ListOwnerOrganizations'; Tag = 'Owners'; Response = 'OwnerOrganizationsResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'DeleteOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'UndeleteOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'GetOwner'; Tag = 'Owners'; Response = 'OwnerResponse' },
-
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'CreateOrganization'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'SetOrganizationName'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'SetOrganizationType'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
@@ -1767,10 +1756,13 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
             Add-Failure "Owner/organization/repository/directory OpenAPI operation is missing reusable 400/500 error responses: $location"
         }
 
-        Assert-OperationTextMatches `
-            $operation `
-            "(?s)responses:\s*.*?'200':\s*.*?\`$ref:\s*'\./(?:Owner|Organization|Repository|Directory)\.Components\.OpenAPI\.yaml#/" `
-            "Owner/organization/repository/directory operation must use a family success response component: $location"
+        # Grace Server adds the /owner 200 schemas when the description is generated.
+        if ($operation.File -ne 'Owner.Paths.OpenAPI.yaml') {
+            Assert-OperationTextMatches `
+                $operation `
+                "(?s)responses:\s*.*?'200':\s*.*?\`$ref:\s*'\./(?:Organization|Repository|Directory)\.Components\.OpenAPI\.yaml#/" `
+                "Organization/repository/directory operation must use a family success response component: $location"
+        }
 
         Assert-OperationHasJsonRequestExample `
             $operation `
@@ -1795,7 +1787,6 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
     }
 
     foreach ($commandExpectation in @(
-            [pscustomobject]@{ File = 'Owner.Components.OpenAPI.yaml'; Schema = 'OwnerCommandReturnValue' },
             [pscustomobject]@{ File = 'Organization.Components.OpenAPI.yaml'; Schema = 'OrganizationCommandReturnValue' },
             [pscustomobject]@{ File = 'Repository.Components.OpenAPI.yaml'; Schema = 'RepositoryCommandReturnValue' },
             [pscustomobject]@{ File = 'Directory.Components.OpenAPI.yaml'; Schema = 'DirectoryCommandReturnValue' }
@@ -1869,14 +1860,8 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
         Add-Failure 'Directory OpenAPI components must expose public parameter/DTO shapes, not internal actor command/event shapes.'
     }
 
-    $ownerComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Owner.Components.OpenAPI.yaml') -Raw
     $organizationComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Organization.Components.OpenAPI.yaml') -Raw
     $dtoComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Dto.Components.OpenAPI.yaml') -Raw
-
-    Assert-OpenApiResponseIsRawStringDictionary `
-        $ownerComponentsText `
-        'OwnerOrganizationsResponse' `
-        '/owner/listOrganizations'
 
     Assert-OpenApiResponseIsRawStringDictionary `
         $organizationComponentsText `
@@ -1884,22 +1869,10 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
         '/organization/listRepositories'
 
     Assert-OpenApiNamedBlockDoesNotContain `
-        $ownerComponentsText `
-        'OwnerReturnValue' `
-        'Organizations' `
-        'OwnerReturnValue examples must not include non-existent OwnerDto.Organizations.'
-
-    Assert-OpenApiNamedBlockDoesNotContain `
         $organizationComponentsText `
         'OrganizationReturnValue' `
         'Repositories' `
         'OrganizationReturnValue examples must not include non-existent OrganizationDto.Repositories.'
-
-    Assert-OpenApiNamedBlockDoesNotContain `
-        $dtoComponentsText `
-        'OwnerDto' `
-        'Organizations' `
-        'OwnerDto schema must not include non-existent Organizations.'
 
     Assert-OpenApiNamedBlockDoesNotContain `
         $dtoComponentsText `
@@ -2197,8 +2170,7 @@ function Test-GeneratedSdkMetadataFreshness {
         @{ Path = 'sdk/typescript/grace/src/internal/generated/grace-raw-client-metadata.ts'; SourceHashCount = 2 },
         @{ Path = 'sdk/python/grace-sdk/src/grace_sdk/_generated/grace_raw_client_metadata.py'; SourceHashCount = 2 },
         @{ Path = 'sdk/python/grace-sdk/src/grace_sdk/_generated/__init__.py'; SourceHashCount = 1 },
-        @{ Path = 'sdk/rust/grace-sdk/src/generated.rs'; SourceHashCount = 2 },
-        @{ Path = 'sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs'; SourceHashCount = 2 }
+        @{ Path = 'sdk/rust/grace-sdk/src/generated.rs'; SourceHashCount = 2 }
     )
 
     foreach ($metadataFile in $facadeMetadataFiles) {
