@@ -410,6 +410,7 @@ type PromotionSetSerializationTests() =
 
         let original, receiving = promotion (), promotion ()
         let mutable failRepository = false
+        let mutable failStep = false
         let mutable terminal = receiving
         let equivalentRoot = Guid.NewGuid()
 
@@ -475,6 +476,9 @@ type PromotionSetSerializationTests() =
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
                         <| ActorTestHarness.dispatchProxy<IReferenceActor>(fun _ _ ->
+                            if failStep && key = input.ReferenceId then
+                                failwith "private step detail"
+
                             box (
                                 Task.FromResult(
                                     [ input; original; first; second; receiving ]
@@ -646,17 +650,25 @@ type PromotionSetSerializationTests() =
                         |> System.Text.Json.Serialization.Skippable.toOption
                         |> Option.get
 
-                    // Replay the same saved block for each command. The first Repository read after the start fails.
+                    // Fail during step hydration for ResolveConflicts and during policy lookup for the other commands.
                     if scenario = "binary" then
                         let baseline = document.Document
                         let retry = PromotionSetCommand.RecomputeStepsIfStale Option.None
+
+                        let decision: ConflictResolutionDecision =
+                            {
+                                FilePath = paths.Head
+                                Accepted = false
+                                OverrideContentArtifactId = Option.None
+                                SelectedVersion = System.Text.Json.Serialization.Skippable.Skip
+                            }
 
                         let commands =
                             [
                                 "recompute", retry
                                 "inputs", PromotionSetCommand.UpdateInputPromotions pointers
                                 "apply", PromotionSetCommand.Apply([], Option.None)
-                                "resolve", PromotionSetCommand.ResolveConflicts(details.StepId, "first", [])
+                                "resolve", PromotionSetCommand.ResolveConflicts(details.StepId, "first", [ decision ])
                             ]
 
                         // A lost reply can follow either committed write. Never append another outcome in response.
@@ -683,9 +695,11 @@ type PromotionSetSerializationTests() =
                         for label, command in commands do
                             document.Document <- baseline
                             let! subject = activate ()
-                            failRepository <- true
+                            failStep <- label = "resolve"
+                            failRepository <- not failStep
                             let! answer = subject.Handle command (EventMetadata.New label "tester")
                             failRepository <- false
+                            failStep <- false
                             let history = document.Activate().State
                             let offset = if label = "inputs" then 5 else 4
                             Assert.That(history.Count, Is.EqualTo(offset + 2), label)
@@ -696,6 +710,9 @@ type PromotionSetSerializationTests() =
                                 Assert.That(terminalId, Is.EqualTo Guid.Empty)
                                 Assert.That(reason, Is.EqualTo error.Error)
                                 Assert.That(reason, Does.Contain("unexpected").And.Not.Contain("private"))
+
+                                if label = "resolve" then
+                                    Assert.That(reason, Does.Contain("Recompute the PromotionSet"))
                             | _ -> Assert.Fail($"Expected a saved computation failure for {label}.")
 
                             let! _ = subject.Handle retry (EventMetadata.New ("retry-" + label) "tester")

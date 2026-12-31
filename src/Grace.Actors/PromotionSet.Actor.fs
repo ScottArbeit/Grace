@@ -2673,7 +2673,7 @@ module PromotionSet =
 
                                         index <- index + 1
                                 with ex ->
-                                    recomputeFailure <- Some(Failed "An unexpected error interrupted PromotionSet recomputation. Try again.")
+                                    recomputeFailure <- Some(Failed "An unexpected error interrupted computation. Recompute the PromotionSet.")
 
                                     log.LogError(
                                         ex,
