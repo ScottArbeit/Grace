@@ -961,6 +961,42 @@ module MaintenanceCliTests =
             | "Silent" -> Assert.That(output, Is.Empty)
             | _ -> Assert.That(output.ReplaceLineEndings(" "), Does.Contain(cause)))
 
+    /// A Save sends its files, DirectoryVersions and Reference to the server that GRACE_SERVER_URI names, even when
+    /// graceconfig.json names another one.
+    [<Test>]
+    let ``branch save uses the environment server when the Repository names another server`` () =
+        let requests = ConcurrentQueue<string>()
+
+        /// Records every request and accepts it.
+        let record route =
+            requests.Enqueue route
+            None
+
+        ServerSelection.withUncontactedServer (fun configuredUri ->
+            withLoopbackServer ignore record (fun root run ->
+                let environmentUri = Current().ServerUri
+                ServerSelection.configureServer root configuredUri
+
+                let indexed, indexOutput, indexError = run [ "maintenance"; "update-index" ]
+                Assert.That(indexed, Is.Zero, indexOutput + indexError)
+                requests.Clear()
+                File.WriteAllText(Path.Combine(root, "second.txt"), "saved content")
+
+                let exitCode, output, error = run [ "branch"; "save"; "--message"; "server selection" ]
+                Assert.That(exitCode, Is.Zero, output + error)
+
+                for route in
+                    [
+                        "/storage/getUploadMetadataForFiles"
+                        "/directory/saveDirectoryVersions"
+                        "/branch/save"
+                    ] do
+                    Assert.That(requests, Has.Some.EqualTo(route).IgnoreCase)
+
+                use uploaded = new GZipStream(new MemoryStream(receivedBlobs[$"{environmentUri}/blobs/second.txt"]), CompressionMode.Decompress)
+                use reader = new StreamReader(uploaded)
+                Assert.That(reader.ReadToEnd(), Is.EqualTo "saved content")))
+
     /// Verifies that maintenance scan json emits scan envelope with clean stdout.
     [<Test>]
     let ``maintenance scan json emits scan envelope with clean stdout`` () =

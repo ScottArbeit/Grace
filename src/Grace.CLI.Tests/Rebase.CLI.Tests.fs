@@ -434,6 +434,27 @@ module RebaseTests =
                 let cached = Directory.GetFiles(fixture.Configuration.ObjectDirectory, "*", SearchOption.AllDirectories)
                 Assert.That(cached.Length, Is.EqualTo fileNames.Length, String.Join(Environment.NewLine, cached))))
 
+    /// Rebase downloads the parent's files from the server that GRACE_SERVER_URI names, even when graceconfig.json names another one.
+    [<Test>]
+    let ``rebase downloads files from the environment server when the Repository names another server`` () =
+        ServerSelection.withUncontactedServer (fun configuredUri ->
+            withRebase (fun _ blob -> HttpStatusCode.OK, blob) (fun fixture ->
+                let root = fixture.Configuration.RootDirectory
+                let environmentUri = fixture.Configuration.ServerUri
+                ServerSelection.configureServer root configuredUri
+
+                use rebase = Diagnostics.Process.Start(ServerSelection.startInfo root environmentUri [ "branch"; "rebase" ])
+                let standardOut = rebase.StandardOutput.ReadToEndAsync()
+                let standardError = rebase.StandardError.ReadToEndAsync()
+
+                if not (rebase.WaitForExit(TimeSpan.FromSeconds 60.0)) then
+                    rebase.Kill true
+                    Assert.Fail "grace branch rebase did not exit within 60 seconds."
+
+                Assert.That(rebase.ExitCode, Is.Zero, standardOut.Result + standardError.Result)
+                Assert.That(fixture.Count "/storage/getdownloaduri", Is.EqualTo fileNames.Length)
+                Assert.That((readWorkingFiles root = fixture.After), Is.True, "The working directory does not match the parent branch.")))
+
     /// A download can finish without an error and still hold the wrong bytes. Later commands trust whatever is in the object cache, so
     /// Grace must refuse that file, leave nothing behind and accept the right content afterwards. The wrong content has the right length,
     /// and a text file arrives as a valid gzip blob, so only the content hash can tell them apart.
