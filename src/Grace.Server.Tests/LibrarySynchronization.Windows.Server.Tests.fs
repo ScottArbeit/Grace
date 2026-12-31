@@ -931,7 +931,22 @@ module LibrarySynchronizationWindowsServerTests =
                         document.RootElement.GetProperty("ReturnValue").GetRawText()
                         |> deserialize<Grace.Types.Diff.DiffDto>
 
-                    Assert.That(diff.DirectoryVersionId1, Is.EqualTo(before.LatestCheckpoint.DirectoryId))
+                    // The server echoes request order in Properties. The cached Diff uses the actor key's GUID order.
+                    let requestedRoot name =
+                        let property =
+                            document.RootElement.GetProperty("Properties").EnumerateArray()
+                            |> Seq.filter (fun item -> item.GetProperty("Key").GetString() = name)
+                            |> Seq.exactlyOne
+
+                        property.GetProperty("Value").GetGuid()
+
+                    let checkpointRoot = requestedRoot "DirectoryVersionId1"
+                    let savedRoot = requestedRoot "DirectoryVersionId2"
+                    Assert.That(checkpointRoot, Is.EqualTo(before.LatestCheckpoint.DirectoryId))
+                    Assert.That(savedRoot, Is.Not.EqualTo(Guid.Empty))
+                    Assert.That(savedRoot, Is.Not.EqualTo(checkpointRoot))
+                    Assert.That(savedRoot, Is.Not.EqualTo(rebased.LatestSave.DirectoryId))
+                    Assert.That([| diff.DirectoryVersionId1; diff.DirectoryVersionId2 |], Is.EquivalentTo([| checkpointRoot; savedRoot |]))
 
                     let additions =
                         diff.Differences
