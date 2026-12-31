@@ -2065,36 +2065,129 @@ module Branch =
         directoryVersion.RelativePath = Constants.RootDirectoryPath
         || directoryVersion.RelativePath = "/"
 
-    /// Loads the References that a hash lookup must consider. A root lookup reads only those whose root hashes match, after
-    /// the permission checks that could decide any Reference on the Branch. When those checks can't run it reads every
-    /// Reference instead: if all are public the lookup still answers, and if any is hidden it fails the same way whether or
-    /// not the hash exists. A nested DirectoryVersion's hashes aren't recorded on its Reference, so that lookup always reads
-    /// every Reference.
+    /// Collect candidate References for every matching node and ancestor. A Reference can name a matching
+    /// root directly. Shared ancestors need only one read even when several prefixes or paths reach them.
+    let internal nestedHashReferences
+        sha256Hash
+        blake3Hash
+        (scan: string -> string -> (Grace.Types.Common.DirectoryVersion array -> Task<bool>) -> Task<unit>)
+        (parents: DirectoryVersionId array -> Task<DirectoryVersionId array>)
+        (references: DirectoryVersionId array -> Task<Reference.ReferenceDto array>)
+        (work: DirectoryVersionReachabilityWork)
+        (token: System.Threading.CancellationToken)
+        =
+        task {
+            let seen = HashSet<DirectoryVersionId>()
+            let pending = Queue<DirectoryVersionId>()
+            let candidates = List<Reference.ReferenceDto>()
+
+            /// Queue each node once across hash pages and parent batches.
+            let enqueue id =
+                if seen.Add id then
+                    pending.Enqueue id
+
+            /// Use the longer prefix for the query and check both on each returned node.
+            let visit (page: Grace.Types.Common.DirectoryVersion array) =
+                for dv in page do
+                    if directoryVersionMatchesHashQuery sha256Hash blake3Hash dv then
+                        enqueue dv.DirectoryVersionId
+
+                Task.FromResult false
+
+            token.ThrowIfCancellationRequested()
+
+            if (string sha256Hash).Length >= (string blake3Hash).Length then
+                do! scan "Sha256Hash" sha256Hash visit
+            else
+                do! scan "Blake3Hash" blake3Hash visit
+
+            while pending.Count > 0 do
+                token.ThrowIfCancellationRequested()
+                let batch = Array.init (min 32 pending.Count) (fun _ -> pending.Dequeue())
+                work.DirectoryVersionsVisited <- work.DirectoryVersionsVisited + batch.Length
+                let! rows = references batch
+                candidates.AddRange rows
+                token.ThrowIfCancellationRequested()
+                let! next = parents batch
+                Array.iter enqueue next
+
+            token.ThrowIfCancellationRequested()
+            return candidates.ToArray()
+        }
+
+    /// Narrow the Branch's References before the usual visibility, recursive tree and owner checks.
+    let private getNestedHashReferences (context: HttpContext) (branch: BranchDto) sha blake =
+        task {
+            let work = DirectoryVersionReachabilityWork()
+            let correlationId = getCorrelationId context
+            let token = context.RequestAborted
+
+            /// Read all hash pages before walking the common ancestors.
+            let scan field prefix visit = scanDirectoryVersionsByHashPrefix branch.RepositoryId field prefix visit work correlationId token
+            /// Follow child IDs recorded in DirectoryVersion creation events.
+            let parents ids = readParentDirectoryVersionIds branch.RepositoryId ids work correlationId token
+
+            /// Include deleted rows for the existing live Reference filter.
+            let references ids =
+                task {
+                    let rows = List<Reference.ReferenceDto>()
+
+                    let! _ =
+                        scanReferencesOnDirectoryVersions
+                            branch.RepositoryId
+                            ids
+                            (OnBranches [| branch.BranchId |])
+                            (fun page ->
+                                rows.AddRange page
+                                Task.FromResult false)
+                            work
+                            correlationId
+                            token
+
+                    return rows.ToArray()
+                }
+
+            let! rows = nestedHashReferences sha blake scan parents references work token
+
+            log.LogInformation(
+                "Recursive size candidates. CorrelationId: {CorrelationId}; Visited: {Visited}; HashPages: {HashPages}; HashRows: {HashRows}; ParentPages: {ParentPages}; ParentRows: {ParentRows}; ReferencePages: {ReferencePages}; ReferenceRows: {ReferenceRows}",
+                correlationId,
+                work.DirectoryVersionsVisited,
+                work.HashPages,
+                work.HashRows,
+                work.ParentPages,
+                work.ParentRows,
+                work.ReferencePages,
+                work.ReferenceRows
+            )
+
+            return rows
+        }
+
+    /// Resolve the audience before narrowing either lookup. If a check is unavailable, inspect all References
+    /// so the visibility filter encounters the same failure whenever it needs that check.
+
     let private getReferencesForHashLookup (context: HttpContext) (branchDto: BranchDto) includeOnlyReferenceRoots sha256Hash blake3Hash =
         task {
             let correlationId = getCorrelationId context
 
             let! canReadMatchesOnly =
                 task {
-                    if includeOnlyReferenceRoots then
-                        try
-                            do! BranchAudience.resolveBranchAudience context branchDto
-                            return true
-                        with
-                        // The visibility filter meets the same failed check again if it needs one. Any other failure, and a
-                        // canceled request, stops here.
-                        | ex when
-                            not context.RequestAborted.IsCancellationRequested
-                            && AuthorizationMiddleware.isUnavailableVisibilityCheck context ex ->
-                            return false
-                    else
+                    try
+                        do! BranchAudience.resolveBranchAudience context branchDto
+                        return true
+                    with ex when
+                        not context.RequestAborted.IsCancellationRequested
+                        && AuthorizationMiddleware.isUnavailableVisibilityCheck context ex ->
                         return false
                 }
 
-            if canReadMatchesOnly then
+            if not canReadMatchesOnly then
+                return! getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
+            elif includeOnlyReferenceRoots then
                 return! getReferencesByRootHashPrefix branchDto.RepositoryId branchDto.BranchId sha256Hash blake3Hash correlationId
             else
-                return! getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
+                return! getNestedHashReferences context branchDto sha256Hash blake3Hash
         }
 
     /// Resolves caller-supplied hash evidence only across directories owned by observable references in the requested branch.
