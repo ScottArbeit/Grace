@@ -100,7 +100,7 @@ type BranchAnnotateHistoryTests() =
         this.Annotate(false, Some(listingNumber, failure), "original")
 
     /// Compare every annotation field and permission decision against the same history served entirely by listings.
-    [<TestCase("shared"); TestCase("distinct"); TestCase("restored"); TestCase("denied"); TestCase("repeated")>]
+    [<TestCase("shared"); TestCase("distinct"); TestCase("restored"); TestCase("denied"); TestCase("repeated"); TestCase("wide")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.AnnotateAcrossMissingTrees(scenario: string) = this.Annotate(true, None, scenario)
 
@@ -191,8 +191,13 @@ type BranchAnnotateHistoryTests() =
                     let root =
                         if scenario = "original" then
                             folder "." [ folder "src" [ neighbor; app ] [] ] []
-                        elif scenario = "distinct" then
-                            let files = if index >= 500 then [ store annotatedPath $"a\nb\n{index / 20}\n" ] else []
+                        elif scenario = "distinct" || scenario = "wide" then
+                            let files =
+                                if scenario = "wide" || index >= 500 then
+                                    [ store annotatedPath $"a\nb\n{index / 20}\n" ]
+                                else
+                                    []
+
                             folder "." [ for i in 1..9 -> folder $"other{i}" [] [] ] files
                         elif index >= 500 then
                             if index % 20 = 0 then
@@ -460,7 +465,10 @@ type BranchAnnotateHistoryTests() =
                         let expectedFiles = storage.Requests.ToArray()
 
                         if scenario = "distinct" then
-                            Assert.That(ids.Count, Is.EqualTo 10000)
+                            Assert.That(listingsRead, Is.LessThanOrEqualTo 501)
+                            Assert.That(gets, Is.LessThanOrEqualTo 515)
+                        elif scenario = "wide" then
+                            Assert.That(listingsRead, Is.EqualTo 1)
                         elif scenario = "denied" then
                             Assert.That(permissionChecks, Is.EqualTo 503)
                         else
@@ -550,6 +558,9 @@ type BranchAnnotateHistoryTests() =
       TestCase("ambiguous");
       TestCase("recreated");
       TestCase("timeout");
+      TestCase("retry");
+      TestCase("large");
+      TestCase("root recreated");
       TestCase("cancel")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.UncertainTreeUsesListing(scenario: string) =
@@ -583,9 +594,31 @@ type BranchAnnotateHistoryTests() =
             }
 
         let child = node (Guid.NewGuid()) "src" [] []
+
+        let leaves =
+            if scenario = "large" then
+                [ for i in 1..4100 -> node (Guid.NewGuid()) $"src/{i}" [] [] ]
+            else
+                []
+
+        let child = if leaves.IsEmpty then child else node child.DirectoryVersionId "src" leaves []
         let initial = node (Guid.NewGuid()) "." [ child ] []
         let restored = node child.DirectoryVersionId "src" [] [ file ]
-        let next = node (Guid.NewGuid()) "." [ restored ] []
+
+        let nextId =
+            if scenario = "root recreated" then
+                initial.DirectoryVersionId
+            else
+                Guid.NewGuid()
+
+        let next =
+            match scenario with
+            | "recreated"
+            | "root recreated"
+            | "retry" -> node nextId "." [ restored ] []
+            | "ambiguous" -> node nextId "." [ child ] [ file; file ]
+            | _ -> node nextId "." [ child ] []
+
         let mutable listings = 0
         use cancellation = new CancellationTokenSource()
 
@@ -599,7 +632,11 @@ type BranchAnnotateHistoryTests() =
                         match methodInfo.Name with
                         | "GetRecursiveDirectoryVersions" ->
                             listings <- listings + 1
-                            let nodes = if listings = 1 then [| initial; child |] else [| next; restored |]
+
+                            let nodes =
+                                if listings = 1 then Array.ofList (initial :: child :: leaves)
+                                elif scenario = "retry" && listings = 2 then [| next |]
+                                else [| node nextId "." [ restored ] []; restored |]
 
                             let entries =
                                 nodes
@@ -607,7 +644,11 @@ type BranchAnnotateHistoryTests() =
 
                             box (Task.FromResult(Orleans.Concurrency.Immutable entries))
                         | "Get" ->
-                            let version = node id "." [ child ] []
+                            let version =
+                                if scenario = "ambiguous" || scenario = "large" then
+                                    next
+                                else
+                                    node id "." [ child ] []
 
                             match scenario with
                             | "cycle" -> version.Directories[0] <- id
@@ -615,9 +656,7 @@ type BranchAnnotateHistoryTests() =
                             | "wrong id" -> version.DirectoryVersionId <- Guid.NewGuid()
                             | "wrong repository" -> version.RepositoryId <- Guid.NewGuid()
                             | "timeout" -> raise (TimeoutException())
-                            | "ambiguous" ->
-                                version.Files.Add file
-                                version.Files.Add file
+                            | "retry" -> raise (TimeoutException())
                             | _ -> ()
 
                             box (Task.FromResult { DirectoryVersionDto.Default with DirectoryVersion = if scenario = "recreated" then next else version })
@@ -639,7 +678,19 @@ type BranchAnnotateHistoryTests() =
                     with :? OperationCanceledException ->
                         ()
                 else
+                    if scenario = "retry" then
+                        try
+                            let! _ = reader.Find(reference next)
+                            Assert.Fail("A missing declared child must fail the lookup.")
+                        with :? InvalidOperationException as error ->
+                            Assert.That(error.Message, Does.Contain "declared child")
+
                     let! found = reader.Find(reference next)
-                    Assert.That(found.IsSome)
-                    Assert.That(listings, Is.EqualTo 2)
+
+                    if scenario = "large" then
+                        Assert.That(found.IsNone)
+                        Assert.That(listings, Is.EqualTo 1)
+                    else
+                        Assert.That(found.IsSome)
+                        Assert.That(listings, Is.EqualTo(if scenario = "retry" then 3 else 2))
             })

@@ -894,7 +894,7 @@ module Branch =
         let maxEntries = 4096
         let normalizedPath = normalizeAnnotationPath path
         let known = Dictionary<DirectoryVersionId, AnnotationSubtree>()
-        // Bound unsuccessful reads across the request, even after a long sequence of cheap successes.
+        // A hit replenishes the speculative budget. Failed walks can spend at most sixteen reads in a row.
         let mutable extraReadsLeft = maxExtraRequests
         let mutable readsDirectoryVersions = true
 
@@ -991,7 +991,7 @@ module Branch =
         /// Reject cycles, disconnected entries and duplicate IDs. Deep or oversized listings still answer this lookup.
         let rememberListing (reference: Reference.ReferenceDto) (listing: DirectoryVersion.DirectoryVersionDto array) =
             if
-                listing.Length <= maxEntries
+                listing.Length <= 4 * maxEntries
                 && reference.RepositoryId = repositoryDto.RepositoryId
             then
                 let nodes = Dictionary<DirectoryVersionId, DirectoryVersion>()
@@ -1012,7 +1012,14 @@ module Branch =
 
                         if valid then
                             let answer = combine version children
-                            answer |> Option.iter (fun value -> pending[id] <- value)
+                            // For large listings prioritize the root and its immediate children over leaves.
+                            if
+                                listing.Length <= maxEntries
+                                || (depth <= 1 && pending.Count < maxEntries - 1)
+                                || depth = 0
+                            then
+                                answer |> Option.iter (fun value -> pending[id] <- value)
+
                             answer
                         else
                             None
@@ -1055,6 +1062,7 @@ module Branch =
             let pending = Dictionary<DirectoryVersionId, AnnotationSubtree>()
             let visited = HashSet<DirectoryVersionId>()
             let mutable reads = 0
+            let mutable directMatch = None
 
             /// A missing answer means the listing must decide. No intermediate answer escapes a failed probe.
             let rec visit id : Task<AnnotationSubtree option> =
@@ -1077,7 +1085,23 @@ module Branch =
                             if
                                 version.DirectoryVersionId <> id
                                 || version.RepositoryId <> repositoryDto.RepositoryId
-                                || version.Directories.Count > maxEntries
+                            then
+                                return None
+                            elif
+                                id = reference.DirectoryId
+                                && version.Sha256Hash = reference.Sha256Hash
+                                && version.Blake3Hash = reference.Blake3Hash
+                                && version.Files.Exists(isAtPath)
+                            then
+                                // Preserve the existing root-first lookup, including nested files stored directly on /.
+                                // A direct hit says nothing about siblings. Never publish it as a complete subtree.
+                                match version.Files |> Seq.filter isAtPath |> Seq.truncate 2 |> Seq.toList with
+                                | [ file ] -> directMatch <- Some file
+                                | _ -> ()
+
+                                return None
+                            elif
+                                version.Directories.Count > maxEntries
                                 || (version.Directories
                                     |> Seq.filter (known.ContainsKey >> not)
                                     |> Seq.truncate maxDirectoryVersionReads
@@ -1106,12 +1130,14 @@ module Branch =
             task {
                 try
                     let! root = visit reference.DirectoryId
-                    let answer = remember reference pending root
 
-                    if answer.IsNone then
-                        extraReadsLeft <- extraReadsLeft - reads
-                        readsDirectoryVersions <- extraReadsLeft > 0
+                    let answer =
+                        match directMatch with
+                        | Some file -> Some(Some file)
+                        | None -> remember reference pending root |> Option.map (fun subtree -> subtree.File)
 
+                    extraReadsLeft <- if answer.IsSome then maxExtraRequests else extraReadsLeft - reads
+                    readsDirectoryVersions <- extraReadsLeft > 0
                     return answer
                 with _ ->
                     cancellationToken.ThrowIfCancellationRequested()
@@ -1132,7 +1158,7 @@ module Branch =
                 | true, _ -> return! findInListing referenceDto
                 | _ when readsDirectoryVersions && referenceDto.RepositoryId = repositoryDto.RepositoryId ->
                     match! probe referenceDto with
-                    | Some answer -> return answer.File
+                    | Some file -> return file
                     | None -> return! findInListing referenceDto
                 | _ -> return! findInListing referenceDto
             }
