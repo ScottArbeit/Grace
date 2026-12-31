@@ -323,7 +323,9 @@ module WorkingDirectoryUpdateWatchTests =
                         "after rebase"
                         (fun request ->
                             requests.Add(request)
-                            reply "created")
+                            let created = GraceReturnValue.Create "created" "post-rebase"
+                            created.Properties.Add("ReferenceEventCursor", ReferenceCursor.encode (Grace.Shared.Utilities.getCurrentInstant ()))
+                            Task.FromResult(Ok created))
                         commandType
                     |> fun work -> work.GetAwaiter().GetResult()
 
