@@ -1,6 +1,9 @@
 namespace Grace.Server.Tests
 
 open Grace.Server
+open Grace.Types.Automation
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open Grace.Shared.Parameters.Validation
 open Grace.Shared.Validation
 open Grace.Shared.Validation.Errors
@@ -90,7 +93,7 @@ type ValidationArtifactContractTests() =
     member _.ListValidationSetsReturnsOnlyLiveSetsForTheSelectedBranch() =
         task {
             let repositoryId, branchId = Guid.NewGuid(), Guid.NewGuid()
-            let required = { Name = "build"; Version = "1"; ExecutionMode = ValidationExecutionMode.Synchronous; RequiredForApply = true }
+            let required = { Name = "build"; Version = "1"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
             let optional = { required with Name = "lint"; Version = "2"; RequiredForApply = false }
 
             let first =
@@ -129,14 +132,7 @@ type ValidationArtifactContractTests() =
             /// A read would incorrectly accept a request without a usable Branch.
             let unexpectedRead _ _ _ = failwith "Unexpected ValidationSet read."
 
-            for raw in
-                [
-                    null
-                    ""
-                    " "
-                    "invalid"
-                    string Guid.Empty
-                ] do
+            for raw in [ null; ""; " "; "invalid"; string Guid.Empty ] do
                 let! result = ValidationSet.listForBranch unexpectedRead (Guid.NewGuid()) raw "invalid"
                 Assert.That(result, Is.EqualTo(Error ValidationSetError.InvalidTargetBranchId: Result<ValidationSetDto list, ValidationSetError>))
         }
@@ -151,8 +147,8 @@ type ValidationArtifactContractTests() =
             try
                 let! _ = ValidationSet.listForBranch failedRead (Guid.NewGuid()) (string (Guid.NewGuid())) "timeout"
                 Assert.Fail("The failed read returned a list.")
-            with
-            | :? TimeoutException -> ()
+            with :? TimeoutException ->
+                ()
         }
 
     /// Verifies that validation Result Requires Steps Computation Attempt When Promotion Set Scope Is Provided.
@@ -190,3 +186,169 @@ type ValidationArtifactContractTests() =
             |> Async.RunSynchronously
 
         Assert.That(firstError, Is.EqualTo(None))
+
+/// Exercise the same body binding and refusals used before validation set commands reach actors.
+[<NonParallelizable>]
+type ValidationExecutionTests() =
+    /// Both commands must reject the removed mode and tell callers which mode they can send.
+    [<TestCase("create")>]
+    [<TestCase("update")>]
+    member _.RejectSynchronous(command: string) =
+        task {
+            let bodyType =
+                if command = "create" then
+                    typeof<CreateValidationSetParameters>
+                else
+                    typeof<UpdateValidationSetParameters>
+
+            let context = DefaultHttpContext()
+            let path = $"/validation-set/{command}"
+            context.Request.Path <- PathString path
+            context.Request.Method <- "POST"
+            context.Items[Grace.Shared.Constants.CorrelationId] <- "validation-mode"
+            context.SetEndpoint(Endpoint(null, EndpointMetadataCollection([| box bodyType |]), path))
+            let parameters = CreateValidationSetParameters(ValidationSetId = string (Guid.NewGuid()), TargetBranchId = string (Guid.NewGuid()))
+
+            parameters.Rules <-
+                [
+                    { EventTypes = [ AutomationEventType.PromotionSetCreated ]; BranchNameGlob = "*" }
+                ]
+
+            parameters.Validations <-
+                [
+                    { Name = "build"; Version = "1"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
+                ]
+
+            let json = Grace.Shared.Utilities.serialize parameters
+            use input = new System.IO.MemoryStream(System.Text.Encoding.UTF8.GetBytes json)
+            context.Request.Body <- input
+            let! accepted = Services.deserializeToType bodyType context
+            Assert.That(accepted.IsSome, Is.True, "AsyncCallback must bind")
+            let invalid = json.Replace("asyncCallback", "Synchronous", StringComparison.OrdinalIgnoreCase)
+            use rejected = new System.IO.MemoryStream(System.Text.Encoding.UTF8.GetBytes invalid)
+            context.Request.Body <- rejected
+            let! parsed = Services.deserializeToType bodyType context
+            Assert.That(parsed.IsNone, Is.True, $"{path} accepted Synchronous")
+            rejected.Position <- 0L
+            use output = new System.IO.MemoryStream()
+            context.Response.Body <- output
+            use activity = (new System.Diagnostics.Activity("validation")).Start()
+
+            use services =
+                ServiceCollection()
+                    .AddSingleton<Giraffe.Json.ISerializer>(Giraffe.Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            context.RequestServices <- services
+            let key = Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment
+            let original = Environment.GetEnvironmentVariable key
+            Environment.SetEnvironmentVariable(key, "Local")
+
+            use restoreEnvironment =
+                { new IDisposable with
+                    member _.Dispose() = Environment.SetEnvironmentVariable(key, original)
+                }
+
+            let previous = ApplicationContext.loggerFactory
+
+            try
+                ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+                let middleware =
+                    Middleware.ValidateIdsMiddleware(RequestDelegate(fun _ -> Task.FromException(InvalidOperationException("Unexpected dispatch"))))
+
+                do! middleware.Invoke context
+            finally
+                ApplicationContext.loggerFactory <- previous
+
+            Assert.That(context.Response.StatusCode, Is.EqualTo 400)
+            Assert.That(System.Text.Encoding.UTF8.GetString(output.ToArray()), Does.Contain "AsyncCallback")
+        }
+
+    /// A request starts work. Only a matching Pass for this attempt satisfies the requirement.
+    [<Test>]
+    member _.CallbackRequestsWorkAndWaitsForCurrentPass() =
+        task {
+            let repository, branch, promotion = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let required = { Name = "build"; Version = "1"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
+
+            let source =
+                AutomationEventEnvelope.Create
+                    AutomationEventType.PromotionSetCreated
+                    Instant.MinValue
+                    "request"
+                    (Guid.NewGuid())
+                    (Guid.NewGuid())
+                    repository
+                    (string promotion)
+                    "{}"
+
+            let validationSet =
+                { ValidationSetDto.Default with
+                    RepositoryId = repository
+                    ValidationSetId = Guid.NewGuid()
+                    TargetBranchId = branch
+                    Rules = [ { EventTypes = [ source.EventType ]; BranchNameGlob = "main" } ]
+                    Validations = [ required ]
+                }
+
+            let events = ResizeArray<AutomationEventEnvelope>()
+
+            /// Apply the same selection to an in-memory page, including a rule for another Branch.
+            let read _ eligible _ =
+                [
+                    validationSet
+                    { validationSet with Rules = [ { EventTypes = [ source.EventType ]; BranchNameGlob = "release" } ] }
+                ]
+                |> List.filter eligible
+                |> Task.FromResult
+
+            /// Capture every outgoing event without starting a hub.
+            let emit envelope = task { events.Add envelope }
+
+            let webhookAttempts = ResizeArray<int>()
+
+            /// Capture the attempt of every webhook request without sending it.
+            let sendWebhook (request: WebhookDispatch.ValidationRequest) =
+                webhookAttempts.Add request.StepsComputationAttempt
+                Task.FromResult WebhookDispatch.DispatchResult.Empty
+
+            do! Notification.Subscriber.requestValidations read emit sendWebhook source (repository, branch, "main", Some promotion, Some 2)
+            Assert.That(webhookAttempts, Is.EqualTo [| 2 |])
+            Assert.That(events.Count, Is.EqualTo 1)
+            Assert.That(events[0].EventType, Is.EqualTo AutomationEventType.ValidationRequested)
+            use payload = System.Text.Json.JsonDocument.Parse(events[0].DataJson)
+            let data = payload.RootElement
+            Assert.That(data.GetProperty("promotionSetId").GetGuid(), Is.EqualTo promotion)
+            Assert.That(data.GetProperty("stepsComputationAttempt").GetInt32(), Is.EqualTo 2)
+            Assert.That(data.GetProperty("validationName").GetString(), Is.EqualTo required.Name)
+            Assert.That(data.GetProperty("validationVersion").GetString(), Is.EqualTo required.Version)
+
+            let requirements =
+                Grace.Actors.Services.collectRequirements branch [] [ validationSet ]
+                |> List.map (fun (_, _, validation) -> validation)
+
+            let pending = Grace.Actors.Services.remainingValidations promotion 2 requirements
+
+            let pass =
+                { ValidationResultDto.Default with
+                    PromotionSetId = Some promotion
+                    StepsComputationAttempt = Some 2
+                    ValidationName = required.Name
+                    ValidationVersion = required.Version
+                    Output = { ValidationResultDto.Default.Output with Status = ValidationStatus.Pass }
+                }
+
+            Assert.That(pending [], Is.EqualTo [ required ])
+
+            Assert.That(
+                pending
+                    [
+                        { pass with StepsComputationAttempt = Some 1 }
+                        { pass with Output = { pass.Output with Status = ValidationStatus.Fail } }
+                    ],
+                Is.EqualTo [ required ]
+            )
+
+            Assert.That(pending [ pass ], Is.Empty)
+        }

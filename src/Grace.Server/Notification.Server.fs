@@ -1771,134 +1771,102 @@ module Notification =
                 | _ -> return None
             }
 
-        /// Requests the validations of every ValidationSet that matches an event. SignalR clients hear about each
-        /// AsyncCallback validation and Synchronous validations are recorded first, so a slow webhook receiver delays
-        /// neither. If a webhook's retry can't be queued, the event is delivered again and repeats both; a repeated
-        /// Synchronous Pass is saved as another result, which doesn't change whether the requirement is met. `sendWebhook`
-        /// then gets each AsyncCallback validation once the PromotionSet's steps have been computed, because
-        /// /validation-result/record refuses a result for attempt 0.
+        /// Request work for matching rules. Only a caller reporting the outcome can satisfy a required validation. SignalR
+        /// clients hear about every validation first, so a slow webhook receiver doesn't delay them. If a webhook's retry
+        /// can't be queued, the event is delivered again and repeats the SignalR messages. `sendWebhook` gets each validation
+        /// once the PromotionSet's steps have been computed, because /validation-result/record refuses a result for attempt 0.
+        let internal requestValidations
+            (read: RepositoryId -> (ValidationSetDto -> bool) -> CorrelationId -> Task<ValidationSetDto list>)
+            (emit: AutomationEventEnvelope -> Task<unit>)
+            (sendWebhook: WebhookDispatch.ValidationRequest -> Task<WebhookDispatch.DispatchResult>)
+            (sourceEnvelope: AutomationEventEnvelope)
+            (repositoryId, branchId: BranchId, branchName, promotionSetId: PromotionSetId option, stepsComputationAttempt: int option)
+            =
+            task {
+                let correlationId = sourceEnvelope.CorrelationId
+                let webhookRequests = ResizeArray<WebhookDispatch.ValidationRequest>()
+
+                /// Select rules matching both the event and the Branch before retaining a set.
+                let eligible (validationSet: ValidationSetDto) =
+                    validationSet.Rules
+                    |> List.exists (fun rule ->
+                        rule.EventTypes |> List.contains sourceEnvelope.EventType
+                        && matchesBranchGlob branchName rule.BranchNameGlob)
+
+                let! matchingValidationSets = read repositoryId eligible correlationId
+
+                for validationSet in matchingValidationSets do
+                    for validation in validationSet.Validations do
+                        match validation.ExecutionMode with
+                        | ValidationExecutionMode.AsyncCallback ->
+                            let payload =
+                                {|
+                                    validationSetId = validationSet.ValidationSetId
+                                    promotionSetId = promotionSetId
+                                    stepsComputationAttempt = stepsComputationAttempt
+                                    targetBranchId = branchId
+                                    targetBranchName = branchName
+                                    validationName = validation.Name
+                                    validationVersion = validation.Version
+                                    sourceEventType = sourceEnvelope.EventType
+                                |}
+
+                            let validationRequestedEnvelope =
+                                AutomationEventEnvelope.Create
+                                    AutomationEventType.ValidationRequested
+                                    (getCurrentInstant ())
+                                    correlationId
+                                    validationSet.OwnerId
+                                    validationSet.OrganizationId
+                                    validationSet.RepositoryId
+                                    $"{validationSet.ValidationSetId}"
+                                    (serialize payload)
+
+                            do! emit validationRequestedEnvelope
+
+                            match promotionSetId, stepsComputationAttempt with
+                            | Some promotionSetId, Some attempt when attempt > 0 ->
+                                let request: WebhookDispatch.ValidationRequest =
+                                    {
+                                        Scope =
+                                            {
+                                                OwnerId = validationSet.OwnerId
+                                                OrganizationId = validationSet.OrganizationId
+                                                RepositoryId = repositoryId
+                                                TargetBranchId = Some branchId
+                                            }
+                                        TargetBranchName = branchName
+                                        PromotionSetId = promotionSetId
+                                        StepsComputationAttempt = attempt
+                                        ValidationSetId = validationSet.ValidationSetId
+                                        ValidationName = validation.Name
+                                        ValidationVersion = validation.Version
+                                        SourceEventType = sourceEnvelope.EventType
+                                        SourceEventTime = sourceEnvelope.EventTime
+                                        CorrelationId = correlationId
+                                    }
+
+                                webhookRequests.Add request
+                            | _ -> ()
+
+                for request in webhookRequests do
+                    let! _ = sendWebhook request
+                    ()
+            }
+
+        /// Resolve the Branch before requesting its validations.
         let internal emitValidationRequestedEventsWith
             resolveContext
             readValidationSets
-            (sendWebhook: WebhookDispatch.ValidationRequest -> Task<WebhookDispatch.DispatchResult>)
+            sendWebhook
             (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
             (sourceEnvelope: AutomationEventEnvelope)
             (graceEvent: GraceEvent)
             =
             task {
-                let correlationId = sourceEnvelope.CorrelationId
-                let webhookRequests = List<WebhookDispatch.ValidationRequest>()
-
-                let! context = resolveContext graceEvent correlationId
-
-                match context with
+                match! resolveContext graceEvent sourceEnvelope.CorrelationId with
                 | None -> ()
-                | Some(repositoryId, branchId, branchName, promotionSetId, stepsComputationAttempt) ->
-                    /// Select rules matching both the event and the Branch before retaining a set.
-                    let eligible (validationSet: ValidationSetDto) =
-                        validationSet.Rules
-                        |> List.exists (fun rule ->
-                            rule.EventTypes |> List.contains sourceEnvelope.EventType
-                            && matchesBranchGlob branchName rule.BranchNameGlob)
-
-                    let! (matchingValidationSets: ValidationSetDto list) = readValidationSets repositoryId eligible correlationId
-
-                    for validationSet in matchingValidationSets do
-                        for validation in validationSet.Validations do
-                            match validation.ExecutionMode with
-                            | ValidationExecutionMode.AsyncCallback ->
-                                let payload =
-                                    {|
-                                        validationSetId = validationSet.ValidationSetId
-                                        promotionSetId = promotionSetId
-                                        stepsComputationAttempt = stepsComputationAttempt
-                                        targetBranchId = branchId
-                                        targetBranchName = branchName
-                                        validationName = validation.Name
-                                        validationVersion = validation.Version
-                                        sourceEventType = sourceEnvelope.EventType
-                                    |}
-
-                                let validationRequestedEnvelope =
-                                    AutomationEventEnvelope.Create
-                                        AutomationEventType.ValidationRequested
-                                        (getCurrentInstant ())
-                                        correlationId
-                                        validationSet.OwnerId
-                                        validationSet.OrganizationId
-                                        validationSet.RepositoryId
-                                        $"{validationSet.ValidationSetId}"
-                                        (serialize payload)
-
-                                do! emitAutomationEvent hubContext validationRequestedEnvelope
-
-                                match promotionSetId, stepsComputationAttempt with
-                                | Some promotionSetId, Some attempt when attempt > 0 ->
-                                    let request: WebhookDispatch.ValidationRequest =
-                                        {
-                                            Scope =
-                                                {
-                                                    OwnerId = validationSet.OwnerId
-                                                    OrganizationId = validationSet.OrganizationId
-                                                    RepositoryId = repositoryId
-                                                    TargetBranchId = Some branchId
-                                                }
-                                            TargetBranchName = branchName
-                                            PromotionSetId = promotionSetId
-                                            StepsComputationAttempt = attempt
-                                            ValidationSetId = validationSet.ValidationSetId
-                                            ValidationName = validation.Name
-                                            ValidationVersion = validation.Version
-                                            SourceEventType = sourceEnvelope.EventType
-                                            SourceEventTime = sourceEnvelope.EventTime
-                                            CorrelationId = correlationId
-                                        }
-
-                                    webhookRequests.Add request
-                                | _ -> ()
-                            | ValidationExecutionMode.Synchronous ->
-                                let validationResultId = Guid.NewGuid()
-                                let validationResultActorProxy = ValidationResult.CreateActorProxy validationResultId repositoryId correlationId
-                                let metadata = EventMetadata.New correlationId GraceSystemUser
-                                metadata.Properties[nameof RepositoryId] <- $"{repositoryId}"
-                                metadata.Properties["ActorId"] <- $"{validationResultId}"
-
-                                let validationResultDto =
-                                    { ValidationResultDto.Default with
-                                        ValidationResultId = validationResultId
-                                        OwnerId = validationSet.OwnerId
-                                        OrganizationId = validationSet.OrganizationId
-                                        RepositoryId = repositoryId
-                                        ValidationSetId = Some validationSet.ValidationSetId
-                                        PromotionSetId = promotionSetId
-                                        StepsComputationAttempt = stepsComputationAttempt
-                                        ValidationName = validation.Name
-                                        ValidationVersion = validation.Version
-                                        Output =
-                                            {
-                                                Status = ValidationStatus.Pass
-                                                Summary = $"Synchronous validation '{validation.Name}' recorded automatically from {sourceEnvelope.EventType}."
-                                                ArtifactIds = []
-                                            }
-                                        OnBehalfOf = [ UserId GraceSystemUser ]
-                                        CreatedAt = getCurrentInstant ()
-                                    }
-
-                                match! validationResultActorProxy.Handle (ValidationResultCommand.Record validationResultDto) metadata with
-                                | Ok _ -> ()
-                                | Error graceError ->
-                                    log.LogWarning(
-                                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed recording synchronous validation result for ValidationSetId {ValidationSetId}. Error: {GraceError}",
-                                        getCurrentInstantExtended (),
-                                        getMachineName,
-                                        correlationId,
-                                        validationSet.ValidationSetId,
-                                        graceError
-                                    )
-
-                    for request in webhookRequests do
-                        let! _ = sendWebhook request
-                        ()
+                | Some branch -> do! requestValidations readValidationSets (emitAutomationEvent hubContext) sendWebhook sourceEnvelope branch
             }
 
         /// Requests validations using the current actor state and the saved ValidationSets.
