@@ -69,6 +69,37 @@ resource eventSubscription 'Microsoft.ServiceBus/namespaces/topics/subscriptions
   }
 }
 
+// Keep scheduled retries away from every event-stream subscriber.
+resource retryTopic 'Microsoft.ServiceBus/namespaces/topics@2024-01-01' = {
+  parent: serviceBus
+  name: 'gracewebhookretries'
+  properties: {
+    defaultMessageTimeToLive: 'P14D'
+    enableBatchedOperations: true
+    enableExpress: false
+    enablePartitioning: true
+    maxSizeInMegabytes: 1024
+    requiresDuplicateDetection: false
+    status: 'Active'
+    supportOrdering: false
+  }
+}
+
+// All server instances compete on this single subscription.
+resource retrySubscription 'Microsoft.ServiceBus/namespaces/topics/subscriptions@2024-01-01' = {
+  parent: retryTopic
+  name: 'grace-server'
+  properties: {
+    deadLetteringOnFilterEvaluationExceptions: true
+    deadLetteringOnMessageExpiration: true
+    defaultMessageTimeToLive: 'P14D'
+    enableBatchedOperations: true
+    lockDuration: 'PT1M'
+    maxDeliveryCount: 10
+    status: 'Active'
+  }
+}
+
 resource developerAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(serviceBus.id, developerPrincipalId, serviceBusDataOwnerRoleId)
   scope: serviceBus
@@ -92,3 +123,5 @@ resource graceServerAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' 
 output namespaceName string = serviceBus.name
 output eventTopicName string = eventTopic.name
 output eventSubscriptionName string = eventSubscription.name
+output retryTopicName string = retryTopic.name
+output retrySubscriptionName string = retrySubscription.name

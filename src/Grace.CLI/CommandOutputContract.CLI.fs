@@ -10,6 +10,7 @@ open System.Text.Json.Nodes
 open System.Text.Json.Schema
 open System.Text.Json.Serialization.Metadata
 open Microsoft.FSharp.Reflection
+open Grace.Types.Common
 
 /// Groups the command output contract command parser, handlers, and output helpers.
 module CommandOutputContract =
@@ -357,6 +358,19 @@ module CommandOutputContract =
                 with _ ->
                     box true
 
+    /// Show a file addition between distinct roots so scripts can see the fields of a difference.
+    let private diffExample () =
+        let added = FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File "src/Example.fs"
+
+        { Grace.Types.Diff.DiffDto.Default with
+            DirectoryVersionId1 = Guid.Parse("11111111-1111-1111-1111-111111111111")
+            DirectoryVersionId2 = Guid.Parse("22222222-2222-2222-2222-222222222222")
+            Directory1CreatedAt = NodaTime.Instant.FromUtc(2026, 6, 4, 0, 0)
+            Directory2CreatedAt = NodaTime.Instant.FromUtc(2026, 6, 5, 0, 0)
+            HasDifferences = true
+            Differences = ResizeArray [ added ]
+        }
+
     /// Constructs a deterministic value that the unchanged Grace serializer can turn into an example document.
     let rec private representativeValue (visiting: Type list) depth (resultType: Type) : obj =
         let nestedValue nextType = representativeValue (resultType :: visiting) (depth + 1) nextType
@@ -427,7 +441,12 @@ module CommandOutputContract =
     /// Serializes a deterministic representative through the same options used by runtime JSON output.
     let private representativeExample resultType =
         try
-            let value = representativeValue [] 0 resultType
+            let value =
+                if resultType = typeof<Grace.Types.Diff.DiffDto> then
+                    box (diffExample ())
+                else
+                    representativeValue [] 0 resultType
+
             let json = JsonSerializer.Serialize(value, resultType, Grace.Shared.Constants.JsonSerializerOptions)
             box (JsonNode.Parse(json))
         with _ ->

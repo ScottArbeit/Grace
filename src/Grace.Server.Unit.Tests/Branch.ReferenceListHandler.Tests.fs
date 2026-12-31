@@ -293,6 +293,9 @@ type BranchHashReadProxy() =
         | "GetPathPermissions" -> box (Task.FromResult<PathPermission list> [])
         | "Get" -> box (Task.FromResult this.Root)
         | "GetRecursiveSize" -> box (Task.FromResult 4096L)
+        | "GetDiff" ->
+            let result: Result<Grace.Types.Diff.DiffDto, GraceError> = Ok { Grace.Types.Diff.DiffDto.Default with HasDifferences = true }
+            box (Task.FromResult(Some result))
         | "GetRecursiveDirectoryVersions" ->
             let listing =
                 if this.EmptyListing then
@@ -327,6 +330,12 @@ type FixedBranchGrainFactory() =
             && methodInfo.GetGenericArguments()[0] = typeof<IDirectoryVersionActor>
         then
             box this.Roots[arguments[0] :?> Guid]
+        elif
+            methodInfo.Name = "GetGrain"
+            && methodInfo.IsGenericMethod
+            && methodInfo.GetGenericArguments()[0] = typeof<IDiffActor>
+        then
+            box (DispatchProxy.Create<IDiffActor, BranchHashReadProxy>())
         elif
             methodInfo.Name = "GetGrain"
             && methodInfo.IsGenericMethod
@@ -452,6 +461,11 @@ module BranchReferenceListHandlerChild =
     /// A hash prefix that only a DirectoryVersion below two visible roots has.
     [<Literal>]
     let NestedPrefix = "eeeeeeeeeeee"
+
+    /// The Rebase Reference and the merged Save name the same content.
+    let rebasedHash = String.replicate 64 "f"
+    let previousHash = String.replicate 64 "9"
+    let previousId = Guid.Parse("00000000-0000-4000-8000-000000000099")
 
     /// The nested DirectoryVersion, and the older and newer roots that contain it.
     let nestedDirectoryVersionId = Guid.Parse("00000000-0000-4000-8000-00000000003c")
@@ -598,6 +612,7 @@ module BranchReferenceListHandlerChild =
 
             let request =
                 match route with
+                | "/diff/getDiffByBlake3Hash" -> box {| Blake3Hash1 = selector; Blake3Hash2 = previousHash; CorrelationId = correlationId |}
                 | "/branch/getVersion"
                 | "/branch/getRecursiveSize"
                 | "/branch/listContents" ->
@@ -638,6 +653,26 @@ module BranchReferenceListHandlerChild =
 
             let handler =
                 match route with
+                | "/diff/getDiffByBlake3Hash" ->
+                    let reads: Grace.Server.DirectoryVersion.ReachabilityReads =
+                        {
+                            CallerUserId = None
+                            ReadParents = fun _ -> failwith "Expected a visible root"
+                            ScanReferences =
+                                fun ids _ visit ->
+                                    ids
+                                    |> Array.map (fun id ->
+                                        { Reference.ReferenceDto.Default with ReferenceId = Guid.NewGuid(); BranchId = branchId; DirectoryId = id })
+                                    |> visit
+                            ConfirmPath = fun row -> Task.FromResult(List.contains row.DirectoryId [ tenth; half; previousId ])
+                            HasRepositoryAdministration = fun () -> failwith "Expected public References"
+                            BranchScopeCandidates = fun () -> failwith "Expected public References"
+                        }
+
+                    Grace.Server.DirectoryVersion.bindRequestReachability context repositoryId reads (DirectoryVersionReachabilityWork())
+                    |> ignore
+
+                    Grace.Server.Diff.GetDiffByBlake3Hash
                 | "/branch/getReferences" -> Grace.Server.Branch.GetReferences
                 | "/branch/getSaves" -> Grace.Server.Branch.GetSaves
                 | "/branch/getTags" -> Grace.Server.Branch.GetTags
@@ -669,6 +704,31 @@ module BranchReferenceListHandlerChild =
 
             let answerQuery =
                 match route with
+                | "/diff/getDiffByBlake3Hash" ->
+                    /// Return the stored creation event for each matching visible root.
+                    let stored id hash =
+                        let node = DirectoryVersion.CreateWithHashes id ownerId organizationId repositoryId "." hash hash (List()) (List()) 0L
+
+                        let created: DirectoryVersion.DirectoryVersionEvent =
+                            { Event = DirectoryVersion.DirectoryVersionEventType.Created node; Metadata = EventMetadata.New "rebase" "test" }
+
+                        box (DirectoryVersionEventValue(State = [| created |]))
+
+                    fun (query: QueryDefinition) ->
+                        let prefix =
+                            query.GetQueryParameters()
+                            |> Seq.pick (fun struct (name, value) -> if name = "@hashPrefix" then Some(string value) else None)
+
+                        if prefix = previousHash then
+                            [ [| stored previousId previousHash |] ]
+                        elif prefix = rebasedHash then
+                            [ [| stored tenth rebasedHash |] ]
+                        elif prefix = rebasedHash.Substring(0, 12) then
+                            [
+                                [| stored tenth rebasedHash; stored half (prefix + String.replicate 52 "1") |]
+                            ]
+                        else
+                            failwith $"Unexpected hash {prefix}"
                 | "/branch/getVersion"
                 | "/branch/getRecursiveSize"
                 | "/branch/listContents" ->
@@ -676,7 +736,7 @@ module BranchReferenceListHandlerChild =
                     Utilities.memoryCache.CreateBranchIdEntry branchId Constants.MemoryCache.Exists
 
                     /// Pair a visible Reference with its current root and a fixed recursive response.
-                    let rootWith properties prefix id referenceId timestamp suffix empty =
+                    let rootWithRow storedRow properties prefix id referenceId timestamp suffix empty =
                         let hash = prefix + String.replicate 52 suffix
                         let node = DirectoryVersion.CreateWithHashes id ownerId organizationId repositoryId "." hash hash (List()) (List()) 0L
                         let actor = DispatchProxy.Create<IDirectoryVersionActor, BranchHashReadProxy>()
@@ -685,8 +745,9 @@ module BranchReferenceListHandlerChild =
 
                         (factory :?> FixedBranchGrainFactory).Roots.Add(id, actor)
 
-                        id, hash, box (storedRootRow id hash properties referenceId timestamp)
+                        id, hash, box (storedRow id hash properties referenceId timestamp)
 
+                    let rootWith = rootWithRow storedRootRow
                     let visible prefix = rootWith (Dictionary()) prefix
                     let hidden prefix = rootWith (hiddenProperties ()) prefix
 
@@ -747,6 +808,20 @@ module BranchReferenceListHandlerChild =
 
                     let rows =
                         if
+                            selector = "blake3:" + rebasedHash
+                            || selector = "blake3:" + rebasedHash.Substring(0, 12)
+                        then
+                            let prefix = rebasedHash.Substring(0, 12)
+                            let parentId = Guid.NewGuid()
+                            let rebase = storedReferenceRow ReferenceType.Rebase "Rebase"
+
+                            [|
+                                rootWithRow rebase (Dictionary()) prefix parentId (Guid.NewGuid()) (boundarySecond.PlusNanoseconds 1L) "f" false
+                                parentId, rebasedHash, box (storedRootRow parentId rebasedHash (Dictionary()) (Guid.NewGuid()) boundarySecond)
+                                if selector = "blake3:" + prefix then
+                                    visible prefix (Guid.NewGuid()) (Guid.NewGuid()) boundarySecond "1" false
+                            |]
+                        elif
                             evaluation = UnavailableChecksOnPublicBranch
                             || evaluation = BrokenChecksOnPublicBranch
                         then
@@ -1291,6 +1366,44 @@ type BranchReferenceListHandlerTests() =
             |> Seq.exists (fun property -> property.Name = "ReferenceId"),
             Is.False
         )
+
+    /// A second version sharing only the prefix still makes the short selector ambiguous.
+    [<Test>]
+    member _.RebasedShortBlake3IsAmbiguous([<Values("/branch/listContents", "/branch/getRecursiveSize", "/diff/getDiffByBlake3Hash")>] route: string) =
+        let prefix = BranchReferenceListHandlerChild.rebasedHash.Substring(0, 12)
+        let selector = if route.StartsWith("/branch/") then "blake3:" + prefix else prefix
+        use outcome = runWithSelector route 2 BranchReferenceListHandlerChild.DecidedChecks selector
+        let response = outcome.RootElement
+        let body = response.GetProperty("Body").GetString()
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 400, body)
+        Assert.That(body, Does.Contain("is ambiguous"))
+
+    /// A Save and Rebase Reference sharing the Promotion's root leave its full hash readable.
+    [<Test>]
+    member _.RebasedFullBlake3ContentIsReadable([<Values("/branch/listContents", "/branch/getRecursiveSize", "/diff/getDiffByBlake3Hash")>] route: string) =
+        let hash = BranchReferenceListHandlerChild.rebasedHash
+        let selector = if route.StartsWith("/branch/") then "blake3:" + hash else hash
+        use outcome = runWithSelector route 2 BranchReferenceListHandlerChild.DecidedChecks selector
+        let response = outcome.RootElement
+        let body = response.GetProperty("Body").GetString()
+        let queries = response.GetProperty("Queries").GetArrayLength()
+        TestContext.Progress.WriteLine($"{route} simulated Cosmos queries {queries} (excludes actor calls and Diff visibility reads)")
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 200, body)
+        use result = JsonDocument.Parse(body)
+        let value = result.RootElement.GetProperty("ReturnValue")
+
+        match route with
+        | "/branch/listContents" ->
+            Assert.That(value.GetArrayLength(), Is.EqualTo 1)
+            Assert.That(value[0].GetProperty("DirectoryVersion").GetProperty("Blake3Hash").GetString(), Is.EqualTo hash)
+        | "/branch/getRecursiveSize" -> Assert.That(value.GetInt64(), Is.EqualTo 4096L)
+        | _ ->
+            let properties = result.RootElement.GetProperty("Properties")
+
+            Assert.That(properties.GetProperty("DirectoryVersionId1").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.tenth)
+
+            Assert.That(properties.GetProperty("DirectoryVersionId2").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.previousId)
+            Assert.That(value.GetProperty("HasDifferences").GetBoolean(), Is.True)
 
     /// A recursive listing failure cannot turn two visible matching roots into one.
     [<TestCase("/branch/getVersion")>]

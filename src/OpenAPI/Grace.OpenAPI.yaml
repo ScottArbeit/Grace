@@ -30,6 +30,8 @@ security:
 paths:
   /openApi:
     get:
+      tags:
+        - Default
       summary: Get the OpenAPI specification for the Grace Server API
       description: This endpoint returns the OpenAPI specification for the Grace Server API. The specification is generated from the OpenAPI specification files in the src/OpenAPI folder.
       operationId: GetOpenApi
@@ -38,6 +40,8 @@ paths:
           description: OK
         '400':
           description: Bad Request
+        '500':
+          description: Internal Server Error
   /approval/policy/create:
     post:
       tags:
@@ -3724,6 +3728,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/getUploadMetadataForFiles:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Gets upload metadata for files.
       description: Gets upload URLs and content-reference metadata for whole-file compatibility uploads.
       operationId: GetUploadMetadataForFiles
@@ -3750,6 +3757,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/getUploadUri:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Gets upload URIs for whole-file content.
       description: Compatibility endpoint for uploading repository-scoped WholeFileContent.
       operationId: GetUploadUri
@@ -3776,6 +3786,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/getDownloadUri:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Gets a download URI for whole-file content.
       description: |
         Gets an object-specific read-only SAS URI for whole-file bytes only after the server proves the requested FileVersion is reachable from an observable reference, path, and hash proof. Hidden private references and missing references return the same not-found shape.
@@ -3814,6 +3827,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/getContentBlockUploadUri:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Gets an upload URI for a ContentBlock payload.
       description: Gets an object-storage upload URI without probing whether the ContentBlock already exists.
       operationId: GetContentBlockUploadUri
@@ -3844,6 +3860,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/getContentBlockDownloadUri:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Gets a download URI for a ContentBlock payload.
       description: Gets an object-storage download URI for one ContentBlock in an authorized manifest-backed reconstruction path. Callers provide the server-accepted StoragePoolId, ManifestAddress, ContentBlockAddress, and AuthorizedScope; the request does not repost the full FileManifest for each block.
       operationId: GetContentBlockDownloadUri
@@ -3874,6 +3893,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/discoverContentBlocks:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Discovers reusable ContentBlock candidates.
       description: Returns bounded, non-authoritative candidate windows for key chunks; empty results do not prove absence.
       operationId: DiscoverContentBlocks
@@ -3900,6 +3922,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/startManifestUploadSession:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Starts a manifest upload session.
       description: Starts the server-authoritative workflow for one manifest-backed file.
       operationId: StartManifestUploadSession
@@ -3926,6 +3951,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/issueDedupeDiscovery:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Issues upload-session dedupe discovery hints.
       description: Records server-issued discovery hints for a started upload session before reuse claims.
       operationId: IssueDedupeDiscovery
@@ -3952,6 +3980,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/claimReuseRanges:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Claims reusable ContentBlock ranges.
       description: Claims server-issued candidate ranges after authoritative ContentBlockMetadata validation.
       operationId: ClaimReuseRanges
@@ -3978,6 +4009,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/registerContentBlockUpload:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Registers a ContentBlock upload intent.
       description: Records the expected logical range and payload size before uploading a new ContentBlock.
       operationId: RegisterContentBlockUpload
@@ -4004,6 +4038,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/confirmContentBlockUpload:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Confirms a ContentBlock upload.
       description: Confirms object-storage placement for a ContentBlock that was uploaded for this manifest session.
       operationId: ConfirmContentBlockUpload
@@ -4030,6 +4067,9 @@ paths:
           $ref: '#/components/responses/500'
   /storage/finalizeManifestUpload:
     post:
+      tags:
+        - Default
+        - Storage
       summary: Finalizes a manifest upload.
       description: Finalizes the manifest after validating reconstruction, range claims, block presence, file hash, and size.
       operationId: FinalizeManifestUpload
@@ -4610,41 +4650,15 @@ components:
           type: string
           format: uuid
           nullable: true
-    PromotionSetApprovalSummary:
-      type: object
-      properties:
-        Class:
-          type: string
-        PromotionSetId:
-          type: string
-          format: uuid
-        TargetBranchId:
-          type: string
-          format: uuid
-        StepsComputationAttempt:
-          type: integer
-        State:
-          $ref: '#/components/schemas/PromotionSetApprovalState'
-        ApprovalRequestId:
-          type: string
-          format: uuid
-          nullable: true
-        ApprovalPolicyId:
-          type: string
-          format: uuid
-          nullable: true
-        RequiredResponder:
-          type: string
-          nullable: true
-        LastDecisionAt:
-          $ref: '#/components/schemas/Instant'
-          nullable: true
-        ExpiresAt:
-          $ref: '#/components/schemas/Instant'
-          nullable: true
-        Reason:
-          type: string
-          nullable: true
+    PromotionSetApprovalState:
+      type: string
+      enum:
+        - notRequired
+        - pending
+        - approved
+        - rejected
+        - expired
+        - stale
     WebhookRuleParameters:
       allOf:
         - $ref: '#/components/schemas/CommonParameters'
@@ -5160,16 +5174,6 @@ components:
       description: Parameters for retrieving a diff.
       allOf:
         - $ref: '#/components/schemas/DiffParameters'
-    GetDiffByReferenceTypeParameters:
-      description: Parameters for retrieving a diff by reference type.
-      allOf:
-        - $ref: '#/components/schemas/DiffParameters'
-        - type: object
-          properties:
-            BranchId:
-              $ref: '#/components/schemas/BranchId'
-            BranchName:
-              $ref: '#/components/schemas/BranchName'
     GetDiffBySha256HashParameters:
       description: Parameters for retrieving a diff by SHA-256 hash or unique SHA-256 prefix.
       allOf:
@@ -5321,30 +5325,6 @@ components:
           properties:
             value:
               $ref: '#/components/schemas/Instant'
-    DiffDto:
-      description: (automatically generated)
-      type: object
-      properties:
-        Class:
-          type: string
-        HasDifferences:
-          type: boolean
-        DirectoryId1:
-          $ref: '#/components/schemas/DirectoryId'
-        Directory1CreatedAt:
-          $ref: '#/components/schemas/Instant'
-        DirectoryId2:
-          $ref: '#/components/schemas/DirectoryId'
-        Directory2CreatedAt:
-          $ref: '#/components/schemas/Instant'
-        Differences:
-          type: array
-          items:
-            $ref: '#/components/schemas/FileSystemDifference'
-        FileDiffs:
-          type: array
-          items:
-            $ref: '#/components/schemas/FileDiff'
     OrganizationDto:
       description: (automatically generated)
       type: object
@@ -6794,30 +6774,6 @@ components:
     Instant:
       type: string
       format: date-time
-    ProblemDetails:
-      type: object
-      properties:
-        type:
-          type: string
-          description: A URI reference that identifies the problem type.
-        title:
-          type: string
-          description: A short, human-readable summary of the problem type.
-        status:
-          type: integer
-          description: The HTTP status code generated by the origin server for this occurrence of the problem.
-        detail:
-          type: string
-          description: A human-readable explanation specific to this occurrence of the problem.
-        instance:
-          type: string
-          description: A URI reference that identifies the specific occurrence of the problem.
-      required:
-        - type
-        - title
-        - status
-        - detail
-        - instance
     BranchId:
       type: string
       format: uuid
@@ -6829,17 +6785,10 @@ components:
       type: string
       description: Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.
       example: cli-20260604T181500Z-0001
-    ContainerName:
-      type: string
-      description: The name of the container must be a valid Grace name. (See the Grace documentation for more information.)
     DirectoryId:
       type: string
       format: uuid
       example: 33a4e36b-828f-4fae-9343-50b6560dc842
-    FilePath:
-      type: string
-    GraceIgnoreEntry:
-      type: string
     OrganizationId:
       type: string
       format: uuid
@@ -6856,8 +6805,6 @@ components:
       type: string
       format: uuid
       example: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
-    ReferenceName:
-      type: string
     ReferenceText:
       type: string
     RepositoryId:
@@ -6880,11 +6827,7 @@ components:
       example: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
     StorageAccountName:
       type: string
-    StorageConnectionString:
-      type: string
     StorageContainerName:
-      type: string
-    UriWithSharedAccessSignature:
       type: string
     UserId:
       type: string
@@ -9521,8 +9464,6 @@ components:
       properties:
         StoragePoolId:
           $ref: '#/components/schemas/StoragePoolId'
-        ManifestAddress:
-          $ref: '#/components/schemas/ManifestAddress'
         ContentBlockAddress:
           $ref: '#/components/schemas/ContentBlockAddress'
         OrdinalStart:
@@ -9532,10 +9473,6 @@ components:
         MetadataVersion:
           type: integer
           format: int64
-        ProtectedChunkAddresses:
-          type: array
-          items:
-            type: string
     DedupeDiscoverySnapshot:
       description: Server-issued dedupe discovery snapshot retained by an upload session.
       type: object
@@ -9971,15 +9908,6 @@ components:
         Properties:
           type: object
           additionalProperties: {}
-    PromotionSetApprovalState:
-      type: string
-      enum:
-        - notRequired
-        - pending
-        - approved
-        - rejected
-        - expired
-        - stale
     CacheArtifactGrantValidationKey:
       type: object
       properties:
