@@ -4289,14 +4289,14 @@ module LocalStateDb =
     /// Raised inside a conditional status transaction when the committed revision is not the one the caller read.
     exception private LocalStatusRevisionMovedException of expected: int64 * actual: int64
 
-    /// Move only an initialized Branch that still names the pre-Save root. Replay owns the cursor.
-    let private updateSavedBoundaryRoot (connection: SqliteConnection) (repositoryId: RepositoryId, branchId: BranchId) (status: GraceStatus) =
+    /// Advance the cursor only on an initialized Branch that still names the pre-Save root.
+    let private updateSavedBoundaryRoot (connection: SqliteConnection) (repositoryId: RepositoryId, branchId: BranchId, cursor: string) (status: GraceStatus) =
         use command = connection.CreateCommand()
 
         command.CommandText <-
             """
             UPDATE remote_reference_boundaries
-               SET root_directory_version_id = $id, root_directory_sha256_hash = $sha, root_directory_blake3_hash = $blake
+               SET root_directory_version_id = $id, root_directory_sha256_hash = $sha, root_directory_blake3_hash = $blake, event_cursor = $cursor
              WHERE repository_id = $repository AND branch_id = $branch
                AND (root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash) =
                    (SELECT root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash FROM status_meta WHERE id = 1);
@@ -4306,6 +4306,8 @@ module LocalStateDb =
         |> ignore
 
         command.Parameters.AddWithValue("$branch", branchId.ToString()) |> ignore
+
+        command.Parameters.AddWithValue("$cursor", cursor) |> ignore
 
         command.Parameters.AddWithValue("$id", status.RootDirectoryId.ToString())
         |> ignore
@@ -4485,10 +4487,10 @@ module LocalStateDb =
         }
 
     /// Commit a stopped-Watch Reference only if the original status revision still holds.
-    let internal applySavedStatusIfRevision dbPath repositoryId branchId expectedRevision status directories differences =
+    let internal applySavedStatusIfRevision dbPath repositoryId branchId expectedRevision cursor status directories differences =
         task {
             try
-                let! _ = applyStatusIncrementalCore (Some(repositoryId, branchId)) dbPath (Some expectedRevision) None status directories differences
+                let! _ = applyStatusIncrementalCore (Some(repositoryId, branchId, cursor)) dbPath (Some expectedRevision) None status directories differences
                 return ()
             with LocalStatusRevisionMovedException _ ->
                 invalidOp "The Reference was created, but local status changed during the operation. The newer status was preserved."

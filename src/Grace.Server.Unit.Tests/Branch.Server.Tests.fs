@@ -478,6 +478,31 @@ type BranchActorReferenceRetryTests() =
         for branchEventType in [ committed; checkpointed; saved ] do
             Assert.That(shouldPersistAndPublishBranchEvent branchEventType, Is.False)
 
+    /// A lagging query can omit our Reference while the latest slot has already advanced past it.
+    [<Test>]
+    member _.StoppedReferenceCursorExcludesOlderResultsWhenQueryOmitsLocalReference() =
+        let older = referenceAt "10000000-0000-4000-8000-000000000001" ReferenceType.Save 1L
+        let newer = referenceAt "10000000-0000-4000-8000-000000000003" ReferenceType.Save 3L
+        let branch = { branchProjection newer ReferenceDto.Default with LatestSave = newer }
+
+        for kind, makeEvent in
+            [
+                ReferenceType.Save, Saved
+                ReferenceType.Commit, Committed
+                ReferenceType.Checkpoint, Checkpointed
+            ] do
+            let local = referenceAt "10000000-0000-4000-8000-000000000002" kind 2L
+            let metadata = EventMetadata.New "local-reference" GraceSystemUser
+            metadata.Properties[nameof ReferenceId] <- string local.ReferenceId
+            let event = makeEvent (local, directoryVersionId, sha256Hash, blake3Hash, referenceText)
+            let response = createBranchCommandReturnValue branch { Event = event; Metadata = metadata }
+            let cursor = string response.Properties["ReferenceEventCursor"]
+            Assert.That(cursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor local.CreatedAt))
+
+            match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId cursor [ older, "old" ] [ newer ] with
+            | Error failure -> Assert.Fail($"Replay rejected the returned cursor: {failure}")
+            | Ok replay -> Assert.That(replay.Events |> Array.map (fun item -> item.Reference.ReferenceId), Is.EqualTo([| newer.ReferenceId |]))
+
     /// A Save sent again with the same ReferenceId is a matching retry: no Branch write, and replay returns it once
     /// even when both the query and the Branch's latest Save slot hold it.
     [<Test>]

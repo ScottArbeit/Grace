@@ -543,8 +543,8 @@ module LocalStateDbTests =
             })
 
 
-    /// Reopen after each write to check scope, cursor retention, stale revisions and transaction rollback.
-    [<TestCase("two"); TestCase("missing"); TestCase("mismatch"); TestCase("rollback"); TestCase("watch")>]
+    /// Reopen after each write to check scope, cursor advancement, stale revisions and transaction rollback.
+    [<TestCase("two"); TestCase("missing"); TestCase("mismatch"); TestCase("rollback"); TestCase("watch"); TestCase("noCursor")>]
     [<Category("StoppedSave")>]
     let ``stopped Save commits only a matching boundary with status`` (scenario: string) =
         withTempDir (fun _ configuration ->
@@ -601,8 +601,16 @@ module LocalStateDbTests =
                                 failwith "forced rollback"
                         }
 
+                    let response = GraceReturnValue.Create "saved" "synthetic"
+
+                    if scenario <> "noCursor" then
+                        response.Properties.Add("ReferenceEventCursor", System.Text.Json.JsonSerializer.SerializeToElement($"cursor-{hash}"))
+
                     try
-                        do! LocalStateDb.applySavedStatusIfRevision path original.RepositoryId original.BranchId revision saved directories Seq.empty
+                        do! Branch.applyStoppedReferenceStatus path original.RepositoryId original.BranchId revision response saved directories Seq.empty
+
+                        if scenario = "noCursor" then
+                            Assert.Fail("Expected missing cursor refusal")
 
                         if scenario = "watch" then
                             Assert.Fail("Expected stale revision refusal")
@@ -611,6 +619,7 @@ module LocalStateDbTests =
                             Assert.Fail("Expected rollback")
                     with
                     | ex when ex.Message = "forced rollback" -> expected <- initial
+                    | :? InvalidOperationException as ex when scenario = "noCursor" && ex.Message.Contains("replay cursor") -> expected <- initial
                     | :? InvalidOperationException as ex when scenario = "watch" && ex.Message.Contains("local status changed") -> ()
 
                     let! meta = LocalStateDb.readStatusMeta path
@@ -624,7 +633,7 @@ module LocalStateDbTests =
                     if scenario = "missing" then
                         Assert.That(stored.IsNone, Is.True)
                     elif scenario = "two" then
-                        Assert.That(stored, Is.EqualTo(Some(boundaryFor saved)))
+                        Assert.That(stored, Is.EqualTo(Some { boundaryFor saved with EventCursor = $"cursor-{hash}" }))
                     else
                         Assert.That(stored, Is.EqualTo(Some original))
             })

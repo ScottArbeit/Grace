@@ -1627,10 +1627,23 @@ module Branch =
             newDirectoryVersions
             uploadedFileVersions
 
+    /// Keep the saved root and its opaque replay position together, including after an exact command retry.
+    let internal applyStoppedReferenceStatus path repositoryId branchId revision (response: GraceReturnValue<string>) status directories differences =
+        let cursor =
+            match response.Properties.TryGetValue "ReferenceEventCursor" with
+            | true, (:? string as value) -> value
+            | true, (:? System.Text.Json.JsonElement as value) when value.ValueKind = System.Text.Json.JsonValueKind.String -> value.GetString()
+            | _ -> String.Empty
+
+        if String.IsNullOrWhiteSpace cursor then
+            invalidOp "The Reference was created, but the server returned no replay cursor. Local status was left unchanged."
+
+        Grace.CLI.LocalStateDb.applySavedStatusIfRevision path repositoryId branchId revision cursor status directories differences
+
     /// Creates a save's Reference, recovering once if the server no longer has its root, and then writes the local
     /// status the Reference names.
     let private createReferenceAndApplyStatus
-        (applyStatus: GraceStatus -> IEnumerable<LocalDirectoryVersion> -> IEnumerable<FileSystemDifference> -> Task<unit>)
+        (applyStatus: GraceReturnValue<'T> -> GraceStatus -> IEnumerable<LocalDirectoryVersion> -> IEnumerable<FileSystemDifference> -> Task<unit>)
         (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
         (createReference: LocalDirectoryVersion -> Task<GraceResult<'T>>)
         (outcome: DirectoryVersionUploadOutcome)
@@ -1639,7 +1652,7 @@ module Branch =
         task {
             match! createReferenceWithRecovery recoveryOperations createReference outcome with
             | Ok(returnValue, finalOutcome) ->
-                do! applyStatus finalOutcome.GraceStatus finalOutcome.NewDirectoryVersions differences
+                do! applyStatus returnValue finalOutcome.GraceStatus finalOutcome.NewDirectoryVersions differences
                 return Ok returnValue
             | Error error -> return Error error
         }
@@ -1719,7 +1732,7 @@ module Branch =
                                     let rootDirectoryVersion = ref (DirectoryVersionId.Empty, Sha256Hash String.Empty, Blake3Hash String.Empty)
                                     let recoveryOperations = saveRecoveryOperations graceIds (getCorrelationId parseResult)
                                     let mutable localUploadOutcome: DirectoryVersionUploadOutcome option = None
-                                    let mutable applyStatus = applyGraceStatusIncremental
+                                    let mutable applyStatus = fun _ -> applyGraceStatusIncremental
                                     let mutable localDifferences = List<FileSystemDifference>()
 
                                     match! getGraceWatchStatus () with
@@ -1746,8 +1759,7 @@ module Branch =
                                                     let path = (Current()).GraceStatusFile
                                                     let! status, revision = readGraceStatusWithRevision ()
 
-                                                    applyStatus <-
-                                                        Grace.CLI.LocalStateDb.applySavedStatusIfRevision path graceIds.RepositoryId graceIds.BranchId revision
+                                                    applyStatus <- applyStoppedReferenceStatus path graceIds.RepositoryId graceIds.BranchId revision
 
                                                     return status
                                                 | _ -> return! readGraceStatusFile ()

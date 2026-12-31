@@ -262,13 +262,13 @@ module Branch =
         }
 
     /// Prefix of the opaque Watch cursor: the creation time of the last Reference a client applied.
-    let private referenceEventCursorPrefix = "reference-v1:"
+    let private referenceEventCursorPrefix = Grace.Actors.Branch.referenceEventCursorPrefix
 
     /// Formats a whole second the way Cosmos stores Reference timestamps, so a string comparison selects that second onward.
     let private referenceQuerySecondPattern = NodaTime.Text.InstantPattern.CreateWithInvariantCulture("uuuu'-'MM'-'dd'T'HH':'mm':'ss")
 
     /// Encodes a Reference's creation time as the opaque Watch cursor that names it.
-    let internal referenceEventCursor (createdAt: NodaTime.Instant) = $"{referenceEventCursorPrefix}{NodaTime.Text.InstantPattern.ExtendedIso.Format createdAt}"
+    let internal referenceEventCursor = Grace.Actors.Branch.referenceEventCursor
 
     /// Interprets a Watch cursor only inside the server replay boundary. Older cursor formats are rejected, not translated.
     let internal tryParseReferenceEventCursor (eventCursor: string) =
