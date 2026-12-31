@@ -1915,6 +1915,7 @@ module BranchCommandTests =
         File.WriteAllText(path, serialize snapshot)
 
     /// Checks both directions on disk and in SQLite. A switch that loses Save must protect edits just like a switch that started without Save.
+    [<TestCase("--sha256-hash", false, false)>]
     [<TestCase("--blake3-hash", false, false)>]
     [<TestCase("--reference-id", false, false)>]
     [<TestCase("--to-branch-name", false, false)>]
@@ -1926,11 +1927,13 @@ module BranchCommandTests =
         withTempBranchSwitchRepo (fun () ->
             let configuration = Current()
             let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
-            let bytes = [| 1uy; 2uy; 3uy |]
+
+            /// Give each file distinct contents so restoring another file's bytes fails the check.
+            let bytesFor (relativePath: string) = Encoding.UTF8.GetBytes(relativePath)
 
             let directory path children =
                 let file = if path = Constants.RootDirectoryPath then "file.bin" else $"{path}/file.bin"
-                switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file bytes
+                switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file (bytesFor file)
 
             let originalId, originalName = configuration.BranchId, configuration.BranchName
             let byName = selector = "--to-branch-name"
@@ -2010,11 +2013,12 @@ module BranchCommandTests =
 
                 let selectorValue =
                     match selector with
+                    | "--sha256-hash" -> $"{tree[0].Sha256Hash}"
                     | "--blake3-hash" -> $"{tree[0].Blake3Hash}"
                     | "--reference-id" -> $"{reference.ReferenceId}"
                     | _ -> $"{branch.BranchName}"
 
-                withSwitchLoopback branchAtRead reference tree Array.empty Array.empty<byte> bytes (fun () -> ()) (fun serverUri requests _ _ ->
+                withSwitchLoopback branchAtRead reference tree Array.empty Array.empty Array.empty (fun () -> ()) (fun serverUri requests _ bodies ->
                     Current().ServerUri <- serverUri
                     Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
                     Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
@@ -2031,6 +2035,38 @@ module BranchCommandTests =
                         output |> should contain "a/b/c/file.bin"
                     elif exitCode <> 0 then
                         Assert.Fail($"{output}{Environment.NewLine}{String.Join(Environment.NewLine, requests)}")
+
+                    /// Read the selector before later lookups use the resolved Branch or Reference.
+                    let firstBody (route: string) =
+                        let index = requests |> Seq.findIndex (fun line -> line.Contains(route))
+                        Encoding.UTF8.GetString(bodies[index])
+
+                    match selector with
+                    | "--to-branch-name" ->
+                        let request = firstBody "/branch/Get " |> deserialize<GetBranchParameters>
+                        request.BranchName |> should equal destinationName
+                        request.BranchId |> should equal String.Empty
+                    | "--reference-id" ->
+                        let request = firstBody "/branch/GetReference " |> deserialize<GetReferenceParameters>
+                        request.ReferenceId |> should equal (string reference.ReferenceId)
+                    | _ ->
+                        let request = firstBody "/branch/GetVersion " |> deserialize<GetBranchVersionParameters>
+
+                        request.Sha256Hash
+                        |> should equal (if selector = "--sha256-hash" then tree[0].Sha256Hash else String.Empty)
+
+                        request.Blake3Hash
+                        |> should equal (if selector = "--blake3-hash" then tree[0].Blake3Hash else String.Empty)
+
+                        request.ReferenceId |> should equal String.Empty
+
+                    // Both selectors resolve to the same kind of Reference before GetVersion reads the tree.
+                    if not edited && (byName || selector = "--reference-id") then
+                        let request = firstBody "/branch/GetVersion " |> deserialize<GetBranchVersionParameters>
+                        request.BranchId |> should equal (string destinationId)
+                        request.ReferenceId |> should equal (string reference.ReferenceId)
+                        request.Sha256Hash |> should equal String.Empty
+                        request.Blake3Hash |> should equal String.Empty
 
                     if disableSave then
                         requests
@@ -2064,9 +2100,8 @@ module BranchCommandTests =
                      |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
                      |> Set.ofSeq)
 
-                File.ReadAllBytes(onDisk "kept/file.bin") |> should equal bytes
-
-                File.ReadAllBytes(onDisk "kept/shared/file.bin") |> should equal bytes
+                for path in [ "file.bin"; "kept/file.bin"; "kept/shared/file.bin" ] do
+                    File.ReadAllBytes(onDisk path) |> should equal (bytesFor path)
 
                 savedStatus
 
@@ -2081,7 +2116,7 @@ module BranchCommandTests =
                         ] do
                         Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
 
-                        File.WriteAllBytes(path, bytes)
+                        File.WriteAllBytes(path, bytesFor file.RelativePath)
 
                 LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
                 |> fun task -> task.GetAwaiter().GetResult() |> ignore
@@ -2108,7 +2143,7 @@ module BranchCommandTests =
 
                 for path in [ "a/file.bin"; "a/b/file.bin"; "a/b/c/file.bin" ] do
                     File.ReadAllBytes(onDisk path)
-                    |> should equal (if edited && path = "a/b/c/file.bin" then edit else bytes)
+                    |> should equal (if edited && path = "a/b/c/file.bin" then edit else bytesFor path)
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri)
 
