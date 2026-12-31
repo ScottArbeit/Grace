@@ -1629,6 +1629,84 @@ module HelpDoesNotReadConfigTests =
         document.RootElement.GetProperty("Error").GetString()
         |> should equal "Limit must be positive."
 
+    /// Deny reads of valid settings while the CLI runs. Windows still allows a mistaken overwrite.
+    [<TestCase("on", "Normal")>]
+    [<TestCase("off", "Normal")>]
+    [<TestCase("on", "Json")>]
+    [<TestCase("off", "Json")>]
+    let ``history reports a locked user configuration without replacing settings`` (command: string, outputMode: string) =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let path = Path.Combine(root, "userconfig.json")
+                let original = System.Text.Encoding.UTF8.GetBytes("""{"History":{"MaxEntries":37,"Enabled":true}}""")
+                File.WriteAllBytes(path, original)
+
+                let startInfo =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        WorkingDirectory = root,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                startInfo.Environment.Clear()
+
+                for name in
+                    [
+                        "SystemRoot"
+                        "PATH"
+                        "TEMP"
+                        "TMP"
+                        "TMPDIR"
+                        "DOTNET_ROOT"
+                        "HOME"
+                        "USERPROFILE"
+                    ] do
+                    match Environment.GetEnvironmentVariable(name) with
+                    | null -> ()
+                    | value -> startInfo.Environment[name] <- value
+
+                for argument in
+                    [
+                        Path.Combine(AppContext.BaseDirectory, "grace.dll")
+                        "--output"
+                        outputMode
+                        "history"
+                        command
+                    ] do
+                    startInfo.ArgumentList.Add(argument)
+
+                TestUserDirectory.addTo startInfo
+
+                let exitCode, stdout, stderr =
+                    let share = if OperatingSystem.IsWindows() then FileShare.Write else FileShare.None
+                    use held = new FileStream(path, FileMode.Open, FileAccess.Read, share)
+                    use cli = Diagnostics.Process.Start(startInfo)
+                    let output = cli.StandardOutput.ReadToEndAsync()
+                    let error = cli.StandardError.ReadToEndAsync()
+
+                    if not (cli.WaitForExit(TimeSpan.FromSeconds(60.0))) then
+                        cli.Kill(true)
+                        cli.WaitForExit()
+                        Assert.Fail($"history {command} did not exit within 60 seconds.")
+
+                    cli.ExitCode, output.Result, error.Result
+
+                File.ReadAllBytes(path) |> should equal original
+                exitCode |> should not' (equal 0)
+
+                if outputMode = "Json" then
+                    let message = assertGraceErrorEnvelopeOnCleanStreams stdout stderr
+                    message |> should contain path
+                    message |> should contain "Failed to read user configuration"
+                else
+                    // The console can wrap a long path across lines.
+                    let compact text = Regex.Replace(text, @"\x1b\[[0-9;]*m|\s", String.Empty)
+                    let message = compact (stdout + stderr)
+                    message |> should contain (compact path)
+                    message |> should contain (compact "Failed to read user configuration")))
+
     /// A typo must leave the original bytes intact and produce one JSON error naming the file.
     [<TestCase("on")>]
     [<TestCase("off")>]
