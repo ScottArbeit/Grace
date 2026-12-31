@@ -449,7 +449,7 @@ type AnnotationMaterializationServerTests() =
         materializeManifest metadata objects readPlacements target
         |> expectErrorContains "Invalid manifest reconstruction"
 
-    /// Count calls through the materializer for adjacent edits, distinct files and a return to older blocks.
+    /// Count independent materializations. Run each case alone for test host memory context, including input construction.
     [<TestCase("shared")>]
     [<TestCase("distinct")>]
     [<TestCase("alternating")>]
@@ -458,6 +458,7 @@ type AnnotationMaterializationServerTests() =
         let mutable resolutions = 0
         let mutable reads = 0
         let mutable transferred = 0L
+        let distinct = HashSet<ContentBlockAddress>()
         let mutable expectedBytes = 0L
         let elapsed = System.Diagnostics.Stopwatch()
         let versions = if workload = "alternating" then 3 else 10
@@ -484,8 +485,10 @@ type AnnotationMaterializationServerTests() =
                 resolutions <- resolutions + 1
                 Task.FromResult(Ok(resolveBlock manifest address))
 
-            let read _ address _ _ =
+            let read placement address _ _ =
                 reads <- reads + 1
+                Assert.That(placementFor (StoragePoolId "pool-annotation") address = placement, Is.True)
+                distinct.Add address |> ignore
                 transferred <- transferred + payloads[address].LongLength
                 Task.FromResult(Ok payloads[address])
 
@@ -498,9 +501,16 @@ type AnnotationMaterializationServerTests() =
         use testHost = System.Diagnostics.Process.GetCurrentProcess()
 
         TestContext.Out.WriteLine(
-            $"{workload} files={versions} metadata={resolutions} reads={reads} bytes={transferred} elapsedMs={elapsed.Elapsed.TotalMilliseconds} processPeakBytes={testHost.PeakWorkingSet64}"
+            $"{workload} files={versions} metadata={resolutions} reads={reads} bytes={transferred} elapsedMs={elapsed.Elapsed.TotalMilliseconds} testHostLifetimePeakBytes={testHost.PeakWorkingSet64}"
         )
 
+        let expectedDistinct =
+            match workload with
+            | "shared" -> 13
+            | "alternating" -> 9
+            | _ -> 40
+
+        Assert.That(distinct.Count, Is.EqualTo(expectedDistinct))
         Assert.That(resolutions, Is.EqualTo(versions * 4))
         Assert.That(reads, Is.EqualTo(versions * 4))
         Assert.That(transferred, Is.EqualTo(expectedBytes))
@@ -513,13 +523,19 @@ type AnnotationMaterializationServerTests() =
         let last = textBytes "last\n"
         let file, bytes, payloads = blockFile [ first; second; first; last ]
         let addresses = [ first; second; last ] |> List.map (fun part -> (encodeBlock part).Address)
-        let calls = ResizeArray<_>()
+        let calls = ResizeArray<string * ContentBlockAddress>()
+
+        let expected =
+            addresses
+            |> List.collect (fun address -> [ ("resolve", address); ("read", address) ])
 
         let resolve manifest address _ _ =
-            calls.Add address
+            calls.Add("resolve", address)
             Task.FromResult(Ok(resolveBlock manifest address))
 
         let read _ address _ _ =
+            calls.Add("read", address)
+
             if address = addresses[1] then
                 Task.FromResult(Error(GraceError.Create "second unavailable" correlationId))
             else
@@ -528,17 +544,23 @@ type AnnotationMaterializationServerTests() =
         materializeWithReaders failingWholeFileReader resolve read file
         |> expectErrorContains "second unavailable"
 
-        Assert.That(List.ofSeq calls = addresses[..1], Is.True)
+        Assert.That(List.ofSeq calls = expected[..3], Is.True)
         calls.Clear()
 
         let content =
-            materializeWithReaders failingWholeFileReader resolve (fun _ address _ _ -> Task.FromResult(Ok payloads[address])) file
+            materializeWithReaders
+                failingWholeFileReader
+                resolve
+                (fun _ address _ _ ->
+                    calls.Add("read", address)
+                    Task.FromResult(Ok payloads[address]))
+                file
             |> expectOk
 
-        Assert.That(List.ofSeq calls = addresses, Is.True)
+        Assert.That(List.ofSeq calls = expected, Is.True)
         Assert.That(content.Bytes = bytes, Is.True)
 
-    /// A successful first version cannot hide a later missing payload, invalid metadata or cancellation.
+    /// Exercise independent calls with the same block address and different read outcomes.
     [<Test>]
     member _.ManifestSharedBlockObservesLaterFailures() =
         let common = textBytes "same\n"
@@ -603,19 +625,25 @@ type AnnotationMaterializationServerTests() =
         Assert.Catch<OperationCanceledException>(fun () -> pending.GetAwaiter().GetResult() |> ignore)
         |> ignore
 
-    /// Verify the complete file after reconstruction, even when individual blocks are valid.
+    /// Reject inconsistent size before storage, then check the hash and UTF-8 after reconstruction.
     [<Test>]
     member _.ManifestValidBlocksStillRequireExactSizeHashAndUtf8() =
-        let check parts change expected =
+        let check parts change expected (expectedReads: int) =
+            let mutable reads = 0
             let file, _, payloads = blockFile parts
             change file
             let resolve manifest address _ _ = Task.FromResult(Ok(resolveBlock manifest address))
-            let read _ address _ _ = Task.FromResult(Ok payloads[address])
+
+            let read _ address _ _ =
+                reads <- reads + 1
+                Task.FromResult(Ok payloads[address])
 
             materializeWithReaders failingWholeFileReader resolve read file
             |> expectErrorContains expected
 
+            Assert.That(reads, Is.EqualTo(expectedReads))
+
         let parts = [ textBytes "a"; textBytes "b" ]
-        check parts (fun file -> file.Size <- file.Size + 1L) "FileManifest.Size"
-        check parts (fun file -> file.Sha256Hash <- Sha256Hash "incorrect") "FileVersion.Sha256Hash"
-        check [ textBytes "a"; [| 0xffuy |] ] ignore "not valid UTF-8"
+        check parts (fun file -> file.Size <- file.Size + 1L) "FileManifest.Size" 0
+        check parts (fun file -> file.Sha256Hash <- Sha256Hash "incorrect") "FileVersion.Sha256Hash" 2
+        check [ textBytes "a"; [| 0xffuy |] ] ignore "not valid UTF-8" 2
