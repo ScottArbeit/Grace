@@ -5445,7 +5445,9 @@ type BranchExactSaveRetryTests() =
                     Assert.That(first |> Result.isOk, Is.True, $"{first}")
                     Assert.That(retry |> Result.isOk, Is.True, $"{retry}")
 
-                    // Both results name the Save's Reference and its Branch, and no Branch event, since neither wrote one.
+                    // Both results identify the same persisted Save and cursor. Neither reports a Branch event.
+                    let savedCursor = Grace.Server.Branch.referenceEventCursor references[saveReferenceId].CreatedAt
+
                     for result in [ first; retry ] do
                         match result with
                         | Ok returnValue ->
@@ -5459,6 +5461,7 @@ type BranchExactSaveRetryTests() =
                                         $"{nameof BranchId}={branchId}"
                                         $"{nameof BranchName}=exact-retry"
                                         $"{nameof ParentBranchId}={DefaultParentBranchId}"
+                                        $"ReferenceEventCursor={savedCursor}"
                                         $"{nameof ReferenceId}={saveReferenceId}"
                                         $"{nameof RepositoryId}={repositoryId}"
                                     |]
