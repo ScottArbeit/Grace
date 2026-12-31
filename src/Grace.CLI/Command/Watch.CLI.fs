@@ -7209,34 +7209,6 @@ module Watch =
                     -> Task<ReferenceMaterializationBoundaryDto>
         }
 
-    /// Keep the success message behind replay of the merged Save. The replay gate serializes both operations.
-    type internal AutomaticRebaseCompletion(announce: unit -> unit) =
-        let mutable pending: (RepositoryId * BranchId * ReferenceId) option = None
-
-        /// A later Rebase supersedes an announcement still waiting on its predecessor.
-        member _.Record(repositoryId, branchId, referenceId) = pending <- Some(repositoryId, branchId, referenceId)
-
-        /// A blocked or failed acknowledgement must leave the message pending for the next replay wake.
-        member _.Observe(clients: CurrentBranchReferenceReplayClients) =
-            { clients with
-                AcknowledgeCursor =
-                    fun prior reference cursor token ->
-                        task {
-                            let! accepted = clients.AcknowledgeCursor prior reference cursor token
-
-                            match reference with
-                            | Some save when
-                                save.ReferenceType = ReferenceType.Save
-                                && pending = Some(save.RepositoryId, save.BranchId, save.ReferenceId)
-                                ->
-                                pending <- None
-                                announce ()
-                            | _ -> ()
-
-                            return accepted
-                        }
-            }
-
     /// Reports whether the coordinator outcome permits the matching eligible event cursor to advance.
     let private currentBranchReplayEventReachedTerminalAcknowledgement (outcome: CurrentBranchMaterializationCoordinatorOutcome) =
         match outcome.Reason, outcome.Decision with
@@ -7365,6 +7337,89 @@ module Watch =
 
     /// Serializes current-branch replay wakes so each interval starts from the latest durable cursor.
     let private currentBranchReferenceReplayGate = new SemaphoreSlim(1, 1)
+
+    /// Serialize automatic Rebase with the replay that can otherwise restore its Save over a newer edit.
+    type internal AutomaticRebaseCompletion(gate: SemaphoreSlim, announce: unit -> unit) =
+        let mutable pending: (RepositoryId * BranchId * ReferenceId * bool) option = None
+        let mutable mergedCursor: string option = None
+
+        /// The Save notification can precede the command response. Record the result before admitting replay.
+        member _.Run(rebase, wakeRecovery: unit -> unit, token: CancellationToken) =
+            task {
+                do! gate.WaitAsync(token)
+                let mutable recovered = false
+
+                try
+                    let completed (repositoryId, branchId, saveId, reused) =
+                        pending <- Some(repositoryId, branchId, saveId, reused)
+                        mergedCursor <- None
+                        recovered <- reused
+
+                    return! rebase completed
+                finally
+                    gate.Release() |> ignore
+                    // A previously recorded Save need not produce a new notification.
+                    if recovered then
+                        wakeRecovery ()
+            }
+
+        /// Remember the exact cursor even if local completion later advances it during ReadBoundary.
+        /// A recovered Rebase can also start beyond its Save. The server includes the latest Save
+        /// slot and every eligible event after the cursor, so require a complete replay in that case.
+        member _.Replay(wakeStillCurrent, clients: CurrentBranchReferenceReplayClients, token) =
+            let mutable recoveredBoundary = false
+
+            let observe (boundary: ReferenceMaterializationBoundaryDto) =
+                task {
+                    let! response = clients.Replay boundary
+
+                    match pending, response with
+                    | Some(repo, branch, id, reused), Ok result when boundary.RepositoryId = repo && boundary.BranchId = branch ->
+                        let replay = result.ReturnValue
+
+                        if replay.RepositoryId = repo && replay.BranchId = branch then
+                            match
+                                replay.Events
+                                |> Array.tryFind (fun e ->
+                                    let r = e.Reference
+
+                                    r.RepositoryId = repo
+                                    && r.BranchId = branch
+                                    && r.ReferenceId = id
+                                    && r.ReferenceType = ReferenceType.Save)
+                            with
+                            | Some event when not (String.IsNullOrWhiteSpace event.EventCursor) -> mergedCursor <- Some event.EventCursor
+                            | None -> recoveredBoundary <- mergedCursor = Some boundary.EventCursor || (reused && mergedCursor.IsNone)
+                            | _ -> ()
+                    | _ -> ()
+
+                    return response
+                }
+
+            let acknowledge prior reference cursor cancellationToken =
+                task {
+                    let! accepted = clients.AcknowledgeCursor prior reference cursor cancellationToken
+
+                    let acknowledged =
+                        match pending, reference with
+                        | Some(repo, branch, id, _), Some save ->
+                            save.RepositoryId = repo
+                            && save.BranchId = branch
+                            && save.ReferenceId = id
+                            && save.ReferenceType = ReferenceType.Save
+                            && mergedCursor = Some cursor
+                        | Some _, None -> recoveredBoundary
+                        | _ -> false
+
+                    if acknowledged && wakeStillCurrent () then
+                        pending <- None
+                        mergedCursor <- None
+                        announce ()
+
+                    return accepted
+                }
+
+            replayCurrentBranchReferenceEventsWithClients gate wakeStillCurrent { clients with Replay = observe; AcknowledgeCursor = acknowledge } token
 
     /// Rejects replay acknowledgement unless the current local root exactly matches the event root identity.
     let internal ensureCurrentBranchReplayReferenceRootAcknowledged (status: GraceWatchStatus) (reference: CurrentBranchReferenceNotification option) =
@@ -7958,12 +8013,7 @@ module Watch =
                         AcknowledgeCursor = acknowledgeCurrentBranchReferenceReplayCursor
                     }
 
-                let! outcome =
-                    replayCurrentBranchReferenceEventsWithClients
-                        currentBranchReferenceReplayGate
-                        wakeStillCurrent
-                        (completion.Observe clients)
-                        cancellationToken
+                let! outcome = completion.Replay(wakeStillCurrent, clients, cancellationToken)
 
                 match outcome.Reason with
                 | CurrentBranchReferenceReplayOutcomeReason.WakeNoLongerCurrent ->
@@ -8021,7 +8071,7 @@ module Watch =
 
     /// Runs the composed production missing-boundary, SDK replay, materialization, and cursor-acknowledgement path for hosted acceptance tests.
     let internal replayCurrentBranchReferenceEventsForHostedTests cancellationToken =
-        replayCurrentBranchReferenceEventsWhile (AutomaticRebaseCompletion(ignore)) None (fun () -> true) cancellationToken
+        replayCurrentBranchReferenceEventsWhile (AutomaticRebaseCompletion(currentBranchReferenceReplayGate, ignore)) None (fun () -> true) cancellationToken
 
     /// Exposes same-branch Reference notification identity matching to Watch tests without opening a HubConnection.
     let internal currentBranchReferenceNotificationTargetsCurrentBranchForWatchTests payload = currentBranchReferenceNotificationTargetsCurrentBranch payload
@@ -10325,7 +10375,7 @@ module Watch =
                     setLocalObservationCandidateSchedulingActive true
 
                     let announce () = AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
-                    let completion = AutomaticRebaseCompletion(announce)
+                    let completion = AutomaticRebaseCompletion(currentBranchReferenceReplayGate, announce)
                     let replayCurrentBranchReferenceEvents = replayCurrentBranchReferenceEvents completion
                     use transitionReplay = registerTransitionReplay cancellationToken (requestRegisteredCurrentBranchReplay completion)
 
@@ -10512,29 +10562,24 @@ module Watch =
                                         task {
                                             let referenceId = ReferenceId.NewGuid()
 
-                                            // A notification can arrive before Branch.Save returns. Hold replay until
-                                            // the successful Rebase has identified its merged Save, including BasedOn.
-                                            do! currentBranchReferenceReplayGate.WaitAsync(cancellationToken)
+                                            let rebase completed =
+                                                Branch.rebaseHandlerWithCompletion
+                                                    completed
+                                                    (parseResult |> getNormalizedIdsAndNames)
+                                                    currentStatus
+                                                    referenceId
 
-                                            try
-                                                let completed =
-                                                    function
-                                                    | Some identity -> completion.Record identity
-                                                    | None -> announce ()
+                                            let! result =
+                                                completion.Run(
+                                                    rebase,
+                                                    (fun () -> requestRegisteredCurrentBranchReplay completion cancellationToken),
+                                                    cancellationToken
+                                                )
 
-                                                let! result =
-                                                    Branch.rebaseHandlerWithCompletion
-                                                        completed
-                                                        (parseResult |> getNormalizedIdsAndNames)
-                                                        currentStatus
-                                                        referenceId
-
-                                                if result <> 0 then
-                                                    logToAnsiConsole
-                                                        Colors.Error
-                                                        "Automatic rebase failed. Watch will continue without retrying this notification."
-                                            finally
-                                                currentBranchReferenceReplayGate.Release() |> ignore
+                                            if result <> 0 then
+                                                logToAnsiConsole
+                                                    Colors.Error
+                                                    "Automatic rebase failed. Watch will continue without retrying this notification."
                                         })
                                     envelope)
                                 :> Task
