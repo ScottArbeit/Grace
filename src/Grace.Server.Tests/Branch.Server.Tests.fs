@@ -31,13 +31,12 @@ open System.Threading.Tasks
 
 /// Groups shared helpers for branch server test helpers.
 module BranchServerTestHelpers =
-    /// Runs one public Grace CLI command while capturing its machine-readable stdout contract.
-    let runGraceCommandWithCapturedStdout args =
+    /// Redirect both console APIs to the caller's writer for one CLI invocation.
+    let internal runGraceCommandWithWriter (writer: StringWriter) args =
         // The CLI creates its progress display once and keeps the console it finds then. Create it before the console is
         // replaced, or every later command in this process would write its progress to this method's closed writer.
         GC.KeepAlive Grace.CLI.Common.progress
 
-        use writer = new StringWriter()
         let originalOut = Console.Out
         let originalConsole = AnsiConsole.Console
 
@@ -51,6 +50,11 @@ module BranchServerTestHelpers =
         finally
             Console.SetOut(originalOut)
             AnsiConsole.Console <- originalConsole
+
+    /// Runs one public Grace CLI command while capturing its machine-readable stdout contract.
+    let runGraceCommandWithCapturedStdout args =
+        use writer = new StringWriter()
+        runGraceCommandWithWriter writer args
 
     /// Asserts ok for integration responses.
     let assertOk (response: HttpResponseMessage) =
