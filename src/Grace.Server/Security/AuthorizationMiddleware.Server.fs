@@ -24,16 +24,12 @@ module AuthorizationMiddleware =
     /// Handles the Grace Server forbidden request.
     let private forbidden (reason: string) : HttpHandler =
         let message =
-            if
-                includeReason
-                && not (String.IsNullOrWhiteSpace reason)
-            then
+            if includeReason && not (String.IsNullOrWhiteSpace reason) then
                 reason
             else
                 "Forbidden."
 
-        setStatusCode StatusCodes.Status403Forbidden
-        >=> text message
+        setStatusCode StatusCodes.Status403Forbidden >=> text message
 
     /// Answers a denied permission check through `DenialAnswer.decide`: 403 for an entity the caller can see, and the
     /// not-found answer a missing entity gets for one the caller can't see (#1117). Every route guard below denies here.
@@ -47,10 +43,10 @@ module AuthorizationMiddleware =
         match resource with
         | Resource.System -> "System"
         | Resource.Owner ownerId -> $"Owner:{ownerId}"
-        | Resource.Organization (ownerId, organizationId) -> $"Organization:{ownerId}/{organizationId}"
-        | Resource.Repository (ownerId, organizationId, repositoryId) -> $"Repository:{ownerId}/{organizationId}/{repositoryId}"
-        | Resource.Branch (ownerId, organizationId, repositoryId, branchId) -> $"Branch:{ownerId}/{organizationId}/{repositoryId}/{branchId}"
-        | Resource.Path (ownerId, organizationId, repositoryId, relativePath) -> $"Path:{ownerId}/{organizationId}/{repositoryId}:{relativePath}"
+        | Resource.Organization(ownerId, organizationId) -> $"Organization:{ownerId}/{organizationId}"
+        | Resource.Repository(ownerId, organizationId, repositoryId) -> $"Repository:{ownerId}/{organizationId}/{repositoryId}"
+        | Resource.Branch(ownerId, organizationId, repositoryId, branchId) -> $"Branch:{ownerId}/{organizationId}/{repositoryId}/{branchId}"
+        | Resource.Path(ownerId, organizationId, repositoryId, relativePath) -> $"Path:{ownerId}/{organizationId}/{repositoryId}:{relativePath}"
 
     /// Formats resource summary for structured logs or responses.
     let private formatResourceSummary (resources: Resource list) =
@@ -67,27 +63,20 @@ module AuthorizationMiddleware =
     let private formatPrincipals (principals: Principal list) =
         match principals with
         | [] -> "None"
-        | _ ->
-            principals
-            |> List.map formatPrincipal
-            |> String.concat ", "
+        | _ -> principals |> List.map formatPrincipal |> String.concat ", "
 
     /// Formats operation summary for structured logs or responses.
     let private formatOperationSummary (operations: Operation list) =
         match operations with
         | [] -> "None"
         | [ operation ] -> $"{operation}"
-        | _ ->
-            operations
-            |> List.map (fun operation -> $"{operation}")
-            |> String.concat " OR "
+        | _ -> operations |> List.map (fun operation -> $"{operation}") |> String.concat " OR "
 
     /// Gets try get identity name data needed by the server flow.
     let private tryGetIdentityName (context: HttpContext) =
         let identity = context.User.Identity
 
-        if isNull identity
-           || String.IsNullOrWhiteSpace identity.Name then
+        if isNull identity || String.IsNullOrWhiteSpace identity.Name then
             None
         else
             Some identity.Name
@@ -158,13 +147,9 @@ module AuthorizationMiddleware =
     /// exception is rethrown, so the decision never answers hidden, denied, or visible; the request's error path then
     /// answers it with `permissionUnavailable`.
     let failVisibilityCheck<'T> (context: HttpContext) (operation: Operation) (resource: Resource) (ex: exn) : 'T =
-        context.Items[ unavailableVisibilityCheckItemKey ] <- box (operation, resource, ex)
+        context.Items[unavailableVisibilityCheckItemKey] <- box (operation, resource, ex)
 
-        Runtime
-            .ExceptionServices
-            .ExceptionDispatchInfo
-            .Capture(ex)
-            .Throw()
+        Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
 
         Unchecked.defaultof<'T>
 
@@ -176,11 +161,7 @@ module AuthorizationMiddleware =
             true
         else
             match handled with
-            | :? AggregateException as aggregate when
-                aggregate.InnerExceptions
-                |> Seq.exists (isOrWraps recorded)
-                ->
-                true
+            | :? AggregateException as aggregate when aggregate.InnerExceptions |> Seq.exists (isOrWraps recorded) -> true
             | _ -> isOrWraps recorded handled.InnerException
 
     /// Whether `handled` is the recorded visibility check that could not run. The record stays in place.
@@ -200,8 +181,7 @@ module AuthorizationMiddleware =
             let operation, resource, ex = recorded
 
             if isOrWraps ex handled then
-                context.Items.Remove unavailableVisibilityCheckItemKey
-                |> ignore
+                context.Items.Remove unavailableVisibilityCheckItemKey |> ignore
 
                 Some(permissionUnavailable context operation resource ex)
             else
@@ -221,8 +201,7 @@ module AuthorizationMiddleware =
         task {
             try
                 do! next ()
-            with
-            | ex ->
+            with ex ->
                 let unavailable =
                     if context.Response.HasStarted then
                         None
@@ -233,12 +212,7 @@ module AuthorizationMiddleware =
                 | Some unavailable ->
                     let! _ = unavailable earlyReturn context
                     ()
-                | None ->
-                    Runtime
-                        .ExceptionServices
-                        .ExceptionDispatchInfo
-                        .Capture(ex)
-                        .Throw()
+                | None -> Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
         }
 
     /// The request pipeline step Startup registers ahead of the endpoints, so a handler that lets a visibility failure
@@ -258,9 +232,7 @@ module AuthorizationMiddleware =
             task {
                 match PrincipalMapper.tryGetUserId context.User with
                 | None ->
-                    let principalSummary =
-                        PrincipalMapper.getPrincipals context.User
-                        |> formatPrincipalSummary context
+                    let principalSummary = PrincipalMapper.getPrincipals context.User |> formatPrincipalSummary context
 
                     logMissingAuthentication context operation principalSummary
                     return! RequestErrors.UNAUTHORIZED "Grace" "Access" "Authentication required." next context
@@ -273,8 +245,8 @@ module AuthorizationMiddleware =
                     let! decision, visibility = evaluate evaluator principals claims resource
 
                     match decision with
-                    | Decided (Allowed _) -> return! next context
-                    | Decided (Denied reason) ->
+                    | Decided(Allowed _) -> return! next context
+                    | Decided(Denied reason) ->
                         logDenied context operation principalSummary (formatResource resource) reason
                         return! answerDenial visibility reason next context
                     | CouldNotEvaluate ex -> return! permissionUnavailable context operation resource ex next context
@@ -290,12 +262,14 @@ module AuthorizationMiddleware =
         requiresEvaluation Operation.RepositoryRead resourceFromContext WholeRootRead.check
 
     /// Checks `operation` on the resource the request names, once `confirmRecordedScope` shows the request's IDs name
-    /// that resource where Grace recorded it. A request whose IDs don't is refused exactly as a role check refuses a
-    /// missing permission, so the answer reveals nothing about where the resource lives. A confirmation that cannot run
-    /// answers a retryable 503, as a permission check that cannot run does.
+    /// that resource where Grace recorded it. A request whose IDs don't is denied as `unconfirmedVisibility` says: `Hidden`
+    /// gets the answer a missing entity gets, and `Visible` gets 403. Pass the visibility this caller's own denial would
+    /// have, or the two answers differ and show that the resource exists (#1704). A confirmation that cannot run answers a
+    /// retryable 503, as a permission check that cannot run does.
     let requiresPermissionOnRecordedScope
         (operation: Operation)
         (resourceFromContext: HttpContext -> Task<Resource>)
+        (unconfirmedVisibility: EntityVisibility)
         (confirmRecordedScope: HttpContext -> Resource -> Task<bool>)
         : HttpHandler
         =
@@ -311,8 +285,8 @@ module AuthorizationMiddleware =
                             try
                                 let! confirmed = confirmRecordedScope context resource
                                 return Ok confirmed
-                            with
-                            | ex -> return Error ex
+                            with ex ->
+                                return Error ex
                         }
 
                     match confirmation with
@@ -320,7 +294,7 @@ module AuthorizationMiddleware =
                     | Ok false ->
                         let principalSummary = formatPrincipals (PrincipalMapper.getPrincipals context.User)
                         logDenied context operation principalSummary (formatResource resource) "The request does not name the resource where Grace recorded it."
-                        return! forbidden (Grace.Shared.Authorization.missingPermissionReason operation) next context
+                        return! answerDenial unconfirmedVisibility (Grace.Shared.Authorization.missingPermissionReason operation) next context
                     | Error ex -> return! permissionUnavailable context operation resource ex next context
             }
 
@@ -330,7 +304,7 @@ module AuthorizationMiddleware =
     let organizationRecordedUnderRequestOwner (getRecordedOwner: OrganizationId -> Task<OwnerId option>) (resource: Resource) =
         task {
             match resource with
-            | Resource.Organization (ownerId, organizationId) ->
+            | Resource.Organization(ownerId, organizationId) ->
                 let! recordedOwnerId = getRecordedOwner organizationId
                 return recordedOwnerId = Some ownerId
             | _ -> return false
@@ -345,9 +319,7 @@ module AuthorizationMiddleware =
             task {
                 match PrincipalMapper.tryGetUserId context.User with
                 | None ->
-                    let principalSummary =
-                        PrincipalMapper.getPrincipals context.User
-                        |> formatPrincipalSummary context
+                    let principalSummary = PrincipalMapper.getPrincipals context.User |> formatPrincipalSummary context
 
                     logMissingAuthentication context operations.Head principalSummary
                     return! RequestErrors.UNAUTHORIZED "Grace" "Access" "Authentication required." next context
@@ -364,15 +336,13 @@ module AuthorizationMiddleware =
                     let mutable index = 0
 
                     // A check that cannot run stops the search: a later denial would hide that the answer is unknown.
-                    while not allowed
-                          && unavailable.IsNone
-                          && index < operations.Length do
+                    while not allowed && unavailable.IsNone && index < operations.Length do
                         let operation = operations[index]
                         let! decision, visibility = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
 
                         match decision with
-                        | Decided (Allowed _) -> allowed <- true
-                        | Decided (Denied reason) ->
+                        | Decided(Allowed _) -> allowed <- true
+                        | Decided(Denied reason) ->
                             // Every check here is on the same resource, so each denial sees the entity the same way.
                             deniedVisibility <- visibility
 
@@ -386,7 +356,7 @@ module AuthorizationMiddleware =
 
                     match allowed, unavailable with
                     | true, _ -> return! next context
-                    | false, Some (operation, ex) -> return! permissionUnavailable context operation resource ex next context
+                    | false, Some(operation, ex) -> return! permissionUnavailable context operation resource ex next context
                     | false, None ->
                         let reason =
                             deniedReason
@@ -403,9 +373,7 @@ module AuthorizationMiddleware =
             task {
                 match PrincipalMapper.tryGetUserId context.User with
                 | None ->
-                    let principalSummary =
-                        PrincipalMapper.getPrincipals context.User
-                        |> formatPrincipalSummary context
+                    let principalSummary = PrincipalMapper.getPrincipals context.User |> formatPrincipalSummary context
 
                     logMissingAuthentication context operation principalSummary
                     return! RequestErrors.UNAUTHORIZED "Grace" "Access" "Authentication required." next context
@@ -424,15 +392,15 @@ module AuthorizationMiddleware =
                             let! decision, visibility = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
 
                             match decision with
-                            | Decided (Allowed _) -> ()
-                            | Decided (Denied reason) -> deniedReason <- Some(reason, visibility)
+                            | Decided(Allowed _) -> ()
+                            | Decided(Denied reason) -> deniedReason <- Some(reason, visibility)
                             | CouldNotEvaluate ex -> unavailable <- Some(resource, ex)
 
                     match deniedReason, unavailable with
-                    | Some (reason, visibility), _ ->
+                    | Some(reason, visibility), _ ->
                         logDenied context operation principalSummary (formatResourceSummary resources) reason
                         return! answerDenial visibility reason next context
-                    | None, Some (resource, ex) -> return! permissionUnavailable context operation resource ex next context
+                    | None, Some(resource, ex) -> return! permissionUnavailable context operation resource ex next context
                     | None, None -> return! next context
             }
 
@@ -447,12 +415,12 @@ module AuthorizationMiddleware =
             let! first = (check permission).WaitAsync(token)
 
             match first, alternative with
-            | (Decided (Denied _), _), Some fallback ->
+            | (Decided(Denied _), _), Some fallback ->
                 token.ThrowIfCancellationRequested()
                 let! second = (check fallback).WaitAsync(token)
 
                 match second with
-                | Decided (Denied _), _ -> return permission, first
+                | Decided(Denied _), _ -> return permission, first
                 | _ -> return fallback, second
             | _ -> return permission, first
         }
@@ -469,9 +437,7 @@ module AuthorizationMiddleware =
             task {
                 match PrincipalMapper.tryGetUserId context.User with
                 | None ->
-                    let principalSummary =
-                        PrincipalMapper.getPrincipals context.User
-                        |> formatPrincipalSummary context
+                    let principalSummary = PrincipalMapper.getPrincipals context.User |> formatPrincipalSummary context
 
                     logMissingAuthentication context Operation.SystemAdmin principalSummary
                     return! RequestErrors.UNAUTHORIZED "Grace" "Access" "Authentication required." next context
@@ -495,8 +461,8 @@ module AuthorizationMiddleware =
                                     let! decision = checkResolved token check permissions
 
                                     return Some decision
-                                with
-                                | :? OperationCanceledException when token.IsCancellationRequested -> return None
+                                with :? OperationCanceledException when token.IsCancellationRequested ->
+                                    return None
                             }
 
                         match decision with
@@ -506,22 +472,20 @@ module AuthorizationMiddleware =
                                     (GraceError.Create "Permission could not be checked in time. Retry the request." (getCorrelationId context))
                                     next
                                     context
-                        | Some (_, (Decided (Allowed _), _)) -> return! next context
-                        | Some ((operation, resource), (Decided (Denied reason), visibility)) ->
+                        | Some(_, (Decided(Allowed _), _)) -> return! next context
+                        | Some((operation, resource), (Decided(Denied reason), visibility)) ->
                             logDenied context operation principalSummary (formatResource resource) reason
                             return! answerDenial visibility reason next context
-                        | Some ((operation, resource), (CouldNotEvaluate ex, _)) -> return! permissionUnavailable context operation resource ex next context
+                        | Some((operation, resource), (CouldNotEvaluate ex, _)) -> return! permissionUnavailable context operation resource ex next context
             }
 
     /// Handles the Grace Server requires permission resolved request.
     let requiresPermissionResolved (resolve: HttpContext -> Task<Result<Operation * Resource, GraceError>>) : HttpHandler =
-        requiresPermissionResolvedWithin
-            (fun _ -> CancellationToken.None)
-            (fun context ->
-                task {
-                    let! resolved = resolve context
-                    return Result.map (fun permission -> permission, None) resolved
-                })
+        requiresPermissionResolvedWithin (fun _ -> CancellationToken.None) (fun context ->
+            task {
+                let! resolved = resolve context
+                return Result.map (fun permission -> permission, None) resolved
+            })
 
     /// Handles the Grace Server requires permission resolved optional request.
     let requiresPermissionResolvedOptional (resolve: HttpContext -> Task<Result<(Operation * Resource) option, GraceError>>) : HttpHandler =
@@ -529,9 +493,7 @@ module AuthorizationMiddleware =
             task {
                 match PrincipalMapper.tryGetUserId context.User with
                 | None ->
-                    let principalSummary =
-                        PrincipalMapper.getPrincipals context.User
-                        |> formatPrincipalSummary context
+                    let principalSummary = PrincipalMapper.getPrincipals context.User |> formatPrincipalSummary context
 
                     logMissingAuthentication context Operation.SystemAdmin principalSummary
                     return! RequestErrors.UNAUTHORIZED "Grace" "Access" "Authentication required." next context
@@ -541,7 +503,7 @@ module AuthorizationMiddleware =
                     match resolved with
                     | Error error -> return! context |> result400BadRequest error
                     | Ok None -> return! next context
-                    | Ok (Some (operation, resource)) ->
+                    | Ok(Some(operation, resource)) ->
                         let principals = PrincipalMapper.getPrincipals context.User
                         let principalSummary = formatPrincipals principals
                         let claims = PrincipalMapper.getEffectiveClaims context.User
@@ -549,8 +511,8 @@ module AuthorizationMiddleware =
                         let! decision, visibility = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
 
                         match decision with
-                        | Decided (Allowed _) -> return! next context
-                        | Decided (Denied reason) ->
+                        | Decided(Allowed _) -> return! next context
+                        | Decided(Denied reason) ->
                             logDenied context operation principalSummary (formatResource resource) reason
                             return! answerDenial visibility reason next context
                         | CouldNotEvaluate ex -> return! permissionUnavailable context operation resource ex next context

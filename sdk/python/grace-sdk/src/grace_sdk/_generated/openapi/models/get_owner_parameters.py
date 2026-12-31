@@ -27,14 +27,14 @@ from pydantic_core import to_jsonable_python
 
 class GetOwnerParameters(BaseModel):
     """
-    Parameters for the /owner/get endpoint.
+    GetOwnerParameters
     """ # noqa: E501
-    correlation_id: Optional[StrictStr] = Field(default=None, description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.", alias="CorrelationId")
-    principal: Optional[StrictStr] = Field(default=None, description="The entity on whose behalf the action is being performed.", alias="Principal")
+    include_deleted: Optional[StrictBool] = Field(default=None, alias="IncludeDeleted")
     owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
     owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
-    include_deleted: Optional[StrictBool] = Field(default=None, alias="IncludeDeleted")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "IncludeDeleted"]
+    correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
+    principal: Optional[StrictStr] = Field(default=None, alias="Principal")
+    __properties: ClassVar[List[str]] = ["IncludeDeleted", "OwnerId", "OwnerName", "CorrelationId", "Principal"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -87,10 +87,10 @@ class GetOwnerParameters(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "CorrelationId": obj.get("CorrelationId"),
-            "Principal": obj.get("Principal"),
+            "IncludeDeleted": obj.get("IncludeDeleted"),
             "OwnerId": obj.get("OwnerId"),
             "OwnerName": obj.get("OwnerName"),
-            "IncludeDeleted": obj.get("IncludeDeleted")
+            "CorrelationId": obj.get("CorrelationId"),
+            "Principal": obj.get("Principal")
         })
         return _obj

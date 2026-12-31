@@ -17,9 +17,6 @@ pub struct ContentBlockReuseRangeHint {
     /// StoragePool-wide CAS scope identifier. Public clients treat this as server-provided placement evidence and must not use it to select storage accounts, containers, buckets, prefixes, or write authorization directly.
     #[serde(rename = "StoragePoolId", skip_serializing_if = "Option::is_none")]
     pub storage_pool_id: Option<String>,
-    /// Lowercase 64-character BLAKE3-derived FileManifest address.
-    #[serde(rename = "ManifestAddress", skip_serializing_if = "Option::is_none")]
-    pub manifest_address: Option<String>,
     /// Lowercase 64-character BLAKE3-derived ContentBlock address.
     #[serde(rename = "ContentBlockAddress", skip_serializing_if = "Option::is_none")]
     pub content_block_address: Option<String>,
@@ -29,8 +26,6 @@ pub struct ContentBlockReuseRangeHint {
     pub ordinal_count: Option<i32>,
     #[serde(rename = "MetadataVersion", skip_serializing_if = "Option::is_none")]
     pub metadata_version: Option<i64>,
-    #[serde(rename = "ProtectedChunkAddresses", skip_serializing_if = "Option::is_none")]
-    pub protected_chunk_addresses: Option<Vec<String>>,
 }
 
 impl ContentBlockReuseRangeHint {
@@ -38,12 +33,10 @@ impl ContentBlockReuseRangeHint {
     pub fn new() -> ContentBlockReuseRangeHint {
         ContentBlockReuseRangeHint {
             storage_pool_id: None,
-            manifest_address: None,
             content_block_address: None,
             ordinal_start: None,
             ordinal_count: None,
             metadata_version: None,
-            protected_chunk_addresses: None,
         }
     }
 }

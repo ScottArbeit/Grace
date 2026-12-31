@@ -483,11 +483,6 @@ module UploadSession =
             Message: string
         }
 
-    /// Indicates whether the upload session still points at the supplied finalized manifest address.
-    let retainsFinalizedManifest manifestAddress (session: UploadSessionDto) =
-        not (String.IsNullOrWhiteSpace manifestAddress)
-        && session.FinalizedManifestAddress = Some manifestAddress
-
     /// Represents physical deletion reminder state.
     [<GenerateSerializer>]
     type PhysicalDeletionReminderState =

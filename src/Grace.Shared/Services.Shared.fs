@@ -103,13 +103,9 @@ module Services =
     /// The 0x00 character.
     let nulChar = char (0)
 
-    /// Checks if a file is a binary file by scanning the first 8K for a 0x00 character; if it finds one, we assume the file is binary.
-    ///
-    /// This is the same algorithm used by Git.
+    /// Checks for a NUL byte in one read of up to 8 KiB from the start of the stream.
     let isBinaryFile (stream: Stream) =
         task {
-            //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}."
-            // If the file is smaller than 8K, we'll check the whole file.
             let defaultBytesToCheck = 8 * 1024
 
             let bytesToCheck =
@@ -118,22 +114,16 @@ module Services =
                 else
                     int (stream.Length)
 
-            // Get a buffer to hold the part of the file we're going to check.
             let startingBytes = ArrayPool<byte>.Shared.Rent(bytesToCheck)
-            //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}. Rented byte array of length {bytesToCheck}."
 
             try
                 try
-                    // Read the beginning of the file into the buffer.
-                    //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}. About to read stream."
                     stream.Position <- 0L
                     let! bytesRead = stream.ReadAsync(startingBytes, 0, bytesToCheck)
-                    //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}. Finished reading stream."
 
-                    // Search for a 0x00 character.
-                    return startingBytes.Take(bytesRead).Any(fun b -> char (b) = nulChar)
-                with ex ->
-                    //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}. Caught exception: {ExceptionResponse.Create ex}."
+                    // A short read can leave bytes from a previous file in the rest of the rented buffer.
+                    return startingBytes.AsSpan(0, bytesRead).Contains(byte nulChar)
+                with _ ->
                     return false
             finally
                 // Return the rented buffer to the pool, even if an exception is thrown.

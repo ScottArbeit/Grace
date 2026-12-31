@@ -20,7 +20,7 @@ import json
 
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
 from grace_sdk._generated.openapi.models.library_catalog_dto import LibraryCatalogDto
 from grace_sdk._generated.openapi.models.library_outcome_kind import LibraryOutcomeKind
@@ -35,7 +35,7 @@ class LibraryCatalogChangeResultDto(BaseModel):
     operation_id: UUID = Field(alias="OperationId")
     outcome: LibraryOutcomeKind = Field(alias="Outcome")
     library_catalog: LibraryCatalogDto = Field(alias="LibraryCatalog")
-    reason_code: StrictStr = Field(alias="ReasonCode")
+    reason_code: Optional[StrictStr] = Field(alias="ReasonCode")
     recorded_at: datetime = Field(alias="RecordedAt")
     __properties: ClassVar[List[str]] = ["OperationId", "Outcome", "LibraryCatalog", "ReasonCode", "RecordedAt"]
 
@@ -81,6 +81,11 @@ class LibraryCatalogChangeResultDto(BaseModel):
         # override the default output from pydantic by calling `to_dict()` of library_catalog
         if self.library_catalog:
             _dict['LibraryCatalog'] = self.library_catalog.to_dict()
+        # set to None if reason_code (nullable) is None
+        # and model_fields_set contains the field
+        if self.reason_code is None and "reason_code" in self.model_fields_set:
+            _dict['ReasonCode'] = None
+
         return _dict
 
     @classmethod
