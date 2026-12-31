@@ -30,10 +30,7 @@ module ValidationSet =
         else
             let mutable parsed = Guid.Empty
 
-            if
-                Guid.TryParse(rawValidationSetId, &parsed)
-                && parsed <> Guid.Empty
-            then
+            if Guid.TryParse(rawValidationSetId, &parsed) && parsed <> Guid.Empty then
                 Ok parsed
             else
                 Error ValidationSetError.InvalidValidationSetId
@@ -66,7 +63,7 @@ module ValidationSet =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance(nameof ValidationSetId, validationSetId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
                     |> ignore
 
                     return! context |> result200Ok graceReturnValue
@@ -77,7 +74,7 @@ module ValidationSet =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance(nameof ValidationSetId, validationSetId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
                     |> ignore
 
                     return! context |> result400BadRequest graceError
@@ -103,7 +100,7 @@ module ValidationSet =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance(nameof ValidationSetId, validationSetId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return! context |> result200Ok graceReturnValue
             | None ->
@@ -225,7 +222,7 @@ module ValidationSet =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result200Ok result
                 | Error error ->

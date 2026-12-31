@@ -50,15 +50,16 @@ module ValidationResult =
             String.isNotEmpty parameters.ValidationName ValidationResultError.ValidationNameRequired
             String.isNotEmpty parameters.ValidationVersion ValidationResultError.ValidationVersionRequired
             DiscriminatedUnion.isMemberOf<ValidationStatus, ValidationResultError> parameters.Status ValidationResultError.InvalidValidationStatus
-            (if parameters.ArtifactIds
-                |> Seq.forall (fun artifactId ->
-                    if String.IsNullOrWhiteSpace artifactId then
-                        false
-                    else
-                        let mutable parsed = Guid.Empty
+            (if
+                 parameters.ArtifactIds
+                 |> Seq.forall (fun artifactId ->
+                     if String.IsNullOrWhiteSpace artifactId then
+                         false
+                     else
+                         let mutable parsed = Guid.Empty
 
-                        Guid.TryParse(artifactId, &parsed)
-                        && parsed <> Guid.Empty) then
+                         Guid.TryParse(artifactId, &parsed) && parsed <> Guid.Empty)
+             then
                  Ok()
              else
                  Error ValidationResultError.InvalidArtifactId)
@@ -92,14 +93,9 @@ module ValidationResult =
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let validationStatus =
-                        discriminatedUnionFromString<ValidationStatus> parameters.Status
-                        |> Option.get
+                    let validationStatus = discriminatedUnionFromString<ValidationStatus> parameters.Status |> Option.get
 
-                    let artifactIds =
-                        parameters.ArtifactIds
-                        |> Seq.map Guid.Parse
-                        |> Seq.toList
+                    let artifactIds = parameters.ArtifactIds |> Seq.map Guid.Parse |> Seq.toList
 
                     let validationResultId =
                         if String.IsNullOrWhiteSpace(parameters.ValidationResultId) then
@@ -160,7 +156,7 @@ module ValidationResult =
                                     .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                     .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                     .enhance(nameof ValidationResultId, validationResultId)
-                                    .enhance ("Path", context.Request.Path.Value)
+                                    .enhance("Path", context.Request.Path.Value)
 
                             return! context |> result200Ok graceReturnValue
                 else
@@ -168,7 +164,5 @@ module ValidationResult =
 
                     let errorMessage = ValidationResultError.getErrorMessage (validationError: ValidationResultError option)
 
-                    return!
-                        context
-                        |> result400BadRequest (GraceError.Create errorMessage correlationId)
+                    return! context |> result400BadRequest (GraceError.Create errorMessage correlationId)
             }
