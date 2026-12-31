@@ -522,7 +522,7 @@ type DirectoryVersionServer() =
                 do! checkFiles promoted.LatestPromotion
             })
 
-    /// Verifies the create get get by SHA and recursive routes preserve directory DTO shape and identity scenario.
+    /// Checks DirectoryVersion identity across single, hash, recursive and batch reads.
     [<Test>]
     member _.CreateGetGetByShaAndRecursiveRoutesPreserveDirectoryDtoShapeAndIdentity() =
         task {
@@ -587,6 +587,28 @@ type DirectoryVersionServer() =
                 |> Array.exists (fun directoryVersion -> directoryVersion.DirectoryVersionId = childId),
                 Is.True
             )
+
+            // Omit DirectoryVersionId from the JSON entirely. The batch needs only DirectoryIds.
+            let requestedIds = [| childId; rootId; childId |]
+
+            let batch =
+                {|
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    CorrelationId = generateCorrelationId ()
+                    DirectoryIds = requestedIds
+                |}
+
+            use! batchResponse = Client.PostAsync("/directory/getByDirectoryIds", createJsonContent batch)
+            do! DirectoryVersionServerTestHelpers.assertOk batchResponse
+            let! result = deserializeContent<GraceReturnValue<DirectoryVersionDto array>> batchResponse
+
+            let returnedIds =
+                result.ReturnValue
+                |> Array.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
+
+            Assert.That(returnedIds, Is.EqualTo(requestedIds), "The batch must preserve request order and duplicates.")
         }
 
     /// Verifies the get by SHA returns Grace's normal not-found error when no directory version matches.
