@@ -925,7 +925,12 @@ module LibrarySynchronizationWindowsServerTests =
 
                 if command = "diff" then
                     let! output = run [| "diff"; "checkpoint"; "--output"; "Json" |]
-                    let diff = (deserialize<GraceReturnValue<Grace.Types.Diff.DiffDto>> output).ReturnValue
+                    use document = System.Text.Json.JsonDocument.Parse(output)
+
+                    let diff =
+                        document.RootElement.GetProperty("ReturnValue").GetRawText()
+                        |> deserialize<Grace.Types.Diff.DiffDto>
+
                     Assert.That(diff.DirectoryVersionId1, Is.EqualTo(before.LatestCheckpoint.DirectoryId))
 
                     let additions =
