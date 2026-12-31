@@ -722,6 +722,90 @@ type CacheServerIntegrationTests() =
         Assert.That(hasPermitProperty problem, Is.False, "ordinary Cache problem")
         Assert.That(hasPermitProperty disclosure, Is.True, "permit field")
 
+    /// Verify the actual stored object independently of the CLI's gzip reader, which accepts a missing trailer.
+    [<Test>]
+    member _.StoredCliTextPassesGzipVerification() =
+        task {
+            let state = Option.get HostState
+            let id = Guid.NewGuid()
+            let repositoryId = string id
+            let root = Directory.CreateTempSubdirectory("grace-stored-gzip-").FullName
+            let mutable keepRoot = false
+
+            try
+                let! token = createTokenAsync ()
+                let config = GraceConfiguration()
+                config.OwnerId <- Guid.Parse ownerId
+                config.OrganizationId <- Guid.Parse organizationId
+                config.ServerUri <- graceServerBaseAddress
+                config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                let directory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
+                saveConfigFile (Path.Combine(directory.FullName, Constants.GraceConfigFileName)) config
+
+                let name = "notes.txt"
+                let expected = Encoding.UTF8.GetBytes($"Stored text for {id:N}\n")
+                File.WriteAllBytes(Path.Combine(root, name), expected)
+
+                /// Keep CLI output out of the assertion, including any storage addresses.
+                let run arguments =
+                    task {
+                        let! code, _, _ = runGrace token graceServerBaseAddress root arguments
+                        Assert.That(code, Is.Zero, $"repository {arguments[1]} failed")
+                    }
+
+                do!
+                    run
+                        [|
+                            "repository"
+                            "create"
+                            "--repository-name"
+                            $"Gzip{id:N}"
+                            "--repository-id"
+                            repositoryId
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                        |]
+
+                do! run [| "repository"; "init" |]
+
+                let file =
+                    FileVersion.CreateWithHashes
+                        (RelativePath name)
+                        (BranchServerTestHelpers.sha256Hex expected)
+                        (BranchServerTestHelpers.blake3Hex expected)
+                        String.Empty
+                        false
+                        (int64 expected.Length)
+
+                let! container = AspireTestHost.getAzureStorageContainerClientAsync state repositoryId
+                Assert.That(container.Uri.IsLoopback, Is.True, "Expected the isolated Azurite endpoint.")
+                let blob = container.GetBlobClient(StorageKeys.wholeFileContentObjectKey file)
+                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30.0))
+                let! stored = blob.DownloadContentAsync(timeout.Token)
+                let bytes = stored.Value.Content.ToArray()
+                let path = Path.Combine(root, "stored.gz")
+                File.WriteAllBytes(path, bytes)
+                let start = ProcessStartInfo(TestContext.Parameters.Get("GzipPath", "gzip"), UseShellExecute = false)
+                start.ArgumentList.Add("-t")
+                start.ArgumentList.Add(path)
+                use check = Process.Start(start)
+
+                if not (check.WaitForExit(TimeSpan.FromSeconds(10.0))) then
+                    keepRoot <- true
+                    Assert.Fail($"gzip PID {check.Id} timed out. Kept its working files.")
+
+                Assert.That(check.ExitCode, Is.Zero, "gzip -t rejected the stored object.")
+                use gzip = new Compression.GZipStream(new MemoryStream(bytes), Compression.CompressionMode.Decompress)
+                use decoded = new MemoryStream()
+                do! gzip.CopyToAsync(decoded)
+                Assert.That(decoded.ToArray(), Is.EqualTo(expected))
+            finally
+                if not keepRoot then
+                    deleteTree root
+        }
+
     /// Proves the real `grace connect` gets a repository's files through a real Grace Cache process and Server: a cold
     /// connect fills the Cache with one ZIP download from object storage, a warm one reads none, and both write the
     /// same files as a Direct connect. It also records what each mode costs, as the baseline for #1200.
