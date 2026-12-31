@@ -39,6 +39,72 @@ module LibraryUploadContent =
         | Some _ -> invalidOp "A Library content identity already refers to different immutable bytes."
         | None -> { SchemaVersion = 1; Content = content; AuthorizedScope = authorizedScope; Manifest = manifest }
 
+    /// Retain the Library holder and verify that the manifest's blocks are active before writing its receipt.
+    let retainManifest
+        (counter: IRepositoryContentCounterActor)
+        (workflow: IManifestContributionWorkflowActor)
+        counterOperationId
+        repositoryId
+        poolId
+        addressId
+        size
+        ranges
+        (metadata: EventMetadata)
+        =
+        task {
+
+            match!
+                withFirstFanOutRecovery counter (fun () -> ranges) metadata (fun () ->
+                    counter.AddTrackedReference counterOperationId repositoryId poolId addressId size metadata)
+            with
+            | Error error -> return invalidOp $"Library manifest counter failed: {error.Error}"
+            | Ok result ->
+                let counterState = result.ReturnValue.Counter
+                // A later holder shares the first increment. Starting another workflow would replace
+                // the identity the first DirectoryVersion needs if it retries before writing its link.
+                let furtherReference =
+                    counterState.PendingTrackedAdd
+                    |> Option.exists (fun change -> change.OperationId = counterOperationId && change.PreviousCount > 0L)
+
+                if not furtherReference then
+                    let revision =
+                        counterState.PendingTrackedAdd
+                        |> Option.map (fun change -> change.Revision)
+                        |> Option.defaultValue counterState.Revision
+
+                    match!
+                        workflow.Start
+                            $"{counterOperationId}:fanout"
+                            repositoryId
+                            poolId
+                            addressId
+                            ManifestContributionDirection.Increment
+                            ranges
+                            revision
+                            metadata
+                    with
+                    | Error error -> invalidOp $"Library manifest workflow failed: {error.Error}"
+                    | Ok _ -> ()
+
+                let! persisted = workflow.Get metadata.CorrelationId
+
+                if
+                    persisted.LifecycleState <> ManifestContributionWorkflowLifecycleState.Completed
+                    || persisted.Direction <> ManifestContributionDirection.Increment
+                    || persisted.RepositoryId <> repositoryId
+                    || persisted.StoragePoolId <> poolId
+                    || persisted.ManifestAddress <> addressId
+                    || persisted.CompletedRanges.Length <> ranges.Length
+                    || not (
+                        ranges
+                        |> Array.forall (fun expected ->
+                            persisted.CompletedRanges
+                            |> Array.exists (fun actual -> actual.Range = expected))
+                    )
+                then
+                    invalidOp "The Library manifest contribution workflow did not complete every retained range."
+        }
+
 /// Owns one repository's Library catalog, ordered change admission, and bounded derived records.
 type RepositoryLibraryActor
     (
@@ -336,44 +402,17 @@ type RepositoryLibraryActor
                         RepositoryContentCounter.primaryKey repositoryId manifest.StoragePoolId manifest.ManifestAddress
                     )
 
-                match!
-                    withFirstFanOutRecovery counter (fun () -> ranges) metadata (fun () ->
-                        counter.AddTrackedReference counterOperationId repositoryId manifest.StoragePoolId manifest.ManifestAddress manifest.Size metadata)
-                with
-                | Error error -> return invalidOp $"Library manifest counter failed: {error.Error}"
-                | Ok result ->
-                    let transition =
-                        result.ReturnValue.Intents
-                        |> List.tryPick (function
-                            | IncrementManifestReferenceCount(_, pool, address, revision) -> Some(pool, address, revision)
-                            | _ -> None)
-
-                    let! counterState = counter.Get correlationId
-
-                    let pool, address, revision =
-                        match transition, counterState.PendingTrackedAdd with
-                        | Some value, _ -> value
-                        | None, Some pending when pending.OperationId = counterOperationId -> manifest.StoragePoolId, manifest.ManifestAddress, pending.Revision
-                        | None, _ -> manifest.StoragePoolId, manifest.ManifestAddress, counterState.Revision
-
-                    match!
-                        workflow.Start $"{counterOperationId}:fanout" repositoryId pool address ManifestContributionDirection.Increment ranges revision metadata
-                    with
-                    | Error error -> return invalidOp $"Library manifest workflow failed: {error.Error}"
-                    | Ok _ ->
-                        let! persisted = workflow.Get correlationId
-
-                        if
-                            persisted.LifecycleState <> ManifestContributionWorkflowLifecycleState.Completed
-                            || persisted.CompletedRanges.Length <> ranges.Length
-                            || not (
-                                ranges
-                                |> Array.forall (fun expected ->
-                                    persisted.CompletedRanges
-                                    |> Array.exists (fun actual -> actual.Range = expected))
-                            )
-                        then
-                            return invalidOp "The Library manifest contribution workflow did not complete every retained range."
+                do!
+                    LibraryUploadContent.retainManifest
+                        counter
+                        workflow
+                        counterOperationId
+                        repositoryId
+                        manifest.StoragePoolId
+                        manifest.ManifestAddress
+                        manifest.Size
+                        ranges
+                        metadata
         }
 
     /// Releases the counter's tracked-add marker after receipt durability.
