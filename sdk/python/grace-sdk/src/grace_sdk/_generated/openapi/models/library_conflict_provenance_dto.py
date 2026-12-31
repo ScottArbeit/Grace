@@ -19,7 +19,7 @@ import re  # noqa: F401
 import json
 
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
 from typing import Optional, Set
@@ -31,8 +31,8 @@ class LibraryConflictProvenanceDto(BaseModel):
     LibraryConflictProvenanceDto
     """ # noqa: E501
     original_item_id: UUID = Field(alias="OriginalItemId")
-    base_content_version_id: UUID = Field(alias="BaseContentVersionId")
-    base_content_revision: Annotated[str, Field(min_length=1, strict=True, max_length=2048)] = Field(description="Opaque repository cursor. Clients must not parse or compare its contents.", alias="BaseContentRevision")
+    base_content_version_id: Optional[UUID] = Field(alias="BaseContentVersionId")
+    base_content_revision: Optional[Annotated[str, Field(min_length=1, strict=True, max_length=2048)]] = Field(description="Opaque repository cursor. Clients must not parse or compare its contents.", alias="BaseContentRevision")
     __properties: ClassVar[List[str]] = ["OriginalItemId", "BaseContentVersionId", "BaseContentRevision"]
 
     model_config = ConfigDict(
@@ -74,6 +74,16 @@ class LibraryConflictProvenanceDto(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if base_content_version_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.base_content_version_id is None and "base_content_version_id" in self.model_fields_set:
+            _dict['BaseContentVersionId'] = None
+
+        # set to None if base_content_revision (nullable) is None
+        # and model_fields_set contains the field
+        if self.base_content_revision is None and "base_content_revision" in self.model_fields_set:
+            _dict['BaseContentRevision'] = None
+
         return _dict
 
     @classmethod

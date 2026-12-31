@@ -80,18 +80,35 @@ module Organization =
             Task.CompletedTask
 
         /// Applies one persisted Organization event to this activation's in-memory state.
-        member private this.ApplyEvent organizationEvent =
+        member private this.ApplyEvent(organizationEvent: OrganizationEvent) =
             task {
                 try
-                    state.State.Add(organizationEvent)
+                    /// Leave the event list untouched until both name caches have been cleared.
+                    let write () =
+                        state.State.Add(organizationEvent)
+                        state.WriteStateAsync()
 
-                    do! state.WriteStateAsync()
+                    match organizationEvent.Event with
+                    | OrganizationEventType.Created _
+                    | OrganizationEventType.NameSet _ ->
+                        let entries = staleOrganizationNameEntries organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
+                        let correlationId = organizationEvent.Metadata.CorrelationId
+
+                        do!
+                            clearNamesThenWrite
+                                nameLookupGate
+                                entries
+                                (fun (owner, name) -> organizationNameKey owner name)
+                                (fun (owner, name) ->
+                                    memoryCache.RemoveOrganizationNameEntry owner name
+                                    let actor = OrganizationName.CreateActorProxy owner name correlationId
+                                    actor.ClearOrganizationId correlationId)
+                                write
+                    | _ -> do! write ()
 
                     if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
                         this.ForgetCachedDeletedState()
-
-                    // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
-                    forgetStaleOrganizationNames memoryCache organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
+                        forgetStaleOrganizationNames memoryCache organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
 
                     // Update the Dto based on the current event.
                     organizationDto <-

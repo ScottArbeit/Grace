@@ -29,7 +29,7 @@ type StorageAuthorizationResourcesTests() =
     /// Asserts the path Resource condition so failures identify the violated server unit storage Authorization Resources invariant.
     let assertPathResource (expectedPath: RelativePath) resource =
         match resource with
-        | Resource.Path (actualOwnerId, actualOrganizationId, actualRepositoryId, actualPath) ->
+        | Resource.Path(actualOwnerId, actualOrganizationId, actualRepositoryId, actualPath) ->
             Assert.That(actualOwnerId, Is.EqualTo(ownerId))
             Assert.That(actualOrganizationId, Is.EqualTo(organizationId))
             Assert.That(actualRepositoryId, Is.EqualTo(repositoryId))
@@ -53,11 +53,7 @@ type StorageAuthorizationResourcesTests() =
     member _.UploadMetadataFileVersionsMapToPathResources() =
         let parameters = Storage.GetUploadMetadataForFilesParameters()
 
-        parameters.FileVersions <-
-            [|
-                fileVersion "src/app.fs"
-                fileVersion "docs/readme.md"
-            |]
+        parameters.FileVersions <- [| fileVersion "src/app.fs"; fileVersion "docs/readme.md" |]
 
         let resources = StorageAuthorizationResources.uploadMetadataResources ownerId organizationId repositoryId parameters
 
@@ -70,11 +66,7 @@ type StorageAuthorizationResourcesTests() =
     member _.UploadUriFileVersionsMapToPathResources() =
         let parameters = Storage.GetUploadUriParameters()
 
-        parameters.FileVersions <-
-            [|
-                fileVersion "src/upload.fs"
-                fileVersion "assets/icon.png"
-            |]
+        parameters.FileVersions <- [| fileVersion "src/upload.fs"; fileVersion "assets/icon.png" |]
 
         let resources = StorageAuthorizationResources.uploadUriResources ownerId organizationId repositoryId parameters
 
@@ -160,7 +152,15 @@ type StorageAuthorizationResourcesTests() =
     /// Exercise the upload middleware with real role and path evaluation before the URL issuer runs.
     [<TestCase("assigned", false, "src/a", 200)>]
     [<TestCase("sibling", false, "src/a", 403)>]
-    [<TestCase("missing", false, "src/a", 403)>]
+    [<TestCase("missing", false, "src/a", 503)>]
+    [<TestCase("unavailable", false, "src/a", 503)>]
+    [<TestCase("deleted", false, "src/a", 403)>]
+    [<TestCase("wrongOwner", false, "src/a", 403)>]
+    [<TestCase("wrongOrganization", false, "src/a", 403)>]
+    [<TestCase("wrongRepository", false, "src/a", 403)>]
+    [<TestCase("wrongBranch", false, "src/a", 403)>]
+    [<TestCase("invalid", true, "src/a", 403)>]
+    [<TestCase("emptyGuid", true, "src/a", 403)>]
     [<TestCase("", false, "src/a", 403)>]
     [<TestCase("", true, "other/a", 200)>]
     [<TestCase("assigned", false, "src/private/a", 403)>]
@@ -173,9 +173,11 @@ type StorageAuthorizationResourcesTests() =
 
             let branch =
                 match selection with
-                | "assigned" -> string assigned
+                | "sibling" -> string (Guid.NewGuid())
+                | "invalid" -> "not-a-guid"
+                | "emptyGuid" -> string Guid.Empty
                 | "" -> ""
-                | _ -> string (Guid.NewGuid())
+                | _ -> string assigned
 
             let grant scope role =
                 {
@@ -193,23 +195,17 @@ type StorageAuthorizationResourcesTests() =
                     grant (Scope.Branch(ownerId, organizationId, repositoryId, assigned)) "BranchWriter"
                 ]
 
-            let rule name permission : PathPermission =
-                {
-                    Path = name
-                    Permissions =
-                        ResizeArray(
-                            [
-                                { Claim = "team"; DirectoryPermission = permission }
-                            ]
-                        )
-                }
+            let rule name permission : PathPermission = { Path = name; Permissions = ResizeArray([ { Claim = "team"; DirectoryPermission = permission } ]) }
 
             let evaluator =
                 GracePermissionEvaluator(
                     (fun (scope, _) -> Task.FromResult(grants |> List.filter (fun g -> g.Scope = scope))),
                     (fun _ ->
-                        Task.FromResult [ rule "src" DirectoryPermission.Modify
-                                          rule "src/private" DirectoryPermission.NoAccess ])
+                        Task.FromResult
+                            [
+                                rule "src" DirectoryPermission.Modify
+                                rule "src/private" DirectoryPermission.NoAccess
+                            ])
                 )
 
             use services =
@@ -233,18 +229,47 @@ type StorageAuthorizationResourcesTests() =
                     )
                 )
 
-            ctx.Items[ Constants.CorrelationId ] <- "upload"
-            ctx.Items[ nameof GraceIds ] <- { GraceIds.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+            ctx.Items[Constants.CorrelationId] <- "upload"
+            ctx.Items[nameof GraceIds] <- { GraceIds.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
             ctx.Response.Body <- new IO.MemoryStream()
             ctx.Request.ContentType <- "application/json"
             ctx.Request.Body <- new IO.MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes({| BranchId = branch |}))
 
             let paths =
                 AuthorizationMiddleware.requiresPermissions Operation.PathWrite (fun _ ->
-                    Task.FromResult [ Resource.Path(ownerId, organizationId, repositoryId, "src/a")
-                                      Resource.Path(ownerId, organizationId, repositoryId, path) ])
+                    Task.FromResult
+                        [
+                            Resource.Path(ownerId, organizationId, repositoryId, "src/a")
+                            Resource.Path(ownerId, organizationId, repositoryId, path)
+                        ])
 
-            let handler = StorageAuthorizationResources.requireUploadScope (fun _ _ -> Task.FromResult(selection <> "missing")) paths
+            // The caller has BranchWrite on the requested ID even when the recorded scope disagrees.
+            // Leave References unset so a successful scope check cannot depend on a valid public projection.
+            let checkScope _ branchId =
+                let live =
+                    { Grace.Types.Branch.BranchDto.Default with
+                        OwnerId = ownerId
+                        OrganizationId = organizationId
+                        RepositoryId = repositoryId
+                        BranchId = branchId
+                        UpdatedAt = Some(Utilities.getCurrentInstant ())
+                    }
+
+                let recorded =
+                    match selection with
+                    | "missing" -> Grace.Types.Branch.BranchDto.Default
+                    | "unavailable" -> invalidOp "Branch state unavailable"
+                    | "deleted" -> { live with DeletedAt = live.UpdatedAt }
+                    | "wrongOwner" -> { live with OwnerId = Guid.NewGuid() }
+                    | "wrongOrganization" -> { live with OrganizationId = Guid.NewGuid() }
+                    | "wrongRepository" -> { live with RepositoryId = Guid.NewGuid() }
+                    | "wrongBranch" -> { live with BranchId = Guid.NewGuid() }
+                    | _ -> live
+
+                Grace.Actors.Branch.isLiveInScope recorded ownerId organizationId repositoryId branchId
+                |> Task.FromResult
+
+            let handler = StorageAuthorizationResources.requireUploadScope checkScope paths
             let mutable issued = false
             let previous = Grace.Server.ApplicationContext.loggerFactory
 

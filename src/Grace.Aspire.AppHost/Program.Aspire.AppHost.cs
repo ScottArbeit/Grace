@@ -3,7 +3,6 @@ extern alias Shared;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Azure;
-using Aspire.Hosting.Redis;
 using Grace.Shared;
 using static Grace.Shared.Utilities;
 using Microsoft.Extensions.Configuration;
@@ -48,15 +47,22 @@ public partial class Program
 
     internal sealed record AuthorizationBootstrapSettings(string? Users, string? Groups);
 
-    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs.</summary>
+    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs, in the per-user .grace
+    /// directory. Hosted tests replace that directory with a temporary one.</summary>
     internal static string LocalStateRoot =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
+        Path.Combine(Shared::Grace.Shared.Client.UserConfiguration.getUserGraceDirectory(), "aspire");
 
     /// <summary>Holds a folder of disposable state for each test run.</summary>
     internal static string TestRunsRoot => Path.Combine(LocalStateRoot, "test-runs");
 
     /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
     internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
+
+    /// <summary>Returns the host directory mounted as Azurite data for one test run.</summary>
+    internal static string GetTestRunAzuriteDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "azurite");
+
+    /// <summary>Holds the Cosmos emulator certificates under the selected Aspire profile.</summary>
+    internal static string CosmosCertificateDirectory => Path.Combine(LocalStateRoot, "cosmos-cert");
 
     /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
     internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
@@ -413,8 +419,8 @@ public partial class Program
             var runSuffix = isTestRun
                 ? (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) ?? Guid.NewGuid().ToString("N"))
                 : null;
-            // Only the hosted test harness supplies GRACE_TEST_RUN_ID, and only its runs get disposable per-run folders.
-            // DebugLocal also sets GRACE_TESTING, and it must keep reusing the same Azurite data and log folder.
+            // Hosted tests and isolated DebugLocal stacks supply GRACE_TEST_RUN_ID for disposable per-run state.
+            // Default DebugLocal also sets GRACE_TESTING but reuses its Azurite data and logs.
             var testRunId = isTestRun && Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) is { Length: > 0 } suppliedRunId
                 ? suppliedRunId
                 : null;
@@ -436,7 +442,6 @@ public partial class Program
             var redis = builder.AddContainer("redis", "redis", "latest")
                 .WithContainerName(redisContainerName)
                 //.WithLifetime(ContainerLifetime.Session)
-                .WithEnvironment("ACCEPT_EULA", "Y")
                 .WithEndpoint(targetPort: 6379, port: HostPort(6379), name: "tcp", scheme: "tcp");
             var redisEndpoint = redis.GetEndpoint("tcp");
             if (isTestRun)
@@ -638,8 +643,8 @@ public partial class Program
                         context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();
                     });
                     var azuriteDataPath =
-                        testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
-                    var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
+                        testRunId is null ? Path.Combine(stateRoot, "azurite") : GetTestRunAzuriteDirectory(testRunId);
+                    var cosmosCertPath = CosmosCertificateDirectory;
 
                 Directory.CreateDirectory(azuriteDataPath);
                 Directory.CreateDirectory(cosmosCertPath);
@@ -667,7 +672,7 @@ public partial class Program
                     var azuriteQueueEndpoint = azurite.GetEndpoint("queue");
                     var azuriteTableEndpoint = azurite.GetEndpoint("table");
                     // On dynamic ports the Blob SDK needs an IP address to keep the Azurite account and container in the path.
-                    var azuriteBlobHostAndPort = hosted && !useFixedTestPorts
+                    var azuriteBlobHostAndPort = testRunId is not null && !useFixedTestPorts
                         ? ReferenceExpression.Create($"127.0.0.1:{azuriteBlobEndpoint.Property(EndpointProperty.Port)}")
                         : ReferenceExpression.Create($"{azuriteBlobEndpoint.Property(EndpointProperty.HostAndPort)}");
                     var azuriteQueueHostAndPort = azuriteQueueEndpoint.Property(EndpointProperty.HostAndPort);

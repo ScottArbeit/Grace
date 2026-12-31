@@ -63,7 +63,7 @@ module Organization =
                         let metadata = createMetadata context
 
                         if bindToRequestOwner then
-                            metadata.Properties[ nameof OwnerId ] <- graceIds.OwnerIdString
+                            metadata.Properties[nameof OwnerId] <- graceIds.OwnerIdString
 
                         match! actorProxy.Handle cmd metadata with
                         | Ok graceReturnValue ->
@@ -72,11 +72,11 @@ module Organization =
                                 .enhance(nameof OwnerId, graceIds.OwnerId)
                                 .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                 .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
                             match! postSuccess () with
-                            | Ok () -> return! context |> result200Ok graceReturnValue
+                            | Ok() -> return! context |> result200Ok graceReturnValue
                             | Error failure ->
                                 let graceError = failure.GraceError
 
@@ -85,19 +85,17 @@ module Organization =
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
                                     .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                     .enhance("Command", commandName)
-                                    .enhance ("Path", context.Request.Path.Value)
+                                    .enhance("Path", context.Request.Path.Value)
                                 |> ignore
 
-                                return!
-                                    context
-                                    |> CreatorScopeAdminGrant.postSuccessFailureResult failure
+                                return! context |> CreatorScopeAdminGrant.postSuccessFailureResult failure
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
                                 .enhance(nameof OwnerId, graceIds.OwnerId)
                                 .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                 .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
                             log.LogDebug(
@@ -146,11 +144,10 @@ module Organization =
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance("Command", commandName)
                             .enhance("Path", context.Request.Path.Value)
-                            .enhance ("Error", errorMessage)
+                            .enhance("Error", errorMessage)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 log.LogError(
                     ex,
                     "{CurrentInstant}: Exception in Organization.Server.processCommand. CorrelationId: {correlationId}.",
@@ -163,7 +160,7 @@ module Organization =
                         .enhance(parameterDictionary)
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return! context |> result500ServerError graceError
         }
@@ -176,14 +173,6 @@ module Organization =
         (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         =
         processOrganizationCommand context validations command postSuccess false
-
-    /// Coordinates process command processing for Grace Server.
-    let processCommand<'T when 'T :> OrganizationParameters>
-        (context: HttpContext)
-        (validations: Validations<'T>)
-        (command: 'T -> ValueTask<OrganizationCommand>)
-        =
-        processOrganizationCommand context validations command (fun () -> Task.FromResult(Ok())) false
 
     /// Processes a command that requires OrganizationAdmin. The Organization actor refuses it unless the organization is
     /// still recorded under the owner the request was authorized against (#1254).
@@ -229,17 +218,16 @@ module Organization =
                             .enhance(parameterDictionary)
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 let graceError =
                     (GraceError.Create $"{ExceptionResponse.Create ex}" correlationId)
                         .enhance(parameterDictionary)
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return! context |> result500ServerError graceError
         }
@@ -260,7 +248,7 @@ module Organization =
                     .enhance(getParametersAsDictionary parameters)
                     .enhance(nameof OwnerId, graceIds.OwnerId)
                     .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                    .enhance ("Path", context.Request.Path.Value)
+                    .enhance("Path", context.Request.Path.Value)
 
             context |> result200Ok graceReturnValue)
 
@@ -290,8 +278,7 @@ module Organization =
                             parameters.CorrelationId
                             OrganizationIdAlreadyExists
                         Organization.organizationNameIsUniqueWithinOwner
-                            parameters.OwnerId
-                            parameters.OwnerName
+                            None
                             parameters.OrganizationName
                             context
                             parameters.CorrelationId
@@ -316,7 +303,7 @@ module Organization =
                             CreatorScopeAdminGrant.ensureCreatorAdminForCreatedScope
                                 context
                                 (Grace.Types.Authorization.Scope.Organization(graceIds.OwnerId, graceIds.OrganizationId))
-                            with
+                        with
                         | Ok _ -> return Ok()
                         | Error error -> return Error error
                     }
@@ -336,12 +323,16 @@ module Organization =
                         String.isNotEmpty parameters.NewName OrganizationError.OrganizationNameIsRequired
                         String.isValidGraceName parameters.NewName OrganizationError.InvalidOrganizationName
                         Organization.organizationIsNotDeleted context parameters.CorrelationId OrganizationError.OrganizationIsDeleted
+                        Organization.organizationNameIsUniqueWithinOwner
+                            (Some (getGraceIds context).OrganizationId)
+                            parameters.NewName
+                            context
+                            parameters.CorrelationId
+                            OrganizationError.OrganizationNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetOrganizationNameParameters) =
-                    SetName(OrganizationName parameters.NewName)
-                    |> returnValueTask
+                let command (parameters: SetOrganizationNameParameters) = SetName(OrganizationName parameters.NewName) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetName)
                 return! processCommandBoundToRequestOwner context validations command
@@ -360,16 +351,11 @@ module Organization =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetOrganizationTypeParameters) =
-                    SetType(
-                        discriminatedUnionFromString<OrganizationType>(
-                            parameters.OrganizationType
-                        )
-                            .Value
-                    )
+                    SetType(discriminatedUnionFromString<OrganizationType>(parameters.OrganizationType).Value)
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetType)
-                return! processCommand context validations command
+                return! processCommandBoundToRequestOwner context validations command
             }
 
     /// Set the search visibility of an organization (Visible, Hidden).
@@ -386,16 +372,11 @@ module Organization =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetOrganizationSearchVisibilityParameters) =
-                    SetSearchVisibility(
-                        discriminatedUnionFromString<SearchVisibility>(
-                            parameters.SearchVisibility
-                        )
-                            .Value
-                    )
+                    SetSearchVisibility(discriminatedUnionFromString<SearchVisibility>(parameters.SearchVisibility).Value)
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetSearchVisibility)
-                return! processCommand context validations command
+                return! processCommandBoundToRequestOwner context validations command
             }
 
     /// Set the description of an organization.
@@ -411,12 +392,10 @@ module Organization =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetOrganizationDescriptionParameters) =
-                    SetDescription(parameters.Description)
-                    |> returnValueTask
+                let command (parameters: SetOrganizationDescriptionParameters) = SetDescription(parameters.Description) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetDescription)
-                return! processCommand context validations command
+                return! processCommandBoundToRequestOwner context validations command
             }
 
     /// List the repositories of an organization.
@@ -436,8 +415,7 @@ module Organization =
                     let! parameters = context |> parse<ListRepositoriesParameters>
                     // The documented answer is the RepositoryId -> RepositoryName map itself.
                     return! processRawQuery context parameters validations 1 query
-                with
-                | ex ->
+                with ex ->
                     return!
                         context
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
@@ -455,9 +433,7 @@ module Organization =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: DeleteOrganizationParameters) =
-                    DeleteLogical(parameters.Force, parameters.DeleteReason)
-                    |> returnValueTask
+                let command (parameters: DeleteOrganizationParameters) = DeleteLogical(parameters.Force, parameters.DeleteReason) |> returnValueTask
 
                 context.Items.Add("Command", nameof DeleteLogical)
                 return! processCommandBoundToRequestOwner context validations command
@@ -515,15 +491,14 @@ module Organization =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     let graceError =
                         (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result500ServerError graceError
             }

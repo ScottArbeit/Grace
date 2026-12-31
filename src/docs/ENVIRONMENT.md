@@ -65,7 +65,12 @@ pattern.
 - `GRACE_TESTING`: enables test mode in Aspire and local TestAuth paths.
 - `GRACE_TEST_SERVER_CLEANUP`: whether `Grace.Server.Tests` deletes its shared test Repositories, Organization, and
   Owner when the run ends. `1`, `true`, or `yes` turns this on, and any other value turns it off. If it is unset or
-  blank, a plain `dotnet test` deletes them and `scripts/validate.ps1 -Full` doesn't.
+  blank, `scripts/dotnet-test.ps1` deletes them and `scripts/validate.ps1 -Full` doesn't.
+- `GRACE_TEST_TEMPORARY_DIRECTORY`: the temporary directory that `scripts/dotnet-test.ps1` chose for a test run. Only
+  that script sets it. `Grace.CLI.Tests` and `Grace.Server.Tests` don't start from `dotnet test` without it, or when
+  `TMP`, `TEMP`, or `TMPDIR` differs from it.
+- `GRACE_TEST_CLEANUP_ID`: names the records that `scripts/dotnet-test.ps1` reads to report whether a test run removed its
+  user directories. Only that script sets it.
 - `GRACE_LISTEN_ADDRESS_FILE`: a file where `Grace.Server` or `Grace.Cache` writes the HTTP addresses it bound, one
   per line, once it starts. Hosted test runs start `Grace.Server`, and their own `Grace.Cache` processes, on port `0`
   and read the port back from this file, so no other process can take the port between choosing it and binding it.
@@ -301,7 +306,8 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 - `grace__azure_storage__endpoint_suffix`: Storage endpoint suffix override.
 - `grace__azure_storage__key`: Storage account key.
 - `grace__azure_storage__directoryversion_container_name`: Directory version container name.
-- `grace__azure_storage__diff_container_name`: Diff container name.
+- `grace__azure_storage__diff_container_name`: Diff container name (default `diffs`). `Grace.Server` creates the container
+  when it saves the first diff.
 - `grace__azure_storage__zipfile_container_name`: Zip container name.
 
 ### Cosmos DB (Azure)
@@ -402,7 +408,10 @@ counter/workflow snapshots remain responsible for correctness.
 
 ### Pub/Sub Routing
 
-- `grace__pubsub__system`: Pub/sub provider selector (for example, `AzureServiceBus`).
+- `grace__pubsub__system`: Pub/sub provider selector. Set it to `AzureServiceBus` for a working server. If it is unset,
+  blank, or not a provider name Grace recognizes, `Grace.Server` still starts and logs
+  `Grace pub-sub: provider UnknownPubSubProvider.` Event publishing is then off, and ordinary Repository work, such as
+  creating a Repository or saving changes, doesn't work.
 
 ### Auth (OIDC / Auth0)
 
@@ -501,11 +510,3 @@ export grace__text_content__max_characters="65536"
 
 - `grace__debug_environment`: debug environment marker (for example, `Local`, `Azure`).
 - `grace__log_directory`: Grace server log directory.
-
-### Future / Placeholders
-
-- `grace__aws_sqs__queue_url`
-- `grace__aws_sqs__region`
-- `grace__gcp__projectid`
-- `grace__gcp__topic`
-- `grace__gcp__subscription`

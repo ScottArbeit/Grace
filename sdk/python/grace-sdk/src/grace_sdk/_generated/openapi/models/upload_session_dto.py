@@ -50,15 +50,15 @@ class UploadSessionDto(BaseModel):
     sampling_policy_snapshot: StrictStr = Field(alias="SamplingPolicySnapshot")
     lifecycle_state: UploadSessionLifecycleState = Field(alias="LifecycleState")
     started_at: datetime = Field(alias="StartedAt")
-    completed_at: datetime = Field(alias="CompletedAt")
-    finalized_manifest_address: Annotated[str, Field(strict=True)] = Field(description="Lowercase 64-character BLAKE3-derived FileManifest address.", alias="FinalizedManifestAddress")
+    completed_at: Optional[datetime] = Field(alias="CompletedAt")
+    finalized_manifest_address: Optional[Annotated[str, Field(strict=True)]] = Field(description="Lowercase 64-character BLAKE3-derived FileManifest address.", alias="FinalizedManifestAddress")
     block_upload_intents: List[BlockUploadIntent] = Field(alias="BlockUploadIntents")
     confirmed_block_uploads: List[ConfirmedBlockUpload] = Field(alias="ConfirmedBlockUploads")
-    dedupe_discovery: DedupeDiscoverySnapshot = Field(alias="DedupeDiscovery")
+    dedupe_discovery: Optional[DedupeDiscoverySnapshot] = Field(alias="DedupeDiscovery")
     claimed_reuse_ranges: List[ClaimedReuseRange] = Field(alias="ClaimedReuseRanges")
-    cleanup_reminder_scheduled_at: datetime = Field(alias="CleanupReminderScheduledAt")
-    cleanup_reminder_operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="CleanupReminderOperationId")
-    last_operation_id: StrictStr = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="LastOperationId")
+    cleanup_reminder_scheduled_at: Optional[datetime] = Field(alias="CleanupReminderScheduledAt")
+    cleanup_reminder_operation_id: Optional[StrictStr] = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="CleanupReminderOperationId")
+    last_operation_id: Optional[StrictStr] = Field(description="Caller-supplied idempotency key for one upload-session operation.", alias="LastOperationId")
     __properties: ClassVar[List[str]] = ["BranchId", "Class", "UploadSessionId", "OwnerId", "OrganizationId", "RepositoryId", "StoragePoolId", "AuthorizedScope", "FileContentHash", "ExpectedSize", "ChunkingSuiteId", "SamplingPolicySnapshot", "LifecycleState", "StartedAt", "CompletedAt", "FinalizedManifestAddress", "BlockUploadIntents", "ConfirmedBlockUploads", "DedupeDiscovery", "ClaimedReuseRanges", "CleanupReminderScheduledAt", "CleanupReminderOperationId", "LastOperationId"]
 
     @field_validator('var_class')
@@ -81,6 +81,9 @@ class UploadSessionDto(BaseModel):
     @field_validator('finalized_manifest_address')
     def finalized_manifest_address_validate_regular_expression(cls, value):
         """Validates the regular expression"""
+        if value is None:
+            return value
+
         if not isinstance(value, str):
             value = str(value)
 
@@ -155,6 +158,36 @@ class UploadSessionDto(BaseModel):
         # and model_fields_set contains the field
         if self.branch_id is None and "branch_id" in self.model_fields_set:
             _dict['BranchId'] = None
+
+        # set to None if completed_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.completed_at is None and "completed_at" in self.model_fields_set:
+            _dict['CompletedAt'] = None
+
+        # set to None if finalized_manifest_address (nullable) is None
+        # and model_fields_set contains the field
+        if self.finalized_manifest_address is None and "finalized_manifest_address" in self.model_fields_set:
+            _dict['FinalizedManifestAddress'] = None
+
+        # set to None if dedupe_discovery (nullable) is None
+        # and model_fields_set contains the field
+        if self.dedupe_discovery is None and "dedupe_discovery" in self.model_fields_set:
+            _dict['DedupeDiscovery'] = None
+
+        # set to None if cleanup_reminder_scheduled_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.cleanup_reminder_scheduled_at is None and "cleanup_reminder_scheduled_at" in self.model_fields_set:
+            _dict['CleanupReminderScheduledAt'] = None
+
+        # set to None if cleanup_reminder_operation_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.cleanup_reminder_operation_id is None and "cleanup_reminder_operation_id" in self.model_fields_set:
+            _dict['CleanupReminderOperationId'] = None
+
+        # set to None if last_operation_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.last_operation_id is None and "last_operation_id" in self.model_fields_set:
+            _dict['LastOperationId'] = None
 
         return _dict
 

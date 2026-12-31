@@ -96,21 +96,15 @@ type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions 
             else
                 let rows = pages |> Array.concat |> Array.skip skipped
 
-                rows
-                |> Array.chunkBySize (max 1 pages.Head.Length)
-                |> Array.toList
+                rows |> Array.chunkBySize (max 1 pages.Head.Length) |> Array.toList
 
         new FixedFeedIterator<'T>(pages, skipped, (fun () -> lock gate (fun () -> pagesRead[index] <- pagesRead[index] + 1))) :> FeedIterator<'T>
 
     override _.GetItemQueryIterator<'T>(_queryText: string, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator<'T> = notUsed ()
 
     override _.GetItemQueryIterator<'T>
-        (
-            _feedRange: FeedRange,
-            _queryDefinition: QueryDefinition,
-            _continuationToken: string,
-            _requestOptions: QueryRequestOptions
-        ) : FeedIterator<'T> =
+        (_feedRange: FeedRange, _queryDefinition: QueryDefinition, _continuationToken: string, _requestOptions: QueryRequestOptions)
+        : FeedIterator<'T> =
         notUsed ()
 
     override _.Id = notUsed ()
@@ -135,83 +129,52 @@ type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions 
         notUsed ()
 
     override _.ReplaceThroughputAsync
-        (
-            _throughput: ThroughputProperties,
-            _requestOptions: RequestOptions,
-            _cancellationToken: CancellationToken
-        ) : Task<ThroughputResponse> =
+        (_throughput: ThroughputProperties, _requestOptions: RequestOptions, _cancellationToken: CancellationToken)
+        : Task<ThroughputResponse> =
         notUsed ()
 
     override _.CreateItemStreamAsync(_stream: Stream, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken) =
         notUsed ()
 
     override _.CreateItemAsync<'T>
-        (
-            _item: 'T,
-            _partitionKey: Nullable<PartitionKey>,
-            _requestOptions: ItemRequestOptions,
-            _cancellationToken: CancellationToken
-        ) : Task<ItemResponse<'T>> =
+        (_item: 'T, _partitionKey: Nullable<PartitionKey>, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken)
+        : Task<ItemResponse<'T>> =
         notUsed ()
 
     override _.ReadItemStreamAsync(_id: string, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken) =
         notUsed ()
 
     override _.ReadItemAsync<'T>
-        (
-            _id: string,
-            _partitionKey: PartitionKey,
-            _requestOptions: ItemRequestOptions,
-            _cancellationToken: CancellationToken
-        ) : Task<ItemResponse<'T>> =
+        (_id: string, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken)
+        : Task<ItemResponse<'T>> =
         notUsed ()
 
     override _.UpsertItemStreamAsync(_stream: Stream, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken) =
         notUsed ()
 
     override _.UpsertItemAsync<'T>
-        (
-            _item: 'T,
-            _partitionKey: Nullable<PartitionKey>,
-            _requestOptions: ItemRequestOptions,
-            _cancellationToken: CancellationToken
-        ) : Task<ItemResponse<'T>> =
+        (_item: 'T, _partitionKey: Nullable<PartitionKey>, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken)
+        : Task<ItemResponse<'T>> =
         notUsed ()
 
     override _.ReplaceItemStreamAsync
-        (
-            _stream: Stream,
-            _id: string,
-            _partitionKey: PartitionKey,
-            _requestOptions: ItemRequestOptions,
-            _cancellationToken: CancellationToken
-        ) =
+        (_stream: Stream, _id: string, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken)
+        =
         notUsed ()
 
     override _.ReplaceItemAsync<'T>
-        (
-            _item: 'T,
-            _id: string,
-            _partitionKey: Nullable<PartitionKey>,
-            _requestOptions: ItemRequestOptions,
-            _cancellationToken: CancellationToken
-        ) : Task<ItemResponse<'T>> =
+        (_item: 'T, _id: string, _partitionKey: Nullable<PartitionKey>, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken)
+        : Task<ItemResponse<'T>> =
         notUsed ()
 
     override _.ReadManyItemsStreamAsync
-        (
-            _items: IReadOnlyList<struct (string * PartitionKey)>,
-            _requestOptions: ReadManyRequestOptions,
-            _cancellationToken: CancellationToken
-        ) =
+        (_items: IReadOnlyList<struct (string * PartitionKey)>, _requestOptions: ReadManyRequestOptions, _cancellationToken: CancellationToken)
+        =
         notUsed ()
 
     override _.ReadManyItemsAsync<'T>
-        (
-            _items: IReadOnlyList<struct (string * PartitionKey)>,
-            _requestOptions: ReadManyRequestOptions,
-            _cancellationToken: CancellationToken
-        ) : Task<FeedResponse<'T>> =
+        (_items: IReadOnlyList<struct (string * PartitionKey)>, _requestOptions: ReadManyRequestOptions, _cancellationToken: CancellationToken)
+        : Task<FeedResponse<'T>> =
         notUsed ()
 
     override _.PatchItemAsync<'T>
@@ -238,12 +201,8 @@ type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions 
         notUsed ()
 
     override _.DeleteItemAsync<'T>
-        (
-            _id: string,
-            _partitionKey: PartitionKey,
-            _requestOptions: ItemRequestOptions,
-            _cancellationToken: CancellationToken
-        ) : Task<ItemResponse<'T>> =
+        (_id: string, _partitionKey: PartitionKey, _requestOptions: ItemRequestOptions, _cancellationToken: CancellationToken)
+        : Task<ItemResponse<'T>> =
         notUsed ()
 
     override _.GetItemQueryStreamIterator(_queryDefinition: QueryDefinition, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator =
@@ -252,12 +211,8 @@ type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions 
     override _.GetItemQueryStreamIterator(_queryText: string, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator = notUsed ()
 
     override _.GetItemQueryStreamIterator
-        (
-            _feedRange: FeedRange,
-            _queryDefinition: QueryDefinition,
-            _continuationToken: string,
-            _requestOptions: QueryRequestOptions
-        ) : FeedIterator =
+        (_feedRange: FeedRange, _queryDefinition: QueryDefinition, _continuationToken: string, _requestOptions: QueryRequestOptions)
+        : FeedIterator =
         notUsed ()
 
     override _.GetItemLinqQueryable<'T>
@@ -272,11 +227,8 @@ type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions 
     override _.GetChangeFeedProcessorBuilder<'T>(_processorName: string, _onChanges: Container.ChangesHandler<'T>) : ChangeFeedProcessorBuilder = notUsed ()
 
     override _.GetChangeFeedEstimatorBuilder
-        (
-            _processorName: string,
-            _estimationDelegate: Container.ChangesEstimationHandler,
-            _estimationPeriod: Nullable<TimeSpan>
-        ) : ChangeFeedProcessorBuilder =
+        (_processorName: string, _estimationDelegate: Container.ChangesEstimationHandler, _estimationPeriod: Nullable<TimeSpan>)
+        : ChangeFeedProcessorBuilder =
         notUsed ()
 
     override _.GetChangeFeedEstimator(_processorName: string, _leaseContainer: Container) : ChangeFeedEstimator = notUsed ()
@@ -292,19 +244,15 @@ type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions 
     override _.GetChangeFeedProcessorBuilder<'T>(_processorName: string, _onChanges: Container.ChangeFeedHandler<'T>) : ChangeFeedProcessorBuilder = notUsed ()
 
     override _.GetChangeFeedProcessorBuilderWithManualCheckpoint<'T>
-        (
-            _processorName: string,
-            _onChanges: Container.ChangeFeedHandlerWithManualCheckpoint<'T>
-        ) : ChangeFeedProcessorBuilder =
+        (_processorName: string, _onChanges: Container.ChangeFeedHandlerWithManualCheckpoint<'T>)
+        : ChangeFeedProcessorBuilder =
         notUsed ()
 
     override _.GetChangeFeedProcessorBuilder(_processorName: string, _onChanges: Container.ChangeFeedStreamHandler) : ChangeFeedProcessorBuilder = notUsed ()
 
     override _.GetChangeFeedProcessorBuilderWithManualCheckpoint
-        (
-            _processorName: string,
-            _onChanges: Container.ChangeFeedStreamHandlerWithManualCheckpoint
-        ) : ChangeFeedProcessorBuilder =
+        (_processorName: string, _onChanges: Container.ChangeFeedStreamHandlerWithManualCheckpoint)
+        : ChangeFeedProcessorBuilder =
         notUsed ()
 
 /// A Branch grain stand-in: only Get, which the reference-list handlers call, returns a value; every other member throws.
@@ -316,6 +264,7 @@ type FixedBranchActor(branchDto: Branch.BranchDto, grainContext: IGrainContext) 
 
     interface IBranchActor with
         member _.Get _ = Task.FromResult branchDto
+        member _.IsLiveInScope _ _ _ _ = notUsed ()
         member _.IsPublicDefault _ _ _ _ = notUsed ()
         member _.Exists _ = notUsed ()
         member _.GetEvents _ = notUsed ()
@@ -363,20 +312,26 @@ type FixedBranchGrainFactory() =
     member val RequestedKeys = List<Guid>() with get, set
 
     override this.Invoke(methodInfo, arguments) =
-        if methodInfo.Name = "GetGrain"
-           && methodInfo.IsGenericMethod
-           && methodInfo.GetGenericArguments()[0] = typeof<IBranchActor>
-           && arguments.Length > 0
-           && (arguments[0] :? Guid) then
+        if
+            methodInfo.Name = "GetGrain"
+            && methodInfo.IsGenericMethod
+            && methodInfo.GetGenericArguments()[0] = typeof<IBranchActor>
+            && arguments.Length > 0
+            && (arguments[0] :? Guid)
+        then
             this.RequestedKeys.Add(arguments[0] :?> Guid)
             this.Actor
-        elif methodInfo.Name = "GetGrain"
-             && methodInfo.IsGenericMethod
-             && methodInfo.GetGenericArguments()[0] = typeof<IDirectoryVersionActor> then
+        elif
+            methodInfo.Name = "GetGrain"
+            && methodInfo.IsGenericMethod
+            && methodInfo.GetGenericArguments()[0] = typeof<IDirectoryVersionActor>
+        then
             box this.Roots[arguments[0] :?> Guid]
-        elif methodInfo.Name = "GetGrain"
-             && methodInfo.IsGenericMethod
-             && methodInfo.GetGenericArguments()[0] = typeof<IRepositoryPermissionActor> then
+        elif
+            methodInfo.Name = "GetGrain"
+            && methodInfo.IsGenericMethod
+            && methodInfo.GetGenericArguments()[0] = typeof<IRepositoryPermissionActor>
+        then
             box (DispatchProxy.Create<IRepositoryPermissionActor, BranchHashReadProxy>())
         else
             raise (NotSupportedException($"IGrainFactory.{methodInfo.Name} is not used by the reference-list witness."))
@@ -455,7 +410,7 @@ module BranchReferenceListHandlerChild =
         let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
         JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
 
-    /// Hash lookups use Saves with distinct roots.
+    /// Hash lookups include several Saves of the same root.
     let storedRootRow = storedReferenceRow ReferenceType.Save "Issue 1237 handler witness"
 
     /// Reference-list cases share one root.
@@ -516,10 +471,7 @@ module BranchReferenceListHandlerChild =
         let row referenceId (timestamp: Instant) = box (storedRow (Dictionary()) referenceId timestamp)
 
         let hidden =
-            hiddenRows (
-                visibleWindowScanLimit maxCount
-                - visibleTopRows maxCount
-            )
+            hiddenRows (visibleWindowScanLimit maxCount - visibleTopRows maxCount)
             |> Array.map (fun (referenceId, timestamp) -> box (storedRow (hiddenProperties ()) referenceId timestamp))
 
         // Stored text sorts the hidden rows newest first, as their times are.
@@ -536,9 +488,7 @@ module BranchReferenceListHandlerChild =
                     |]
             ]
         elif maxCount = 1 then
-            [
-                Array.append [| row whole boundarySecond |] hiddenByStoredTextDescending
-            ]
+            [ Array.append [| row whole boundarySecond |] hiddenByStoredTextDescending ]
         else
             [
                 Array.append
@@ -592,7 +542,6 @@ module BranchReferenceListHandlerChild =
             use activity = new Diagnostics.Activity("branch-reference-list-handler")
             activity.Start() |> ignore
             let correlationId = "branch-reference-list-handler"
-            let checks = ref 0
 
             // #638's visible-Reference filter asks whether the caller has RepositoryAdmin or a Branch-scope role; this
             // caller has neither. References with no inherited visibility stay public and the filter keeps every one.
@@ -605,8 +554,6 @@ module BranchReferenceListHandlerChild =
                     member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
 
                     member _.CheckAsync(_, _, _, _) =
-                        Interlocked.Increment(&checks.contents) |> ignore
-
                         match evaluation with
                         | DecidedChecks
                         | EveryReferenceExpires
@@ -640,8 +587,7 @@ module BranchReferenceListHandlerChild =
             parameters.MaxCount <- maxCount
             parameters.CorrelationId <- correlationId
 
-            if route = "/branch/getTags"
-               && selector <> String.Empty then
+            if route = "/branch/getTags" && selector <> String.Empty then
                 parameters.TagName <- selector
 
             let context = DefaultHttpContext()
@@ -662,15 +608,16 @@ module BranchReferenceListHandlerChild =
                             RepositoryId = parameters.RepositoryId
                             BranchId = parameters.BranchId
                             CorrelationId = correlationId
-                            Sha256Hash = selector
+                            Sha256Hash = if selector.StartsWith("blake3:") then String.Empty else selector
+                            Blake3Hash = if selector.StartsWith("blake3:") then selector.Substring(7) else String.Empty
                         |}
                 | _ -> box parameters
 
             context.Request.Body <- new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(request, Constants.JsonSerializerOptions))
             context.Response.Body <- new MemoryStream()
-            context.Items[ Constants.CorrelationId ] <- correlationId
+            context.Items[Constants.CorrelationId] <- correlationId
 
-            context.Items[ nameof GraceIds ] <-
+            context.Items[nameof GraceIds] <-
                 { GraceIds.Default with
                     OwnerId = ownerId
                     OwnerIdString = $"{ownerId}"
@@ -687,15 +634,7 @@ module BranchReferenceListHandlerChild =
                     HasBranch = true
                 }
 
-            context.User <-
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [
-                            Claim(PrincipalMapper.GraceUserIdClaim, callerUserId)
-                        ],
-                        "test"
-                    )
-                )
+            context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, callerUserId) ], "test"))
 
             let handler =
                 match route with
@@ -744,8 +683,7 @@ module BranchReferenceListHandlerChild =
                         (actor :?> BranchHashReadProxy).Root <- { DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = node }
                         (actor :?> BranchHashReadProxy).EmptyListing <- empty
 
-                        (factory :?> FixedBranchGrainFactory)
-                            .Roots.Add(id, actor)
+                        (factory :?> FixedBranchGrainFactory).Roots.Add(id, actor)
 
                         id, hash, box (storedRootRow id hash properties referenceId timestamp)
 
@@ -773,8 +711,7 @@ module BranchReferenceListHandlerChild =
                     let nestedActor = DispatchProxy.Create<IDirectoryVersionActor, BranchHashReadProxy>()
                     (nestedActor :?> BranchHashReadProxy).Root <- nested
 
-                    (factory :?> FixedBranchGrainFactory)
-                        .Roots.Add(nestedDirectoryVersionId, nestedActor)
+                    (factory :?> FixedBranchGrainFactory).Roots.Add(nestedDirectoryVersionId, nestedActor)
 
                     /// A visible root that contains the nested DirectoryVersion.
                     let owning id timestamp suffix =
@@ -786,9 +723,16 @@ module BranchReferenceListHandlerChild =
 
                     let publicRows =
                         [|
-                            visible AmbiguousPrefix tenth newer (boundarySecond.PlusNanoseconds 1L) "1" true
-                            visible AmbiguousPrefix half whole boundarySecond "2" false
-                            visible VisibleAndHiddenPrefix visibleSharedRoot (Guid.NewGuid()) boundarySecond "4" false
+                            visible AmbiguousPrefix tenth (Guid.NewGuid()) (boundarySecond.PlusNanoseconds 1L) "1" true
+                            visible AmbiguousPrefix half (Guid.NewGuid()) boundarySecond "2" false
+                            visible VisibleAndHiddenPrefix visibleSharedRoot whole boundarySecond "4" false
+                            let hash = VisibleAndHiddenPrefix + String.replicate 52 "4"
+                            visibleSharedRoot, hash, box (storedRootRow visibleSharedRoot hash (Dictionary()) newer boundarySecond)
+
+                            visibleSharedRoot,
+                            hash,
+                            box (storedRootRow visibleSharedRoot hash (Dictionary()) half (boundarySecond.Minus(Duration.FromSeconds 1L)))
+
                             owning olderOwningRoot (boundarySecond.Minus(Duration.FromSeconds 2L)) "6"
                             owning newerOwningRoot (boundarySecond.Minus(Duration.FromSeconds 1L)) "7"
                         |]
@@ -796,12 +740,16 @@ module BranchReferenceListHandlerChild =
                     let hiddenRows =
                         [|
                             hidden HiddenPrefix (Guid.NewGuid()) (Guid.NewGuid()) boundarySecond "3" false
+                            let hash = VisibleAndHiddenPrefix + String.replicate 52 "4"
+                            visibleSharedRoot, hash, box (storedRootRow visibleSharedRoot hash (hiddenProperties ()) tenth (boundarySecond.PlusNanoseconds 1L))
                             hidden VisibleAndHiddenPrefix hiddenSharedRoot (Guid.NewGuid()) boundarySecond "5" false
                         |]
 
                     let rows =
-                        if evaluation = UnavailableChecksOnPublicBranch
-                           || evaluation = BrokenChecksOnPublicBranch then
+                        if
+                            evaluation = UnavailableChecksOnPublicBranch
+                            || evaluation = BrokenChecksOnPublicBranch
+                        then
                             publicRows
                         else
                             Array.append publicRows hiddenRows
@@ -816,7 +764,7 @@ module BranchReferenceListHandlerChild =
                             |> Seq.choose (fun struct (name, value) -> if name = parameterName then Some $"{value}" else None)
                             |> Seq.toArray
 
-                        let hashPrefixes = valuesOf "@sha256Hash"
+                        let hashPrefixes = Array.append (valuesOf "@sha256Hash") (valuesOf "@blake3Hash")
                         let rootIds = valuesOf "@directoryVersionId"
 
                         let isStored id =
@@ -832,8 +780,7 @@ module BranchReferenceListHandlerChild =
                                 isStored id
                                 && hashPrefixes
                                    |> Array.forall (fun prefix -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                                && rootIds
-                                   |> Array.forall (fun rootId -> rootId = $"{id}"))
+                                && rootIds |> Array.forall (fun rootId -> rootId = $"{id}"))
                             |> Array.map (fun (_, _, row) -> row)
 
                         queriesAnswered.Value <- queriesAnswered.Value + 1
@@ -847,9 +794,7 @@ module BranchReferenceListHandlerChild =
                             [|
                                 box (tag (hiddenProperties ()) newer (boundarySecond.Plus(Duration.FromSeconds 1L)))
                             |]
-                            [|
-                                box (tag (Dictionary()) whole boundarySecond)
-                            |]
+                            [| box (tag (Dictionary()) whole boundarySecond) |]
                         ]
                 | "/branch/getTags" -> answer ReferenceType.Tag maxCount
                 | _ -> answer ReferenceType.Save maxCount
@@ -877,10 +822,7 @@ module BranchReferenceListHandlerChild =
             Grace.Actors.Context.setCosmosContainer container
             Grace.Actors.Context.setOrleansClient factory
 
-            let status, body =
-                (invokeAsync route maxCount evaluation selector)
-                    .GetAwaiter()
-                    .GetResult()
+            let status, body = (invokeAsync route maxCount evaluation selector).GetAwaiter().GetResult()
 
             let queries =
                 container.Received
@@ -900,8 +842,7 @@ module BranchReferenceListHandlerChild =
                     Body = body
                     Queries = queries
                     GrainKeys =
-                        (factory :?> FixedBranchGrainFactory)
-                            .RequestedKeys
+                        (factory :?> FixedBranchGrainFactory).RequestedKeys
                         |> Seq.map string
                         |> Seq.toArray
                 |}
@@ -912,8 +853,7 @@ module BranchReferenceListHandlerChild =
             )
 
             0
-        with
-        | ex ->
+        with ex ->
             Console.WriteLine($"ERROR {ex}")
             2
 
@@ -931,11 +871,7 @@ type BranchReferenceListHandlerTests() =
         startInfo.RedirectStandardOutput <- true
         startInfo.RedirectStandardError <- true
 
-        startInfo.ArgumentList.Add(
-            typeof<BranchReferenceListHandlerTests>
-                .Assembly
-                .Location
-        )
+        startInfo.ArgumentList.Add(typeof<BranchReferenceListHandlerTests>.Assembly.Location)
 
         startInfo.ArgumentList.Add(BranchReferenceListHandlerChild.Command)
         startInfo.ArgumentList.Add(route)
@@ -955,13 +891,9 @@ type BranchReferenceListHandlerTests() =
             ] do
             startInfo.Environment.Remove(name) |> ignore
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.DebugEnvironment
-        ] <- "Local"
+        startInfo.Environment[Constants.EnvironmentVariables.DebugEnvironment] <- "Local"
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.AzureStorageConnectionString
-        ] <- "UseDevelopmentStorage=true"
+        startInfo.Environment[Constants.EnvironmentVariables.AzureStorageConnectionString] <- "UseDevelopmentStorage=true"
 
         use child = Diagnostics.Process.Start(startInfo)
         let standardOutput = child.StandardOutput.ReadToEndAsync()
@@ -997,17 +929,9 @@ type BranchReferenceListHandlerTests() =
     let hashLookup route evaluation (hashPrefix: string) =
         use outcome = runWithSelector route 2 evaluation hashPrefix
 
-        let body =
-            outcome
-                .RootElement
-                .GetProperty("Body")
-                .GetString()
-                .Replace(hashPrefix, "<prefix>")
+        let body = outcome.RootElement.GetProperty("Body").GetString().Replace(hashPrefix, "<prefix>")
 
-        outcome
-            .RootElement
-            .GetProperty("Status")
-            .GetInt32(),
+        outcome.RootElement.GetProperty("Status").GetInt32(),
         Text.RegularExpressions.Regex.Replace(body, "\"EventTime\": \"[^\"]+\"", "\"EventTime\": \"<time>\"")
 
     /// Reads one recorded query's parameters by name.
@@ -1037,9 +961,7 @@ type BranchReferenceListHandlerTests() =
             ] do
             Assert.That(body, Does.Not.Contain $"{referenceId}", "No Reference reaches the body.")
 
-        let queries =
-            root.GetProperty("Queries").EnumerateArray()
-            |> Seq.toArray
+        let queries = root.GetProperty("Queries").EnumerateArray() |> Seq.toArray
 
         let grainKeys =
             root.GetProperty("GrainKeys").EnumerateArray()
@@ -1054,15 +976,9 @@ type BranchReferenceListHandlerTests() =
         use outcome = runChild route maxCount BranchReferenceListHandlerChild.DecidedChecks
         let root = outcome.RootElement
 
-        let queries =
-            root.GetProperty("Queries").EnumerateArray()
-            |> Seq.toArray
+        let queries = root.GetProperty("Queries").EnumerateArray() |> Seq.toArray
 
-        let normalize (text: string) =
-            RegularExpressions
-                .Regex
-                .Replace(text, @"\s+", " ")
-                .Trim()
+        let normalize (text: string) = RegularExpressions.Regex.Replace(text, @"\s+", " ").Trim()
 
         let boundaryClause = "STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)"
 
@@ -1103,7 +1019,7 @@ type BranchReferenceListHandlerTests() =
         let expectedIds = expectedIds |> Array.map string
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(root.GetProperty("Status").GetInt32(), Is.EqualTo 200, root.GetProperty("Body").GetString())
 
                 Assert.That(
@@ -1122,8 +1038,8 @@ type BranchReferenceListHandlerTests() =
                 Assert.That(queries.Length, Is.EqualTo 2, "A full TOP read is followed by exactly one boundary-second read.")
 
                 if queries.Length = 2 then
-                    let top = normalize (queries[ 0 ].GetProperty("Text").GetString())
-                    let boundary = normalize (queries[ 1 ].GetProperty("Text").GetString())
+                    let top = normalize (queries[0].GetProperty("Text").GetString())
+                    let boundary = normalize (queries[1].GetProperty("Text").GetString())
 
                     let topParameters =
                         parametersOf queries[0]
@@ -1173,10 +1089,7 @@ type BranchReferenceListHandlerTests() =
                 use body = JsonDocument.Parse(root.GetProperty("Body").GetString())
 
                 let returnedIds =
-                    body
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .EnumerateArray()
+                    body.RootElement.GetProperty("ReturnValue").EnumerateArray()
                     |> Seq.map (fun reference -> reference.GetProperty("ReferenceId").GetString())
                     |> Seq.toArray
 
@@ -1230,9 +1143,7 @@ type BranchReferenceListHandlerTests() =
         let response = root.GetProperty("Body").GetString()
         Assert.That(root.GetProperty("Status").GetInt32(), Is.EqualTo 200, response)
 
-        let queries =
-            root.GetProperty("Queries").EnumerateArray()
-            |> Seq.toArray
+        let queries = root.GetProperty("Queries").EnumerateArray() |> Seq.toArray
 
         Assert.That(queries.Length, Is.EqualTo 2, "Expected the initial and continued reads.")
 
@@ -1249,26 +1160,15 @@ type BranchReferenceListHandlerTests() =
         use body = JsonDocument.Parse(response)
         let returned = body.RootElement.GetProperty("ReturnValue")
         Assert.That(returned.GetArrayLength(), Is.EqualTo 1)
-        Assert.That(returned[ 0 ].GetProperty("ReferenceId").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.whole)
+        Assert.That(returned[0].GetProperty("ReferenceId").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.whole)
 
-        Assert.That(
-            returned[0]
-                .GetProperty("ReferenceText")
-                .GetString(),
-            Is.EqualTo "Release-Blue"
-        )
+        Assert.That(returned[0].GetProperty("ReferenceText").GetString(), Is.EqualTo "Release-Blue")
 
     /// At MaxCount 1 with the cutoff inside the newest second, the real getReferences handler still reads that whole second
     /// and returns its newest Reference, not the one whose stored text sorts first.
     [<Test>]
     member _.GetReferencesHandlerSelectsTheNewestReferenceWhenMaxCountOneCutsInsideOneSecond() =
-        assertRoute
-            "/branch/getReferences"
-            None
-            1
-            [|
-                BranchReferenceListHandlerChild.half
-            |]
+        assertRoute "/branch/getReferences" None 1 [| BranchReferenceListHandlerChild.half |]
 
     /// When the checks that decide whether the branch is observable can't run, the real getReferences handler answers the
     /// retryable 503 before reading any Reference, never a hidden-branch 400.
@@ -1278,14 +1178,7 @@ type BranchReferenceListHandlerTests() =
         let queries, grainKeys = assertUnavailable outcome
         Assert.That(queries, Is.Empty, "No Reference is read when the branch check can't run.")
 
-        Assert.That(
-            grainKeys,
-            Is.EqualTo(
-                [|
-                    string BranchReferenceListHandlerChild.branchId
-                |]
-            )
-        )
+        Assert.That(grainKeys, Is.EqualTo([| string BranchReferenceListHandlerChild.branchId |]))
 
     /// When the branch is observable but a Reference window check can't run, the real getReferences handler answers the
     /// retryable 503 from its query's error path, never a shortened list.
@@ -1303,6 +1196,45 @@ type BranchReferenceListHandlerTests() =
                     string BranchReferenceListHandlerChild.branchId
                 |]
             )
+        )
+
+    /// Both hash selectors use the higher ReferenceId on a tie, skipping a newer hidden Reference and an older, higher ID.
+    [<TestCase("")>]
+    [<TestCase("blake3:")>]
+    member _.GetVersionReturnsNewestVisibleOwnerOfRoot(prefix: string) =
+        let selector = prefix + BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+
+        use outcome = runWithSelector "/branch/getVersion" 2 BranchReferenceListHandlerChild.DecidedChecks selector
+        let response = outcome.RootElement
+        let body = response.GetProperty("Body").GetString()
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 200, body)
+        use result = JsonDocument.Parse(body)
+        let ids = result.RootElement.GetProperty("ReturnValue")
+        Assert.That(ids[0].GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.visibleSharedRoot)
+        let properties = result.RootElement.GetProperty("Properties")
+        Assert.That(properties.GetProperty("ReferenceId").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.whole)
+        Assert.That(response.GetProperty("Queries").GetArrayLength(), Is.EqualTo 2)
+
+    /// A missing root leaves the list empty and supplies no Reference for downloads.
+    [<TestCase("")>]
+    [<TestCase("blake3:")>]
+    member _.MissingVersionHasNoDownloadReference(prefix: string) =
+        let selector = prefix + BranchReferenceListHandlerChild.MissingPrefix
+
+        use outcome = runWithSelector "/branch/getVersion" 2 BranchReferenceListHandlerChild.DecidedChecks selector
+        let response = outcome.RootElement
+        let body = response.GetProperty("Body").GetString()
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 200, body)
+        use result = JsonDocument.Parse(body)
+
+        Assert.That(result.RootElement.GetProperty("ReturnValue").GetArrayLength(), Is.Zero)
+
+        let properties = result.RootElement.GetProperty("Properties")
+
+        Assert.That(
+            properties.EnumerateObject()
+            |> Seq.exists (fun property -> property.Name = "ReferenceId"),
+            Is.False
         )
 
     /// A recursive listing failure cannot turn two visible matching roots into one.
