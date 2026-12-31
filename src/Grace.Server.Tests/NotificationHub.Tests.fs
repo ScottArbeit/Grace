@@ -611,8 +611,8 @@ type WatchParentChangeTests() =
                 let started, output = LibrarySynchronizationWindowsServerTests.startWatch copy.FullName token
                 use watch = started
 
-                /// Spectre can wrap a message across several output lines.
-                let transcript () = Text.RegularExpressions.Regex.Replace(String.Concat(output.ToArray()), @"\s+", "")
+                /// Spectre resets and reapplies ANSI styles at line wraps, even between a Branch name and its ID.
+                let transcript () = Text.RegularExpressions.Regex.Replace(String.Concat(output.ToArray()), @"\x1B\[[0-9;]*m|\s+", "")
 
                 /// A reconnect could hide a missing parent-change notification by registering from scratch.
                 let checkSession () =
