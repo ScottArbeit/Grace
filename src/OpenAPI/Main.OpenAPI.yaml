@@ -40,15 +40,19 @@ security:
   - bearerAuth: []
 paths:
   /openApi:
-    get: 
+    get:
+      tags:
+        - Default
       summary: Get the OpenAPI specification for the Grace Server API
       description: This endpoint returns the OpenAPI specification for the Grace Server API. The specification is generated from the OpenAPI specification files in the src/OpenAPI folder.
       operationId: GetOpenApi
-      responses: 
+      responses:
         '200':
           description: OK
         '400':
           description: Bad Request
+        '500':
+          description: Internal Server Error
   /approval/policy/create:
     $ref: './Approval.Paths.OpenAPI.yaml#/~1approval~1policy~1create'
   /approval/policy/list:
@@ -362,8 +366,9 @@ components:
       $ref: 'Approval.Components.OpenAPI.yaml#/ApprovalPolicy'
     ApprovalRequest:
       $ref: 'Approval.Components.OpenAPI.yaml#/ApprovalRequest'
-    PromotionSetApprovalSummary:
-      $ref: 'Approval.Components.OpenAPI.yaml#/PromotionSetApprovalSummary'
+
+    PromotionSetApprovalState:
+      $ref: 'Approval.Components.OpenAPI.yaml#/PromotionSetApprovalState'
 
     WebhookRuleParameters:
       $ref: 'Webhook.Components.OpenAPI.yaml#/WebhookRuleParameters'
@@ -445,29 +450,11 @@ components:
       $ref: 'Diff.Components.OpenAPI.yaml#/PopulateParameters'
     GetDiffParameters:
       $ref: 'Diff.Components.OpenAPI.yaml#/GetDiffParameters'
-    GetDiffByReferenceTypeParameters:
-      $ref: 'Diff.Components.OpenAPI.yaml#/GetDiffByReferenceTypeParameters'
     GetDiffBySha256HashParameters:
       $ref: 'Diff.Components.OpenAPI.yaml#/GetDiffBySha256HashParameters'
     GetDiffByBlake3HashParameters:
       $ref: 'Diff.Components.OpenAPI.yaml#/GetDiffByBlake3HashParameters'
 
-    P256PublicJwk:
-      $ref: 'Cache.Components.OpenAPI.yaml#/P256PublicJwk'
-    DirectoryVersionZipCacheArtifact:
-      $ref: 'Cache.Components.OpenAPI.yaml#/DirectoryVersionZipCacheArtifact'
-    CacheArtifactGrantValidationKey:
-      $ref: 'Cache.Components.OpenAPI.yaml#/CacheArtifactGrantValidationKey'
-    CacheArtifactGrantValidationKeyReturnValue:
-      $ref: 'Cache.Components.OpenAPI.yaml#/CacheArtifactGrantValidationKeyReturnValue'
-    PrepareDirectoryVersionZipParameters:
-      $ref: 'Cache.Components.OpenAPI.yaml#/PrepareDirectoryVersionZipParameters'
-    RedeemDirectoryVersionZipFillParameters:
-      $ref: 'Cache.Components.OpenAPI.yaml#/RedeemDirectoryVersionZipFillParameters'
-    DirectoryVersionZipPreparation:
-      $ref: 'Cache.Components.OpenAPI.yaml#/DirectoryVersionZipPreparation'
-    DirectoryVersionZipFillSource:
-      $ref: 'Cache.Components.OpenAPI.yaml#/DirectoryVersionZipFillSource'
     
     DirectoryParameters:
       $ref: 'Directory.Components.OpenAPI.yaml#/DirectoryParameters'
@@ -486,12 +473,8 @@ components:
 
     BranchDto:
       $ref: 'Dto.Components.OpenAPI.yaml#/BranchDto'
-    DiffDto:
-      $ref: 'Dto.Components.OpenAPI.yaml#/DiffDto'
     OrganizationDto:
       $ref: 'Dto.Components.OpenAPI.yaml#/OrganizationDto'
-    OwnerDto:
-      $ref: 'Dto.Components.OpenAPI.yaml#/OwnerDto'
     ReferenceDto:
       $ref: 'Dto.Components.OpenAPI.yaml#/ReferenceDto'
     RepositoryDto:
@@ -519,26 +502,6 @@ components:
       $ref: 'Organization.Components.OpenAPI.yaml#/ListRepositoriesParameters'
 
 
-    OwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/OwnerParameters'
-    CreateOwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/CreateOwnerParameters'
-    SetOwnerNameParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/SetOwnerNameParameters'
-    SetOwnerTypeParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/SetOwnerTypeParameters'
-    SetOwnerSearchVisibilityParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/SetOwnerSearchVisibilityParameters'
-    SetOwnerDescriptionParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/SetOwnerDescriptionParameters'
-    DeleteOwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/DeleteOwnerParameters'
-    UndeleteOwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/UndeleteOwnerParameters'
-    GetOwnerParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/GetOwnerParameters'
-    ListOrganizationsParameters:
-      $ref: 'Owner.Components.OpenAPI.yaml#/ListOrganizationsParameters'
 
     ReferenceParameters:
       $ref: 'Reference.Components.OpenAPI.yaml#/ReferenceParameters'
@@ -736,22 +699,14 @@ components:
 
     Instant:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-    ProblemDetails:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ProblemDetails'
     BranchId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchId'
     BranchName:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchName'
     CorrelationId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
-    ContainerName:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ContainerName'
     DirectoryId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryId'
-    FilePath:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/FilePath'
-    GraceIgnoreEntry:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceIgnoreEntry'
     OrganizationId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/OrganizationId'
     OrganizationName:
@@ -762,8 +717,6 @@ components:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/OwnerName'
     ReferenceId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
-    ReferenceName:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceName'
     ReferenceText:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceText'
     RepositoryId:
@@ -778,12 +731,8 @@ components:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Blake3Hash'
     StorageAccountName:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/StorageAccountName'
-    StorageConnectionString:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/StorageConnectionString'
     StorageContainerName:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/StorageContainerName'
-    UriWithSharedAccessSignature:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/UriWithSharedAccessSignature'
     UserId:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/UserId'
     OwnerType:

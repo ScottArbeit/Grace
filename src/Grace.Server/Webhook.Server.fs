@@ -58,8 +58,7 @@ module WebhookStore =
         rules
         |> Seq.filter (fun rule ->
             scopeMatches scope rule.Scope
-            && (includeDeleted
-                || rule.Status <> WebhookRuleStatus.Deleted))
+            && (includeDeleted || rule.Status <> WebhookRuleStatus.Deleted))
         |> Seq.toArray
         :> IReadOnlyList<WebhookRuleDto>
 
@@ -79,14 +78,11 @@ module WebhookStore =
 
     /// A different server can finish queued work. Do not leave a stale waiting row on the sender.
     let forgetLocalDelivery (delivery: WebhookDeliveryDto) =
-        deliveries.TryRemove(delivery.WebhookDeliveryId)
-        |> ignore
+        deliveries.TryRemove(delivery.WebhookDeliveryId) |> ignore
 
-        deliveryPayloads.TryRemove(delivery.WebhookDeliveryId)
-        |> ignore
+        deliveryPayloads.TryRemove(delivery.WebhookDeliveryId) |> ignore
 
-        deliveryRuleSnapshots.TryRemove(delivery.WebhookDeliveryId)
-        |> ignore
+        deliveryRuleSnapshots.TryRemove(delivery.WebhookDeliveryId) |> ignore
 
     /// Coordinates add delivery payload processing for Grace Server.
     let addDeliveryPayload webhookDeliveryId payloadJson =
@@ -127,9 +123,7 @@ module WebhookStore =
         | true, webhookDeliveryId -> tryGetDelivery webhookDeliveryId
         | _ ->
             deliveries.Values
-            |> Seq.tryFind (fun delivery ->
-                delivery.WebhookRuleId = webhookRuleId
-                && delivery.DedupeKey = dedupeKey)
+            |> Seq.tryFind (fun delivery -> delivery.WebhookRuleId = webhookRuleId && delivery.DedupeKey = dedupeKey)
 
     /// Selects the saved rules that are enabled for an event.
     let listEnabledRulesForEvent (scope: WebhookScope) eventName eventVersion (rules: WebhookRuleDto array) =
@@ -154,8 +148,7 @@ module WebhookStore =
             match tryGetDeliveryRuleSnapshot delivery.WebhookDeliveryId with
             | Some rule ->
                 scopeMatches scope rule.Scope
-                && (webhookRuleId = WebhookRuleId.Empty
-                    || delivery.WebhookRuleId = webhookRuleId)
+                && (webhookRuleId = WebhookRuleId.Empty || delivery.WebhookRuleId = webhookRuleId)
                 && (includeTerminal
                     || delivery.Status = WebhookDeliveryStatus.Pending
                     || delivery.Status = WebhookDeliveryStatus.RetryScheduled)
@@ -177,9 +170,7 @@ module WebhookStore =
         :> IReadOnlyList<WebhookDeliveryDto>
 
     /// Releases an in-flight scheduled-retry claim so a later drain can process the delivery if needed.
-    let releaseScheduledRetryClaim (webhookDeliveryId: WebhookDeliveryId) =
-        claimedScheduledRetries.TryRemove(webhookDeliveryId)
-        |> ignore
+    let releaseScheduledRetryClaim (webhookDeliveryId: WebhookDeliveryId) = claimedScheduledRetries.TryRemove(webhookDeliveryId) |> ignore
 
     /// Atomically claims an in-flight lease for a due scheduled retry without mutating stored delivery state,
     /// re-reading authoritative store state after acquiring the lease so concurrent drains cannot dispatch twice
@@ -207,26 +198,24 @@ module WebhookCommon =
     let tryParseGuid value =
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace value |> not
-           && Guid.TryParse(value, &parsed)
-           && parsed <> Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace value |> not
+            && Guid.TryParse(value, &parsed)
+            && parsed <> Guid.Empty
+        then
             Some parsed
         else
             None
 
     /// Computes scope from rule parameters data used by Grace Server.
     let scopeFromRuleParameters (parameters: WebhookRuleParameters) =
-        let ownerId =
-            tryParseGuid parameters.OwnerId
-            |> Option.defaultValue OwnerId.Empty
+        let ownerId = tryParseGuid parameters.OwnerId |> Option.defaultValue OwnerId.Empty
 
         let organizationId =
             tryParseGuid parameters.OrganizationId
             |> Option.defaultValue OrganizationId.Empty
 
-        let repositoryId =
-            tryParseGuid parameters.RepositoryId
-            |> Option.defaultValue RepositoryId.Empty
+        let repositoryId = tryParseGuid parameters.RepositoryId |> Option.defaultValue RepositoryId.Empty
 
         let targetBranchId = tryParseGuid parameters.TargetBranchId
 
@@ -234,17 +223,13 @@ module WebhookCommon =
 
     /// Computes scope from delivery parameters data used by Grace Server.
     let scopeFromDeliveryParameters (parameters: WebhookDeliveryParameters) =
-        let ownerId =
-            tryParseGuid parameters.OwnerId
-            |> Option.defaultValue OwnerId.Empty
+        let ownerId = tryParseGuid parameters.OwnerId |> Option.defaultValue OwnerId.Empty
 
         let organizationId =
             tryParseGuid parameters.OrganizationId
             |> Option.defaultValue OrganizationId.Empty
 
-        let repositoryId =
-            tryParseGuid parameters.RepositoryId
-            |> Option.defaultValue RepositoryId.Empty
+        let repositoryId = tryParseGuid parameters.RepositoryId |> Option.defaultValue RepositoryId.Empty
 
         let targetBranchId = tryParseGuid parameters.TargetBranchId
 
@@ -275,8 +260,7 @@ module WebhookCommon =
     /// Reads every saved webhook rule of a Repository. Raises when the read fails, so a caller can't mistake that for a
     /// Repository with no rules.
     let readSavedRules (repositoryId: RepositoryId) (correlationId: CorrelationId) =
-        (WebhookRules.CreateActorProxy repositoryId correlationId)
-            .GetAll correlationId
+        (WebhookRules.CreateActorProxy repositoryId correlationId).GetAll correlationId
 
 /// Contains Grace Server webhook rule behavior and supporting helpers.
 module WebhookRule =
@@ -321,7 +305,7 @@ module WebhookRule =
             | Error message, _, _
             | _, Error message, _
             | _, _, Error message -> return Error message
-            | Ok (), Ok retryPolicy, Ok url ->
+            | Ok(), Ok retryPolicy, Ok url ->
                 return
                     Ok
                         { Grace.Types.Webhooks.WebhookRule.Default with
@@ -357,10 +341,7 @@ module WebhookRule =
             | Some repositoryId, Some webhookRuleId ->
                 let! rules = readRules repositoryId correlationId
 
-                return
-                    rules
-                    |> Array.tryFind (fun rule -> rule.WebhookRuleId = webhookRuleId)
-                    |> Ok
+                return rules |> Array.tryFind (fun rule -> rule.WebhookRuleId = webhookRuleId) |> Ok
         }
 
     /// Finds the saved rule a request names.
@@ -370,10 +351,7 @@ module WebhookRule =
     let private saveChange (context: HttpContext) (repositoryId: RepositoryId) command =
         let correlationId = Services.getCorrelationId context
 
-        (WebhookRules.CreateActorProxy repositoryId correlationId)
-            .Handle
-            command
-            correlationId
+        (WebhookRules.CreateActorProxy repositoryId correlationId).Handle command correlationId
 
     /// Returns a saved rule, or 404 when its Repository has no such rule.
     let private returnRule (context: HttpContext) (rule: Grace.Types.Webhooks.WebhookRule option) =
@@ -389,8 +367,7 @@ module WebhookRule =
             context.Request.EnableBuffering()
             let! parameters = context.BindJsonAsync<'T>()
 
-            context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-            |> ignore
+            context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
             return! findSavedRule context parameters
         }
@@ -402,7 +379,7 @@ module WebhookRule =
 
             return
                 match rule with
-                | Ok (Some webhookRule) -> Ok(Operation.WebhookManage, resourceFromWebhookScope webhookRule.Scope)
+                | Ok(Some webhookRule) -> Ok(Operation.WebhookManage, resourceFromWebhookScope webhookRule.Scope)
                 | Ok None -> Error(error context "Webhook rule was not found.")
                 | Error message -> Error(error context message)
         }
@@ -417,16 +394,10 @@ module WebhookRule =
                 let createdBy = currentUserId context
 
                 match tryParseGuid parameters.RepositoryId with
-                | None ->
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context RepositoryIdRequired)
+                | None -> return! context |> Services.result400BadRequest (error context RepositoryIdRequired)
                 | Some repositoryId ->
                     match! buildRule context webhookRuleId WebhookRuleStatus.Disabled createdBy createdAt parameters with
-                    | Error message ->
-                        return!
-                            context
-                            |> Services.result400BadRequest (error context message)
+                    | Error message -> return! context |> Services.result400BadRequest (error context message)
                     | Ok rule ->
                         let! saved = saveChange context repositoryId (WebhookRuleCommand.Create rule)
                         return! returnRule context saved
@@ -440,10 +411,7 @@ module WebhookRule =
                 let scope = scopeFromRuleParameters parameters
 
                 match tryParseGuid parameters.RepositoryId with
-                | None ->
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context RepositoryIdRequired)
+                | None -> return! context |> Services.result400BadRequest (error context RepositoryIdRequired)
                 | Some repositoryId ->
                     let! rules = readSavedRules repositoryId (Services.getCorrelationId context)
 
@@ -461,10 +429,7 @@ module WebhookRule =
                 let! parameters = Services.parse<ShowWebhookRuleParameters> context
 
                 match! findSavedRule context parameters with
-                | Error message ->
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context message)
+                | Error message -> return! context |> Services.result400BadRequest (error context message)
                 | Ok rule -> return! returnRule context rule
             }
 
@@ -475,12 +440,9 @@ module WebhookRule =
                 let! parameters = Services.parse<UpdateWebhookRuleParameters> context
 
                 match! findSavedRule context parameters with
-                | Error message ->
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context message)
+                | Error message -> return! context |> Services.result400BadRequest (error context message)
                 | Ok None -> return! Services.result404NotFound context
-                | Ok (Some existing) ->
+                | Ok(Some existing) ->
                     let requestedScope = scopeFromRuleParameters parameters
 
                     if scopeEquals requestedScope existing.Scope |> not then
@@ -489,10 +451,7 @@ module WebhookRule =
                             |> Services.result400BadRequest (error context "Webhook rule scope cannot be changed.")
                     else
                         match! buildRule context existing.WebhookRuleId existing.Status existing.CreatedBy existing.CreatedAt parameters with
-                        | Error message ->
-                            return!
-                                context
-                                |> Services.result400BadRequest (error context message)
+                        | Error message -> return! context |> Services.result400BadRequest (error context message)
                         | Ok rule ->
                             let! saved =
                                 saveChange context existing.Scope.RepositoryId (WebhookRuleCommand.Update { rule with UpdatedAt = Some(getCurrentInstant ()) })
@@ -507,10 +466,7 @@ module WebhookRule =
                 let! parameters = Services.parse<WebhookRuleParameters> context
 
                 match tryParseGuid parameters.RepositoryId, tryParseGuid parameters.WebhookRuleId with
-                | None, _ ->
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context RepositoryIdRequired)
+                | None, _ -> return! context |> Services.result400BadRequest (error context RepositoryIdRequired)
                 | Some _, None -> return! Services.result404NotFound context
                 | Some repositoryId, Some webhookRuleId ->
                     let! saved = saveChange context repositoryId (WebhookRuleCommand.SetStatus(webhookRuleId, status, getCurrentInstant ()))
@@ -533,12 +489,9 @@ module WebhookRule =
                 let! parameters = Services.parse<TestWebhookRuleParameters> context
 
                 match! findSavedRule context parameters with
-                | Error message ->
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context message)
+                | Error message -> return! context |> Services.result400BadRequest (error context message)
                 | Ok None -> return! Services.result404NotFound context
-                | Ok (Some rule) ->
+                | Ok(Some rule) ->
                     let delivery =
                         { Grace.Types.Webhooks.WebhookDelivery.Default with
                             WebhookDeliveryId = Guid.NewGuid()
@@ -554,8 +507,7 @@ module WebhookRule =
                             CreatedAt = getCurrentInstant ()
                         }
 
-                    WebhookStore.addDeliveryRuleSnapshot delivery.WebhookDeliveryId rule
-                    |> ignore
+                    WebhookStore.addDeliveryRuleSnapshot delivery.WebhookDeliveryId rule |> ignore
 
                     return!
                         context
@@ -573,8 +525,7 @@ module WebhookDelivery =
             context.Request.EnableBuffering()
             let! parameters = context.BindJsonAsync<'T>()
 
-            context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-            |> ignore
+            context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
             return
                 tryParseGuid parameters.WebhookDeliveryId
@@ -602,9 +553,7 @@ module WebhookDelivery =
                 let! parameters = Services.parse<ListWebhookDeliveriesParameters> context
                 let scope = scopeFromDeliveryParameters parameters
 
-                let webhookRuleId =
-                    tryParseGuid parameters.WebhookRuleId
-                    |> Option.defaultValue WebhookRuleId.Empty
+                let webhookRuleId = tryParseGuid parameters.WebhookRuleId |> Option.defaultValue WebhookRuleId.Empty
 
                 return!
                     context
@@ -619,9 +568,10 @@ module WebhookDelivery =
             task {
                 let! parameters = Services.parse<ShowWebhookDeliveryParameters> context
 
-                match tryParseGuid parameters.WebhookDeliveryId
-                      |> Option.bind WebhookStore.tryGetDelivery
-                    with
+                match
+                    tryParseGuid parameters.WebhookDeliveryId
+                    |> Option.bind WebhookStore.tryGetDelivery
+                with
                 | Some delivery ->
                     return!
                         context

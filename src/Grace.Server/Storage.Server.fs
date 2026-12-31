@@ -27,6 +27,7 @@ open Grace.Types.Common
 open Grace.Types.Reference
 open Grace.Types.Library
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open System
@@ -61,8 +62,7 @@ module Storage =
 
     /// Builds the object key used for whole-file content stored from an upload session.
     let private getWholeFileContentObjectKey (fileVersion: FileVersion) =
-        normalizeWholeFileContentReference fileVersion
-        |> ignore
+        normalizeWholeFileContentReference fileVersion |> ignore
 
         StorageKeys.wholeFileContentObjectKey fileVersion
 
@@ -124,15 +124,13 @@ module Storage =
         else
             let expected = expectedContentBlockStagingPlacement route repositoryId uploadSessionId contentBlockAddress placement.ETag
 
-            if placement.StorageAccountName
-               <> expected.StorageAccountName then
+            if placement.StorageAccountName <> expected.StorageAccountName then
                 Error(
                     GraceError.Create
                         $"StoragePlacement.StorageAccountName must match the selected staging shard. Expected {expected.StorageAccountName}, actual {placement.StorageAccountName}."
                         correlationId
                 )
-            elif placement.StorageContainerName
-                 <> expected.StorageContainerName then
+            elif placement.StorageContainerName <> expected.StorageContainerName then
                 Error(
                     GraceError.Create
                         $"StoragePlacement.StorageContainerName must match the selected staging shard. Expected {expected.StorageContainerName}, actual {placement.StorageContainerName}."
@@ -193,17 +191,18 @@ module Storage =
     let internal resolveRepositoryDedupeStoragePoolId (repositoryDto: RepositoryDto) correlationId =
         try
             Ok(DedupeIndex.storagePoolIdForRepository repositoryDto)
-        with
-        | ex -> Error(GraceError.Create ex.Message correlationId)
+        with ex ->
+            Error(GraceError.Create ex.Message correlationId)
 
     /// Validates validate repository exists for storage request inputs before server processing continues.
     let internal validateRepositoryExistsForStorageRequest requestedRepositoryId (repositoryDto: RepositoryDto) correlationId =
-        if isNull (box repositoryDto)
-           || repositoryDto.RepositoryId = RepositoryId.Empty
-           || repositoryDto.UpdatedAt.IsNone then
+        if
+            isNull (box repositoryDto)
+            || repositoryDto.RepositoryId = RepositoryId.Empty
+            || repositoryDto.UpdatedAt.IsNone
+        then
             Error(GraceError.Create (getErrorMessage RepositoryError.RepositoryIdDoesNotExist) correlationId)
-        elif repositoryDto.RepositoryId
-             <> requestedRepositoryId then
+        elif repositoryDto.RepositoryId <> requestedRepositoryId then
             Error(
                 GraceError.Create
                     $"Repository.Get returned repository '{repositoryDto.RepositoryId}' while the storage request targeted '{requestedRepositoryId}'."
@@ -222,22 +221,17 @@ module Storage =
     /// Builds request event metadata with the active correlation id and HTTP path for storage actor commands.
     let internal createEventMetadata (context: HttpContext) correlationId =
         let metadata = { createMetadata context with CorrelationId = correlationId }
-        metadata.Properties[ "Path" ] <- $"{context.Request.Path}"
+        metadata.Properties["Path"] <- $"{context.Request.Path}"
         let ids = getGraceIds context
 
         if ids.HasBranch then
-            metadata.Properties[ nameof BranchId ] <- string ids.BranchId
+            metadata.Properties[nameof BranchId] <- string ids.BranchId
 
         metadata
 
     /// Represents upload session request context used by Grace Server APIs and background services.
     type private UploadSessionRequestContext =
-        {
-            UploadSessionActor: IUploadSessionActor
-            Metadata: EventMetadata
-            RequestRepositoryId: RepositoryId
-            SessionForScope: UploadSessionDto
-        }
+        { UploadSessionActor: IUploadSessionActor; Metadata: EventMetadata; RequestRepositoryId: RepositoryId; SessionForScope: UploadSessionDto }
 
     /// Resolves the request repository and upload-session actor that storage upload-session handlers share. It isn't a
     ///   task, because the RepositoryId the proxy sets in the Orleans RequestContext would not flow back to the handler.
@@ -271,10 +265,12 @@ module Storage =
 
     /// Validates validate upload session repository id inputs before server processing continues.
     let internal validateUploadSessionRepositoryId repositoryId (session: UploadSessionDto) correlationId =
-        if not (isNull (box session))
-           && session.UploadSessionId <> UploadSessionId.Empty
-           && session.RepositoryId <> RepositoryId.Empty
-           && session.RepositoryId <> repositoryId then
+        if
+            not (isNull (box session))
+            && session.UploadSessionId <> UploadSessionId.Empty
+            && session.RepositoryId <> RepositoryId.Empty
+            && session.RepositoryId <> repositoryId
+        then
             Error(
                 GraceError.Create
                     $"UploadSession RepositoryId must match the request repository. Recorded '{session.RepositoryId}', requested '{repositoryId}'."
@@ -310,42 +306,30 @@ module Storage =
 
             match validateUploadSessionRepositoryId requestContext.RequestRepositoryId sessionForScope correlationId with
             | Error error -> return Error error
-            | Ok () when
+            | Ok() when
                 (sessionForScope.UploadSessionId = UploadSessionId.Empty
                  || sessionForScope.LifecycleState = UploadSessionLifecycleState.NotStarted)
                 ->
                 return Error(GraceError.Create "UploadSession must be started before this operation." correlationId)
-            | Ok () when
-                sessionForScope.BranchId
-                <> uploadBranch parameters
-                ->
+            | Ok() when sessionForScope.BranchId <> uploadBranch parameters ->
                 return Error(GraceError.Create "UploadSession BranchId must match the original request." correlationId)
-            | Ok () when
-                sessionForScope.AuthorizedScope
-                <> parameters.AuthorizedScope
-                ->
+            | Ok() when sessionForScope.AuthorizedScope <> parameters.AuthorizedScope ->
                 return
                     Error(
                         GraceError.Create
                             $"UploadSession AuthorizedScope must match the scope recorded when the session was started. Expected '{sessionForScope.AuthorizedScope}', actual '{parameters.AuthorizedScope}'."
                             correlationId
                     )
-            | Ok () -> return Ok { requestContext with SessionForScope = sessionForScope }
+            | Ok() -> return Ok { requestContext with SessionForScope = sessionForScope }
         }
 
     /// Validates validate active dedupe discovery for claim inputs before server processing continues.
     let private validateActiveDedupeDiscoveryForClaim requestContext (parameters: ClaimReuseRangesParameters) correlationId =
         match requestContext.SessionForScope.DedupeDiscovery with
         | None -> Error(GraceError.Create "Dedupe discovery must be issued before reuse ranges can be claimed." correlationId)
-        | Some discovery when
-            discovery.OperationId
-            <> parameters.DiscoveryOperationId
-            ->
+        | Some discovery when discovery.OperationId <> parameters.DiscoveryOperationId ->
             Error(GraceError.Create "ClaimReuseRanges DiscoveryOperationId does not match the active discovery." correlationId)
-        | Some discovery when
-            requestContext.Metadata.Timestamp
-            >= discovery.ExpiresAt
-            ->
+        | Some discovery when requestContext.Metadata.Timestamp >= discovery.ExpiresAt ->
             Error(GraceError.Create "Dedupe discovery has expired; reuse ranges cannot be claimed." correlationId)
         | Some discovery -> Ok discovery
 
@@ -368,9 +352,7 @@ module Storage =
         =
         let boundHints = ResizeArray<ContentBlockReuseRangeHint>()
 
-        let discoveredHints =
-            discovery.CandidateContentBlocks
-            |> Array.map DedupeIndex.toReuseRangeHint
+        let discoveredHints = discovery.CandidateContentBlocks |> Array.map DedupeIndex.toReuseRangeHint
 
         let mutable error = None
         let mutable index = 0
@@ -386,10 +368,7 @@ module Storage =
                 error <-
                     Some(GraceError.Create "IssueDedupeDiscovery Hints require discovery key chunks that reproduce the server discovery result." correlationId)
             else
-                match
-                    discoveredHints
-                    |> Array.tryFind (hintMatchesIssuedHint hint)
-                    with
+                match discoveredHints |> Array.tryFind (hintMatchesIssuedHint hint) with
                 | Some discoveredHint -> boundHints.Add(discoveredHint)
                 | None -> error <- Some(GraceError.Create "IssueDedupeDiscovery Hints must come from server discovery candidates." correlationId)
 
@@ -415,10 +394,7 @@ module Storage =
             elif hint.StoragePoolId <> storagePoolId then
                 error <- Some(GraceError.Create "ClaimReuseRanges Hints must belong to the upload session repository storage pool." correlationId)
             else
-                match
-                    issuedHints
-                    |> Array.tryFind (hintMatchesIssuedHint hint)
-                    with
+                match issuedHints |> Array.tryFind (hintMatchesIssuedHint hint) with
                 | Some issuedHint -> boundHints.Add(issuedHint)
                 | None -> error <- Some(GraceError.Create "ClaimReuseRanges Hints must have been issued by the active dedupe discovery." correlationId)
 
@@ -463,15 +439,9 @@ module Storage =
         let seen = HashSet<ContentBlockAddress>()
         let blocks = ResizeArray<ContentBlock>()
 
-        if
-            not (isNull (box manifest))
-            && not (isNull manifest.Blocks)
-        then
+        if not (isNull (box manifest)) && not (isNull manifest.Blocks) then
             for block in manifest.Blocks do
-                if
-                    not (isNull (box block))
-                    && seen.Add(block.Address)
-                then
+                if not (isNull (box block)) && seen.Add(block.Address) then
                     blocks.Add block
 
         blocks.ToArray()
@@ -492,16 +462,14 @@ module Storage =
             Array.empty
         else
             manifest.Blocks
-            |> Seq.filter (fun block ->
-                not (isNull (box block))
-                && not (manifestBlockWasUploaded session block))
+            |> Seq.filter (fun block -> not (isNull (box block)) && not (manifestBlockWasUploaded session block))
             |> Seq.toArray
 
     /// Coordinates read finalize block payload from placement processing for Grace Server.
     let private readFinalizeBlockPayloadFromPlacement contentBlockAddress placement correlationId =
         task {
             match! readContentBlockPayloadFromPlacement placement correlationId with
-            | Ok (payload, _) -> return Ok({ Address = contentBlockAddress; Payload = payload })
+            | Ok(payload, _) -> return Ok({ Address = contentBlockAddress; Payload = payload })
             | Error error ->
                 return
                     Error(
@@ -602,17 +570,14 @@ module Storage =
                     |> Array.sortWith compareClaimedRangeNewestFirst
                     |> Array.tryPick (fun claimedRange ->
                         selectCover
-                            (claimedRange.OrdinalStart
-                             + claimedRange.OrdinalCount)
+                            (claimedRange.OrdinalStart + claimedRange.OrdinalCount)
                             (selectedLength + claimedRange.PhysicalLength)
                             (claimedRange :: selected))
 
             selectCover 0 0L []
 
     /// Implements claimed reuse ranges cover manifest block for the server request pipeline.
-    let internal claimedReuseRangesCoverManifestBlock physicalLength claimedRanges =
-        trySelectClaimedRangeCover physicalLength claimedRanges
-        |> Option.isSome
+    let internal claimedReuseRangesCoverManifestBlock physicalLength claimedRanges = trySelectClaimedRangeCover physicalLength claimedRanges |> Option.isSome
 
     /// Implements claimed ranges for manifest block newest first for the server request pipeline.
     let private claimedRangesForManifestBlockNewestFirst (session: UploadSessionDto) contentBlockAddress =
@@ -638,20 +603,14 @@ module Storage =
 
             match authoritativeMetadata with
             | None -> return Ok None
-            | Some metadata when
-                metadata.StoragePoolId
-                <> requestContext.SessionForScope.StoragePoolId
-                ->
+            | Some metadata when metadata.StoragePoolId <> requestContext.SessionForScope.StoragePoolId ->
                 return
                     Error(
                         GraceError.Create
                             $"Authoritative ContentBlockMetadata StoragePoolId does not match upload session StoragePoolId for {contentBlockAddress}."
                             correlationId
                     )
-            | Some metadata when
-                metadata.ContentBlockAddress
-                <> contentBlockAddress
-                ->
+            | Some metadata when metadata.ContentBlockAddress <> contentBlockAddress ->
                 return
                     Error(
                         GraceError.Create
@@ -679,7 +638,7 @@ module Storage =
     let private tryReadFinalizeBlockPayloadFromAuthoritativeMetadata (requestContext: UploadSessionRequestContext) contentBlockAddress correlationId =
         task {
             match! tryLoadAuthoritativeContentBlockMetadataForFinalize requestContext contentBlockAddress correlationId with
-            | Ok (Some metadata) ->
+            | Ok(Some metadata) ->
                 match! readFinalizeBlockPayloadFromPlacement contentBlockAddress metadata.StoragePlacement correlationId with
                 | Ok payload -> return Ok(Some payload)
                 | Error error -> return Error error
@@ -757,10 +716,11 @@ module Storage =
                     while coveredClaimIndex < coveredClaims.Length do
                         let coveredClaim = coveredClaims[coveredClaimIndex]
 
-                        match validatedCandidates
-                              |> Seq.tryFind (fun (validatedClaim, _) -> validatedClaim = coveredClaim)
-                            with
-                        | Some (validatedClaim, authoritativeMetadata) -> metadata.Add(evidenceMetadata validatedClaim authoritativeMetadata)
+                        match
+                            validatedCandidates
+                            |> Seq.tryFind (fun (validatedClaim, _) -> validatedClaim = coveredClaim)
+                        with
+                        | Some(validatedClaim, authoritativeMetadata) -> metadata.Add(evidenceMetadata validatedClaim authoritativeMetadata)
                         | None -> ()
 
                         coveredClaimIndex <- coveredClaimIndex + 1
@@ -807,11 +767,14 @@ module Storage =
             let mutable index = 0
             let requestPayloads = Dictionary<ContentBlockAddress, FinalizeManifestBlockPayload>()
 
-            if useRequestBlockPayloads
-               && not (isNull parameters.BlockPayloads)
-               && parameters.BlockPayloads.Length > 0 then
+            if
+                useRequestBlockPayloads
+                && not (isNull parameters.BlockPayloads)
+                && parameters.BlockPayloads.Length > 0
+            then
                 for payload in parameters.BlockPayloads do
-                    if not (isNull (box payload)) then requestPayloads[payload.Address] <- payload
+                    if not (isNull (box payload)) then
+                        requestPayloads[payload.Address] <- payload
 
             let manifestBlocks = manifestBlocksForPayloadHydration manifest
 
@@ -821,8 +784,7 @@ module Storage =
                 else
                     requestContext.SessionForScope.ConfirmedBlockUploads
 
-            while index < manifestBlocks.Length
-                  && Option.isNone error do
+            while index < manifestBlocks.Length && Option.isNone error do
                 let block = manifestBlocks[index]
                 let address = block.Address
 
@@ -841,14 +803,16 @@ module Storage =
                     | false, _ when manifestBlockWasUploaded requestContext.SessionForScope block ->
                         match! tryReadFinalizeBlockPayloadFromAuthoritativeMetadata requestContext address correlationId with
                         | Error downloadError -> error <- Some downloadError
-                        | Ok (Some payload) -> payloads.Add payload
+                        | Ok(Some payload) -> payloads.Add payload
                         | Ok None ->
-                            match confirmedBlockUploads
-                                  |> Array.tryFind (fun confirmedBlock -> confirmedBlock.ContentBlockAddress = address)
-                                with
+                            match
+                                confirmedBlockUploads
+                                |> Array.tryFind (fun confirmedBlock -> confirmedBlock.ContentBlockAddress = address)
+                            with
                             | Some confirmedBlock ->
-                                match! readFinalizeBlockPayloadFromPlacement confirmedBlock.ContentBlockAddress confirmedBlock.StoragePlacement correlationId
-                                    with
+                                match!
+                                    readFinalizeBlockPayloadFromPlacement confirmedBlock.ContentBlockAddress confirmedBlock.StoragePlacement correlationId
+                                with
                                 | Ok payload -> payloads.Add payload
                                 | Error downloadError -> error <- Some downloadError
                             | None -> ()
@@ -896,22 +860,22 @@ module Storage =
             let mutable error = None
             let mutable index = 0
 
-            while index < manifestBlocks.Length
-                  && Option.isNone error do
+            while index < manifestBlocks.Length && Option.isNone error do
                 let block = manifestBlocks[index]
 
                 match! tryLoadAuthoritativeContentBlockMetadataForFinalize requestContext block.Address correlationId with
                 | Error metadataError -> error <- Some metadataError
-                | Ok (Some authoritativeMetadata) ->
+                | Ok(Some authoritativeMetadata) ->
                     metadata.Add authoritativeMetadata
 
                     match! readFinalizeBlockPayloadFromPlacement block.Address authoritativeMetadata.StoragePlacement correlationId with
                     | Ok payload -> payloads.Add payload
                     | Error payloadError -> error <- Some payloadError
                 | Ok None ->
-                    match confirmedBlockUploads
-                          |> Array.tryFind (fun confirmedBlock -> confirmedBlock.ContentBlockAddress = block.Address)
-                        with
+                    match
+                        confirmedBlockUploads
+                        |> Array.tryFind (fun confirmedBlock -> confirmedBlock.ContentBlockAddress = block.Address)
+                    with
                     | Some confirmedBlock ->
                         match! readFinalizeBlockPayloadFromPlacement confirmedBlock.ContentBlockAddress confirmedBlock.StoragePlacement correlationId with
                         | Ok payload -> payloads.Add payload
@@ -952,12 +916,12 @@ module Storage =
                 | UploadSessionEventType.Abandoned operationId
                 | UploadSessionEventType.Expired operationId
                 | UploadSessionEventType.PhysicalStateDeleted operationId -> Some operationId
-                | UploadSessionEventType.Finalized (operationId, _)
-                | UploadSessionEventType.CleanupReminderScheduled (operationId, _)
-                | UploadSessionEventType.BlockUploadIntentRegistered (operationId, _)
-                | UploadSessionEventType.BlockUploadConfirmed (operationId, _)
-                | UploadSessionEventType.DedupeDiscoveryIssued (operationId, _)
-                | UploadSessionEventType.ReuseRangesClaimed (operationId, _) -> Some operationId
+                | UploadSessionEventType.Finalized(operationId, _)
+                | UploadSessionEventType.CleanupReminderScheduled(operationId, _)
+                | UploadSessionEventType.BlockUploadIntentRegistered(operationId, _)
+                | UploadSessionEventType.BlockUploadConfirmed(operationId, _)
+                | UploadSessionEventType.DedupeDiscoveryIssued(operationId, _)
+                | UploadSessionEventType.ReuseRangesClaimed(operationId, _) -> Some operationId
 
             let operationAlreadyApplied =
                 events
@@ -967,7 +931,7 @@ module Storage =
                 events
                 |> Seq.tryPick (fun uploadSessionEvent ->
                     match uploadSessionEvent.Event with
-                    | UploadSessionEventType.Finalized (finalizeOperationId, manifest) when finalizeOperationId = operationId -> Some manifest.ManifestAddress
+                    | UploadSessionEventType.Finalized(finalizeOperationId, manifest) when finalizeOperationId = operationId -> Some manifest.ManifestAddress
                     | _ -> None)
 
             return operationAlreadyApplied, finalizedManifestAddress
@@ -981,8 +945,7 @@ module Storage =
     let private validateFinalizeReplayManifestAddress finalizedManifestAddress (manifest: FileManifest) correlationId =
         if isNull (box manifest) then
             Error(GraceError.Create "FileManifest is required for finalize replay." correlationId)
-        elif manifest.ManifestAddress
-             <> finalizedManifestAddress then
+        elif manifest.ManifestAddress <> finalizedManifestAddress then
             Error(
                 GraceError.Create
                     $"Finalize replay ManifestAddress must match the durable finalized manifest address. Expected {finalizedManifestAddress}, actual {manifest.ManifestAddress}."
@@ -1007,15 +970,13 @@ module Storage =
                         $"Finalize replay FileManifest Size must match UploadSession ExpectedSize. Expected {session.ExpectedSize}, actual {manifest.Size}."
                         correlationId
                 )
-            elif manifest.FileContentHash
-                 <> session.FileContentHash then
+            elif manifest.FileContentHash <> session.FileContentHash then
                 Error(
                     GraceError.Create
                         $"Finalize replay FileManifest FileContentHash must match UploadSession FileContentHash. Expected {session.FileContentHash}, actual {manifest.FileContentHash}."
                         correlationId
                 )
-            elif manifest.ChunkingSuiteId
-                 <> session.ChunkingSuiteId then
+            elif manifest.ChunkingSuiteId <> session.ChunkingSuiteId then
                 Error(
                     GraceError.Create
                         $"Finalize replay FileManifest ChunkingSuiteId must match UploadSession ChunkingSuiteId. Expected {session.ChunkingSuiteId}, actual {manifest.ChunkingSuiteId}."
@@ -1057,15 +1018,13 @@ module Storage =
                         $"Finalize replay FileManifest Size must match UploadSession ExpectedSize. Expected {session.ExpectedSize}, actual {manifest.Size}."
                         correlationId
                 )
-            elif manifest.FileContentHash
-                 <> session.FileContentHash then
+            elif manifest.FileContentHash <> session.FileContentHash then
                 Error(
                     GraceError.Create
                         $"Finalize replay FileManifest FileContentHash must match UploadSession FileContentHash. Expected {session.FileContentHash}, actual {manifest.FileContentHash}."
                         correlationId
                 )
-            elif manifest.ChunkingSuiteId
-                 <> session.ChunkingSuiteId then
+            elif manifest.ChunkingSuiteId <> session.ChunkingSuiteId then
                 Error(
                     GraceError.Create
                         $"Finalize replay FileManifest ChunkingSuiteId must match UploadSession ChunkingSuiteId. Expected {session.ChunkingSuiteId}, actual {manifest.ChunkingSuiteId}."
@@ -1079,16 +1038,14 @@ module Storage =
                         $"Finalize replay FileManifest StoragePoolId must match UploadSession StoragePoolId. Expected {session.StoragePoolId}, actual {manifest.StoragePoolId}."
                         correlationId
                 )
-            elif isNull manifest.Blocks
-                 || manifest.Blocks.Count = 0 then
+            elif isNull manifest.Blocks || manifest.Blocks.Count = 0 then
                 Error(GraceError.Create "Finalize replay FileManifest must include ContentBlocks before hydration." correlationId)
             else
                 let mutable expectedOffset = 0L
                 let mutable error = None
                 let mutable index = 0
 
-                while index < manifest.Blocks.Count
-                      && Option.isNone error do
+                while index < manifest.Blocks.Count && Option.isNone error do
                     let block = manifest.Blocks[index]
 
                     if isNull (box block) then
@@ -1101,7 +1058,8 @@ module Storage =
                                     correlationId
                             )
                     elif block.Size <= 0L then
-                        error <- Some(GraceError.Create $"Finalize replay FileManifest block {index} must have a positive Size before hydration." correlationId)
+                        error <-
+                            Some(GraceError.Create $"Finalize replay FileManifest block {index} must have a positive Size before hydration." correlationId)
                     elif block.Offset <> expectedOffset then
                         error <-
                             Some(
@@ -1125,8 +1083,7 @@ module Storage =
                 | None ->
                     let expectedManifestAddress = ContentAddress.computeManifestAddressForManifest manifest
 
-                    if manifest.ManifestAddress
-                       <> expectedManifestAddress then
+                    if manifest.ManifestAddress <> expectedManifestAddress then
                         Error(
                             GraceError.Create
                                 $"Finalize replay ManifestAddress must match stable replay manifest address before hydration. Expected {expectedManifestAddress}, actual {manifest.ManifestAddress}."
@@ -1167,11 +1124,10 @@ module Storage =
                 else
                     match validateUploadSessionRepositoryId repositoryId session correlationId with
                     | Error error -> return Error error
-                    | Ok () ->
+                    | Ok() ->
                         if session.BranchId <> uploadBranch parameters then
                             return Error(GraceError.Create "UploadSession BranchId must match the original request." correlationId)
-                        elif session.AuthorizedScope
-                             <> parameters.AuthorizedScope then
+                        elif session.AuthorizedScope <> parameters.AuthorizedScope then
                             return
                                 Error(
                                     GraceError.Create
@@ -1180,13 +1136,12 @@ module Storage =
                                 )
                         elif
                             isNull session.BlockUploadIntents
-                            || not
-                                (
-                                    session.BlockUploadIntents
-                                    |> Array.exists (fun intent ->
-                                        not (isNull (box intent))
-                                        && intent.ContentBlockAddress = parameters.ContentBlockAddress)
-                                )
+                            || not (
+                                session.BlockUploadIntents
+                                |> Array.exists (fun intent ->
+                                    not (isNull (box intent))
+                                    && intent.ContentBlockAddress = parameters.ContentBlockAddress)
+                            )
                         then
                             return
                                 Error(
@@ -1205,20 +1160,22 @@ module Storage =
         | UploadSessionEventType.Abandoned operationId
         | UploadSessionEventType.Expired operationId
         | UploadSessionEventType.PhysicalStateDeleted operationId -> Some operationId
-        | UploadSessionEventType.Finalized (operationId, _)
-        | UploadSessionEventType.CleanupReminderScheduled (operationId, _)
-        | UploadSessionEventType.BlockUploadIntentRegistered (operationId, _)
-        | UploadSessionEventType.BlockUploadConfirmed (operationId, _)
-        | UploadSessionEventType.DedupeDiscoveryIssued (operationId, _)
-        | UploadSessionEventType.ReuseRangesClaimed (operationId, _) -> Some operationId
+        | UploadSessionEventType.Finalized(operationId, _)
+        | UploadSessionEventType.CleanupReminderScheduled(operationId, _)
+        | UploadSessionEventType.BlockUploadIntentRegistered(operationId, _)
+        | UploadSessionEventType.BlockUploadConfirmed(operationId, _)
+        | UploadSessionEventType.DedupeDiscoveryIssued(operationId, _)
+        | UploadSessionEventType.ReuseRangesClaimed(operationId, _) -> Some operationId
 
     /// Attempts to replay upload session command and returns an option or result instead of throwing.
     let private tryReplayUploadSessionCommand requestContext command operationId correlationId =
         task {
             let! events = requestContext.UploadSessionActor.GetEvents correlationId
 
-            if events
-               |> Seq.exists (fun uploadSessionEvent -> uploadSessionEventOperationId uploadSessionEvent = Some operationId) then
+            if
+                events
+                |> Seq.exists (fun uploadSessionEvent -> uploadSessionEventOperationId uploadSessionEvent = Some operationId)
+            then
                 let! replay = requestContext.UploadSessionActor.Handle command requestContext.Metadata
                 return Some replay
             else
@@ -1244,13 +1201,12 @@ module Storage =
             )
         elif
             isNull session.BlockUploadIntents
-            || not
-                (
-                    session.BlockUploadIntents
-                    |> Array.exists (fun intent ->
-                        not (isNull (box intent))
-                        && intent.ContentBlockAddress = parameters.ContentBlockAddress)
-                )
+            || not (
+                session.BlockUploadIntents
+                |> Array.exists (fun intent ->
+                    not (isNull (box intent))
+                    && intent.ContentBlockAddress = parameters.ContentBlockAddress)
+            )
         then
             Error(GraceError.Create $"Block upload intent does not exist for ContentBlockAddress {parameters.ContentBlockAddress}." correlationId)
         else
@@ -1258,8 +1214,7 @@ module Storage =
 
     /// Implements decoded content block logical length for the server request pipeline.
     let private decodedContentBlockLogicalLength (decodedBlock: ContentBlockFormat.DecodedContentBlock) =
-        decodedBlock.Chunks
-        |> Array.sumBy (fun chunk -> int64 chunk.Length)
+        decodedBlock.Chunks |> Array.sumBy (fun chunk -> int64 chunk.Length)
 
     /// Validates validate confirm intent against payload inputs before server processing continues.
     let private validateConfirmIntentAgainstPayload requestContext (parameters: ConfirmContentBlockUploadParameters) (stagedPayload: byte array) correlationId =
@@ -1298,9 +1253,11 @@ module Storage =
                 | Ok decodedBlock ->
                     let logicalLength = decodedContentBlockLogicalLength decodedBlock
 
-                    if matchingPayloadLength
-                       |> Array.exists (fun intent -> intent.LogicalLength = logicalLength)
-                       |> not then
+                    if
+                        matchingPayloadLength
+                        |> Array.exists (fun intent -> intent.LogicalLength = logicalLength)
+                        |> not
+                    then
                         let expectedLengths =
                             matchingPayloadLength
                             |> Array.map (fun intent -> intent.LogicalLength.ToString())
@@ -1333,13 +1290,8 @@ module Storage =
     /// Validates validate manifest for content block download inputs before server processing continues. `scopedLookup`
     /// returns the block's finalized metadata for the storage pool, repository, scope, manifest, and block it is given.
     let private validateManifestForContentBlockDownload
-        (scopedLookup: CorrelationId
-                           -> StoragePoolId
-                           -> RepositoryId
-                           -> RelativePath
-                           -> ManifestAddress
-                           -> ContentBlockAddress
-                           -> Task<ContentBlockMetadata option>)
+        (scopedLookup:
+            CorrelationId -> StoragePoolId -> RepositoryId -> RelativePath -> ManifestAddress -> ContentBlockAddress -> Task<ContentBlockMetadata option>)
         repositoryId
         (parameters: GetContentBlockDownloadUriParameters)
         correlationId
@@ -1353,7 +1305,7 @@ module Storage =
                     parameters.AuthorizedScope
                     parameters.ManifestAddress
                     parameters.ContentBlockAddress
-                with
+            with
             | Some metadata -> return Ok metadata.StoragePlacement
             | None ->
                 return
@@ -1378,8 +1330,10 @@ module Storage =
             Invalid(GraceError.Create "ReferenceId is required for whole-file download authorization." correlationId)
         elif String.IsNullOrWhiteSpace(string parameters.RelativePath) then
             Invalid(GraceError.Create "RelativePath is required for whole-file download authorization." correlationId)
-        elif String.IsNullOrWhiteSpace requestedSha256Hash
-             && String.IsNullOrWhiteSpace requestedBlake3Hash then
+        elif
+            String.IsNullOrWhiteSpace requestedSha256Hash
+            && String.IsNullOrWhiteSpace requestedBlake3Hash
+        then
             Invalid(GraceError.Create "Sha256Hash or Blake3Hash is required for whole-file download authorization." correlationId)
         elif
             not (String.IsNullOrWhiteSpace requestedSha256Hash)
@@ -1431,9 +1385,7 @@ module Storage =
                 && manifest.ManifestAddress = parameters.ManifestAddress
                 && not (isNull manifest.Blocks)
                 && manifest.Blocks
-                   |> Seq.exists (fun block ->
-                       not (isNull (box block))
-                       && block.Address = parameters.ContentBlockAddress)
+                   |> Seq.exists (fun block -> not (isNull (box block)) && block.Address = parameters.ContentBlockAddress)
 
     /// Resolves the FileVersion proof tuple used by ContentBlock read-through routes.
     let private contentBlockDownloadProof (parameters: GetContentBlockDownloadUriParameters) =
@@ -1451,15 +1403,122 @@ module Storage =
         proof.CorrelationId <- parameters.CorrelationId
         proof
 
+    /// Estimate retained bytes on a 64-bit runtime. Allow for the entry, array slots, objects,
+    /// string headers and padding, then count UTF-16 text and manifest block capacity separately.
+    let internal downloadListingBytes (files: FileVersion seq) =
+        let chars (value: string) = if isNull value then 0L else 2L * int64 value.Length
+        let mutable bytes = 1024L
+
+        for file in files do
+            bytes <-
+                bytes
+                + 320L
+                + chars file.Class
+                + chars file.RelativePath
+                + chars file.Sha256Hash
+                + chars file.Blake3Hash
+                + chars file.BlobUri
+
+            let content = file.ContentReference
+
+            if not (isNull (box content)) then
+                bytes <- bytes + chars content.Class
+
+                match content.Manifest with
+                | None -> ()
+                | Some manifest ->
+                    bytes <-
+                        bytes
+                        + 320L
+                        + chars manifest.Class
+                        + chars manifest.ManifestAddress
+                        + chars manifest.ChunkingSuiteId
+                        + chars manifest.FileContentHash
+                        + chars manifest.StoragePoolId
+                        + 8L * int64 manifest.Blocks.Capacity
+
+                    for block in manifest.Blocks do
+                        bytes <- bytes + 128L + chars block.Class + chars block.Address
+
+        bytes
+
+    /// Retain immutable FileVersions in traversal order. Share an outstanding read only with
+    /// callers requesting the same Repository and root, including when the read cannot be cached.
+    type internal DownloadListings(limit: int64, lifetime: TimeSpan) =
+        let cache = new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable limit))
+        let pending = Dictionary<struct (RepositoryId * DirectoryVersionId), Lazy<Task<FileVersion array>>>()
+
+        /// Only complete, successful listings enter the cache. Always retire the operation before
+        /// handing its result or exception back to the callers already waiting for it.
+        let load (struct (repositoryId, root) as key) tracked correlationId (read: unit -> Task<Grace.Types.DirectoryVersion.DirectoryVersionDto array>) =
+            task {
+                try
+                    let! tree = read ()
+                    let files = tree |> Array.collect (fun dto -> dto.DirectoryVersion.Files.ToArray())
+
+                    match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete root tree correlationId with
+                    | Ok _ when
+                        tree
+                        |> Array.forall (fun dto -> dto.DirectoryVersion.RepositoryId = repositoryId && dto.DeletedAt.IsNone)
+                        ->
+                        let size = downloadListingBytes files
+
+                        if size <= limit then
+                            let options = MemoryCacheEntryOptions(Size = Nullable size, AbsoluteExpirationRelativeToNow = Nullable lifetime)
+                            cache.Set(key, files, options) |> ignore
+                    | _ -> ()
+
+                    return files
+                finally
+                    if tracked then
+                        lock pending (fun () -> pending.Remove key |> ignore)
+            }
+
+        /// Reserve a slot under the lock, then start the read outside it. At capacity a new
+        /// key reads independently instead of waiting for an unrelated operation to finish.
+        let getListing (key: struct (RepositoryId * DirectoryVersionId)) correlationId read =
+            let operation =
+                lock pending (fun () ->
+                    match cache.TryGetValue<FileVersion array> key with
+                    | true, files -> lazy (Task.FromResult files)
+                    | _ ->
+                        match pending.TryGetValue key with
+                        | true, existing -> existing
+                        | _ ->
+                            let tracked = pending.Count < 256
+                            let next = lazy (load key tracked correlationId read)
+
+                            if tracked then
+                                pending.Add(key, next)
+
+                            next)
+
+            operation.Value
+
+        /// Run the original proof check for each caller, including callers sharing an outstanding read.
+        member _.Find(repositoryId: RepositoryId, root: DirectoryVersionId, parameters: GetDownloadUriParameters, read) =
+            task {
+                let! files = getListing (struct (repositoryId, root)) parameters.CorrelationId read
+                return files |> Array.tryFind (fileVersionMatchesDownloadProof parameters)
+            }
+
+        interface IDisposable with
+            member _.Dispose() = cache.Dispose()
+
+    /// Bound retained download listings across all Repositories in this server process.
+    let private downloadListings = new DownloadListings(64L * 1024L * 1024L, TimeSpan.FromSeconds 30.)
+
     /// Resolves a FileVersion only when the requested reference is observable and its root tree reaches the file proof.
     let private tryResolveReachableFileVersionForDownload (context: HttpContext) repositoryId (parameters: GetDownloadUriParameters) correlationId =
         task {
             let referenceActorProxy = Reference.CreateActorProxy parameters.ReferenceId repositoryId correlationId
             let! referenceDto = referenceActorProxy.Get correlationId
 
-            if referenceDto.ReferenceId = ReferenceId.Empty
-               || referenceDto.DeletedAt.IsSome
-               || referenceDto.RepositoryId <> repositoryId then
+            if
+                referenceDto.ReferenceId = ReferenceId.Empty
+                || referenceDto.DeletedAt.IsSome
+                || referenceDto.RepositoryId <> repositoryId
+            then
                 return None
             else
                 let branchActorProxy = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy referenceDto.BranchId referenceDto.RepositoryId correlationId
@@ -1470,13 +1529,14 @@ module Storage =
                 if visibleReferences.Length = 0 then
                     return None
                 else
-                    let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-                    let! recursiveDirectoryVersions = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+                    let read () =
+                        task {
+                            let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
+                            let! recursiveDirectoryVersions = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+                            return recursiveDirectoryVersions.Value
+                        }
 
-                    return
-                        recursiveDirectoryVersions.Value
-                        |> Seq.collect (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.Files)
-                        |> Seq.tryFind (fileVersionMatchesDownloadProof parameters)
+                    return! downloadListings.Find(repositoryId, referenceDto.DirectoryId, parameters, read)
         }
 
     /// Revalidates the visible reference root before ContentBlock read-through can mint a SAS URI.
@@ -1516,12 +1576,13 @@ module Storage =
                         let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
-                        match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId,
-                              validateWholeFileDownloadRequest parameters correlationId
-                            with
+                        match
+                            validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId,
+                            validateWholeFileDownloadRequest parameters correlationId
+                        with
                         | Error error, _ -> return! context |> result400BadRequest error
                         | _, Invalid error -> return! context |> result400BadRequest error
-                        | Ok (), Valid ->
+                        | Ok(), Valid ->
                             let! reachableFileVersion = tryResolveReachableFileVersionForDownload context repositoryId parameters correlationId
 
                             match reachableFileVersion with
@@ -1553,7 +1614,7 @@ module Storage =
 
                                 match materializationResult with
                                 | Error error -> return! context |> result400BadRequest error
-                                | Ok () ->
+                                | Ok() ->
                                     let resource =
                                         StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId repositoryId parameters
 
@@ -1570,8 +1631,7 @@ module Storage =
                                             (fun _ -> Task.FromResult resource)
                                             issue
                                             context
-                with
-                | ex ->
+                with ex ->
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
                     | Some unavailable -> return! unavailable earlyReturn context
                     | None ->
@@ -1615,8 +1675,7 @@ module Storage =
                                     let uploadUri = appendShardEvidenceFragment route.Shard.StorageAccountName uploadUri
                                     context.SetStatusCode StatusCodes.Status200OK
                                     return! context.WriteTextAsync uploadUri.AbsoluteUri
-                with
-                | ex ->
+                with ex ->
                     context.SetStatusCode StatusCodes.Status500InternalServerError
                     logToConsole $"Exception in GetContentBlockUploadUri: {(ExceptionResponse.Create ex)}"
 
@@ -1628,13 +1687,8 @@ module Storage =
     let internal getContentBlockDownloadUriWith
         (authorize: Grace.Types.Authorization.Resource -> HttpHandler)
         (validatePlan: HttpContext -> RepositoryId -> GetContentBlockDownloadUriParameters -> CorrelationId -> Task<Result<unit, GraceError>>)
-        (scopedLookup: CorrelationId
-                           -> StoragePoolId
-                           -> RepositoryId
-                           -> RelativePath
-                           -> ManifestAddress
-                           -> ContentBlockAddress
-                           -> Task<ContentBlockMetadata option>)
+        (scopedLookup:
+            CorrelationId -> StoragePoolId -> RepositoryId -> RelativePath -> ManifestAddress -> ContentBlockAddress -> Task<ContentBlockMetadata option>)
         (signReadUri: ContentBlockStoragePlacement -> CorrelationId -> Task<Result<Uri, GraceError>>)
         : HttpHandler
         =
@@ -1654,10 +1708,10 @@ module Storage =
 
                         match validateContentBlockDownloadRequestShape parameters correlationId with
                         | Error error -> return! context |> result400BadRequest error
-                        | Ok () ->
+                        | Ok() ->
                             match! validatePlan context repositoryId parameters correlationId with
                             | Error error -> return! context |> result400BadRequest error
-                            | Ok () ->
+                            | Ok() ->
                                 match! validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId with
                                 | Error error -> return! context |> result400BadRequest error
                                 | Ok storagePlacement ->
@@ -1678,8 +1732,7 @@ module Storage =
                                         }
 
                                     return! authorize resource issue context
-                with
-                | ex ->
+                with ex ->
                     match AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context ex with
                     | Some unavailable -> return! unavailable earlyReturn context
                     | None ->
@@ -1731,17 +1784,14 @@ module Storage =
 
                         match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
                         | Error error -> return! context |> result400BadRequest error
-                        | Ok () ->
+                        | Ok() ->
                             match resolveRepositoryDedupeStoragePoolId repositoryDto correlationId with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok storagePoolId ->
                                 let! result = DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses
 
-                                return!
-                                    context
-                                    |> result200Ok (GraceReturnValue.Create result correlationId)
-                with
-                | ex ->
+                                return! context |> result200Ok (GraceReturnValue.Create result correlationId)
+                with ex ->
                     logToConsole $"Exception in DiscoverContentBlocks: {(ExceptionResponse.Create ex)}"
 
                     return!
@@ -1776,10 +1826,10 @@ module Storage =
                             | Ok storagePoolId ->
                                 match validateSupportedManifestChunkingSuite correlationId parameters.ChunkingSuiteId with
                                 | Error error -> return! context |> result400BadRequest error
-                                | Ok () ->
+                                | Ok() ->
                                     match validateStartManifestUploadSessionAuthorizedScope correlationId parameters.AuthorizedScope with
                                     | Error error -> return! context |> result400BadRequest error
-                                    | Ok () ->
+                                    | Ok() ->
                                         let command =
                                             UploadSessionCommand.Start
                                                 {
@@ -1799,8 +1849,7 @@ module Storage =
                                                 }
 
                                         return! handleUploadSessionCommand context parameters command correlationId
-                with
-                | ex ->
+                with ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     logToConsole $"Exception in StartManifestUploadSession: {exceptionResponse}"
 
@@ -1869,8 +1918,7 @@ module Storage =
                                 match result with
                                 | Ok returnValue -> return! context |> result200Ok returnValue
                                 | Error error -> return! context |> result400BadRequest error
-                with
-                | ex ->
+                with ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     let exceptionText = $"{exceptionResponse}"
                     logToConsole $"Exception in IssueDedupeDiscovery: {exceptionResponse}"
@@ -1965,8 +2013,7 @@ module Storage =
                                         match result with
                                         | Ok returnValue -> return! context |> result200Ok returnValue
                                         | Error error -> return! context |> result400BadRequest error
-                with
-                | ex ->
+                with ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     let exceptionText = $"{exceptionResponse}"
                     logToConsole $"Exception in ClaimReuseRanges: {exceptionResponse}"
@@ -2006,8 +2053,7 @@ module Storage =
                                 }
 
                         return! handleUploadSessionCommand context parameters command correlationId
-                with
-                | ex ->
+                with ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     logToConsole $"Exception in RegisterContentBlockUpload: {exceptionResponse}"
 
@@ -2040,7 +2086,7 @@ module Storage =
                                     requestContext.SessionForScope.RepositoryId
                                     requestContext.SessionForScope.StoragePoolId
                                     correlationId
-                                with
+                            with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok route ->
                                 match
@@ -2051,9 +2097,9 @@ module Storage =
                                         parameters.UploadSessionId
                                         parameters.ContentBlockAddress
                                         parameters.StoragePlacement
-                                    with
+                                with
                                 | Error error -> return! context |> result400BadRequest error
-                                | Ok () ->
+                                | Ok() ->
                                     let replayCommand =
                                         UploadSessionCommand.ConfirmBlockUploaded
                                             {
@@ -2064,20 +2110,20 @@ module Storage =
                                             }
 
                                     match! tryReplayUploadSessionCommand requestContext replayCommand parameters.OperationId correlationId with
-                                    | Some (Ok returnValue) -> return! context |> result200Ok returnValue
-                                    | Some (Error error) -> return! context |> result400BadRequest error
+                                    | Some(Ok returnValue) -> return! context |> result200Ok returnValue
+                                    | Some(Error error) -> return! context |> result400BadRequest error
                                     | None ->
                                         match validateConfirmCommandBeforeMaterialization parameters correlationId with
                                         | Error error -> return! context |> result400BadRequest error
-                                        | Ok () ->
+                                        | Ok() ->
                                             match validateActiveConfirmSession requestContext parameters correlationId with
                                             | Error error ->
                                                 do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
                                                 return! context |> result400BadRequest error
-                                            | Ok () ->
+                                            | Ok() ->
                                                 match! readContentBlockPayloadFromPlacement parameters.StoragePlacement correlationId with
                                                 | Error error -> return! context |> result400BadRequest error
-                                                | Ok (stagedPayload, _) ->
+                                                | Ok(stagedPayload, _) ->
                                                     if
                                                         not (isNull parameters.Payload)
                                                         && parameters.Payload.Length > 0
@@ -2097,7 +2143,7 @@ module Storage =
                                                         | Error error ->
                                                             do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
                                                             return! context |> result400BadRequest error
-                                                        | Ok () ->
+                                                        | Ok() ->
                                                             // No final placement exists yet. Only the session can admit the write.
                                                             let command =
                                                                 UploadSessionCommand.ConfirmBlockUploaded
@@ -2114,8 +2160,7 @@ module Storage =
                                                             match result with
                                                             | Ok returnValue -> return! context |> result200Ok returnValue
                                                             | Error error -> return! context |> result400BadRequest error
-                with
-                | ex ->
+                with ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     logToConsole $"Exception in ConfirmContentBlockUpload: {exceptionResponse}"
 
@@ -2152,16 +2197,16 @@ module Storage =
                         | _, Some finalizedManifestAddress ->
                             match validateFinalizeReplayManifestAddress finalizedManifestAddress parameters.Manifest correlationId with
                             | Error error -> return! context |> result400BadRequest error
-                            | Ok () ->
+                            | Ok() ->
                                 match
                                     validateFinalizeReplayManifestBeforeHydration
                                         requestContext.SessionForScope
                                         finalizedManifestAddress
                                         parameters.Manifest
                                         correlationId
-                                    with
+                                with
                                 | Error error -> return! context |> result400BadRequest error
-                                | Ok () ->
+                                | Ok() ->
                                     let! evidenceResult = hydrateFinalizeReplayEvidence requestContext parameters parameters.Manifest correlationId
 
                                     match evidenceResult with
@@ -2174,9 +2219,9 @@ module Storage =
                                                 parameters.Manifest
                                                 evidence
                                                 correlationId
-                                            with
+                                        with
                                         | Error error -> return! context |> result400BadRequest error
-                                        | Ok () ->
+                                        | Ok() ->
                                             let! result = requestContext.UploadSessionActor.Handle (createFinalizeCommand evidence) requestContext.Metadata
 
                                             match result with
@@ -2199,8 +2244,7 @@ module Storage =
                                 match result with
                                 | Ok returnValue -> return! context |> result200Ok returnValue
                                 | Error error -> return! context |> result400BadRequest error
-                with
-                | ex ->
+                with ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     logToConsole $"Exception in FinalizeManifestUpload: {exceptionResponse}"
 
@@ -2236,8 +2280,7 @@ module Storage =
 
                         try
                             for kvp in uris do
-                                sb.AppendLine($"fileVersion: {kvp.Key}; uploadUri: {kvp.Value}")
-                                |> ignore
+                                sb.AppendLine($"fileVersion: {kvp.Key}; uploadUri: {kvp.Value}") |> ignore
 
                             log.LogDebug("In GetUploadUri(): Created {count} uri's for these files: {uploadUris}", uris.Count, sb.ToString())
                         finally
@@ -2245,8 +2288,7 @@ module Storage =
 
                     context.SetStatusCode StatusCodes.Status200OK
                     return! context.WriteJsonAsync uris
-                with
-                | ex ->
+                with ex ->
                     context.SetStatusCode StatusCodes.Status500InternalServerError
                     logToConsole $"Exception in GetUploadUri: {(ExceptionResponse.Create ex)}"
 
@@ -2335,8 +2377,7 @@ module Storage =
                         return!
                             context
                             |> result400BadRequest (GraceError.Create (getErrorMessage StorageError.FilesMustNotBeEmpty) correlationId)
-                with
-                | ex ->
+                with ex ->
                     logToConsole $"Exception in GetUploadMetadataForFiles: {(ExceptionResponse.Create ex)}"
 
                     return!

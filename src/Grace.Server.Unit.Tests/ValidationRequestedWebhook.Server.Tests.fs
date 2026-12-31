@@ -278,8 +278,11 @@ type ValidationRequestedWebhookTests() =
     member _.``each callback validation sends one signed webhook that can be answered``() =
         task {
             let set =
-                ValidationRequestedWebhookHelpers.validationSet [ ValidationRequestedWebhookHelpers.callback "tests" "1.0"
-                                                                  ValidationRequestedWebhookHelpers.callback "lint" "2" ]
+                ValidationRequestedWebhookHelpers.validationSet
+                    [
+                        ValidationRequestedWebhookHelpers.callback "tests" "1.0"
+                        ValidationRequestedWebhookHelpers.callback "lint" "2"
+                    ]
 
             let rule = ValidationRequestedWebhookHelpers.requestedRule Option.None
             let server = ValidationRequestedWebhookHelpers.Simulation([ rule ], [ set ], [])
@@ -356,11 +359,7 @@ type ValidationRequestedWebhookTests() =
 
             Assert.That(server.Requests, Has.Length.EqualTo 1)
 
-            Assert.That(
-                server.Notifications
-                |> Array.map (fun event -> event.EventType),
-                Is.EqualTo(Array.create 3 AutomationEventType.ValidationRequested)
-            )
+            Assert.That(server.Notifications |> Array.map (fun event -> event.EventType), Is.EqualTo(Array.create 3 AutomationEventType.ValidationRequested))
 
             use data = JsonDocument.Parse server.Notifications[1].DataJson
 
@@ -368,14 +367,17 @@ type ValidationRequestedWebhookTests() =
                 [
                     for property in data.RootElement.EnumerateObject() -> property.Name, property.Value.ToString()
                 ],
-                Is.EquivalentTo [ "validationSetId", $"{set.ValidationSetId}"
-                                  "promotionSetId", $"{ValidationRequestedWebhookHelpers.promotionSetId}"
-                                  "stepsComputationAttempt", "1"
-                                  "targetBranchId", $"{ValidationRequestedWebhookHelpers.branchId}"
-                                  "targetBranchName", "main"
-                                  "validationName", "tests"
-                                  "validationVersion", "1.0"
-                                  "sourceEventType", "promotionSetStepsUpdated" ]
+                Is.EquivalentTo
+                    [
+                        "validationSetId", $"{set.ValidationSetId}"
+                        "promotionSetId", $"{ValidationRequestedWebhookHelpers.promotionSetId}"
+                        "stepsComputationAttempt", "1"
+                        "targetBranchId", $"{ValidationRequestedWebhookHelpers.branchId}"
+                        "targetBranchName", "main"
+                        "validationName", "tests"
+                        "validationVersion", "1.0"
+                        "sourceEventType", "promotionSetStepsUpdated"
+                    ]
             )
         }
 
@@ -406,8 +408,11 @@ type ValidationRequestedWebhookTests() =
     member _.``validations whose names contain a colon each send a webhook``() =
         task {
             let set =
-                ValidationRequestedWebhookHelpers.validationSet [ ValidationRequestedWebhookHelpers.callback "build:x64" "1"
-                                                                  ValidationRequestedWebhookHelpers.callback "build" "x64:1" ]
+                ValidationRequestedWebhookHelpers.validationSet
+                    [
+                        ValidationRequestedWebhookHelpers.callback "build:x64" "1"
+                        ValidationRequestedWebhookHelpers.callback "build" "x64:1"
+                    ]
 
             let other = ValidationRequestedWebhookHelpers.validationSet [ ValidationRequestedWebhookHelpers.callback "build" "x64:1" ]
             let rule = ValidationRequestedWebhookHelpers.requestedRule Option.None
@@ -461,13 +466,7 @@ type ValidationRequestedWebhookTests() =
             let rule = ValidationRequestedWebhookHelpers.requestedRule Option.None
 
             let server =
-                ValidationRequestedWebhookHelpers.Simulation(
-                    [ rule ],
-                    [ set ],
-                    [
-                        OutboundWebhookResult.TransientFailure(Some 503, "receiver offline")
-                    ]
-                )
+                ValidationRequestedWebhookHelpers.Simulation([ rule ], [ set ], [ OutboundWebhookResult.TransientFailure(Some 503, "receiver offline") ])
 
             do! server.Process(ValidationRequestedWebhookHelpers.stepsUpdated, Some 1)
             Assert.That(server.Requests, Has.Length.EqualTo 1)
@@ -492,13 +491,7 @@ type ValidationRequestedWebhookTests() =
             let rule = ValidationRequestedWebhookHelpers.requestedRule Option.None
 
             let server =
-                ValidationRequestedWebhookHelpers.Simulation(
-                    [ rule ],
-                    [ set ],
-                    [
-                        OutboundWebhookResult.TransientFailure(Some 503, "receiver offline")
-                    ]
-                )
+                ValidationRequestedWebhookHelpers.Simulation([ rule ], [ set ], [ OutboundWebhookResult.TransientFailure(Some 503, "receiver offline") ])
 
             let queued = List<string>()
             let mutable available = false
@@ -538,17 +531,7 @@ type ValidationRequestedWebhookTests() =
             let anyBranch = ValidationRequestedWebhookHelpers.requestedRule Option.None
             let otherRepository = { anyBranch with Scope = { anyBranch.Scope with RepositoryId = Guid.NewGuid() } }
 
-            let server =
-                ValidationRequestedWebhookHelpers.Simulation(
-                    [
-                        otherBranch
-                        otherEvent
-                        otherRepository
-                        matching
-                    ],
-                    [ set ],
-                    []
-                )
+            let server = ValidationRequestedWebhookHelpers.Simulation([ otherBranch; otherEvent; otherRepository; matching ], [ set ], [])
 
             do! server.Process(ValidationRequestedWebhookHelpers.stepsUpdated, Some 1)
             Assert.That(server.Requests, Has.Length.EqualTo 1)
@@ -561,13 +544,7 @@ type ValidationRequestedWebhookTests() =
         task {
             let set = ValidationRequestedWebhookHelpers.validationSet [ ValidationRequestedWebhookHelpers.callback "tests" "1.0" ]
 
-            let release =
-                { set with
-                    Rules =
-                        [
-                            { set.Rules.Head with BranchNameGlob = "release/*" }
-                        ]
-                }
+            let release = { set with Rules = [ { set.Rules.Head with BranchNameGlob = "release/*" } ] }
 
             let rule = ValidationRequestedWebhookHelpers.requestedRule Option.None
             let server = ValidationRequestedWebhookHelpers.Simulation([ rule ], [ release ], [])

@@ -13,25 +13,23 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RedeemDirectoryVersionZipFillParameters {
-    /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
-    /// The entity on whose behalf the action is being performed.
-    #[serde(rename = "Principal", skip_serializing_if = "Option::is_none")]
-    pub principal: Option<String>,
     #[serde(rename = "Permit")]
     pub permit: String,
     #[serde(rename = "Signature")]
     pub signature: String,
+    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(rename = "Principal", skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
 }
 
 impl RedeemDirectoryVersionZipFillParameters {
     pub fn new(permit: String, signature: String) -> RedeemDirectoryVersionZipFillParameters {
         RedeemDirectoryVersionZipFillParameters {
-            correlation_id: None,
-            principal: None,
             permit,
             signature,
+            correlation_id: None,
+            principal: None,
         }
     }
 }

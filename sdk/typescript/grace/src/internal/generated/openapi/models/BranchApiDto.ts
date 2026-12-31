@@ -189,13 +189,13 @@ export interface BranchApiDto {
      * @type {Date}
      * @memberof BranchApiDto
      */
-    UpdatedAt?: Date;
+    UpdatedAt?: Date | null;
     /**
      *
      * @type {Date}
      * @memberof BranchApiDto
      */
-    DeletedAt?: Date;
+    DeletedAt?: Date | null;
     /**
      *
      * @type {string}

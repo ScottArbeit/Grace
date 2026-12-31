@@ -21,9 +21,9 @@ from typing import Dict
 from grace_sdk._generated.openapi.models.create_owner_parameters import CreateOwnerParameters
 from grace_sdk._generated.openapi.models.delete_owner_parameters import DeleteOwnerParameters
 from grace_sdk._generated.openapi.models.get_owner_parameters import GetOwnerParameters
+from grace_sdk._generated.openapi.models.grace_return_value_of_owner_dto import GraceReturnValueOfOwnerDto
+from grace_sdk._generated.openapi.models.grace_return_value_of_string import GraceReturnValueOfString
 from grace_sdk._generated.openapi.models.list_organizations_parameters import ListOrganizationsParameters
-from grace_sdk._generated.openapi.models.owner_command_return_value import OwnerCommandReturnValue
-from grace_sdk._generated.openapi.models.owner_return_value import OwnerReturnValue
 from grace_sdk._generated.openapi.models.set_owner_description_parameters import SetOwnerDescriptionParameters
 from grace_sdk._generated.openapi.models.set_owner_name_parameters import SetOwnerNameParameters
 from grace_sdk._generated.openapi.models.set_owner_search_visibility_parameters import SetOwnerSearchVisibilityParameters
@@ -64,7 +64,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> OwnerCommandReturnValue:
+    ) -> GraceReturnValueOfString:
         """Create an owner.
 
         Creates an owner with the specified id and name.
@@ -102,7 +102,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -134,7 +134,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[OwnerCommandReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfString]:
         """Create an owner.
 
         Creates an owner with the specified id and name.
@@ -172,7 +172,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -242,7 +242,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -348,7 +348,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> OwnerCommandReturnValue:
+    ) -> GraceReturnValueOfString:
         """Delete an owner.
 
         Logically deletes an owner that exists and has not already been deleted.
@@ -386,7 +386,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -418,7 +418,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[OwnerCommandReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfString]:
         """Delete an owner.
 
         Logically deletes an owner that exists and has not already been deleted.
@@ -456,7 +456,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -526,7 +526,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -632,7 +632,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> OwnerReturnValue:
+    ) -> GraceReturnValueOfOwnerDto:
         """Get an owner.
 
         Gets owner metadata.
@@ -670,7 +670,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerReturnValue",
+            '200': "GraceReturnValueOfOwnerDto",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -702,7 +702,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[OwnerReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfOwnerDto]:
         """Get an owner.
 
         Gets owner metadata.
@@ -740,7 +740,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerReturnValue",
+            '200': "GraceReturnValueOfOwnerDto",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -810,7 +810,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerReturnValue",
+            '200': "GraceReturnValueOfOwnerDto",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -956,6 +956,7 @@ class OwnersApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "Dict[str, str]",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1025,6 +1026,7 @@ class OwnersApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "Dict[str, str]",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1094,6 +1096,7 @@ class OwnersApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "Dict[str, str]",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1139,7 +1142,8 @@ class OwnersApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1196,7 +1200,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> OwnerCommandReturnValue:
+    ) -> GraceReturnValueOfString:
         """Set the owner's description.
 
         Sets the owner description.
@@ -1234,8 +1238,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1265,7 +1270,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[OwnerCommandReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfString]:
         """Set the owner's description.
 
         Sets the owner description.
@@ -1303,8 +1308,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1372,8 +1378,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1419,7 +1426,8 @@ class OwnersApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1476,7 +1484,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> OwnerCommandReturnValue:
+    ) -> GraceReturnValueOfString:
         """Set the name of an owner.
 
         Renames an owner that exists and has not been deleted.
@@ -1514,7 +1522,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -1546,7 +1554,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[OwnerCommandReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfString]:
         """Set the name of an owner.
 
         Renames an owner that exists and has not been deleted.
@@ -1584,7 +1592,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -1654,7 +1662,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -1760,7 +1768,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> OwnerCommandReturnValue:
+    ) -> GraceReturnValueOfString:
         """Set owner search visibility.
 
         Sets whether the owner appears in search results.
@@ -1798,8 +1806,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1829,7 +1838,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[OwnerCommandReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfString]:
         """Set owner search visibility.
 
         Sets whether the owner appears in search results.
@@ -1867,8 +1876,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1936,8 +1946,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1983,7 +1994,8 @@ class OwnersApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2040,7 +2052,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> OwnerCommandReturnValue:
+    ) -> GraceReturnValueOfString:
         """Set the owner type.
 
         Sets the owner type to a public or private value accepted by the server.
@@ -2078,8 +2090,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2109,7 +2122,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[OwnerCommandReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfString]:
         """Set the owner type.
 
         Sets the owner type to a public or private value accepted by the server.
@@ -2147,8 +2160,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2216,8 +2230,9 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2263,7 +2278,8 @@ class OwnersApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2320,7 +2336,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> OwnerCommandReturnValue:
+    ) -> GraceReturnValueOfString:
         """Undelete a previously deleted owner.
 
         Restores a logically deleted owner.
@@ -2358,7 +2374,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -2390,7 +2406,7 @@ class OwnersApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[OwnerCommandReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfString]:
         """Undelete a previously deleted owner.
 
         Restores a logically deleted owner.
@@ -2428,7 +2444,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",
@@ -2498,7 +2514,7 @@ class OwnersApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "OwnerCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '500': "GraceError",

@@ -506,11 +506,7 @@ module ExternalWebhookEventRegistry =
     /// Asks an external system to run one AsyncCallback validation of a PromotionSet.
     let validationRequested = { Name = ValidationRequestedName; Version = 1 }
 
-    let All =
-        [
-            promotionSetApplied
-            validationRequested
-        ]
+    let All = [ promotionSetApplied; validationRequested ]
 
     /// Attempts to parse.
     let tryParse (eventName: string) =

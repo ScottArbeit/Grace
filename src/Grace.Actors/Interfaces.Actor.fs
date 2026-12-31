@@ -108,6 +108,9 @@ module Interfaces =
         /// Retrieves the current state of the branch.
         abstract member Get: correlationId: CorrelationId -> Task<BranchDto>
 
+        /// Checks the recorded IDs and deletion state without reading References.
+        abstract member IsLiveInScope: ownerId: OwnerId -> organizationId: OrganizationId -> repositoryId: RepositoryId -> branchId: BranchId -> Task<bool>
+
         /// Confirms the live default without rebuilding any Reference projections.
         abstract member IsPublicDefault:
             ownerId: OwnerId -> organizationId: OrganizationId -> repositoryId: RepositoryId -> branchName: BranchName -> Task<bool>
@@ -385,6 +388,22 @@ module Interfaces =
 
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
+
+        /// Read the committed projection for command visibility without queuing behind the operation.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member GetForOperation: unit -> Task<PromotionSetDto>
+
+        /// Admit one Recompute, allowing another caller to receive a conflict while it runs.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
+        abstract member Recompute: reason: string option -> metadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Admit one Apply, including time for a stale PromotionSet to recompute.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:07:00")>]
+        abstract member Apply: callerUserId: UserId option -> metadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Run only the admitted operation under ordinary exclusive grain scheduling.
+        [<Orleans.ResponseTimeout("00:07:00")>]
+        abstract member RunAdmitted: attempt: Guid -> Task<GraceResult<string>>
 
         /// Only the live Apply waiting for this Branch turn may supply the matching callback.
         [<Orleans.Concurrency.AlwaysInterleave>]
@@ -823,10 +842,9 @@ module Interfaces =
         /// Returns a record with the current state of the repository.
         abstract member Get: correlationId: CorrelationId -> Task<RepositoryDto>
 
-        /// Returns the current state of the repository when its first event created it with this name, ignoring case,
-        /// the test a cold by-name lookup applies; otherwise RepositoryDto.Default. A request by name reads this instead
-        /// of Get, so a cached name for an erased repository can't answer for a new one that reuses its ID (#1155).
-        abstract member GetIfCreatedAs: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
+        /// Returns the selected record only if its current or created name matches, ignoring case.
+        /// A cached name for an erased repository must still match the record now using its ID (#1155).
+        abstract member GetIfNamed: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
 
         /// Returns the time this repository's committed deletions hold a Save's or Checkpoint's expiry until, when it came
         /// due at `due`, or None when no deletion holds it (#1219). It takes a bool because a ReferenceType loses its value
@@ -1072,8 +1090,4 @@ module Interfaces =
 
         /// Validates token before the operation continues.
         abstract member ValidateToken:
-            tokenId: PersonalAccessTokenId ->
-            secret: byte [] ->
-            now: Instant ->
-            correlationId: CorrelationId ->
-                Task<PersonalAccessTokenValidationResult option>
+            tokenId: PersonalAccessTokenId -> secret: byte[] -> now: Instant -> correlationId: CorrelationId -> Task<PersonalAccessTokenValidationResult option>

@@ -20,7 +20,7 @@ import json
 
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
 from grace_sdk._generated.openapi.models.library_namespace_dto import LibraryNamespaceDto
@@ -36,7 +36,7 @@ class LibraryTombstoneDto(BaseModel):
     deleted_by: StrictStr = Field(alias="DeletedBy")
     delete_cursor: Annotated[str, Field(min_length=1, strict=True, max_length=2048)] = Field(description="Opaque repository cursor. Clients must not parse or compare its contents.", alias="DeleteCursor")
     last_namespace: LibraryNamespaceDto = Field(alias="LastNamespace")
-    last_content_version_id: UUID = Field(alias="LastContentVersionId")
+    last_content_version_id: Optional[UUID] = Field(alias="LastContentVersionId")
     __properties: ClassVar[List[str]] = ["DeletedAt", "DeletedBy", "DeleteCursor", "LastNamespace", "LastContentVersionId"]
 
     model_config = ConfigDict(
@@ -81,6 +81,11 @@ class LibraryTombstoneDto(BaseModel):
         # override the default output from pydantic by calling `to_dict()` of last_namespace
         if self.last_namespace:
             _dict['LastNamespace'] = self.last_namespace.to_dict()
+        # set to None if last_content_version_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.last_content_version_id is None and "last_content_version_id" in self.model_fields_set:
+            _dict['LastContentVersionId'] = None
+
         return _dict
 
     @classmethod

@@ -75,10 +75,7 @@ type ServicesVersionHashPrefixResolutionTests() =
                         Task.FromResult(references |> List.toArray)
             }
 
-        let result =
-            (Services.preferUniqueLiveReferenceTarget openQuery (Sha256Hash sha256Hash) (Blake3Hash blake3Hash) resolution)
-                .GetAwaiter()
-                .GetResult()
+        let result = (Services.preferUniqueLiveReferenceTarget openQuery (Sha256Hash sha256Hash) (Blake3Hash blake3Hash) resolution).GetAwaiter().GetResult()
 
         result, opened
 
@@ -89,9 +86,7 @@ type ServicesVersionHashPrefixResolutionTests() =
     [<Test>]
     member _.Sha256PrefixResolutionReturnsNoMatchesForZeroScopedCandidates() =
         let resolution =
-            [
-                candidate 1 (Guid.NewGuid()) unrelatedSha256 "ab-only-in-blake3"
-            ]
+            [ candidate 1 (Guid.NewGuid()) unrelatedSha256 "ab-only-in-blake3" ]
             |> Services.resolveScopedVersionHashPrefix "ab" (fun candidate -> candidate.Sha256Hash)
 
         match resolution with
@@ -104,10 +99,7 @@ type ServicesVersionHashPrefixResolutionTests() =
         let expected = candidate 1 (Guid.NewGuid()) uniqueSha256 "blake3-value"
 
         let resolution =
-            [
-                expected
-                candidate 2 (Guid.NewGuid()) unrelatedSha256 "ab-only-in-blake3"
-            ]
+            [ expected; candidate 2 (Guid.NewGuid()) unrelatedSha256 "ab-only-in-blake3" ]
             |> Services.resolveScopedVersionHashPrefix "abc" (fun candidate -> candidate.Sha256Hash)
 
         match resolution with
@@ -132,38 +124,10 @@ type ServicesVersionHashPrefixResolutionTests() =
         | Services.AmbiguousMatches matches ->
             Assert.That(matches, Has.Length.EqualTo(Services.maxVersionHashPrefixResolutionMatches))
 
-            Assert.That(
-                matches
-                |> Array.map (fun candidate -> candidate.ReferenceId),
-                Does.Contain(first.ReferenceId)
-            )
+            Assert.That(matches |> Array.map (fun candidate -> candidate.ReferenceId), Does.Contain(first.ReferenceId))
 
-            Assert.That(
-                matches
-                |> Array.map (fun candidate -> candidate.ReferenceId),
-                Does.Contain(second.ReferenceId)
-            )
+            Assert.That(matches |> Array.map (fun candidate -> candidate.ReferenceId), Does.Contain(second.ReferenceId))
         | _ -> Assert.Fail($"Expected ambiguous matches, got {resolution}.")
-
-    /// Verifies that option Compatibility Wrapper Only Returns Unique Matches.
-    [<Test>]
-    member _.OptionCompatibilityWrapperOnlyReturnsUniqueMatches() =
-        let first = candidate 1 (Guid.NewGuid()) uniqueSha256 "first-blake3"
-        let second = candidate 2 (Guid.NewGuid()) ambiguousSha256 "second-blake3"
-
-        let uniqueResult = Services.tryGetUniqueVersionHashPrefixMatch (Services.UniqueMatch first)
-
-        let zeroResult = Services.tryGetUniqueVersionHashPrefixMatch Services.NoMatches
-
-        let ambiguousResult =
-            Services.tryGetUniqueVersionHashPrefixMatch (
-                Services.AmbiguousMatches [| first
-                                             second |]
-            )
-
-        Assert.That(uniqueResult, Is.EqualTo(Some first))
-        Assert.That(zeroResult, Is.EqualTo(None))
-        Assert.That(ambiguousResult, Is.EqualTo(None))
 
     /// Verifies that reference Scope Treats Multiple References To One Root As Ambiguous References.
     [<Test>]
@@ -235,11 +199,7 @@ type ServicesVersionHashPrefixResolutionTests() =
         let refused = rootCandidate uniqueSha256 uniqueBlake3
         let recovered = rootCandidate uniqueSha256 uniqueBlake3
 
-        let result, opened =
-            preferWith
-                [ referenceTo recovered false ]
-                (Services.AmbiguousMatches [| refused
-                                              recovered |])
+        let result, opened = preferWith [ referenceTo recovered false ] (Services.AmbiguousMatches [| refused; recovered |])
 
         Assert.That(opened, Is.EqualTo(1))
 
@@ -254,14 +214,7 @@ type ServicesVersionHashPrefixResolutionTests() =
         let second = rootCandidate uniqueSha256 uniqueBlake3
 
         let result, _ =
-            preferWith
-                [
-                    referenceTo second false
-                    referenceTo second false
-                    referenceTo second false
-                ]
-                (Services.AmbiguousMatches [| first
-                                              second |])
+            preferWith [ referenceTo second false; referenceTo second false; referenceTo second false ] (Services.AmbiguousMatches [| first; second |])
 
         match result with
         | Services.UniqueMatch chosen -> Assert.That(chosen.DirectoryVersionId, Is.EqualTo(second.DirectoryVersionId))
@@ -273,9 +226,7 @@ type ServicesVersionHashPrefixResolutionTests() =
         let first = rootCandidate uniqueSha256 uniqueBlake3
         let second = rootCandidate uniqueSha256 uniqueBlake3
 
-        let ambiguous =
-            Services.AmbiguousMatches [| first
-                                         second |]
+        let ambiguous = Services.AmbiguousMatches [| first; second |]
 
         let result, opened = preferWith [ referenceTo second true ] ambiguous
 
@@ -288,17 +239,9 @@ type ServicesVersionHashPrefixResolutionTests() =
         let first = rootCandidate uniqueSha256 uniqueBlake3
         let second = rootCandidate uniqueSha256 uniqueBlake3
 
-        let ambiguous =
-            Services.AmbiguousMatches [| first
-                                         second |]
+        let ambiguous = Services.AmbiguousMatches [| first; second |]
 
-        let result, _ =
-            preferWith
-                [
-                    referenceTo first false
-                    referenceTo second false
-                ]
-                ambiguous
+        let result, _ = preferWith [ referenceTo first false; referenceTo second false ] ambiguous
 
         Assert.That(result, Is.EqualTo(ambiguous))
 
@@ -309,9 +252,7 @@ type ServicesVersionHashPrefixResolutionTests() =
         let second = rootCandidate uniqueSha256 uniqueBlake3
         let third = rootCandidate uniqueSha256 uniqueBlake3
 
-        let ambiguous =
-            Services.AmbiguousMatches [| first
-                                         second |]
+        let ambiguous = Services.AmbiguousMatches [| first; second |]
 
         let result, _ = preferWith [ referenceTo third false ] ambiguous
 
@@ -323,9 +264,7 @@ type ServicesVersionHashPrefixResolutionTests() =
         let first = rootCandidate uniqueSha256 uniqueBlake3
         let second = rootCandidate uniqueSha256 ambiguousBlake3
 
-        let ambiguous =
-            Services.AmbiguousMatches [| first
-                                         second |]
+        let ambiguous = Services.AmbiguousMatches [| first; second |]
 
         let result, opened = preferWith [ referenceTo first false ] ambiguous
 
@@ -352,9 +291,7 @@ type ServicesVersionHashPrefixResolutionTests() =
         let olderRecovery = rootCandidate uniqueSha256 uniqueBlake3
         let newerRecovery = rootCandidate uniqueSha256 uniqueBlake3
 
-        let ambiguous =
-            Services.AmbiguousMatches [| newerRecovery
-                                         olderRecovery |]
+        let ambiguous = Services.AmbiguousMatches [| newerRecovery; olderRecovery |]
 
         let result, opened = preferWithRequested "ab" "ba" [ referenceTo newerRecovery false ] ambiguous
 

@@ -90,7 +90,7 @@ type ExternalWebhookEventRegistryTests() =
         match parsed with
         | Ok definition ->
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(definition.Name, Is.EqualTo(PromotionSetAppliedName))
                     Assert.That(definition.Version, Is.EqualTo(1)))
             )
@@ -107,7 +107,7 @@ type ExternalWebhookEventRegistryTests() =
     [<Test>]
     member _.EventNameParsingIsStableAndCaseSensitive() =
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That((tryParse "promotion-set.applied").IsSome, Is.True)
                 Assert.That((tryParse " Promotion-Set.Applied ").IsNone, Is.True)
                 Assert.That((tryParse "PromotionSetApplied").IsNone, Is.True)

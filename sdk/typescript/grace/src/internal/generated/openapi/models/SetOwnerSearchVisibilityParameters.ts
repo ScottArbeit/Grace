@@ -22,23 +22,17 @@ import {
 } from './SearchVisibility.js';
 
 /**
- * Parameters for the /owner/setSearchVisibility endpoint.
+ *
  * @export
  * @interface SetOwnerSearchVisibilityParameters
  */
 export interface SetOwnerSearchVisibilityParameters {
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
+     *
+     * @type {SearchVisibility}
      * @memberof SetOwnerSearchVisibilityParameters
      */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof SetOwnerSearchVisibilityParameters
-     */
-    Principal?: string;
+    SearchVisibility?: SearchVisibility;
     /**
      *
      * @type {string}
@@ -53,10 +47,16 @@ export interface SetOwnerSearchVisibilityParameters {
     OwnerName?: string;
     /**
      *
-     * @type {SearchVisibility}
+     * @type {string}
      * @memberof SetOwnerSearchVisibilityParameters
      */
-    SearchVisibility?: SearchVisibility;
+    CorrelationId?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof SetOwnerSearchVisibilityParameters
+     */
+    Principal?: string;
 }
 
 
@@ -78,11 +78,11 @@ export function SetOwnerSearchVisibilityParametersFromJSONTyped(json: any, ignor
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
+        'SearchVisibility': json['SearchVisibility'] == null ? undefined : SearchVisibilityFromJSON(json['SearchVisibility']),
         'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
-        'SearchVisibility': json['SearchVisibility'] == null ? undefined : SearchVisibilityFromJSON(json['SearchVisibility']),
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -97,10 +97,10 @@ export function SetOwnerSearchVisibilityParametersToJSONTyped(value?: SetOwnerSe
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
+        'SearchVisibility': SearchVisibilityToJSON(value['SearchVisibility']),
         'OwnerId': value['OwnerId'],
         'OwnerName': value['OwnerName'],
-        'SearchVisibility': SearchVisibilityToJSON(value['SearchVisibility']),
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }
