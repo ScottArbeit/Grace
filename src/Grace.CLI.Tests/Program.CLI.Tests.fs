@@ -3972,6 +3972,21 @@ module RootHelpGroupingTests =
 
         Assert.That(mismatches, Is.Empty, String.Join(Environment.NewLine, mismatches))
 
+    /// Check each option's own rendered description, including wrapped continuation lines.
+    [<Test>]
+    let ``branch create help explains the default for both parent options`` () =
+        let exitCode, output = runWithCapturedOutput [| "branch"; "create"; "--help" |]
+        Assert.That(exitCode, Is.Zero, output)
+        let options = Regex.Split(output, @"(?m)^[ \t]+(?=(?:-\w, )?--)")
+
+        for flag in [ "--parent-branch-name"; "--parent-branch-id" ] do
+            let option =
+                options
+                |> Array.find (fun text -> text.StartsWith(flag, StringComparison.Ordinal))
+
+            let description = Regex.Replace(option, @"\s+", " ")
+            Assert.That(description, Does.Contain("current Branch if it accepts Promotions").And.Contain("otherwise its parent"), flag)
+
     /// Verifies that work item help exposes only the explicit status mutation verb in its update group.
     [<Test>]
     let ``workitem help groups set-status without the old status command`` () =
