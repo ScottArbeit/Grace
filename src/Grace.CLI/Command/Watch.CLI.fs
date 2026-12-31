@@ -7268,7 +7268,7 @@ module Watch =
     /// Replays one immutable server interval sequentially and advances only terminally acknowledged opaque cursors. A
     /// wake that is no longer current once it holds the replay gate, or after it reads its boundary, replays nothing.
     let private replayCurrentBranchReferenceEventsWithClients
-        (coveredLocalSave: ReferenceReplayEventDto -> unit)
+        (coverLocalSave: ReferenceReplayEventDto -> ReferenceReplayEventDto -> unit)
         (replayGate: SemaphoreSlim)
         (wakeStillCurrent: unit -> bool)
         (clients: CurrentBranchReferenceReplayClients)
@@ -7351,13 +7351,14 @@ module Watch =
                                         let! outcome = clients.ProcessReference (eventIndex < localCount) replayEvent.Reference replayEvent.EventCursor
 
                                         if currentBranchReplayEventReachedTerminalAcknowledgement outcome then
-                                            let! acceptedBoundary =
-                                                clients.AcknowledgeCursor currentBoundary (Some replayEvent.Reference) replayEvent.EventCursor cancellationToken
-
-                                            // The durable cursor now covers the earlier completed Saves in this prefix.
+                                            // Local completion can resume at the last Save if its cursor write fails.
+                                            // Record that exact target before attempting the write, without announcing yet.
                                             if eventIndex < localCount then
                                                 for skipped in 0 .. eventIndex - 1 do
-                                                    coveredLocalSave replay.Events[skipped]
+                                                    coverLocalSave replay.Events[skipped] replayEvent
+
+                                            let! acceptedBoundary =
+                                                clients.AcknowledgeCursor currentBoundary (Some replayEvent.Reference) replayEvent.EventCursor cancellationToken
 
                                             currentBoundary <- acceptedBoundary
                                             acknowledgedEventCount <- eventIndex + 1
@@ -7472,7 +7473,18 @@ module Watch =
                         // The next complete replay can report it just like an already recorded Save.
                         pending <- pending |> Option.map (fun (repo, branch, id, _) -> repo, branch, id, true)
 
-            let covered (event: ReferenceReplayEventDto) = reportCompletion (Some event.Reference) event.EventCursor
+            /// Follow the awaited Save only through a proven, consecutive prefix of completed local Saves.
+            let covered (event: ReferenceReplayEventDto) (target: ReferenceReplayEventDto) =
+                match pending with
+                | Some(repo, branch, id, reused) when
+                    event.Reference.ReferenceId = id
+                    && event.Reference.RepositoryId = repo
+                    && event.Reference.BranchId = branch
+                    && mergedCursor = Some event.EventCursor
+                    ->
+                    pending <- Some(repo, branch, target.Reference.ReferenceId, reused)
+                    mergedCursor <- Some target.EventCursor
+                | _ -> ()
 
             let acknowledge prior reference cursor cancellationToken =
                 task {

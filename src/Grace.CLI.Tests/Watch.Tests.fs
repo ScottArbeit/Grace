@@ -23992,8 +23992,8 @@ module WatchTests =
             "cursor-replay-test"
 
     /// Replay must not restore a previous local Save over a later completed one while the cursor catches up.
-    [<TestCase(false); TestCase(true); Category("CurrentBranchCursorReplay")>]
-    let ``Watch acknowledges completed local Saves without rolling back the bulk addition`` (includeEarlier: bool) =
+    [<TestCase(false, false); TestCase(true, false); TestCase(true, true); Category("CurrentBranchCursorReplay")>]
+    let ``Watch acknowledges completed local Saves without rolling back the bulk addition`` (includeEarlier: bool, recoverCursor: bool) =
         withTempRepo (fun root ->
             let current = Current()
             let token = CancellationToken.None
@@ -24068,7 +24068,6 @@ module WatchTests =
                     AcknowledgeCursor = Watch.acknowledgeCurrentBranchReferenceReplayCursorForWatchTests
                 }
 
-            /// A delayed response or a root change during admission must leave the same cursor available for retry.
             let mutable announcements = 0
             let nextPath = Path.Combine(root, "next.txt")
 
@@ -24090,6 +24089,7 @@ module WatchTests =
 
             completion.Run(rebase, ignore, token).GetAwaiter().GetResult() |> ignore
 
+            /// A delayed response or a root change during admission must leave the same cursor available for retry.
             let expectRetry attempt =
                 let before = (read ()).Result
                 let result = (completion.Replay((fun () -> true), attempt, token)).GetAwaiter().GetResult()
@@ -24117,8 +24117,41 @@ module WatchTests =
 
                 expectRetry { clients with ProcessReference = changed }
 
-            let outcome = (completion.Replay((fun () -> true), clients, token)).GetAwaiter().GetResult()
-            Assert.That(outcome.AcknowledgedEventCount, Is.EqualTo events.Length)
+            if recoverCursor then
+                let before = (read ()).Result
+
+                // Fail only the test callback after local completion. The next boundary read resumes B.
+                let failAck _ _ (cursor: string) _ =
+                    Assert.That(cursor, Is.EqualTo "bulk")
+                    Task.FromException<ReferenceMaterializationBoundaryDto>(InvalidOperationException("synthetic acknowledgement error"))
+
+                let error =
+                    Assert.Throws<InvalidOperationException>(fun () ->
+                        completion.Replay((fun () -> true), { clients with AcknowledgeCursor = failAck }, token).GetAwaiter().GetResult()
+                        |> ignore)
+
+                Assert.That(error.Message, Is.EqualTo "synthetic acknowledgement error")
+                Assert.That((read ()).Result, Is.EqualTo before)
+                Assert.That(announcements, Is.Zero)
+
+                let resumed =
+                    { clients with
+                        ReadBoundary =
+                            fun () ->
+                                task {
+                                    let! accepted = clients.AcknowledgeCursor before.Value (Some events[1].Reference) "bulk" token
+                                    return Some accepted
+                                }
+                        Replay = fun boundary -> Task.FromResult(Ok(replayReturnValue boundary [||] "bulk"))
+                        ProcessReference = fun _ _ _ -> failwith "Recovery reapplied an already completed Save."
+                    }
+
+                let outcome = completion.Replay((fun () -> true), resumed, token).Result
+                Assert.That(outcome.ScannedThroughAcknowledged, Is.True)
+            else
+                let outcome = (completion.Replay((fun () -> true), clients, token)).GetAwaiter().GetResult()
+                Assert.That(outcome.AcknowledgedEventCount, Is.EqualTo events.Length)
+
             let boundary = (read ()).Result.Value
             Assert.That(boundary.EventCursor, Is.EqualTo "bulk")
             Assert.That(boundary.DirectoryId, Is.EqualTo saved.RootDirectoryId)
