@@ -101,9 +101,9 @@ type DiffContainerStartupTests() =
     let containerNameVariable = Constants.EnvironmentVariables.DiffContainerName
 
     /// Builds configuration through the registration Grace Server uses, `Program.addConfigurationSources`. Every value is
-    /// made up. An in-memory file provider stands in for the appsettings files and the user secrets file, and an
-    /// in-memory source stands in for the environment variables. A null value leaves the name out of its source. The
-    /// caller chooses how user secrets are added.
+    /// made up. An in-memory file provider stands in for the appsettings files, and an in-memory source stands in for the
+    /// environment variables. The caller chooses where user secrets come from. `userSecrets` goes in an in-memory
+    /// secrets.json, which only a caller that adds that file reads. A null value leaves the name out of its source.
     let buildConfigurationWith
         addUserSecrets
         (environmentName: string)
