@@ -421,7 +421,7 @@ type RetireOnFailedSaveSiloTests() =
                                     let! failed = writer.Send "first"
                                     assertFailed label failed
                                     assertSame Save container.Next $"{label} must reach storage."
-                                    pending.Add(kind, failure, id, writer)
+                                    pending.Add((kind, failure, id, writer))
 
                             // Observe retirement without requesting it. A new caller must not inherit an old routing entry.
                             let management = first.GrainFactory.GetGrain<IManagementGrain> 0L
