@@ -58,6 +58,12 @@ module CommandTokenParsingTests =
 
         GraceCommand.normalizeOutputArguments args true |> should equal args
 
+    /// Verifies that `-O` is ordinary text, because the parser knows only `-o`. The search text after it keeps its case.
+    [<Test>]
+    let ``text after an uppercase short output name is not rewritten`` () =
+        let args = [| "history"; "search"; "--source"; "-O"; "json" |]
+        GraceCommand.normalizeOutputArguments args true |> should equal args
+
     /// Verifies that canonicalization preserves the parser's later-option-wins behavior.
     [<Test>]
     let ``later output option still wins`` () =
@@ -659,6 +665,8 @@ module JsonOutputRequestTests =
     /// System.CommandLine can consume an attached-looking token as the value of a preceding message option.
     [<TestCase("-ojSoN")>]
     [<TestCase("-OjSoN")>]
+    [<TestCase("-O=json")>]
+    [<TestCase("-O=normal")>]
     let ``a split message keeps its case`` (text: string) =
         let root, _ = syntheticRoot ()
         let args = GraceCommand.normalizeOutputArguments [| "-m"; text |] true

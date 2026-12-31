@@ -1483,7 +1483,8 @@ module GraceCommand =
             | Error(ConfigurationFileMalformed _) -> true
             | _ -> false)
 
-    /// Canonicalizes documented output values before parser validation on platforms with case-insensitive CLI policy.
+    /// Canonicalizes documented output values before parser validation on platforms with case-insensitive CLI policy. The short
+    /// name is only `-o`, as in the parser, so `-O=json` stays as typed when it is a message.
     let internal normalizeOutputArguments (args: string array) (isCaseInsensitive: bool) =
         let normalizedArgs = args |> Array.copy
 
@@ -1506,7 +1507,7 @@ module GraceCommand =
 
                         if
                             optionName.Equals(OptionName.Output, StringComparison.InvariantCultureIgnoreCase)
-                            || optionName.Equals("-o", StringComparison.InvariantCultureIgnoreCase)
+                            || optionName.Equals("-o", StringComparison.Ordinal)
                         then
                             let suppliedValue = token.Substring(equalsIndex + 1)
 
@@ -1517,7 +1518,7 @@ module GraceCommand =
                         normalize (index + 1)
                     elif
                         token.Equals(OptionName.Output, StringComparison.InvariantCultureIgnoreCase)
-                        || token.Equals("-o", StringComparison.InvariantCultureIgnoreCase)
+                        || token.Equals("-o", StringComparison.Ordinal)
                     then
                         if index + 1 < normalizedArgs.Length then
                             let nextToken = normalizedArgs[index + 1]
