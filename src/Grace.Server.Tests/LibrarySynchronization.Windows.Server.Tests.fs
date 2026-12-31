@@ -866,13 +866,13 @@ module LibrarySynchronizationWindowsServerTests =
                     return result.StandardOutput
                 }
 
-            /// Wait for the same clean, healthy Watch mode on each side of Rebase.
-            let hasCleanRoot expected =
+            /// Check Watch's mode and work queue along with the root it reports.
+            let hasCleanRoot matchesRoot =
                 try
                     let status = deserialize<Grace.CLI.Services.GraceWatchStatus>(File.ReadAllText ipc)
 
                     status.BranchId = child.BranchId
-                    && status.RootDirectoryId = expected
+                    && matchesRoot status
                     && status.Mode = Grace.CLI.Services.GraceWatchRuntimeMode.HealthyIncremental
                     && status.IsWorkingTreeClean
                     && not status.HasPendingWatchWork
@@ -907,7 +907,7 @@ module LibrarySynchronizationWindowsServerTests =
                     let watch, output = startWatch root token
                     running <- Some(watch, output)
 
-                    do! waitWhileWatchRuns watch output (fun () -> hasCleanRoot before.LatestCheckpoint.DirectoryId)
+                    do! waitWhileWatchRuns watch output (fun () -> hasCleanRoot (fun status -> status.RootDirectoryId = before.LatestCheckpoint.DirectoryId))
 
                 let elapsed = Stopwatch.StartNew()
                 let! _ = run [| "branch"; "rebase" |]
@@ -919,7 +919,7 @@ module LibrarySynchronizationWindowsServerTests =
                 | None -> Assert.That(File.Exists(ipc), Is.False)
                 | Some(watch, output) ->
                     Assert.That(rebased.LatestSave.DirectoryId, Is.Not.EqualTo(before.LatestCheckpoint.DirectoryId))
-                    do! waitWhileWatchRuns watch output (fun () -> hasCleanRoot rebased.LatestSave.DirectoryId)
+                    do! waitWhileWatchRuns watch output (fun () -> hasCleanRoot (fun status -> status.RootDirectoryId = rebased.LatestSave.DirectoryId))
 
                 File.WriteAllText(Path.Combine(root, "after.txt"), "after rebase")
 
@@ -944,6 +944,16 @@ module LibrarySynchronizationWindowsServerTests =
                     Assert.That(reference.ReferenceId, Is.EqualTo(id))
                     Assert.That(string reference.ReferenceType, Is.EqualTo(command).IgnoreCase)
                     do! checkPostRebaseRootAsync repositoryId "local" reference
+
+                    match running with
+                    | None -> ()
+                    | Some(watch, output) ->
+                        // A concurrent Watch Save can name a different DirectoryVersion for the same files.
+                        do!
+                            waitWhileWatchRuns watch output (fun () ->
+                                hasCleanRoot (fun status ->
+                                    status.RootDirectorySha256Hash = reference.Sha256Hash
+                                    && status.RootDirectoryBlake3Hash = reference.Blake3Hash))
 
                 if not withWatch then
                     Assert.That(File.Exists(ipc), Is.False, $"The {command} command left a Watch status file.")
@@ -1074,6 +1084,7 @@ module LibrarySynchronizationWindowsServerTests =
                     Assert.That(reference.ReferenceId, Is.EqualTo(id))
                     Assert.That(reference.ReferenceType, Is.EqualTo(ReferenceType.Commit))
                     do! checkPostRebaseRootAsync repositoryId edited reference
+                    do! assertPending rebased.LatestSave.DirectoryId
                     Assert.That(elapsed.Elapsed, Is.LessThan(TimeSpan.FromMinutes(5.0)))
                 finally
                     Grace.CLI.Services.releaseGraceWatchLock ()
