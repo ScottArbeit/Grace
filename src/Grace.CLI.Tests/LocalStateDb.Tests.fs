@@ -543,6 +543,92 @@ module LocalStateDbTests =
             })
 
 
+    /// Reopen after each write to check scope, cursor retention, stale revisions and transaction rollback.
+    [<TestCase("two"); TestCase("missing"); TestCase("mismatch"); TestCase("rollback"); TestCase("watch")>]
+    [<Category("StoppedSave")>]
+    let ``stopped Save commits only a matching boundary with status`` (scenario: string) =
+        withTempDir (fun _ configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+
+                let statusFor hash =
+                    let id = Guid.NewGuid()
+                    let root = createDirectoryVersion configuration id Constants.RootDirectoryPath hash Array.empty Array.empty 0L DateTime.UtcNow
+                    let index = GraceIndex()
+                    index[id] <- root
+                    { createTestStatus id hash 123L with Index = index; RootDirectoryBlake3Hash = root.Blake3Hash }
+
+                let initial = statusFor "initial"
+
+                let boundaryFor (status: GraceStatus) =
+                    { Grace.Types.Reference.ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = status.RootDirectoryId
+                        Sha256Hash = status.RootDirectorySha256Hash
+                        Blake3Hash = status.RootDirectoryBlake3Hash
+                        EventCursor = "opaque"
+                    }
+
+                let other = { boundaryFor initial with BranchId = Guid.NewGuid() }
+                let otherRepository = { boundaryFor initial with RepositoryId = Guid.NewGuid() }
+                let! _ = LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary path initial otherRepository CancellationToken.None
+                let! _ = LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary path initial other CancellationToken.None
+                let original = boundaryFor initial
+
+                if scenario <> "missing" then
+                    let! _ = LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary path initial original CancellationToken.None
+                    ()
+
+                if scenario = "mismatch" then
+                    let changed = statusFor "changed"
+                    do! LocalStateDb.applyStatusIncremental path changed changed.Index.Values Seq.empty
+
+                for hash in [ "first"; "second" ] do
+                    let! revision = LocalStateDb.readLocalStatusRevision path
+                    let saved = statusFor hash
+                    let mutable expected = saved
+
+                    if scenario = "watch" then
+                        expected <- statusFor "watch"
+                        do! LocalStateDb.applyStatusIncremental path expected expected.Index.Values Seq.empty
+
+                    let directories =
+                        seq {
+                            yield! saved.Index.Values
+
+                            if scenario = "rollback" then
+                                failwith "forced rollback"
+                        }
+
+                    try
+                        do! LocalStateDb.applySavedStatusIfRevision path original.RepositoryId original.BranchId revision saved directories Seq.empty
+
+                        if scenario = "watch" then
+                            Assert.Fail("Expected stale revision refusal")
+
+                        if scenario = "rollback" then
+                            Assert.Fail("Expected rollback")
+                    with
+                    | ex when ex.Message = "forced rollback" -> expected <- initial
+                    | :? InvalidOperationException as ex when scenario = "watch" && ex.Message.Contains("local status changed") -> ()
+
+                    let! meta = LocalStateDb.readStatusMeta path
+                    Assert.That(meta.RootDirectoryId, Is.EqualTo(expected.RootDirectoryId))
+                    let! stored = LocalStateDb.readRemoteReferenceBoundary path original.RepositoryId original.BranchId
+                    let! untouched = LocalStateDb.readRemoteReferenceBoundary path other.RepositoryId other.BranchId
+                    Assert.That(untouched, Is.EqualTo(Some other))
+                    let! unrelated = LocalStateDb.readRemoteReferenceBoundary path otherRepository.RepositoryId original.BranchId
+                    Assert.That(unrelated, Is.EqualTo(Some otherRepository))
+
+                    if scenario = "missing" then
+                        Assert.That(stored.IsNone, Is.True)
+                    elif scenario = "two" then
+                        Assert.That(stored, Is.EqualTo(Some(boundaryFor saved)))
+                    else
+                        Assert.That(stored, Is.EqualTo(Some original))
+            })
+
     /// Missing-cursor recovery inserts a boundary only while the complete materialized status root remains current.
     [<Test; Category("CurrentBranchCursorReplay")>]
     let ``missing remote reference boundary is established by exact local root CAS`` () =

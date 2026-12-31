@@ -4289,8 +4289,38 @@ module LocalStateDb =
     /// Raised inside a conditional status transaction when the committed revision is not the one the caller read.
     exception private LocalStatusRevisionMovedException of expected: int64 * actual: int64
 
+    /// Move only an initialized Branch that still names the pre-Save root. Replay owns the cursor.
+    let private updateSavedBoundaryRoot (connection: SqliteConnection) (repositoryId: RepositoryId, branchId: BranchId) (status: GraceStatus) =
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            """
+            UPDATE remote_reference_boundaries
+               SET root_directory_version_id = $id, root_directory_sha256_hash = $sha, root_directory_blake3_hash = $blake
+             WHERE repository_id = $repository AND branch_id = $branch
+               AND (root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash) =
+                   (SELECT root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash FROM status_meta WHERE id = 1);
+            """
+
+        command.Parameters.AddWithValue("$repository", repositoryId.ToString())
+        |> ignore
+
+        command.Parameters.AddWithValue("$branch", branchId.ToString()) |> ignore
+
+        command.Parameters.AddWithValue("$id", status.RootDirectoryId.ToString())
+        |> ignore
+
+        command.Parameters.AddWithValue("$sha", status.RootDirectorySha256Hash)
+        |> ignore
+
+        command.Parameters.AddWithValue("$blake", getRootDirectoryBlake3Hash status)
+        |> ignore
+
+        command.ExecuteNonQuery() |> ignore
+
     /// Applies an incremental status mutation, first checking the committed revision when one is expected.
     let private applyStatusIncrementalCore
+        savedBranch
         (dbPath: string)
         (expectedRevision: int64 option)
         (recovery: RebaseRecovery option)
@@ -4317,6 +4347,9 @@ module LocalStateDb =
                                     if actual <> expected then
                                         raise (LocalStatusRevisionMovedException(expected, actual))
                                 | None -> ()
+
+                                savedBranch
+                                |> Option.iter (fun scope -> updateSavedBoundaryRoot connection scope newGraceStatus)
 
                                 setStatusMeta connection newGraceStatus
 
@@ -4451,9 +4484,19 @@ module LocalStateDb =
                     })
         }
 
+    /// Commit a stopped-Watch Reference only if the original status revision still holds.
+    let internal applySavedStatusIfRevision dbPath repositoryId branchId expectedRevision status directories differences =
+        task {
+            try
+                let! _ = applyStatusIncrementalCore (Some(repositoryId, branchId)) dbPath (Some expectedRevision) None status directories differences
+                return ()
+            with LocalStatusRevisionMovedException _ ->
+                invalidOp "The Reference was created, but local status changed during the operation. The newer status was preserved."
+        }
+
     /// Persist the saved child status and the exact plan before WorkingDirectoryUpdate can touch a file.
     let internal beginRebase dbPath (recovery: RebaseRecovery) directories differences =
-        applyStatusIncrementalCore dbPath (Some recovery.Revision) (Some recovery) recovery.Accepted directories differences
+        applyStatusIncrementalCore None dbPath (Some recovery.Revision) (Some recovery) recovery.Accepted directories differences
 
     /// Applies an incremental local status mutation and returns the revision it committed.
     let applyStatusIncrementalWithRevision
@@ -4462,7 +4505,7 @@ module LocalStateDb =
         (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
         (differences: IEnumerable<FileSystemDifference>)
         =
-        applyStatusIncrementalCore dbPath None None newGraceStatus newDirectoryVersions differences
+        applyStatusIncrementalCore None dbPath None None newGraceStatus newDirectoryVersions differences
 
     /// Applies an incremental local status mutation only if the committed revision is still `expectedRevision`, in the
     /// same transaction as the write. Returns the committed revision, or Error with the revision another writer committed.
@@ -4475,7 +4518,7 @@ module LocalStateDb =
         =
         task {
             try
-                let! committed = applyStatusIncrementalCore dbPath (Some expectedRevision) None newGraceStatus newDirectoryVersions differences
+                let! committed = applyStatusIncrementalCore None dbPath (Some expectedRevision) None newGraceStatus newDirectoryVersions differences
                 return Ok committed
             with LocalStatusRevisionMovedException(_, actual) ->
                 return Error actual

@@ -24149,6 +24149,69 @@ module WatchTests =
         ({ ReferenceId = referenceId; Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint; Decision = None }
         : Watch.CurrentBranchMaterializationCoordinatorOutcome)
 
+    /// A stopped Save supersedes earlier events, including another client's Save, but never a later one.
+    [<TestCase(1, false, false, "exact");
+      TestCase(2, false, false, "exact");
+      TestCase(2, true, false, "exact");
+      TestCase(2, false, true, "exact");
+      TestCase(2, false, false, "id");
+      TestCase(2, false, false, "sha");
+      TestCase(2, false, false, "blake")>]
+    [<Category("StoppedSave")>]
+    let ``replay starts after the last exact stopped Save`` (count: int, before: bool, after: bool, identity: string) =
+        task {
+            let last = replayEvent "last" 2
+            let root = last.Reference
+
+            let boundary =
+                { replayBoundary "old" with
+                    DirectoryId = if identity = "id" then Guid.NewGuid() else root.DirectoryId
+                    Sha256Hash = if identity = "sha" then "different" else root.Sha256Hash
+                    Blake3Hash = if identity = "blake" then "different" else root.Blake3Hash
+                }
+
+            let events =
+                [|
+                    if before then
+                        replayEvent "before" 3
+                    if count = 2 then
+                        replayEvent "first" 1
+                    last
+                    if after then
+                        replayEvent "after" 4
+                |]
+
+            let processed = ResizeArray<string>()
+            let mutable cursor = boundary.EventCursor
+            use gate = new SemaphoreSlim(1, 1)
+
+            let clients: Watch.CurrentBranchReferenceReplayClients =
+                {
+                    ReadBoundary = fun () -> Task.FromResult(Some boundary)
+                    ResolveMissingBoundary = fun _ -> Task.FromResult(None)
+                    Replay = fun current -> Task.FromResult(Ok(replayReturnValue current events "scan"))
+                    ProcessReference =
+                        fun payload position ->
+                            processed.Add position
+                            Task.FromResult(appliedReplayOutcome payload.ReferenceId)
+                    AcknowledgeCursor =
+                        fun current _ position _ ->
+                            cursor <- position
+                            Task.FromResult({ current with EventCursor = position })
+                }
+
+            let! result = Watch.replayCurrentBranchReferenceEventsWithClientsForWatchTests gate clients CancellationToken.None
+
+            let expected =
+                if identity <> "exact" then [| "first"; "last" |]
+                elif after then [| "after" |]
+                else [||]
+
+            Assert.That(processed.ToArray(), Is.EqualTo(expected))
+            Assert.That(cursor, Is.EqualTo("scan"))
+            Assert.That(result.AcknowledgedEventCount, Is.EqualTo(events.Length))
+        }
+
     /// #1244: a cursor-replay wake admitted by a completed SignalR registration, whose registration a disconnect replaced
     /// while the wake waited for the replay gate, calls no replay SDK; a wake from the registration after the reconnect
     /// replays.

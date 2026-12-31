@@ -7290,7 +7290,29 @@ module Watch =
                                     }
                             else
                                 let mutable currentBoundary = initialBoundary
+                                // A stopped Save already installed this root. Replaying its predecessors would overwrite newer files.
                                 let mutable eventIndex = 0
+                                let mutable validPrefix = true
+
+                                for index = 0 to replay.Events.Length - 1 do
+                                    cancellationToken.ThrowIfCancellationRequested()
+                                    let item = replay.Events[index]
+                                    let payload = item.Reference
+
+                                    validPrefix <-
+                                        validPrefix
+                                        && not (String.IsNullOrWhiteSpace item.EventCursor)
+                                        && payload.RepositoryId = initialBoundary.RepositoryId
+                                        && payload.BranchId = initialBoundary.BranchId
+
+                                    if
+                                        validPrefix
+                                        && payload.DirectoryId = initialBoundary.DirectoryId
+                                        && payload.Sha256Hash = initialBoundary.Sha256Hash
+                                        && payload.Blake3Hash = initialBoundary.Blake3Hash
+                                    then
+                                        eventIndex <- index + 1
+
                                 let mutable acknowledgedEventCount = 0
                                 let mutable responseIntervalOpen = true
 
@@ -7308,7 +7330,7 @@ module Watch =
                                                 clients.AcknowledgeCursor currentBoundary (Some replayEvent.Reference) replayEvent.EventCursor cancellationToken
 
                                             currentBoundary <- acceptedBoundary
-                                            acknowledgedEventCount <- acknowledgedEventCount + 1
+                                            acknowledgedEventCount <- eventIndex + 1
                                             eventIndex <- eventIndex + 1
                                         else
                                             responseIntervalOpen <- false
@@ -7320,7 +7342,7 @@ module Watch =
                                         {
                                             Reason = CurrentBranchReferenceReplayOutcomeReason.IntervalAcknowledged
                                             ReceivedEventCount = replay.Events.Length
-                                            AcknowledgedEventCount = acknowledgedEventCount
+                                            AcknowledgedEventCount = replay.Events.Length
                                             ScannedThroughAcknowledged = true
                                         }
                                 else
