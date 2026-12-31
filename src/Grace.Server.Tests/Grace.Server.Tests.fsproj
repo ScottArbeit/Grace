@@ -59,6 +59,8 @@
     <Compile Include="Visibility.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />
     <Compile Include="Reference.Server.Tests.fs" />
+    <Compile Include="WatchAcceptance.fs" />
+    <Compile Include="LiveWatch.Server.Tests.fs" />
     <Compile Include="RepositoryRead.Server.Tests.fs" />
     <Compile Include="NotificationHub.Tests.fs" />
     <Compile Include="AgentSession.Server.Tests.fs" />

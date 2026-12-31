@@ -1889,6 +1889,9 @@ module Branch =
                                                         watchRoot
                                                 with
                                                 | Error error -> return Error error
+                                                | Ok(returnValue, None) ->
+                                                    Grace.CLI.WatchSession.referenceFromWatchForTests referenceId watchRootId
+                                                    return Ok returnValue
                                                 | Ok(returnValue, _) -> return Ok returnValue
                                             }
                                         | Some outcome ->
