@@ -74,6 +74,116 @@ module PromotionSet =
                 return Some(found.ReferenceId, found.DirectoryId, found.CreatedAt)
         }
 
+    /// Re-read a newer installed Promotion and verify its set committed before using its root.
+    let private selectInstalledPromotion (promotionSetDto: PromotionSetDto) correlationId found slot (usable: ReferenceDto -> Task<bool>) =
+        selectCurrentPromotion promotionSetDto found slot (fun id ->
+            task {
+                let reference = Reference.CreateActorProxy id promotionSetDto.RepositoryId correlationId
+                let! current = reference.Get correlationId
+                let! confirmed = usable current
+                return if confirmed then current else ReferenceDto.Default
+            })
+
+    /// The root a PromotionSet builds on when its receiving Branch has no Promotion of its own.
+    let private inheritedRoot (branchDto: Grace.Types.Branch.BranchDto) =
+        if branchDto.BasedOn.ReferenceId <> ReferenceId.Empty then
+            branchDto.BasedOn.DirectoryId
+        else
+            branchDto.LatestReference.DirectoryId
+
+    /// Reads the Promotion this PromotionSet must be computed against, with its root and creation time. None means the
+    /// installed Promotion can't be used by this set.
+    let private readCurrentTerminalPromotion (promotionSetDto: PromotionSetDto) correlationId =
+        task {
+            let repositoryId = promotionSetDto.RepositoryId
+            let branchId = promotionSetDto.TargetBranchId
+            let outcome = Grace.Actors.Branch.readPromotionSetOutcome repositoryId correlationId
+
+            let usable reference =
+                if
+                    isNotDeletedReference reference
+                    && terminalPromotionVisibleToPromotionSet promotionSetDto reference
+                then
+                    Grace.Actors.Branch.isProjectablePromotion outcome reference
+                else
+                    Task.FromResult false
+
+            let! queried = findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
+            let branch = Branch.CreateActorProxy branchId repositoryId correlationId
+            let! slot = branch.GetLatestPromotion correlationId
+
+            if queried.IsNone && slot.ReferenceId = ReferenceId.Empty then
+                let! dto = branch.Get correlationId
+
+                if dto.LatestPromotion.ReferenceId = ReferenceId.Empty then
+                    return Some(ReferenceId.Empty, inheritedRoot dto, Instant.MinValue)
+                else
+                    return! selectInstalledPromotion promotionSetDto correlationId ReferenceDto.Default dto.LatestPromotion usable
+            else
+                return! selectInstalledPromotion promotionSetDto correlationId (Option.defaultValue ReferenceDto.Default queried) slot usable
+        }
+
+    /// Reports whether the steps were computed against this Promotion. With no installed Promotion, the first step must
+    /// also have been computed against the inherited root.
+    let internal stepsMatchBase (promotionSetDto: PromotionSetDto) (id: ReferenceId) (root: DirectoryVersionId) =
+        promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some id
+        && (id <> ReferenceId.Empty
+            || (promotionSetDto.Steps
+                |> List.sortBy (fun s -> s.Order)
+                |> List.tryHead
+                |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = root)))
+
+    /// Reports whether Apply would have to recompute these steps because the receiving Branch has moved. None means there
+    /// is no answer: the set was applied or deleted, its latest computation didn't succeed, its last save has an unknown
+    /// outcome, or its installed Promotion can't be used. A failed or blocked computation keeps the earlier steps, but the
+    /// saved Promotion can belong to the attempt that failed.
+    ///
+    /// The Branch grain already keeps the Promotion that most sets build on, so this usually reads only memory. A private
+    /// contributor-owned set can also build on its creator's private Promotions. The Branch doesn't keep those that came
+    /// from a PromotionSet, so that set needs the same query as Apply.
+    let internal readStepsOutOfDate (promotionSetDto: PromotionSetDto) correlationId =
+        task {
+            let hasComputedSteps =
+                promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
+                && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId.IsSome
+                && promotionSetDto.Status <> PromotionSetStatus.Succeeded
+                && promotionSetDto.DeletedAt.IsNone
+
+            // An old notification may have replaced the Succeeded status. The outcome comes from the Applied event, and
+            // reading it doesn't wait for a running Apply.
+            let! outcome =
+                if hasComputedSteps then
+                    (Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetDto.PromotionSetId promotionSetDto.RepositoryId correlationId)
+                        .GetOutcome
+                        correlationId
+                else
+                    Task.FromResult Option.None
+
+            match outcome with
+            | Some { AppliedReferenceId = Option.None } when
+                promotionSetDto.Visibility = ResourceVisibility.Private
+                && promotionSetDto.Ownership = ResourceOwnership.ContributorOwned
+                ->
+                let! current = readCurrentTerminalPromotion promotionSetDto correlationId
+
+                return
+                    current
+                    |> Option.map (fun (id, root, _) -> not (stepsMatchBase promotionSetDto id root))
+            | Some { AppliedReferenceId = Option.None } ->
+                let! branchDto = (Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId correlationId).Get correlationId
+                let latest = branchDto.LatestPromotion
+
+                // A Branch can install a direct private Promotion that Apply doesn't let this set build on.
+                if
+                    latest.ReferenceId <> ReferenceId.Empty
+                    && not (terminalPromotionVisibleToPromotionSet promotionSetDto latest)
+                then
+                    return Option.None
+                else
+                    return Some(not (stepsMatchBase promotionSetDto latest.ReferenceId (inheritedRoot branchDto)))
+            | _ -> return Option.None
+        }
+
     /// Immutable inputs to the failed comparison. Earlier successful steps may have advanced the accumulated root.
     type BlockedInputs = { Base: DirectoryVersionId; Accumulated: DirectoryVersionId; Incoming: DirectoryVersionId }
 
@@ -942,51 +1052,7 @@ module PromotionSet =
             )
 
         /// Returns current terminal promotion data from the PromotionSet actor state or related storage.
-        member private this.GetCurrentTerminalPromotion() =
-            task {
-                let repositoryId = promotionSetDto.RepositoryId
-                let branchId = promotionSetDto.TargetBranchId
-                let outcome = Grace.Actors.Branch.readPromotionSetOutcome repositoryId this.correlationId
-
-                let usable reference =
-                    if
-                        isNotDeletedReference reference
-                        && terminalPromotionVisibleToPromotionSet promotionSetDto reference
-                    then
-                        Grace.Actors.Branch.isProjectablePromotion outcome reference
-                    else
-                        Task.FromResult false
-
-                let! queried = findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
-                let branch = Branch.CreateActorProxy branchId repositoryId this.correlationId
-                let! slot = branch.GetLatestPromotion this.correlationId
-
-                if queried.IsNone && slot.ReferenceId = ReferenceId.Empty then
-                    let! dto = branch.Get this.correlationId
-
-                    if dto.LatestPromotion.ReferenceId = ReferenceId.Empty then
-                        let root =
-                            if dto.BasedOn.ReferenceId <> ReferenceId.Empty then
-                                dto.BasedOn.DirectoryId
-                            else
-                                dto.LatestReference.DirectoryId
-
-                        return Some(ReferenceId.Empty, root, Instant.MinValue)
-                    else
-                        return! this.SelectInstalledPromotion(ReferenceDto.Default, dto.LatestPromotion, usable)
-                else
-                    return! this.SelectInstalledPromotion(Option.defaultValue ReferenceDto.Default queried, slot, usable)
-            }
-
-        /// Re-read a newer installed Promotion and verify its set committed before using its root.
-        member private this.SelectInstalledPromotion(found, slot, usable: ReferenceDto -> Task<bool>) =
-            selectCurrentPromotion promotionSetDto found slot (fun id ->
-                task {
-                    let reference = Reference.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId
-                    let! current = reference.Get this.correlationId
-                    let! confirmed = usable current
-                    return if confirmed then current else ReferenceDto.Default
-                })
+        member private this.GetCurrentTerminalPromotion() = readCurrentTerminalPromotion promotionSetDto this.correlationId
 
         /// Returns conflict resolution policy data from the PromotionSet actor state or related storage.
         member private this.GetConflictResolutionPolicy() =
@@ -2930,14 +2996,8 @@ module PromotionSet =
                                     )
             }
 
-        /// Compare the inherited root as well when there is no installed Promotion.
-        member private _.MatchesBase(id, root) =
-            promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some id
-            && (id <> ReferenceId.Empty
-                || (promotionSetDto.Steps
-                    |> List.sortBy (fun s -> s.Order)
-                    |> List.tryHead
-                    |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = root)))
+        /// Compares the current steps with a Promotion, or with the inherited root when no Promotion is installed.
+        member private _.MatchesBase(id, root) = stepsMatchBase promotionSetDto id root
 
         /// Only this attempt may commit. If the Branch times out, drain an already started callback before releasing the set.
         member private this.PublishTerminal(terminal: ReferenceDto, expected, root, metadata: EventMetadata) =

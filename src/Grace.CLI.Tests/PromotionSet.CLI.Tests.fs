@@ -408,10 +408,19 @@ module PromotionSetCommandTests =
         AnsiConsole.Console <- AnsiConsole.Create(settings)
 
     /// Runs conflicts show against a supplied PromotionSet and returns exit code, output, and artifact lookup count.
-    let private runConflictsShow (outputFormat: string) (promotionSet: PromotionSetDto) =
+    /// `stepsOutOfDate` is the server's answer. The SDK delivers it as a JsonElement.
+    let private runConflictsShowWith (stepsOutOfDate: bool option) (outputFormat: string) (promotionSet: PromotionSetDto) =
         let mutable artifactLookups = 0
 
-        let getPromotionSet _ _ _ = Task.FromResult(Ok(GraceReturnValue.Create promotionSet "corr"))
+        let getPromotionSet _ _ _ =
+            let response = GraceReturnValue.Create promotionSet "corr"
+
+            stepsOutOfDate
+            |> Option.iter (fun value ->
+                response.enhance ("StepsOutOfDate", JsonSerializer.SerializeToElement value)
+                |> ignore)
+
+            Task.FromResult(Ok response)
 
         let getArtifactDownloadUri _ (artifactId: ArtifactId) =
             artifactLookups <- artifactLookups + 1
@@ -449,6 +458,9 @@ module PromotionSetCommandTests =
         finally
             Console.SetOut(originalOut)
             setAnsiConsoleOutput originalOut
+
+    /// Runs conflicts show for a PromotionSet whose steps are current.
+    let private runConflictsShow = runConflictsShowWith (Some false)
 
     /// A continuation must use the first block even when the step and computation counter repeat.
     [<Test>]
@@ -666,6 +678,152 @@ module PromotionSetCommandTests =
 
         output |> should not' (contain "blocked")
         artifactLookups |> should equal 0
+
+    /// A computed PromotionSet with one step and no conflicts.
+    let private computedPromotionSet =
+        { PromotionSetDto.Default with
+            PromotionSetId = Guid.NewGuid()
+            Steps = [ step 0 StepConflictStatus.NoConflicts Option.None ]
+            StepsComputationStatus = StepsComputationStatus.Computed
+            StepsComputationAttempt = 1
+        }
+
+    /// Out-of-date or unchecked steps must not be described as current.
+    [<TestCase(true, "These steps are out of date.")>]
+    [<TestCase(false, "Grace couldn't check whether these steps are out of date.")>]
+    let ``conflicts show does not call steps current when they are out of date or unchecked`` (isOutOfDate: bool, expected: string) =
+        let answer = if isOutOfDate then Some true else Option.None
+        let exitCode, output, _ = runConflictsShowWith answer "Normal" computedPromotionSet
+        exitCode |> should equal 0
+        output |> should contain expected
+        output |> should contain "No conflicts found on the saved PromotionSet steps."
+        output |> should not' (contain "on the current PromotionSet steps")
+
+    /// A failed computation leaves the earlier steps in place, so only an answer from the server makes them current.
+    [<Test>]
+    let ``conflicts show calls steps saved after a failed computation`` () =
+        let failed = { computedPromotionSet with Status = PromotionSetStatus.Failed; StepsComputationStatus = StepsComputationStatus.ComputeFailed }
+        let exitCode, output, _ = runConflictsShowWith Option.None "Normal" failed
+        exitCode |> should equal 0
+        output |> should contain "No conflicts found on the saved PromotionSet steps."
+
+    /// The list marks only the sets that are out of date, and its result stays the same.
+    [<Test>]
+    let ``promotion-set list marks out-of-date sets in the table only`` () =
+        let items =
+            [ Some true; Some false; Option.None ]
+            |> List.map (fun answer -> { computedPromotionSet with PromotionSetId = Guid.NewGuid(); Status = PromotionSetStatus.Ready }, answer)
+
+        let queue = { PromotionQueue.Default with TargetBranchId = Guid.NewGuid(); PromotionSetIds = items |> List.map (fun (set, _) -> set.PromotionSetId) }
+
+        /// Returns each PromotionSet with the server's answer.
+        let getPromotionSet (parameters: Parameters.PromotionSet.GetPromotionSetParameters) =
+            let set, answer =
+                items
+                |> List.find (fun (set, _) -> string set.PromotionSetId = parameters.PromotionSetId)
+
+            let response = GraceReturnValue.Create set "corr"
+
+            answer
+            |> Option.iter (fun value ->
+                response.enhance ("StepsOutOfDate", JsonSerializer.SerializeToElement value)
+                |> ignore)
+
+            Task.FromResult(Ok response)
+
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds [| "promotion-set"; "list"; "--branch"; string queue.TargetBranchId |])
+
+        use writer = new StringWriter()
+        let originalOut = Console.Out
+
+        let result =
+            try
+                setAnsiConsoleOutput writer
+                AnsiConsole.Console.Profile.Width <- 400
+
+                (PromotionSetCommand.listPromotionSetsWith
+                    (fun _ -> failwith "unexpected Branch lookup")
+                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create queue "corr")))
+                    getPromotionSet
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+            finally
+                setAnsiConsoleOutput originalOut
+
+        match result with
+        | Error error -> Assert.Fail error.Error
+        | Ok value ->
+            let expected: (PromotionSetDto * Grace.Types.Webhooks.PromotionSetApprovalSummary option) list =
+                items |> List.map (fun (set, _) -> set, Option.None)
+
+            serialize value.ReturnValue |> should equal (serialize expected)
+            value.Properties.Count |> should equal 0
+
+        let lines = writer.ToString().Split('\n')
+
+        for set, answer in items do
+            let row = lines |> Array.find (fun line -> line.Contains(string set.PromotionSetId))
+
+            Assert.That(row.Contains "Ready (out of date)", Is.EqualTo((answer = Some true)), row)
+
+    /// promotion-set get says when the computed steps can't be trusted as current, and stays quiet otherwise.
+    [<Test>]
+    let ``promotion-set get warns about out-of-date and unchecked steps only`` () =
+        let applied = { computedPromotionSet with Status = PromotionSetStatus.Succeeded }
+
+        for promotionSet, answer, expected in
+            [
+                computedPromotionSet, Some true, Some "These steps are out of date."
+                computedPromotionSet, Option.None, Some "Grace couldn't check whether these steps are out of date."
+                computedPromotionSet, Some false, Option.None
+                applied, Option.None, Option.None
+            ] do
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    withIds
+                        [|
+                            "promotion-set"
+                            "get"
+                            "--promotion-set"
+                            string promotionSet.PromotionSetId
+                        |]
+                )
+
+            let response = GraceReturnValue.Create promotionSet "corr"
+
+            answer
+            |> Option.iter (fun value ->
+                response.enhance ("StepsOutOfDate", JsonSerializer.SerializeToElement value)
+                |> ignore)
+
+            use writer = new StringWriter()
+            let originalOut = Console.Out
+
+            try
+                setAnsiConsoleOutput writer
+                AnsiConsole.Console.Profile.Width <- 400
+                PromotionSetCommand.renderPromotionSetWithApprovalSummary parseResult promotionSet response.Properties
+            finally
+                setAnsiConsoleOutput originalOut
+
+            match expected with
+            | Some warning -> writer.ToString() |> should contain warning
+            | Option.None -> writer.ToString() |> should not' (contain "out of date")
+
+    /// Scripts read the answer from the return value Properties. A missing answer stays missing.
+    [<Test>]
+    let ``conflicts show passes the out-of-date answer to JSON output`` () =
+        for answer in [ Some true; Some false; Option.None ] do
+            let _, output, _ = runConflictsShowWith answer "Json" computedPromotionSet
+            use document = JsonDocument.Parse output
+
+            let actual =
+                document.RootElement.GetProperty("Properties").EnumerateArray()
+                |> Seq.tryFind (fun item -> item.GetProperty("Key").GetString() = "StepsOutOfDate")
+                |> Option.map (fun item -> item.GetProperty("Value").GetBoolean())
+
+            actual |> should equal answer
 
     /// Verifies that JSON output for a blocked PromotionSet keeps its existing shape and adds no console text.
     [<Test>]

@@ -518,6 +518,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     let referenceIds = ConcurrentDictionary<ReferenceId, GrainId>()
 
     let references = ConcurrentQueue<ReferenceDto>()
+    let privatePromotions = ConcurrentQueue<ReferenceDto>()
     let marks = ConcurrentQueue<string * bool>()
     let branchCorrelations = ConcurrentQueue<string * string * string>()
     let branchReads = ConcurrentQueue<string>()
@@ -653,6 +654,19 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Give each input its own Promotion and file on the original Branch tree.
     member val InputCount = 1 with get, set
     member _.Versions = versions
+
+    /// Sets queued behind the applied set, in order, instead of OtherSetId. Each stored set gets its own file and the
+    /// extra events. A set with None was never stored. Set Overlap as well, so that Recompute can merge real trees.
+    member val WaitingSets: (PromotionSetId * PromotionSetEventType list option) list = [] with get, set
+
+    /// Add a private contributor-owned Promotion that the Branch and PromotionSet queries return with its creator.
+    member _.AddPrivatePromotion(creator: UserId) =
+        let reference =
+            { (promotion 15L []) with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned; CreatorUserId = Some creator }
+
+        privatePromotions.Enqueue reference
+        references.Enqueue reference
+
     member val BeforeTerminalReply: Guid -> Task = (fun _ -> Task.CompletedTask) with get, set
     member val Publishing = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     member _.Storage = silo.Storage
@@ -763,6 +777,15 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
     /// Snapshot all committed events, including any recompute after Applied.
     member _.SetHistory() = serialize (storedSetEvents ())
+
+    /// All committed events of one stored set.
+    member _.History(setId: PromotionSetId) =
+        silo.Storage.Stored<List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(silo.GrainFactory.GetGrain<IPromotionSetActor>(setId).GetGrainId())
+        |> Option.map (Seq.map (fun e -> e.Event) >> Seq.toList)
+        |> Option.defaultValue []
+
+    /// The grain of any PromotionSet in this silo.
+    member _.SetGrainId(setId: PromotionSetId) = silo.GrainFactory.GetGrain<IPromotionSetActor>(setId).GetGrainId()
 
     /// The Applied events the applied set stored.
     member _.AppliedEvents() =
@@ -917,38 +940,43 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             /// Store a Ready PromotionSet computed against `terminalId`. Overlapping sets each get their own step.
             let seedReadySet grainId (setId: PromotionSetId) terminalId =
+                /// Steps whose inputs each add their own file to the original Branch tree.
+                let separateFiles (paths: string list) =
+                    [
+                        for index, path in List.indexed paths do
+                            let source = { (promotion 12L [ ReferenceLinkType.BasedOn earlierTerminal.ReferenceId ]) with BranchId = Guid.NewGuid() }
+                            inputs[source.ReferenceId] <- source
+
+                            let root =
+                                DirectoryVersion(
+                                    DirectoryVersionId = source.DirectoryId,
+                                    RepositoryId = repositoryId,
+                                    RelativePath = Grace.Shared.Constants.RootDirectoryPath
+                                )
+
+                            root.Files.Add(trees[0].DirectoryVersion.Files[0])
+                            root.Files.Add(FileVersion(RelativePath = path, Sha256Hash = $"sha-{path}", Blake3Hash = PublicationFiles.digest path))
+                            versions[source.DirectoryId] <- { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
+
+                            yield
+                                { step with
+                                    Order = index
+                                    StepId = Guid.NewGuid()
+                                    OriginalPromotion =
+                                        { BranchId = source.BranchId; ReferenceId = source.ReferenceId; DirectoryVersionId = source.DirectoryId }
+                                    OriginalBaseDirectoryVersionId = roots[0]
+                                    ComputedAgainstBaseDirectoryVersionId = roots[0]
+                                    AppliedDirectoryVersionId = source.DirectoryId
+                                }
+                    ]
+
                 let steps =
                     if not this.Overlap then
                         steps
                     elif this.InputCount > 1 && setId = appliedSetId then
-                        [
-                            for index in 1 .. this.InputCount do
-                                let source = { (promotion 12L [ ReferenceLinkType.BasedOn earlierTerminal.ReferenceId ]) with BranchId = Guid.NewGuid() }
-                                inputs[source.ReferenceId] <- source
-
-                                let root =
-                                    DirectoryVersion(
-                                        DirectoryVersionId = source.DirectoryId,
-                                        RepositoryId = repositoryId,
-                                        RelativePath = Grace.Shared.Constants.RootDirectoryPath
-                                    )
-
-                                let path = $"input-{index}.txt"
-                                root.Files.Add(trees[0].DirectoryVersion.Files[0])
-                                root.Files.Add(FileVersion(RelativePath = path, Sha256Hash = $"sha-{path}", Blake3Hash = PublicationFiles.digest path))
-                                versions[source.DirectoryId] <- { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
-
-                                yield
-                                    { step with
-                                        Order = index - 1
-                                        StepId = Guid.NewGuid()
-                                        OriginalPromotion =
-                                            { BranchId = source.BranchId; ReferenceId = source.ReferenceId; DirectoryVersionId = source.DirectoryId }
-                                        OriginalBaseDirectoryVersionId = roots[0]
-                                        ComputedAgainstBaseDirectoryVersionId = roots[0]
-                                        AppliedDirectoryVersionId = source.DirectoryId
-                                    }
-                        ]
+                        separateFiles [ for index in 1 .. this.InputCount -> $"input-{index}.txt" ]
+                    elif this.WaitingSets |> List.exists (fun (id, _) -> id = setId) then
+                        separateFiles [ $"{setId}.txt" ]
                     else
                         let root = if setId = appliedSetId then roots[1] else roots[2]
 
@@ -983,11 +1011,18 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                 )
                             )
                             setEvent (PromotionSetEventType.StepsUpdated(steps, terminalId))
+                            for id, events in this.WaitingSets do
+                                if id = setId then
+                                    yield! events |> Option.defaultValue [] |> List.map setEvent
                         ]
                     )
                 )
 
             seedReadySet appliedSetGrainId appliedSetId earlierTerminal.ReferenceId
+
+            for id, events in this.WaitingSets do
+                if events.IsSome then
+                    seedReadySet (this.SetGrainId id) id earlierTerminal.ReferenceId
 
             if defaultArg twoSilos false then
                 seedReadySet this.OtherGrainId otherSetId earlierTerminal.ReferenceId
@@ -1016,7 +1051,10 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                 [
                                     seed (Initialized(branchId, String.replicate 64 "a"))
                                     seed (PromotionSetEnqueued appliedSetId)
-                                    seed (PromotionSetEnqueued otherSetId)
+                                    if this.WaitingSets.IsEmpty then
+                                        seed (PromotionSetEnqueued otherSetId)
+                                    for id, _ in this.WaitingSets do
+                                        seed (PromotionSetEnqueued id)
                                 ]
                             )
                         )
@@ -1025,6 +1063,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             let isBranch (id: GrainId) = id = branchGrainId
             let isAppliedSet (id: GrainId) = id = appliedSetGrainId
+            let waitingGrains = this.WaitingSets |> List.map (fst >> this.SetGrainId)
 
             InProcessSilo.Outgoing <-
                 Func<_, _>(fun context ->
@@ -1093,7 +1132,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             this.ApplyCalls.Enqueue((context.Request.GetArgument(1) :?> EventMetadata).Principal)
 
                         if
-                            (isAppliedSet context.TargetId || context.TargetId = this.OtherGrainId)
+                            (isAppliedSet context.TargetId
+                             || context.TargetId = this.OtherGrainId
+                             || List.contains context.TargetId waitingGrains)
                             && context.MethodName = "Recompute"
                         then
                             this.Notifications.Enqueue context.TargetId
@@ -1295,7 +1336,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif
                     grainInterface = typeof<IPromotionSetActor>
-                    && (key = appliedSetId || key = otherSetId)
+                    && (key = appliedSetId
+                        || key = otherSetId
+                        || this.WaitingSets |> List.exists (fun (id, _) -> id = key))
                 then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor> && key = earlierSetId then
@@ -1425,7 +1468,24 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     elif query.QueryText.Contains("@parentBranchId") then
                         [ Array.empty ]
                     else
-                        RecordedReferenceStorage.answer (references.ToArray()) query options)
+                        let pages = RecordedReferenceStorage.answer (references.ToArray()) query options
+
+                        // Stored rows leave out who may see a Reference. Add that for AddPromotion's private Promotions.
+                        for row in Seq.concat pages do
+                            match row with
+                            | :? Grace.Actors.Services.ReferenceEventValue as value ->
+                                let created = value.State[0]
+
+                                for reference in privatePromotions do
+                                    match created.Event with
+                                    | ReferenceEventType.Created(id, _, _, _, _, _, _, _, _, _, _, _) when id = reference.ReferenceId ->
+                                        created.Metadata.Properties["InheritedVisibility"] <- "Private"
+                                        created.Metadata.Properties["InheritedOwnership"] <- "ContributorOwned"
+                                        created.Metadata.Properties["InheritedCreatorUserId"] <- string reference.CreatorUserId.Value
+                                    | _ -> ()
+                            | _ -> ()
+
+                        pages)
 
             let previousProvider = Grace.Actors.Context.actorStateStorageProvider
             let previousContainer = Grace.Actors.Context.cosmosContainer
@@ -1588,6 +1648,7 @@ type BranchMarkForRecomputeSiloTests() =
                                 match context.Request.Path.Value.ToLowerInvariant() with
                                 | "/promotion-set/apply" -> Grace.Server.PromotionSet.Apply
                                 | "/promotion-set/recompute" -> Grace.Server.PromotionSet.Recompute
+                                | "/promotion-set/get" -> Grace.Server.PromotionSet.Get
                                 | "/branch/get" -> Grace.Server.Branch.Get
                                 | "/directory/get" -> Grace.Server.DirectoryVersion.Get
                                 | other -> failwith other
@@ -1612,6 +1673,47 @@ type BranchMarkForRecomputeSiloTests() =
                 Grace.Server.ApplicationContext.loggerFactory <- previousLogger
                 Grace.SDK.Auth.clearTokenProvider ()
                 Environment.SetEnvironmentVariable(key, previous)
+        }
+
+    /// Queue `sets` behind the applied set and serve the PromotionSet routes. `twoSilos` stays off, so counts are exact.
+    let runWaiting sets (body: Fixture -> Task) =
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+        fixture.Overlap <- true
+        fixture.WaitingSets <- sets
+        fixture.Run(TimeSpan.FromSeconds 30., gateLimit, applyCorrelation, (fun fixture -> serve fixture (fun () -> body fixture)))
+
+    /// Deliver the notification that the receiving Branch advanced. The same correlation models a redelivery.
+    let notifyAdvance (fixture: Fixture) correlation =
+        Grace.Server.Notification.Subscriber.triggerQueuedPromotionSetRecompute fixture.RepositoryId fixture.BranchId "Target branch advanced." correlation
+
+    /// The sets recomputed or cleaned up since the last call, in order.
+    let recomputed (fixture: Fixture) =
+        let sets = fixture.Notifications.ToArray() |> Array.map (fun grain -> grain.GetGuidKey())
+
+        fixture.Notifications.Clear()
+        sets
+
+    /// Read one PromotionSet through its route and return the optional StepsOutOfDate answer.
+    let readStepsOutOfDate (fixture: Fixture) (setId: PromotionSetId) =
+        task {
+            let! result =
+                Grace.SDK.PromotionSet.Get(
+                    PromotionSet.GetPromotionSetParameters(
+                        RepositoryId = string fixture.RepositoryId,
+                        PromotionSetId = string setId,
+                        CorrelationId = string (Guid.NewGuid())
+                    )
+                )
+
+            match result with
+            | Error error -> return failwith (serialize error)
+            | Ok response ->
+                Assert.That(response.ReturnValue.PromotionSetId, Is.EqualTo setId)
+
+                return
+                    match response.Properties.TryGetValue "StepsOutOfDate" with
+                    | true, answer -> Some(serialize answer)
+                    | _ -> Option.None
         }
 
     /// A private set must look missing even while its creator is applying it. The offline publisher then fails.
@@ -2794,6 +2896,345 @@ type BranchMarkForRecomputeSiloTests() =
                 Assert.That(events |> Seq.filter (fun e -> e.Event = PromotionSetDequeued a) |> Seq.length, Is.EqualTo(1))
 
                 Assert.That(fixture.Queued(), Is.EqualTo([ b ]))
+            })
+
+    /// Each Branch advance recomputes one set. The others say they are out of date until Apply recomputes them.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.BranchAdvanceRecomputesOnlyTheFirstWaitingSet() =
+        let b, c, d = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+        runWaiting [ b, Some []; c, Some []; d, Some [] ] (fun fixture ->
+            task {
+                let! before = readStepsOutOfDate fixture d
+                Assert.That(before, Is.EqualTo(Some "false"), "Computed against the current Promotion.")
+                let! applied = fixture.Apply()
+                value applied |> ignore
+                let later = [ c; d ] |> List.map fixture.History
+                do! notifyAdvance fixture "notify"
+                Assert.That(recomputed fixture, Is.EqualTo([| b |]))
+                let history = fixture.History b
+
+                match List.last history with
+                | StepsUpdated(_, computedAgainst) -> Assert.That(computedAgainst, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+                | other -> Assert.Fail($"B was not recomputed: {other}")
+
+                do! notifyAdvance fixture "notify"
+                do! notifyAdvance fixture "another"
+                Assert.That(recomputed fixture, Is.EqualTo([| b; b |]))
+                Assert.That(fixture.History b, Is.EqualTo history, "A repeated notification must save nothing.")
+
+                // The warm read must not query or save.
+                let! _ = readStepsOutOfDate fixture c
+                let mutable writes = 0
+                fixture.Storage.BeforeWrite <- fun _ -> writes <- writes + 1
+                let queries = fixture.Queries
+
+                for id, expected in
+                    [
+                        b, Some "false"
+                        c, Some "true"
+                        d, Some "true"
+                        fixture.AppliedSetId, Option.None
+                    ] do
+                    let! answer = readStepsOutOfDate fixture id
+                    Assert.That(answer, Is.EqualTo expected, $"Set {id}")
+
+                Assert.That(writes, Is.Zero)
+                Assert.That(fixture.Queries, Is.EqualTo queries)
+                fixture.Storage.BeforeWrite <- ignore
+                Assert.That([ c; d ] |> List.map fixture.History, Is.EqualTo later, "Later sets must not be saved.")
+
+                // C is still computed against the original Promotion, and Apply must build on A's.
+                let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy c fixture.RepositoryId "apply-c"
+                let! result = actor.Apply Option.None (EventMetadata.New "apply-c" "apply-reviewer")
+                value result |> ignore
+                let! branch = fixture.Branch("after-c").Get "after-c"
+
+                Assert.That(
+                    fixture.Versions[branch.LatestPromotion.DirectoryId].DirectoryVersion.Files
+                    |> Seq.map (fun file -> string file.RelativePath)
+                    |> Seq.sort,
+                    Is.EqualTo(Seq.sort [ "a.txt"; "keep.txt"; $"{c}.txt" ])
+                )
+
+                Assert.That(
+                    branch.LatestPromotion.Links,
+                    Does.Contain(ReferenceLinkType.BasedOn(fixture.AppliedTerminal().ReferenceId)),
+                    "Apply must recompute against the actual Branch."
+                )
+
+                let! repeat = actor.Apply Option.None (EventMetadata.New "apply-c-again" "apply-reviewer")
+                Assert.That(value repeat, Does.Contain "already applied")
+
+                Assert.That(
+                    fixture.History c
+                    |> List.filter (function
+                        | Applied _ -> true
+                        | _ -> false)
+                    |> List.length,
+                    Is.EqualTo 1
+                )
+
+                Assert.That(fixture.Queued(), Is.EqualTo([ b; d ]))
+                do! notifyAdvance fixture "after-c"
+                Assert.That(recomputed fixture, Is.EqualTo([| b |]))
+                let! again = readStepsOutOfDate fixture b
+                Assert.That(again, Is.EqualTo(Some "false"))
+            })
+
+    /// What stands at the front decides which one set is recomputed.
+    [<TestCase("Missing");
+      TestCase("Deleted");
+      TestCase("Unreadable");
+      TestCase("Applied");
+      TestCase("Blocked");
+      TestCase("Computing");
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.BranchAdvanceFindsTheFirstWaitingSet(front: string) =
+        let b, c, d = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let promotion = Guid.NewGuid()
+
+        let events =
+            match front with
+            | "Missing" -> Option.None
+            | "Deleted" -> Some [ PromotionSetEventType.LogicalDeleted(true, "test") ]
+            // An old notification replaced Succeeded, so only the Applied event shows that the set was applied.
+            | "Applied" ->
+                Some
+                    [
+                        ApplyStarted
+                        Applied promotion
+                        RecomputeStarted promotion
+                        StepsUpdated([], promotion)
+                    ]
+            | "Blocked" ->
+                Some
+                    [
+                        RecomputeStarted promotion
+                        Blocked(BinaryConflictRequiresManualOverride, Option.None)
+                    ]
+            | "Computing" -> Some [ RecomputeStarted promotion ]
+            | _ -> Some []
+
+        runWaiting [ b, events; c, Some []; d, Some [] ] (fun fixture ->
+            task {
+                let! applied = fixture.Apply()
+                value applied |> ignore
+                let untouched = fixture.History d
+                let original = fixture.History b
+
+                if front = "Unreadable" then
+                    fixture.Storage.BeforeRead <-
+                        fun grain ->
+                            if grain = fixture.SetGrainId b then
+                                failwith "PromotionSet storage is unavailable."
+
+                do! notifyAdvance fixture "notify"
+
+                let expected =
+                    match front with
+                    | "Applied" -> [| b; c |]
+                    | "Blocked"
+                    | "Computing" -> [| b |]
+                    | _ -> [| c |]
+
+                Assert.That(recomputed fixture, Is.EqualTo expected)
+                Assert.That(fixture.History d, Is.EqualTo untouched)
+
+                match front with
+                | "Blocked" -> Assert.That((fixture.History b).Length, Is.GreaterThan original.Length, "A blocked first set is recomputed.")
+                | _ -> Assert.That(fixture.History b, Is.EqualTo original)
+
+                Assert.That(fixture.Queued(), Is.EqualTo(if front = "Applied" then [ c; d ] else [ b; c; d ]))
+            })
+
+    /// An applied set behind a waiting set keeps its queue entry until the walk reaches it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AppliedSetFartherBackIsRemovedLaterWithoutApplyingAgain() =
+        let b, stuck, d = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+        runWaiting
+            [
+                b, Some []
+                stuck, Some [ ApplyStarted; Applied(Guid.NewGuid()) ]
+                d, Some []
+            ]
+            (fun fixture ->
+                task {
+                    let! applied = fixture.Apply()
+                    value applied |> ignore
+                    let history = fixture.History stuck
+                    do! notifyAdvance fixture "first"
+                    Assert.That(recomputed fixture, Is.EqualTo([| b |]))
+                    Assert.That(fixture.Queued(), Is.EqualTo([ b; stuck; d ]))
+
+                    // Someone applies the stuck set again while it is still queued.
+                    let stuckActor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy stuck fixture.RepositoryId "apply-stuck"
+                    let! repeat = stuckActor.Apply Option.None (EventMetadata.New "apply-stuck" "apply-reviewer")
+                    Assert.That(value repeat, Does.Contain "already applied")
+                    Assert.That(fixture.History stuck, Is.EqualTo history)
+                    let! unmoved = fixture.Branch("unmoved").Get "unmoved"
+                    Assert.That(unmoved.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+
+                    let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy b fixture.RepositoryId "apply-b"
+                    let! result = actor.Apply Option.None (EventMetadata.New "apply-b" "apply-reviewer")
+                    value result |> ignore
+
+                    for correlation in [ "second"; "second"; "third" ] do
+                        do! notifyAdvance fixture correlation
+                        Assert.That(fixture.Queued(), Is.EqualTo([ d ]))
+
+                    Assert.That(recomputed fixture, Is.EqualTo([| stuck; d; d; d |]))
+                    Assert.That(fixture.History stuck, Is.EqualTo history)
+                })
+
+    /// A failed recompute saves the newer Promotion next to steps that were computed against an older one. Those steps, and
+    /// the steps of a blocked set, must get no answer.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FailedOrBlockedRecomputeGetsNoAnswer() =
+        let failed, blocked = Guid.NewGuid(), Guid.NewGuid()
+
+        runWaiting
+            [
+                failed, Some []
+                blocked,
+                Some
+                    [
+                        RecomputeStarted(Guid.NewGuid())
+                        Blocked(BinaryConflictRequiresManualOverride, Option.None)
+                    ]
+            ]
+            (fun fixture ->
+                task {
+                    let! before = readStepsOutOfDate fixture failed
+                    Assert.That(before, Is.EqualTo(Some "false"), "The first computation succeeded.")
+                    let! applied = fixture.Apply()
+                    value applied |> ignore
+                    let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy failed fixture.RepositoryId "failed"
+                    let! computed = actor.Get "failed"
+
+                    // Without the submitted files, the recompute against the newer Promotion fails.
+                    fixture.Versions.TryRemove(computed.Steps[0].OriginalPromotion.DirectoryVersionId)
+                    |> ignore
+
+                    do! notifyAdvance fixture "advance"
+
+                    match List.last (fixture.History failed) with
+                    | RecomputeFailed(_, computedAgainst) -> Assert.That(computedAgainst, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+                    | other -> Assert.Fail($"The recompute did not fail: {other}")
+
+                    let! kept = actor.Get "failed"
+                    Assert.That(kept.Steps, Is.EqualTo computed.Steps, "The old steps remain.")
+
+                    let! afterFailure = readStepsOutOfDate fixture failed
+                    let! afterBlock = readStepsOutOfDate fixture blocked
+                    Assert.That((afterFailure, afterBlock) = (Option.None, Option.None), Is.True, $"Failed: %A{afterFailure}. Blocked: %A{afterBlock}.")
+                })
+
+    /// An old notification can replace the Succeeded status, but Apply never recomputes an applied set. A set whose last
+    /// save has an unknown outcome may be applied too.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AppliedOrUnknownOutcomeGetsNoAnswer() =
+        let b, stuck = Guid.NewGuid(), Guid.NewGuid()
+        let promotion = Guid.NewGuid()
+
+        runWaiting
+            [
+                b, Some []
+                stuck,
+                Some
+                    [
+                        ApplyStarted
+                        Applied promotion
+                        RecomputeStarted promotion
+                        StepsUpdated([], promotion)
+                    ]
+            ]
+            (fun fixture ->
+                task {
+                    let! applied = fixture.Apply()
+                    value applied |> ignore
+                    let! waiting = readStepsOutOfDate fixture b
+                    Assert.That(waiting, Is.EqualTo(Some "true"))
+                    let! afterApply = readStepsOutOfDate fixture stuck
+
+                    let deliver = InProcessSilo.Incoming
+
+                    InProcessSilo.Incoming <-
+                        Func<_, _>(fun context ->
+                            if context.TargetId = fixture.SetGrainId b && context.MethodName = "GetOutcome" then
+                                context.Result <- box (Option.None: PromotionSetOutcome option)
+                                Task.CompletedTask
+                            else
+                                deliver.Invoke context)
+
+                    let! unknown = readStepsOutOfDate fixture b
+                    InProcessSilo.Incoming <- deliver
+                    Assert.That((afterApply, unknown) = (Option.None, Option.None), Is.True, $"Applied: %A{afterApply}. Unknown outcome: %A{unknown}.")
+                })
+
+    /// A Branch that can't be read must not fail the PromotionSet read, or let it claim that the steps are current.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PromotionSetReadGivesNoAnswerWhenTheBranchCannotBeRead() =
+        let b = Guid.NewGuid()
+
+        runWaiting [ b, Some [] ] (fun fixture ->
+            task {
+                let deliver = InProcessSilo.Incoming
+
+                InProcessSilo.Incoming <-
+                    Func<_, _>(fun context ->
+                        if context.TargetId = fixture.BranchGrainId then
+                            Task.FromException(InvalidOperationException "Branch storage is unavailable.")
+                        else
+                            deliver.Invoke context)
+
+                let! unknown = readStepsOutOfDate fixture b
+                Assert.That(unknown, Is.EqualTo Option.None)
+                InProcessSilo.Incoming <- deliver
+                let! known = readStepsOutOfDate fixture b
+                Assert.That(known, Is.EqualTo(Some "false"))
+            })
+
+    /// A creator's private Promotion makes that creator's private sets out of date. Apply can't build any other set on it,
+    /// so those sets get no answer.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PrivatePromotionMakesOnlyItsCreatorsPrivateSetsOutOfDate() =
+        let b = Guid.NewGuid()
+
+        runWaiting [ b, Some [] ] (fun fixture ->
+            task {
+                let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy b fixture.RepositoryId "private"
+                let! stored = actor.Get "private"
+
+
+                let privateSet (creator: string) =
+                    { stored with
+                        Visibility = ResourceVisibility.Private
+                        Ownership = ResourceOwnership.ContributorOwned
+                        CreatorUserId = Some(UserId creator)
+                    }
+
+                let! before = Grace.Actors.PromotionSet.readStepsOutOfDate (privateSet "alice") "private"
+                Assert.That(before, Is.EqualTo(Some false), "No private Promotion yet.")
+
+                fixture.AddPrivatePromotion(UserId "alice")
+                do! fixture.Branch("mark").MarkForRecompute "mark"
+                let! branch = fixture.Branch("mark").Get "mark"
+                Assert.That(branch.LatestPromotion.Visibility, Is.EqualTo ResourceVisibility.Private)
+
+                for dto, expected in
+                    [
+                        privateSet "alice", Some true
+                        privateSet "bob", Option.None
+                        stored, Option.None
+                        { stored with DeletedAt = Some start }, Option.None
+                        { stored with StepsComputationStatus = StepsComputationStatus.Computing }, Option.None
+                        { stored with ComputedAgainstParentTerminalPromotionReferenceId = Option.None }, Option.None
+                    ] do
+                    let! answer = Grace.Actors.PromotionSet.readStepsOutOfDate dto "private"
+                    Assert.That(answer, Is.EqualTo expected, $"{dto.CreatorUserId} {dto.Visibility} {dto.StepsComputationStatus}")
             })
 
     /// Drive one seeded head. Failure of the first mark leaves a terminal Reference without an Applied event.
