@@ -21,9 +21,6 @@ open System.Threading.Tasks
 [<TestFixture>]
 [<NonParallelizable>]
 type ServerStartupSettings() =
-    let provider = EnvironmentVariables.GracePubSubSystem
-    let containerName = EnvironmentVariables.DiffContainerName
-
     /// The start of the line Grace Server prints about pub-sub at every start.
     let summaryStart = "Grace pub-sub: provider "
 
@@ -43,24 +40,24 @@ type ServerStartupSettings() =
         }
 
     /// Restarts the server with these settings, checks that it answers, and returns the pub-sub line from this start.
-    let restartAsync changes (context: string) =
+    let restartAsync provider containerName appData (context: string) =
         task {
             let! before = newestSummaryAsync ()
-            do! AspireTestHost.restartGraceServerWithEnvironmentAsync (hostState ()) changes $"Issue #1772 {context}"
+            do! AspireTestHost.restartGraceServerWithStartupSettingsAsync (hostState ()) provider containerName appData $"Issue #1772 {context}"
             use! health = Client.GetAsync("/healthz")
             Assert.That(health.StatusCode, Is.EqualTo HttpStatusCode.OK)
 
-            // Aspire can deliver console output shortly after the server answers.
+            // Aspire can deliver console output shortly after the server answers, and can clear older output first.
             let deadline = DateTime.UtcNow.AddSeconds 15.0
             let! first = newestSummaryAsync ()
             let mutable newest = first
 
-            while newest = before && DateTime.UtcNow < deadline do
+            while (newest.IsNone || newest = before) && DateTime.UtcNow < deadline do
                 do! Task.Delay 250
                 let! next = newestSummaryAsync ()
                 newest <- next
 
-            Assert.That(newest, Is.Not.EqualTo before, "This start printed no pub-sub line.")
+            Assert.That(newest.IsSome && newest <> before, Is.True, "This start printed no pub-sub line.")
             let line = newest.Value
             return line.Substring(line.IndexOf(summaryStart, StringComparison.Ordinal)).TrimEnd()
         }
@@ -111,14 +108,14 @@ type ServerStartupSettings() =
 
     /// Restores the settings that other tests expect.
     [<OneTimeTearDown>]
-    member _.RestoreSettingsAsync() = AspireTestHost.restartGraceServerWithEnvironmentAsync (hostState ()) [] "Issue #1772 usual settings restored"
+    member _.RestoreSettingsAsync() = AspireTestHost.restoreGraceServerStartupSettingsAsync (hostState ()) "Issue #1772 usual settings restored"
 
     /// A missing or unrecognized provider turns event publishing off, and the server still starts and says so.
     [<TestCase(null)>]
     [<TestCase("not-a-provider")>]
     member _.StartsWithoutAPubSubProvider(value: string) =
         task {
-            let! summary = restartAsync [ provider, Option.ofObj value ] "no usable pub-sub provider"
+            let! summary = restartAsync (Option.ofObj value) None None "no usable pub-sub provider"
             Assert.That(summary, Is.EqualTo "Grace pub-sub: provider UnknownPubSubProvider.")
         }
 
@@ -136,15 +133,14 @@ type ServerStartupSettings() =
             try
                 let id = typeof<Application.Startup>.Assembly.GetCustomAttribute<UserSecretsIdAttribute>().UserSecretsId
                 let secretsDirectory = Directory.CreateDirectory(Path.Combine(appData, "Microsoft", "UserSecrets", id)).FullName
-                File.WriteAllText(Path.Combine(secretsDirectory, "secrets.json"), JsonSerializer.Serialize(dict [ getConfigKey containerName, fromSecrets ]))
 
-                let! summary =
-                    restartAsync
-                        [
-                            "APPDATA", Some appData
-                            containerName, (if alsoInEnvironment then Some fromEnvironment else None)
-                        ]
-                        "configured Diff container"
+                File.WriteAllText(
+                    Path.Combine(secretsDirectory, "secrets.json"),
+                    JsonSerializer.Serialize(dict [ getConfigKey EnvironmentVariables.DiffContainerName, fromSecrets ])
+                )
+
+                let nameInEnvironment = if alsoInEnvironment then Some fromEnvironment else None
+                let! summary = restartAsync (Some "AzureServiceBus") nameInEnvironment (Some appData) "configured Diff container"
 
                 Assert.That(summary, Does.StartWith "Grace pub-sub: provider AzureServiceBus; ")
                 let! holding = containersHoldingANewDiffAsync [ fromSecrets; fromEnvironment; "diffs" ]

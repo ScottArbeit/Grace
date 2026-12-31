@@ -184,8 +184,11 @@ module AspireTestHost =
     /// restarts the server with it off or unset (Issue #1248).
     let mutable private contributorOwnedWorkEnabledAtStart = Some true
 
-    /// Environment variables that replace Grace.Server's usual ones at its next start. None leaves a variable out.
-    let mutable private environmentChangesAtStart: (string * string option) list = []
+    /// The pub-sub provider, Diff container name and APPDATA directory Grace.Server gets at its next start. None leaves one
+    /// out. Hosted runs name no Diff container, so they use Grace.Server's default (Issue #1772). A name in a developer's
+    /// own user secrets still applies unless APPDATA points elsewhere.
+    let private usualStartupSettings: string option * string option * string option = Some "AzureServiceBus", None, None
+    let mutable private startupSettings = usualStartupSettings
 
     /// Stops the active test-only description-clear listener before a subsequent test creates a fresh listener for the same run port.
     let private stopDescriptionClearPreAppendTestGate () =
@@ -2073,8 +2076,9 @@ module AspireTestHost =
 
             Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", runId)
 
-            // Grace.Server could inherit this one from the shell that runs the tests.
+            // Grace.Server could inherit these from the shell that runs the tests.
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DiffContainerName, null)
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GracePubSubSystem, null)
 
             Environment.SetEnvironmentVariable("ASPIRE_RESOURCE_MODE", "Local")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAuthority, "https://auth.grace.test")
@@ -2121,11 +2125,18 @@ module AspireTestHost =
                     match contributorOwnedWorkEnabledAtStart with
                     | Some enabled -> context.EnvironmentVariables[name] <- (if enabled then "true" else "false")
                     | None -> context.EnvironmentVariables.Remove(name) |> ignore)
-                // Leave the Diff container unnamed, so hosted tests use Grace.Server's default. A name in a developer's own
-                // user secrets still applies.
                 .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
-                    context.EnvironmentVariables.Remove(Constants.EnvironmentVariables.DiffContainerName)
-                    |> ignore)
+                    let pubSubProvider, diffContainerName, appData = startupSettings
+
+                    for name, value in
+                        [
+                            Constants.EnvironmentVariables.GracePubSubSystem, pubSubProvider
+                            Constants.EnvironmentVariables.DiffContainerName, diffContainerName
+                            "APPDATA", appData
+                        ] do
+                        match value with
+                        | Some value -> context.EnvironmentVariables[name] <- value
+                        | None -> context.EnvironmentVariables.Remove(name) |> ignore)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
@@ -2136,11 +2147,6 @@ module AspireTestHost =
                     Grace.Actors.LibraryTransfer.ExpiredWindowRepositoryIdVariable,
                     $"{libraryUploadExpiredRepositoryId:D};{libraryUploadSecondExpiredRepositoryId:D}@2;{libraryUploadPreparedAgainRepositoryId:D};{libraryUploadRejectedAfterExpiryRepositoryId:D}"
                 )
-                .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
-                    for name, value in environmentChangesAtStart do
-                        match value with
-                        | Some value -> context.EnvironmentVariables[name] <- value
-                        | None -> context.EnvironmentVariables.Remove(name) |> ignore)
             |> ignore
 
             configurePeer builder graceServerResource runId withPeer
@@ -2761,11 +2767,17 @@ module AspireTestHost =
             do! restartGraceServerAsync state restartContext
         }
 
-    /// Restarts Grace.Server with these environment variables changed, until the next call. None leaves a variable out, and
-    /// an empty list restores the usual ones.
-    let restartGraceServerWithEnvironmentAsync (state: TestHostState) (changes: (string * string option) list) (restartContext: string) =
+    /// Restarts Grace.Server with this pub-sub provider, Diff container name and APPDATA directory. None leaves one out.
+    let restartGraceServerWithStartupSettingsAsync (state: TestHostState) pubSubProvider diffContainerName appData (restartContext: string) =
         task {
-            environmentChangesAtStart <- changes
+            startupSettings <- (pubSubProvider, diffContainerName, appData)
+            do! restartGraceServerAsync state restartContext
+        }
+
+    /// Restarts Grace.Server with the settings other hosted tests expect.
+    let restoreGraceServerStartupSettingsAsync (state: TestHostState) (restartContext: string) =
+        task {
+            startupSettings <- usualStartupSettings
             do! restartGraceServerAsync state restartContext
         }
 
