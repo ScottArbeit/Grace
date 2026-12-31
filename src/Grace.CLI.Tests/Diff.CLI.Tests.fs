@@ -28,6 +28,71 @@ open System.Threading.Tasks
 [<NonParallelizable>]
 type DiffCommandTests() =
 
+    /// Drain the SDK's HTTP/1.1 request before closing the connection, even when the last chunk arrives separately.
+    let readRequest (stream: Stream) =
+        task {
+            // Latin-1 maps each byte to one character, so HTTP byte counts also work for UTF-8 JSON.
+            use reader = new StreamReader(stream, Encoding.Latin1, detectEncodingFromByteOrderMarks = false, leaveOpen = true)
+
+            /// EOF before a complete request must not trigger a successful response.
+            let readLine () =
+                task {
+                    let! line = reader.ReadLineAsync()
+
+                    if isNull line then
+                        raise (EndOfStreamException())
+
+                    return line
+                }
+
+            /// Consume exactly the declared number of bytes, including any already buffered with the headers.
+            let readBytes count =
+                task {
+                    let! read = reader.ReadBlockAsync(Array.zeroCreate<char> count, 0, count)
+
+                    if read <> count then
+                        raise (EndOfStreamException())
+                }
+
+            let mutable chunked = false
+            let mutable length = 0
+            let! firstLine = readLine ()
+            let mutable line = firstLine
+
+            while line <> "" do
+                if line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) then
+                    chunked <- line.Contains("chunked", StringComparison.OrdinalIgnoreCase)
+                elif line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) then
+                    length <- int (line.Substring("Content-Length:".Length))
+
+                let! next = readLine ()
+                line <- next
+
+            if chunked then
+                let mutable more = true
+
+                while more do
+                    let! size = readLine ()
+                    let count = Convert.ToInt32(size, 16)
+                    more <- count <> 0
+
+                    if more then
+                        do! readBytes count
+                        let! ending = readLine ()
+
+                        if ending <> "" then
+                            failwith "Expected a CRLF after the SDK request chunk."
+
+                // The empty line after any trailers completes the zero-length chunk.
+                let mutable trailers = true
+
+                while trailers do
+                    let! trailer = readLine ()
+                    trailers <- trailer <> ""
+            else
+                do! readBytes length
+        }
+
     /// Answers one request with the diff, and returns the exit code and everything the command printed.
     let runDiff (diff: DiffDto) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
@@ -37,22 +102,7 @@ type DiffCommandTests() =
             task {
                 use! client = listener.AcceptTcpClientAsync()
                 use stream = client.GetStream()
-                let received = StringBuilder()
-                let buffer = Array.zeroCreate<byte> 65536
-                let! firstRead = stream.ReadAsync buffer
-                let mutable read = firstRead
-
-                // Read the whole request before answering. The body is JSON, so it ends with a closing brace.
-                while read > 0 do
-                    received.Append(Encoding.UTF8.GetString(buffer, 0, read)) |> ignore
-
-                    let request = received.ToString().TrimEnd('\r', '\n', '0')
-
-                    if request.Contains("\r\n\r\n") && request.EndsWith('}') then
-                        read <- 0
-                    else
-                        let! nextRead = stream.ReadAsync buffer
-                        read <- nextRead
+                do! readRequest stream
 
                 let content = Encoding.UTF8.GetBytes(serialize (GraceReturnValue.Create diff "diff-command-test"))
 
