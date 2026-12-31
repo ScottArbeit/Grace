@@ -50,9 +50,7 @@ module ValidationSet =
                     state.State.Add(validationSetEvent)
                     do! state.WriteStateAsync()
 
-                    validationSet <-
-                        validationSet
-                        |> ValidationSetDto.UpdateDto validationSetEvent
+                    validationSet <- validationSet |> ValidationSetDto.UpdateDto validationSetEvent
 
                     let graceEvent = GraceEvent.ValidationSetEvent validationSetEvent
                     do! publishGraceEvent graceEvent validationSetEvent.Metadata
@@ -60,11 +58,10 @@ module ValidationSet =
                     let graceReturnValue: GraceReturnValue<string> =
                         (GraceReturnValue.Create "Validation set command succeeded." correlationId)
                             .enhance(nameof RepositoryId, validationSet.RepositoryId)
-                            .enhance (nameof ValidationSetId, validationSet.ValidationSetId)
+                            .enhance(nameof ValidationSetId, validationSet.ValidationSetId)
 
                     return Ok graceReturnValue
-                with
-                | ex ->
+                with ex ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to apply event for ValidationSetId: {ValidationSetId}.",
@@ -78,16 +75,13 @@ module ValidationSet =
                         Error(
                             (GraceError.CreateWithException ex "Failed while applying ValidationSet event." correlationId)
                                 .enhance(nameof RepositoryId, validationSet.RepositoryId)
-                                .enhance (nameof ValidationSetId, validationSet.ValidationSetId)
+                                .enhance(nameof ValidationSetId, validationSet.ValidationSetId)
                         )
             }
 
         interface IValidationSetActor with
             /// Reports whether this ValidationSet actor has persisted state.
-            member this.Exists correlationId =
-                not
-                <| validationSet.ValidationSetId.Equals(ValidationSetId.Empty)
-                |> returnTask
+            member this.Exists correlationId = not <| validationSet.ValidationSetId.Equals(ValidationSetId.Empty) |> returnTask
 
             /// Reports whether this ValidationSet actor state is marked logically deleted.
             member this.IsDeleted correlationId = validationSet.DeletedAt.IsSome |> returnTask
@@ -101,37 +95,34 @@ module ValidationSet =
                 |> returnTask
 
             /// Returns the persisted ValidationSet event stream for replay or audit.
-            member this.GetEvents correlationId =
-                state.State :> IReadOnlyList<ValidationSetEvent>
-                |> returnTask
+            member this.GetEvents correlationId = state.State :> IReadOnlyList<ValidationSetEvent> |> returnTask
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
                 /// Checks whether command validation succeeded before emitting the domain event.
                 let isValid (validationSetCommand: ValidationSetCommand) (eventMetadata: EventMetadata) =
                     task {
-                        if state.State.Exists(fun ev -> ev.Metadata.CorrelationId = eventMetadata.CorrelationId) then
+                        // Check ownership on this activation before consulting its event history.
+                        match validationSetCommand with
+                        | ValidationSetCommand.Update _
+                        | ValidationSetCommand.DeleteLogical _ when
+                            validationSet.ValidationSetId = ValidationSetId.Empty
+                            || validationSet.RepositoryId <> getRepositoryId ()
+                            ->
+                            return
+                                Error(
+                                    GraceError.Create
+                                        (ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist)
+                                        eventMetadata.CorrelationId
+                                )
+                        | _ when state.State.Exists(fun ev -> ev.Metadata.CorrelationId = eventMetadata.CorrelationId) ->
                             return Error(GraceError.Create "Duplicate correlation ID for ValidationSet command." eventMetadata.CorrelationId)
-                        else
-                            match validationSetCommand with
-                            | ValidationSetCommand.Create _ when
-                                validationSet.ValidationSetId
-                                <> ValidationSetId.Empty
-                                ->
-                                return Error(GraceError.Create "ValidationSet already exists." eventMetadata.CorrelationId)
-                            // An event saved before Create has no ValidationSetId, and it stops every read of the Repository's ValidationSets.
-                            | ValidationSetCommand.Update _
-                            | ValidationSetCommand.DeleteLogical _ when validationSet.ValidationSetId = ValidationSetId.Empty ->
-                                return
-                                    Error(
-                                        GraceError.Create
-                                            (ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist)
-                                            eventMetadata.CorrelationId
-                                    )
-                            // The caller may have read its copy before DeleteLogical.
-                            | ValidationSetCommand.Update _ when validationSet.DeletedAt.IsSome ->
-                                return Error(GraceError.Create "The ValidationSet was deleted." eventMetadata.CorrelationId)
-                            | _ -> return Ok validationSetCommand
+                        | ValidationSetCommand.Create _ when validationSet.ValidationSetId <> ValidationSetId.Empty ->
+                            return Error(GraceError.Create "ValidationSet already exists." eventMetadata.CorrelationId)
+                        // The caller may have read its copy before DeleteLogical.
+                        | ValidationSetCommand.Update _ when validationSet.DeletedAt.IsSome ->
+                            return Error(GraceError.Create "The ValidationSet was deleted." eventMetadata.CorrelationId)
+                        | _ -> return Ok validationSetCommand
                     }
 
                 /// Runs ValidationSet command decisions, applies emitted events, and persists the result.
@@ -141,7 +132,7 @@ module ValidationSet =
                             match validationSetCommand with
                             | ValidationSetCommand.Create validationSetDto -> ValidationSetEventType.Created validationSetDto
                             | ValidationSetCommand.Update validationSetDto -> ValidationSetEventType.Updated validationSetDto
-                            | ValidationSetCommand.DeleteLogical (force, deleteReason) -> ValidationSetEventType.LogicalDeleted(force, deleteReason)
+                            | ValidationSetCommand.DeleteLogical(force, deleteReason) -> ValidationSetEventType.LogicalDeleted(force, deleteReason)
 
                         let validationSetEvent: ValidationSetEvent = { Event = eventType; Metadata = eventMetadata }
                         return! this.ApplyEvent validationSetEvent

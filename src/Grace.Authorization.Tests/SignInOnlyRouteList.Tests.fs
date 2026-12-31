@@ -200,7 +200,6 @@ type SignInOnlyRouteListTests() =
                         "resolve"
                     ]
                 gaps "/queue" [ "status"; "enqueue"; "pause"; "resume"; "dequeue" ]
-                gaps "/validation-set" [ "get"; "update"; "delete" ]
                 gaps "/reminder" [ "list"; "get"; "delete"; "updateTime"; "reschedule" ]
                 gaps "/policy" [ "current"; "acknowledge" ]
             ]

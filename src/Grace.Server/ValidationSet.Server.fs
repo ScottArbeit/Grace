@@ -41,10 +41,7 @@ module ValidationSet =
         else
             let mutable parsed = Guid.Empty
 
-            if
-                Guid.TryParse(rawValidationSetId, &parsed)
-                && parsed <> Guid.Empty
-            then
+            if Guid.TryParse(rawValidationSetId, &parsed) && parsed <> Guid.Empty then
                 Ok parsed
             else
                 Error ValidationSetError.InvalidValidationSetId
@@ -77,7 +74,7 @@ module ValidationSet =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance(nameof ValidationSetId, validationSetId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
                     |> ignore
 
                     return! context |> result200Ok graceReturnValue
@@ -88,7 +85,7 @@ module ValidationSet =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance(nameof ValidationSetId, validationSetId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
                     |> ignore
 
                     return! context |> result400BadRequest graceError
@@ -98,14 +95,21 @@ module ValidationSet =
                 return! context |> result400BadRequest graceError
         }
 
-    /// Coordinates process get processing for Grace Server.
+    /// Return only the ValidationSet owned by the Repository resolved for this request.
+    let private getForRepository validationSetId repositoryId correlationId =
+        task {
+            let actorProxy = ValidationSet.CreateActorProxy validationSetId repositoryId correlationId
+            let! current = actorProxy.Get correlationId
+            return current |> Option.filter (fun dto -> dto.RepositoryId = repositoryId)
+        }
+
+    /// Reads a ValidationSet or returns the existing missing response.
     let private processGet (context: HttpContext) (parameters: GetValidationSetParameters) (validationSetId: ValidationSetId) =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
-            let actorProxy = ValidationSet.CreateActorProxy validationSetId graceIds.RepositoryId correlationId
 
-            match! actorProxy.Get correlationId with
+            match! getForRepository validationSetId graceIds.RepositoryId correlationId with
             | Some validationSet ->
                 let graceReturnValue =
                     (GraceReturnValue.Create validationSet correlationId)
@@ -114,7 +118,7 @@ module ValidationSet =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance(nameof ValidationSetId, validationSetId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return! context |> result200Ok graceReturnValue
             | None ->
@@ -236,7 +240,7 @@ module ValidationSet =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result200Ok result
                 | Error error ->
@@ -274,10 +278,8 @@ module ValidationSet =
                     |]
 
                 let validationSetId = Guid.Parse(parameters.ValidationSetId)
-                let actorProxy = ValidationSet.CreateActorProxy validationSetId graceIds.RepositoryId correlationId
-                let! currentValidationSet = actorProxy.Get correlationId
 
-                match currentValidationSet with
+                match! getForRepository validationSetId graceIds.RepositoryId correlationId with
                 | None ->
                     return!
                         context

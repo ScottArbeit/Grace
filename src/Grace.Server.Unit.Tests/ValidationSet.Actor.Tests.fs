@@ -62,16 +62,7 @@ type ValidationSetTestGrainContext() =
 
 /// What the ValidationSet actor answered to one command, and what it held and had written afterwards.
 type ValidationSetCommandOutcome =
-    {
-        Answer: string
-        AnswerCorrelationId: string
-        Exists: bool
-        IsDeleted: bool
-        TargetBranchId: Guid
-        HeldEvents: int
-        StoredEvents: int
-        Writes: int
-    }
+    { Answer: string; AnswerCorrelationId: string; Exists: bool; IsDeleted: bool; TargetBranchId: Guid; HeldEvents: int; StoredEvents: int; Writes: int }
 
 /// Sends commands to the real ValidationSet actor inside a child process of this test assembly (see
 /// Program.fs). Building the actor loads Grace.Actors' process-wide context, which reads Grace.Shared's Azure settings
@@ -106,13 +97,11 @@ module ValidationSetActorChild =
     let createdBranchId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000002697")
     let updatedBranchId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000003697")
 
+    let repositoryId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000004697")
+
     /// Builds a ValidationSet for the Branch with `branchId`.
     let private validationSet branchId =
-        { ValidationSetDto.Default with
-            ValidationSetId = validationSetId
-            RepositoryId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000004697")
-            TargetBranchId = branchId
-        }
+        { ValidationSetDto.Default with ValidationSetId = validationSetId; RepositoryId = repositoryId; TargetBranchId = branchId }
 
     /// Builds and activates the real ValidationSet actor over `state`.
     let private activateAsync (state: ValidationSetTestState) =
@@ -120,17 +109,10 @@ module ValidationSetActorChild =
             let actor = ValidationSetActor(state)
 
             typeof<Grain>
-                .GetProperty(
-                    "GrainContext",
-                    BindingFlags.Instance
-                    ||| BindingFlags.Public
-                    ||| BindingFlags.NonPublic
-                )
+                .GetProperty("GrainContext", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
                 .SetValue(actor, DispatchProxy.Create<IGrainContext, ValidationSetTestGrainContext>())
 
-            do!
-                (actor :> IGrainBase)
-                    .OnActivateAsync(CancellationToken.None)
+            do! (actor :> IGrainBase).OnActivateAsync(CancellationToken.None)
 
             return actor :> IValidationSetActor
         }
@@ -138,6 +120,8 @@ module ValidationSetActorChild =
     /// Sends one command, and records the answer and the actor's state after it.
     let private sendAsync (state: ValidationSetTestState) (actor: IValidationSetActor) (correlationId: string) (command: ValidationSetCommand) =
         task {
+            // Supply the RepositoryId that CreateActorProxy sets for a server call.
+            RequestContext.Set(nameof RepositoryId, repositoryId)
             let! result = actor.Handle command (EventMetadata.New correlationId "test")
 
             let answer, answerCorrelationId =
@@ -219,20 +203,11 @@ module ValidationSetActorChild =
 
             let outcomes =
                 match scenario with
-                | UpdateBeforeCreate ->
-                    (beforeCreateAsync (ValidationSetCommand.Update(validationSet updatedBranchId)))
-                        .GetAwaiter()
-                        .GetResult()
-                | DeleteBeforeCreate ->
-                    (beforeCreateAsync (ValidationSetCommand.DeleteLogical(false, "test")))
-                        .GetAwaiter()
-                        .GetResult()
+                | UpdateBeforeCreate -> (beforeCreateAsync (ValidationSetCommand.Update(validationSet updatedBranchId))).GetAwaiter().GetResult()
+                | DeleteBeforeCreate -> (beforeCreateAsync (ValidationSetCommand.DeleteLogical(false, "test"))).GetAwaiter().GetResult()
                 | CreateUpdateDelete -> createUpdateDeleteAsync().GetAwaiter().GetResult()
                 | StaleUpdate
-                | UpdateDeleted ->
-                    (updateAfterDeleteAsync scenario)
-                        .GetAwaiter()
-                        .GetResult()
+                | UpdateDeleted -> (updateAfterDeleteAsync scenario).GetAwaiter().GetResult()
                 | other -> failwith $"Unknown scenario {other}."
 
             Console.WriteLine(
@@ -241,8 +216,7 @@ module ValidationSetActorChild =
             )
 
             0
-        with
-        | ex ->
+        with ex ->
             Console.WriteLine($"ERROR {ex}")
             2
 
@@ -271,13 +245,9 @@ type ValidationSetActorTests() =
             then
                 startInfo.Environment.Remove(name) |> ignore
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.DebugEnvironment
-        ] <- "Local"
+        startInfo.Environment[Constants.EnvironmentVariables.DebugEnvironment] <- "Local"
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.AzureStorageConnectionString
-        ] <- "BlobEndpoint=http://127.0.0.1:9/grace-unit-tests;"
+        startInfo.Environment[Constants.EnvironmentVariables.AzureStorageConnectionString] <- "BlobEndpoint=http://127.0.0.1:9/grace-unit-tests;"
 
         use child = Diagnostics.Process.Start(startInfo)
         let standardOutput = child.StandardOutput.ReadToEndAsync()
