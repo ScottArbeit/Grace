@@ -513,6 +513,16 @@ module OptionNameCaseTests =
         Services.getValueByName<string> parseResult OptionName.Output
         |> should equal output
 
+    /// Verifies that a name declared by both the root and a command follows the parser: the root's option applies before the
+    /// command, and the command's applies after it. Here the root's `--source` requires a value and the command's doesn't.
+    /// This checks only the text of the arguments.
+    [<TestCase("--Source|--Output|authorize|grant-role", "--source|--Output|authorize|grant-role")>]
+    [<TestCase("authorize|--Source|--Output|grant-role", "authorize|--source|--Output|grant-role")>]
+    [<TestCase("authorize|grant-role|--Source|--Output|Json", "authorize|grant-role|--source|--output|Json")>]
+    let ``a name declared twice follows the option at its position`` (typed: string) (expected: string) =
+        GraceCommand.normalizeArguments (typed.Split('|')) true
+        |> should equal (expected.Split('|'))
+
     /// Verifies help still works in any case right after a true/false option. The parser never gives such an option the next
     /// option's name as its value, even when a value is required. Each command is only parsed, never run.
     [<TestCase("repository|delete|--force|--Help")>]
@@ -679,9 +689,17 @@ module JsonOutputRequestTests =
     [<TestCase("-m -o Json", true)>]
     [<TestCase("-m --select Count", true)>]
     [<TestCase("-m=-- -- --output Json", false)>]
+    [<TestCase("-dm -oJson", false)>]
+    [<TestCase("-m a --message -oJson", false)>]
+    [<TestCase("-m -O:Json", false)>]
+    [<TestCase("-dm -oJson -oJson", true)>]
+    [<TestCase("-m a --message b -oJson", true)>]
+    [<TestCase("-d -oJson", true)>]
+    [<TestCase("-m -o:Json", true)>]
     let ``message text that looks like an output option is not a Json request`` (typed: string) (expected: bool) =
         let root, _ = syntheticRoot ()
         root.Options.Add(Option<string>(OptionName.Select))
+        root.Options.Add(Option<bool>("--include-deleted", [| "-d" |]))
         let args = [| "--bogus"; yield! typed.Split(' ') |]
         let parsed = root.Parse(args)
         Assert.That(parsed.Errors, Is.Not.Empty)

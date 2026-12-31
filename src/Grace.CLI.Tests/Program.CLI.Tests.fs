@@ -2618,6 +2618,83 @@ module HelpDoesNotReadConfigTests =
             standardError |> should equal String.Empty
             received |> should equal (Some("--Output", "Json")))
 
+    /// A response file can end with an option whose value is typed after the file. That text reaches the handler as typed,
+    /// and it doesn't ask for JSON.
+    [<Test>]
+    let ``text typed after a response file can be the value of its last option`` () =
+        withTempDir (fun root ->
+            let path = Path.Combine(root, "source.rsp")
+            File.WriteAllLines(path, [| "--source" |])
+            let mutable received = None
+
+            /// Keeps the values the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(parseResult.GetValue(Common.Options.source), parseResult.GetValue(Common.Options.output))
+                0
+
+            let run (arguments: string array) = runWithCountingHandler handler [| "alias"; "list"; $"@{path}"; yield! arguments |]
+
+            let exitCode, _, standardError, handlerCalls = run [| "--Output"; "--output"; "Json" |]
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            received |> should equal (Some("--Output", "Json"))
+
+            let exitCode, standardOut, standardError, handlerCalls = run [| "-oJson"; "--bogus" |]
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "--bogus"
+            standardOut |> should contain "alias list [options]")
+
+    /// Typed option names follow the platform's case rule when the command itself comes from a response file.
+    [<Test>]
+    let ``typed option names work after a command from a response file`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+            let path = Path.Combine(root, "command.rsp")
+            File.WriteAllLines(path, [| "branch"; "get" |])
+            let mutable received = None
+
+            /// Keeps the branch name the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(Services.getValueByName<string> parseResult OptionName.BranchName)
+                0
+
+            let _, _, standardError, handlerCalls = runWithCountingHandler handler [| $"@{path}"; "--Branch-Name"; "--Force" |]
+
+            if OperatingSystem.IsWindows() then
+                handlerCalls |> should equal 1
+                received |> should equal (Some "--Force")
+            else
+                handlerCalls |> should equal 0
+                standardError |> should contain "--Branch-Name")
+
+    /// A response file that can't be read is still reported, in the format another file or the typed arguments ask for.
+    [<Test>]
+    let ``an unreadable response file is reported in the requested format`` () =
+        withTempDir (fun root ->
+            let path = Path.Combine(root, "output.rsp")
+            File.WriteAllLines(path, [| "--output"; "Json" |])
+
+            for arguments in [ [| "@missing.rsp"; $"@{path}" |]; [| "@missing.rsp"; "--output"; "Json" |] ] do
+                let _, standardOut, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; yield! arguments |]
+                handlerCalls |> should equal 0
+
+                assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+                |> should contain "missing.rsp"
+
+            let exitCode, _, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; "@missing.rsp" |]
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "missing.rsp"
+
+            // Windows still accepts the names in the file it could read, so they add no errors of their own.
+            if OperatingSystem.IsWindows() then
+                File.WriteAllLines(path, [| "--Source"; "text" |])
+                let _, _, standardError, _ = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; "@missing.rsp"; $"@{path}" |]
+                standardError |> should contain "missing.rsp"
+                standardError |> should not' (contain "--Source"))
+
     /// Text after `--` in a response file isn't an option name, so it keeps its case and doesn't ask for JSON.
     [<Test>]
     let ``response file text after the separator is unchanged`` () =

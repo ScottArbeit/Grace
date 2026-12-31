@@ -212,42 +212,55 @@ module GraceCommand =
             let groupPath = path |> List.take (path.Length - 1)
             CommandOutputContract.commandIdentity groupPath commandName
 
-    /// Parses the arguments, and also returns them with each response file (`@file`) replaced by the tokens that
-    /// System.CommandLine read from it. ParseResult.Tokens can't stand in for these: it splits `--schema=true` in two.
+    /// Replaces each response file (`@file`) with the arguments in it, and says whether every file could be read. A file that
+    /// can't be read stays as `@file`.
     ///
-    /// `normalizeNames` corrects the option names in each response file. It gets the file's tokens after the arguments that
-    /// come before the file, because those can name the command whose options apply.
-    let private parseWithExpandedArguments (normalizeNames: string array -> string array) (rootCommand: RootCommand) (args: string array) =
+    /// A command without options reads the files as the real one does, because System.CommandLine expands them before it
+    /// looks for option names. Without options it also leaves `--schema=true` whole.
+    let private expandResponseFiles (args: string array) =
+        let reader = RootCommand()
+        reader.Options.Clear()
+        reader.Directives.Clear()
         let configuration = ParserConfiguration()
         let readResponseFile = configuration.ResponseFileTokenReplacer
-        let responseFileTokens = Dictionary<string, string array>()
-
-        /// Replaces each response file read so far with its tokens.
-        let expand (arguments: string array) =
-            arguments
-            |> Array.collect (fun arg ->
-                match responseFileTokens.TryGetValue(arg) with
-                | true, tokens -> tokens
-                | _ -> [| arg |])
+        let mark = "\000"
 
         configuration.ResponseFileTokenReplacer <-
             TryReplaceToken(fun path tokens error ->
-                let replaced = readResponseFile.Invoke(path, &tokens, &error)
+                // The parser would expand `@file` again without end, so a mark comes first. No typed argument can contain it.
+                if not (readResponseFile.Invoke(path, &tokens, &error)) then
+                    tokens <- [| $"{mark}@{path}" |]
+                    error <- null
 
-                if replaced then
-                    let argument = $"@{path}"
+                true)
 
-                    let preceding = args |> Array.takeWhile (fun arg -> arg <> argument) |> expand
+        let tokens = reader.Parse(args, configuration).Tokens
 
-                    let normalized = normalizeNames (Array.append preceding (Seq.toArray tokens))
-                    let fileTokens = normalized[preceding.Length ..]
-                    responseFileTokens[argument] <- fileTokens
-                    tokens <- fileTokens
+        /// Checks if a token names a file that couldn't be read.
+        let isUnread (token: Token) = token.Value.StartsWith(mark, StringComparison.Ordinal)
 
-                replaced)
+        let expanded =
+            tokens
+            |> Seq.map (fun token -> if isUnread token then token.Value.Substring mark.Length else token.Value)
+            |> Seq.toArray
 
-        let parseResult = rootCommand.Parse(args, configuration)
-        parseResult, expand args
+        expanded, not (tokens |> Seq.exists isUnread)
+
+    /// Parses arguments that name response files, and also returns the arguments with the files expanded.
+    ///
+    /// `normalizeNames` corrects option names after the files are expanded, because a file can name the command, or end with
+    /// an option whose value is typed after it. When a file can't be read, the parser tries it again, so that it reports the
+    /// file.
+    let private parseWithResponseFiles (normalizeNames: string array -> string array) (rootCommand: RootCommand) (args: string array) =
+        let expanded, allRead = expandResponseFiles args
+        let normalized = normalizeNames expanded
+
+        let configuration = ParserConfiguration()
+
+        if allRead then
+            configuration.ResponseFileTokenReplacer <- null
+
+        rootCommand.Parse(normalized, configuration), normalized
 
     /// Defines root parser introspection request from tokens behavior for Grace CLI startup and help output.
     let private introspectionRequestFromTokens (args: string array) =
@@ -335,37 +348,115 @@ module GraceCommand =
         | RequestedJson
         | ResponseFileSelection
 
+    /// Finds the option that a name or alias belongs to. When several commands on the path declare the same name, the
+    /// innermost one's option applies, as in the parser. Only names starting with `--` can ignore case.
+    let private tryFindOption ignoreCase (options: Option list) (name: string) =
+        let comparison =
+            if ignoreCase && name.StartsWith("--", StringComparison.Ordinal) then
+                StringComparison.OrdinalIgnoreCase
+            else
+                StringComparison.Ordinal
+
+        options
+        |> List.tryFindBack (fun option ->
+            Seq.append [ option.Name ] option.Aliases
+            |> Seq.exists (fun declared -> declared.Equals(name, comparison)))
+
+    /// Finds the option at the end of an argument that takes the next argument as its value, even when that argument is an
+    /// option's name. The argument can be `-m`, `--message=`, or `-fm` for `-f -m`.
+    let private tryFindAwaitingOption (tryFind: string -> Option option) (arg: string) =
+        /// Checks if an option requires a value. An `Option<bool>` never takes another option's name as its value.
+        let requiresValue (option: Option) = option.Arity.MinimumNumberOfValues > 0 && option.ValueType <> typeof<bool>
+
+        let name =
+            if arg.EndsWith('=') || arg.EndsWith(':') then
+                arg.Substring(0, arg.Length - 1)
+            else
+                arg
+
+        match tryFind name with
+        | Some option -> Some option |> Option.filter requiresValue
+        | None when
+            arg.Length > 2
+            && arg[0] = '-'
+            && not (arg.StartsWith("--", StringComparison.Ordinal))
+            ->
+            let flags = arg[1 .. arg.Length - 2]
+
+            if
+                flags
+                |> Seq.forall (fun letter -> tryFind $"-{letter}" |> Option.exists (requiresValue >> not))
+            then
+                tryFind $"-{arg[arg.Length - 1]}" |> Option.filter requiresValue
+            else
+                None
+        | None -> None
+
+    /// Lists the options that can be named at each position, starting with the last position. A new entry starts after each
+    /// subcommand's name. The value of an option may also be a subcommand's name, so values are skipped.
+    let private optionScopes ignoreCase (root: Command) (args: string array) =
+        let args = ArgumentText.beforeSeparator args
+
+        /// Follows subcommand names from the given argument.
+        let rec follow (command: Command) index scopes =
+            if index >= args.Length then
+                scopes
+            else
+                let options = scopes |> List.head |> snd
+
+                match tryFindAwaitingOption (tryFindOption ignoreCase options) args[index] with
+                | Some _ -> follow command (index + 2) scopes
+                | None ->
+                    let subcommand =
+                        command.Subcommands
+                        |> Seq.tryFind (fun subcommand -> subcommand.Name = args[index] || subcommand.Aliases.Contains args[index])
+
+                    match subcommand with
+                    | Some subcommand -> follow subcommand (index + 1) ((index + 1, options @ List.ofSeq subcommand.Options) :: scopes)
+                    | None -> follow command (index + 1) scopes
+
+        follow root 0 [ 0, List.ofSeq root.Options ]
+
+    /// Finds the option that takes an argument as its value, as the parser decides it. In `-m -m --output`, the second `-m`
+    /// is a value, so `--output` is an option. An option's name with text attached, such as `--output=Json`, is never a value.
+    let rec private tryFindValueOwner ignoreCase (scopes: (int * Option list) list) (args: string array) index =
+        if index = 0 then
+            None
+        else
+            let options = scopes |> List.find (fun (start, _) -> start < index) |> snd
+
+            let tryFind = tryFindOption ignoreCase options
+
+            let isAttachedOption =
+                match args[index].IndexOfAny([| '='; ':' |]) with
+                | -1 -> false
+                | nameLength -> tryFind (args[index].Substring(0, nameLength)) |> Option.isSome
+
+            if isAttachedOption then
+                None
+            else
+                tryFindAwaitingOption tryFind args[index - 1]
+                |> Option.filter (fun _ -> tryFindValueOwner ignoreCase scopes args (index - 1) |> Option.isNone)
+
     /// Removes text such as the `-oJson` in `-m -oJson`, which looks like a request for JSON but is another option's value.
     ///
     /// A bare `--output`, `-o` or `--select` stays. After an option whose value was left out, as in `--source --output Json`,
-    /// the parser takes that name as the value, but the caller still asked for JSON.
+    /// the parser takes that name as the value, but the caller still asked for JSON. The value of `--output` stays too.
     let private withoutOptionLikeValues (args: string array) (parseResult: ParseResult) =
-        /// Pairs each option's name, as typed, with its values. It covers every option except `--output`, on every command.
-        let rec namedValues (commandResult: CommandResult) =
-            commandResult.Children
-            |> Seq.collect (fun child ->
-                match child with
-                | :? OptionResult as option when option.Option.Name <> OptionName.Output && not (isNull option.IdentifierToken) ->
-                    option.Tokens
-                    |> Seq.map (fun token -> option.IdentifierToken.Value, token.Value)
-                | :? CommandResult as command -> namedValues command
-                | _ -> Seq.empty)
-
-        let values = namedValues parseResult.RootCommandResult |> Set.ofSeq
+        let options = ArgumentText.beforeSeparator args
+        let scopes = optionScopes false parseResult.RootCommandResult.Command options
 
         /// Checks if an argument is only the name of an option that can ask for JSON.
         let isBareName (arg: string) =
             [ OptionName.Output; "-o"; OptionName.Select ]
             |> List.exists (fun name -> name.Equals(arg, StringComparison.OrdinalIgnoreCase))
 
-        let options = ArgumentText.beforeSeparator args
-
         options
         |> Array.indexed
         |> Array.filter (fun (index, arg) ->
-            index = 0
-            || isBareName arg
-            || not (values |> Set.contains (options[index - 1], arg)))
+            isBareName arg
+            || tryFindValueOwner false scopes options index
+               |> Option.forall (fun owner -> owner.Name = OptionName.Output))
         |> Array.map snd
 
     /// The text check also covers malformed input, directly typed --select and failures before parsing finishes. Once
@@ -1021,93 +1112,26 @@ module GraceCommand =
     /// ordinary input doesn't delay the start bar.
     let internal normalizeOptionNameCase (args: string array) (isCaseInsensitive: bool) =
         if isCaseInsensitive then
-            /// Lists an option's name and aliases.
-            let namesOf (option: Option) = Seq.append [ option.Name ] option.Aliases
-
-            /// Checks if a whole argument is an option's name. Only names starting with `--` ignore case.
-            let isNameOf (token: string) (option: Option) =
-                let comparison =
-                    if token.StartsWith("--", StringComparison.Ordinal) then
-                        StringComparison.OrdinalIgnoreCase
-                    else
-                        StringComparison.Ordinal
-
-                namesOf option |> Seq.exists (fun name -> name.Equals(token, comparison))
-
-            /// Follows subcommand names from the given argument, collecting each command's options. It skips the argument
-            /// after an option that requires a value, because that value may also be a subcommand's name.
-            let rec optionsOnPath (options: Option list) (command: Command) index =
-                if index >= args.Length || args[index] = ArgumentText.Separator then
-                    options
-                else
-                    let token = args[index]
-
-                    match options |> List.tryFind (isNameOf token) with
-                    | Some option when option.Arity.MinimumNumberOfValues > 0 -> optionsOnPath options command (index + 2)
-                    | Some _ -> optionsOnPath options command (index + 1)
-                    | None ->
-                        let subcommand =
-                            command.Subcommands
-                            |> Seq.tryFind (fun subcommand -> subcommand.Name = token || subcommand.Aliases.Contains token)
-
-                        match subcommand with
-                        | Some subcommand -> optionsOnPath (options @ List.ofSeq subcommand.Options) subcommand (index + 1)
-                        | None -> optionsOnPath options command (index + 1)
-
             let rootOptions = lazy (createRootCommand [] |> fun root -> List.ofSeq root.Options)
 
-            let rootNames = lazy (rootOptions.Value |> Seq.collect namesOf |> Seq.toArray)
-
-            let commandOptions =
+            let scopes =
                 lazy
                     (tryFindTopLevelCommandIndex args true
                      |> Option.bind (fun index ->
                          topLevelCommands
-                         |> Array.tryFind (fun (names, _) -> names |> Array.contains args[index])
-                         |> Option.map (fun (_, build) ->
-                             let command = build ()
-                             optionsOnPath (rootOptions.Value @ List.ofSeq command.Options) command (index + 1)))
-                     |> Option.defaultValue rootOptions.Value)
+                         |> Array.tryFind (fun (names, _) -> names |> Array.contains args[index]))
+                     |> Option.map (fun (_, build) -> optionScopes true (createRootCommand [ build () ]) args)
+                     |> Option.defaultWith (fun () -> [ 0, rootOptions.Value ]))
 
-            let commandNames = lazy (commandOptions.Value |> Seq.collect namesOf |> Seq.toArray)
+            /// Lists the options' names and aliases.
+            let namesOf (options: Option list) =
+                options
+                |> Seq.collect (fun option -> Seq.append [ option.Name ] option.Aliases)
+                |> Seq.toArray
 
-            /// Checks if an option takes the next argument as its value even when that argument is an option's name. A
-            /// true/false option never does. When the command and the root declare the same name, this uses the command's
-            /// option, although the parser uses the root's before the command.
-            let requiresValue name =
-                commandOptions.Value
-                |> List.tryFindBack (isNameOf name)
-                |> Option.map (fun option -> option.Arity.MinimumNumberOfValues > 0 && option.ValueType <> typeof<bool>)
+            let rootNames = lazy (namesOf rootOptions.Value)
 
-            /// Checks if an argument ends with an option that still needs its value: `-m`, `--message=`, or `-fm` for `-f -m`.
-            let awaitsValue (arg: string) =
-                let name =
-                    if arg.EndsWith('=') || arg.EndsWith(':') then
-                        arg.Substring(0, arg.Length - 1)
-                    else
-                        arg
-
-                match requiresValue name with
-                | Some required -> required
-                | None ->
-                    let isBundle =
-                        arg.Length > 2
-                        && arg[0] = '-'
-                        && not (arg.StartsWith("--", StringComparison.Ordinal))
-
-                    isBundle
-                    && arg[1 .. arg.Length - 2]
-                       |> Seq.forall (fun letter -> requiresValue $"-{letter}" = Some false)
-                    && requiresValue $"-{arg[arg.Length - 1]}" = Some true
-
-            /// Checks if the parser reads a whole argument as the value of the option before it. In `-m -m --Output`, the
-            /// second `-m` is the value, so `--Output` is an option. An argument with text attached is never such a value.
-            let rec isValue index =
-                index > 0
-                && args[index].IndexOfAny([| '='; ':' |]) < 0
-                && args[index - 1].StartsWith("-", StringComparison.Ordinal)
-                && awaitsValue args[index - 1]
-                && not (isValue (index - 1))
+            let commandNames = lazy (scopes.Value |> List.head |> snd |> namesOf)
 
             /// Finds the declared spelling of a name in one list, preferring an exact match.
             let tryFind (name: string) (names: string array) =
@@ -1124,7 +1148,16 @@ module GraceCommand =
             |> Array.mapi (fun index normalized ->
                 let typed = args[index]
 
-                if normalized <> typed && isValue index then typed else normalized)
+                // The first two checks avoid building the command for ordinary input.
+                if
+                    normalized <> typed
+                    && index > 0
+                    && args[index - 1].StartsWith("-", StringComparison.Ordinal)
+                    && tryFindValueOwner true scopes.Value args index |> Option.isSome
+                then
+                    typed
+                else
+                    normalized)
         else
             let outputEqualsPrefix = $"{OptionName.Output}="
 
@@ -1476,11 +1509,14 @@ module GraceCommand =
 
         normalizedArgs
 
+    /// Corrects the case of output values and expands a built-in alias.
+    let private prepareArguments (args: string array) (isCaseInsensitive: bool) =
+        expandAlias (normalizeOutputArguments args isCaseInsensitive) isCaseInsensitive
+
     /// Prepares typed arguments for parsing and history. It corrects the case of output values, expands a built-in alias, and
     /// corrects the case of option names.
     let internal normalizeArguments (args: string array) (isCaseInsensitive: bool) =
-        let withOutputValues = normalizeOutputArguments args isCaseInsensitive
-        normalizeOptionNameCase (expandAlias withOutputValues isCaseInsensitive) isCaseInsensitive
+        normalizeOptionNameCase (prepareArguments args isCaseInsensitive) isCaseInsensitive
 
     /// Models feedback section values passed between the parser and program handlers.
     type FeedbackSection(action: HelpAction) =
@@ -1557,10 +1593,20 @@ module GraceCommand =
                         | [| "--version" |] -> createRootCommand []
                         | _ -> buildCommands (tryGetTopLevelCommandFromArgs argvToParse false)
 
-                    /// Windows ignores the case of option names in a response file, as it does for typed ones.
-                    let normalizeNames arguments = if isCaseInsensitive then normalizeOptionNameCase arguments true else arguments
+                    let parsed, expandedArgv =
+                        if
+                            argvToParse
+                            |> Array.exists (fun arg -> arg.StartsWith("@", StringComparison.Ordinal))
+                        then
+                            // Windows ignores the case of option names in a response file, as it does for typed ones. Other
+                            // platforms leave the file's names alone.
+                            if isCaseInsensitive then
+                                parseWithResponseFiles (fun arguments -> normalizeOptionNameCase arguments true) rootCommand (prepareArguments args true)
+                            else
+                                parseWithResponseFiles id rootCommand argvToParse
+                        else
+                            rootCommand.Parse(argvToParse), argvToParse
 
-                    let parsed, expandedArgv = parseWithExpandedArguments normalizeNames rootCommand argvToParse
                     parseResult <- parsed
                     parseSucceeded <- parseResult.Errors.Count = 0
 
@@ -1581,7 +1627,7 @@ module GraceCommand =
                         // Write the ParseResult to Services as global context for the CLI.
                         Services.parseResult <- parseResult
 
-                        if parseResult.Errors.Count > 0 && requestsJsonErrors argvToParse parseResult then
+                        if parseResult.Errors.Count > 0 && requestsJsonErrors expandedArgv parseResult then
                             returnValue <- writeJsonParseError parseResult
                             raise (IntrospectionExit returnValue)
 
