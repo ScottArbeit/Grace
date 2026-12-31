@@ -214,30 +214,40 @@ module GraceCommand =
 
     /// Parses the arguments, and also returns them with each response file (`@file`) replaced by the tokens that
     /// System.CommandLine read from it. ParseResult.Tokens can't stand in for these: it splits `--schema=true` in two.
-    let private parseWithExpandedArguments (rootCommand: RootCommand) (args: string array) =
+    ///
+    /// `normalizeNames` corrects the option names in each response file. It gets the file's tokens after the arguments that
+    /// come before the file, because those can name the command whose options apply.
+    let private parseWithExpandedArguments (normalizeNames: string array -> string array) (rootCommand: RootCommand) (args: string array) =
         let configuration = ParserConfiguration()
         let readResponseFile = configuration.ResponseFileTokenReplacer
-        let responseFileTokens = Dictionary<string, string seq>()
+        let responseFileTokens = Dictionary<string, string array>()
+
+        /// Replaces each response file read so far with its tokens.
+        let expand (arguments: string array) =
+            arguments
+            |> Array.collect (fun arg ->
+                match responseFileTokens.TryGetValue(arg) with
+                | true, tokens -> tokens
+                | _ -> [| arg |])
 
         configuration.ResponseFileTokenReplacer <-
             TryReplaceToken(fun path tokens error ->
                 let replaced = readResponseFile.Invoke(path, &tokens, &error)
 
                 if replaced then
-                    responseFileTokens[$"@{path}"] <- tokens
+                    let argument = $"@{path}"
+
+                    let preceding = args |> Array.takeWhile (fun arg -> arg <> argument) |> expand
+
+                    let normalized = normalizeNames (Array.append preceding (Seq.toArray tokens))
+                    let fileTokens = normalized[preceding.Length ..]
+                    responseFileTokens[argument] <- fileTokens
+                    tokens <- fileTokens
 
                 replaced)
 
         let parseResult = rootCommand.Parse(args, configuration)
-
-        let expandedArgs =
-            args
-            |> Array.collect (fun arg ->
-                match responseFileTokens.TryGetValue(arg) with
-                | true, tokens -> Seq.toArray tokens
-                | _ -> [| arg |])
-
-        parseResult, expandedArgs
+        parseResult, expand args
 
     /// Defines root parser introspection request from tokens behavior for Grace CLI startup and help output.
     let private introspectionRequestFromTokens (args: string array) =
@@ -325,9 +335,36 @@ module GraceCommand =
         | RequestedJson
         | ResponseFileSelection
 
-    /// The text check also covers malformed input, directly typed --select and failures before parsing finishes.
+    /// Finds text such as the `-oJson` in `-m -oJson`, which looks like an option but is another option's value.
+    let private optionLikeValues (parseResult: ParseResult) =
+        /// Collects the values given to every option except `--output`, in this command and those below it.
+        let rec collect (commandResult: CommandResult) =
+            commandResult.Children
+            |> Seq.collect (fun child ->
+                match child with
+                | :? OptionResult as option when option.Option.Name <> OptionName.Output -> option.Tokens |> Seq.map (fun token -> token.Value)
+                | :? CommandResult as command -> collect command
+                | _ -> Seq.empty)
+
+        collect parseResult.RootCommandResult
+        |> Seq.filter (fun value -> value.StartsWith("-", StringComparison.Ordinal))
+        |> Seq.toArray
+
+    /// The text check also covers malformed input, directly typed --select and failures before parsing finishes. Once
+    /// parsing finishes, it skips text that the parser gave to another option.
     let private requestsJsonOutput (args: string array) (parseResult: ParseResult) =
-        if ArgumentText.requestsJson args then
+        let options =
+            if isNull parseResult then
+                args
+            else
+                // Each value cancels one argument, because the same text may also follow `--output`.
+                (args, optionLikeValues parseResult)
+                ||> Array.fold (fun remaining value ->
+                    match Array.IndexOf(remaining, value) with
+                    | -1 -> remaining
+                    | index -> Array.removeAt index remaining)
+
+        if ArgumentText.requestsJson options then
             true
         elif isNull parseResult then
             false
@@ -1468,7 +1505,10 @@ module GraceCommand =
                         | [| "--version" |] -> createRootCommand []
                         | _ -> buildCommands (tryGetTopLevelCommandFromArgs argvToParse false)
 
-                    let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
+                    /// Windows ignores the case of option names in a response file, as it does for typed ones.
+                    let normalizeNames arguments = if isCaseInsensitive then normalizeOptionNameCase arguments true else arguments
+
+                    let parsed, expandedArgv = parseWithExpandedArguments normalizeNames rootCommand argvToParse
                     parseResult <- parsed
                     parseSucceeded <- parseResult.Errors.Count = 0
 

@@ -2518,6 +2518,89 @@ module HelpDoesNotReadConfigTests =
             standardError |> should equal String.Empty
             standardOut.Trim() |> should equal "0")
 
+    /// `-oJson` after `--source` is the source text. The handler receives it, and errors keep the Normal format.
+    [<Test>]
+    let ``option text that looks like Json output leaves errors in Normal format`` () =
+        withTempDir (fun _ ->
+            let mutable received = None
+
+            /// Keeps the text the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(parseResult.GetValue(Common.Options.source))
+                0
+
+            let args = [| "alias"; "list"; "--source"; "-oJson" |]
+            let exitCode, _, standardError, handlerCalls = runWithCountingHandler handler args
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            received |> should equal (Some "-oJson")
+
+            let exitCode, standardOut, standardError, handlerCalls = runWithCountingHandler handler [| yield! args; "--bogus" |]
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "--bogus"
+            standardOut |> should contain "alias list [options]")
+
+    /// Option names in a response file follow the same rule as typed ones: Windows ignores their case, and values stay as
+    /// written. The command itself can come from an earlier response file.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``response file option names follow the platform's case rule`` (commandFromFile: bool) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            /// Writes one argument on each line and returns the argument that reads the file.
+            let responseFile (name: string) (lines: string array) =
+                let path = Path.Combine(root, name)
+                File.WriteAllLines(path, lines)
+                $"@{path}"
+
+            let command =
+                if commandFromFile then
+                    [| responseFile "command.rsp" [| "branch"; "get" |] |]
+                else
+                    [| "branch"; "get" |]
+
+            let options = responseFile "options.rsp" [| "--Output"; "Json"; "--Branch-Name"; "--Force"; "--SOURCE=Fix:Login" |]
+            let mutable received = None
+
+            /// Keeps the values the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <-
+                    Some(
+                        parseResult.GetValue(Common.Options.output),
+                        Services.getValueByName<string> parseResult OptionName.BranchName,
+                        parseResult.GetValue(Common.Options.source)
+                    )
+
+                0
+
+            let _, _, _, handlerCalls = runWithCountingHandler handler [| yield! command; options |]
+            let _, standardOut, standardError, errorCalls = runWithCountingHandler handler [| yield! command; options; "--bogus" |]
+            errorCalls |> should equal 0
+
+            if OperatingSystem.IsWindows() then
+                handlerCalls |> should equal 1
+                received |> should equal (Some("Json", "--Force", "Fix:Login"))
+
+                assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+                |> should contain "--bogus"
+            else
+                handlerCalls |> should equal 0
+                standardError |> should contain "--Output")
+
+    /// Text after `--` in a response file isn't an option name, so it keeps its case and doesn't ask for JSON.
+    [<Test>]
+    let ``response file text after the separator is unchanged`` () =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "text.rsp")
+            File.WriteAllLines(responseFile, [| "--"; "--Output"; "Json" |])
+            let exitCode, _, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; $"@{responseFile}" |]
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "'--Output'")
+
     /// Run the same throwing handler with the parser's usual settings for every output mode.
     [<TestCase("--output", "Json", true, true)>]
     [<TestCase("--output", "Json", false, true)>]

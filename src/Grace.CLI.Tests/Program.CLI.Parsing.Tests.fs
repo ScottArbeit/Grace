@@ -626,6 +626,22 @@ module JsonOutputRequestTests =
         let args = [| "--bogus"; token |]
         Assert.That(GraceCommand.requestsJsonErrors args (root.Parse(args)), Is.EqualTo(expected))
 
+    /// Text that the parser gave to another option isn't a request for JSON, but a real request beside it still counts.
+    [<TestCase("-m -oJson", false)>]
+    [<TestCase("-m -OJSON", false)>]
+    [<TestCase("-m -oJson -- -oJson", false)>]
+    [<TestCase("-m -oJson -o Normal", false)>]
+    [<TestCase("-m text -oJson", true)>]
+    [<TestCase("-m -oJson -oJson", true)>]
+    [<TestCase("-m -oJson --output Json", true)>]
+    [<TestCase("-m -oJson --output -oJson", true)>]
+    let ``message text that looks like an output option is not a Json request`` (typed: string) (expected: bool) =
+        let root, _ = syntheticRoot ()
+        let args = [| "--bogus"; yield! typed.Split(' ') |]
+        let parsed = root.Parse(args)
+        Assert.That(parsed.Errors, Is.Not.Empty)
+        Assert.That(GraceCommand.requestsJsonErrors args parsed, Is.EqualTo(expected))
+
     let private jsonForms =
         [
             [| "--output"; "Json" |]
