@@ -335,34 +335,43 @@ module GraceCommand =
         | RequestedJson
         | ResponseFileSelection
 
-    /// Finds text such as the `-oJson` in `-m -oJson`, which looks like an option but is another option's value.
-    let private optionLikeValues (parseResult: ParseResult) =
-        /// Collects the values given to every option except `--output`, in this command and those below it.
-        let rec collect (commandResult: CommandResult) =
+    /// Removes text such as the `-oJson` in `-m -oJson`, which looks like a request for JSON but is another option's value.
+    ///
+    /// A bare `--output`, `-o` or `--select` stays. After an option whose value was left out, as in `--source --output Json`,
+    /// the parser takes that name as the value, but the caller still asked for JSON.
+    let private withoutOptionLikeValues (args: string array) (parseResult: ParseResult) =
+        /// Pairs each option's name, as typed, with its values. It covers every option except `--output`, on every command.
+        let rec namedValues (commandResult: CommandResult) =
             commandResult.Children
             |> Seq.collect (fun child ->
                 match child with
-                | :? OptionResult as option when option.Option.Name <> OptionName.Output -> option.Tokens |> Seq.map (fun token -> token.Value)
-                | :? CommandResult as command -> collect command
+                | :? OptionResult as option when option.Option.Name <> OptionName.Output && not (isNull option.IdentifierToken) ->
+                    option.Tokens
+                    |> Seq.map (fun token -> option.IdentifierToken.Value, token.Value)
+                | :? CommandResult as command -> namedValues command
                 | _ -> Seq.empty)
 
-        collect parseResult.RootCommandResult
-        |> Seq.filter (fun value -> value.StartsWith("-", StringComparison.Ordinal))
-        |> Seq.toArray
+        let values = namedValues parseResult.RootCommandResult |> Set.ofSeq
+
+        /// Checks if an argument is only the name of an option that can ask for JSON.
+        let isBareName (arg: string) =
+            [ OptionName.Output; "-o"; OptionName.Select ]
+            |> List.exists (fun name -> name.Equals(arg, StringComparison.OrdinalIgnoreCase))
+
+        let options = ArgumentText.beforeSeparator args
+
+        options
+        |> Array.indexed
+        |> Array.filter (fun (index, arg) ->
+            index = 0
+            || isBareName arg
+            || not (values |> Set.contains (options[index - 1], arg)))
+        |> Array.map snd
 
     /// The text check also covers malformed input, directly typed --select and failures before parsing finishes. Once
     /// parsing finishes, it skips text that the parser gave to another option.
     let private requestsJsonOutput (args: string array) (parseResult: ParseResult) =
-        let options =
-            if isNull parseResult then
-                args
-            else
-                // Each value cancels one argument, because the same text may also follow `--output`.
-                (args, optionLikeValues parseResult)
-                ||> Array.fold (fun remaining value ->
-                    match Array.IndexOf(remaining, value) with
-                    | -1 -> remaining
-                    | index -> Array.removeAt index remaining)
+        let options = if isNull parseResult then args else withoutOptionLikeValues args parseResult
 
         if ArgumentText.requestsJson options then
             true

@@ -635,8 +635,14 @@ module JsonOutputRequestTests =
     [<TestCase("-m -oJson -oJson", true)>]
     [<TestCase("-m -oJson --output Json", true)>]
     [<TestCase("-m -oJson --output -oJson", true)>]
+    [<TestCase("-m=-oJson --output -oJson", true)>]
+    [<TestCase("-m --output Json", true)>]
+    [<TestCase("-m -o Json", true)>]
+    [<TestCase("-m --select Count", true)>]
+    [<TestCase("-m=-- -- --output Json", false)>]
     let ``message text that looks like an output option is not a Json request`` (typed: string) (expected: bool) =
         let root, _ = syntheticRoot ()
+        root.Options.Add(Option<string>(OptionName.Select))
         let args = [| "--bogus"; yield! typed.Split(' ') |]
         let parsed = root.Parse(args)
         Assert.That(parsed.Errors, Is.Not.Empty)
