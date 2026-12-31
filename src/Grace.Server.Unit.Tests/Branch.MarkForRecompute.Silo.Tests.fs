@@ -620,6 +620,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// The mark to fail, counting from 1, or 0 for none.
     member val FailMark = 0 with get, set
 
+    /// Record the status and duration when the loopback server starts sending each response.
+    member val Responses = ConcurrentQueue<string * int * TimeSpan>()
+
     /// Observe the modeled Reference store before the create call replies.
     member val OnStored: int -> Task = (fun _ -> Task.CompletedTask) with get, set
     /// Pause once the Branch has accepted its first recompute mark, before Applied.
@@ -1653,6 +1656,12 @@ type BranchMarkForRecomputeSiloTests() =
                                 | "/directory/get" -> Grace.Server.DirectoryVersion.Get
                                 | other -> failwith other
 
+                            let timer = Diagnostics.Stopwatch.StartNew()
+
+                            context.Response.OnStarting(fun () ->
+                                fixture.Responses.Enqueue(context.Request.Path.Value, context.Response.StatusCode, timer.Elapsed)
+                                Task.CompletedTask)
+
                             let! _ = handler (fun _ -> Task.FromResult Option.None) context
                             ()
                     })
@@ -1822,7 +1831,16 @@ type BranchMarkForRecomputeSiloTests() =
 
                         let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "read"
 
-                        for label, send in [ "recompute", recompute; applyCorrelation, apply ] do
+                        let! advancedBranch = branch.Get "advanced"
+                        Assert.That(advancedBranch.LatestPromotion.ReferenceId, Is.Not.EqualTo before.LatestPromotion.ReferenceId)
+                        Assert.That(advancedBranch.LatestPromotion.DirectoryId, Is.EqualTo moved.DirectoryVersionId)
+
+                        for label, send, route, expected in
+                            [
+                                "recompute", recompute, "/promotion-set/recompute", PromotionSetStatus.Ready
+                                applyCorrelation, apply, "/promotion-set/apply", PromotionSetStatus.Succeeded
+                            ] do
+                            fixture.Responses.Clear()
                             let entered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                             fixture.Storage.HoldWrite <-
@@ -1862,18 +1880,45 @@ type BranchMarkForRecomputeSiloTests() =
                                 TestContext.Out.WriteLine($"Get timed out after {elapsed.Elapsed}: {ex.Message}")
 
                             let! result = pending
-                            TestContext.Out.WriteLine($"{label} returned after {elapsed.Elapsed}: {serialize result}")
-                            value result |> ignore
-                            Assert.That(elapsed.Elapsed.TotalSeconds, Is.GreaterThan 60.)
+
+                            let response =
+                                match result with
+                                | Ok success -> success
+                                | Error error -> failwith (serialize error)
+
+                            let path, status, duration =
+                                fixture.Responses
+                                |> Seq.filter (fun (_, code, _) -> code <> 409)
+                                |> Seq.exactlyOne
+
+                            TestContext.Out.WriteLine($"{path} HTTP {status} after {duration}: {serialize result}")
+                            Assert.That(path, Is.EqualTo(route).IgnoreCase)
+                            Assert.That(status, Is.EqualTo 200)
+                            Assert.That(duration.TotalSeconds, Is.GreaterThan 60.)
+                            Assert.That(response.ReturnValue, Is.Not.Empty)
+                            Assert.That(string response.Properties["Status"], Is.EqualTo(string expected).IgnoreCase)
+                            Assert.That(string response.Properties["PromotionSetId"], Is.EqualTo id)
+
                             let! dto = actor.Get "completed"
+                            Assert.That(dto.Status, Is.EqualTo expected)
                             Assert.That(dto.Steps.Length, Is.EqualTo 50)
+                            Assert.That(dto.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo moved.DirectoryVersionId)
 
                         let! retry = apply "retry"
                         Assert.That(value retry, Does.Contain "already applied")
                         Assert.That(fixture.AppliedEvents(), Has.Length.EqualTo 1)
                         let! after = branch.Get "after"
                         let finalTree = fixture.Versions[after.LatestPromotion.DirectoryId].DirectoryVersion
-                        Assert.That(finalTree.Files.Count, Is.EqualTo 52)
+                        Assert.That(fixture.TerminalCount, Is.EqualTo 1)
+                        Assert.That(after.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+
+                        let expectedPaths =
+                            [
+                                yield! moved.Files |> Seq.map (fun file -> string file.RelativePath)
+                                for index in 1 .. fixture.InputCount -> $"input-{index}.txt"
+                            ]
+
+                        Assert.That(finalTree.Files |> Seq.map (fun file -> string file.RelativePath), Is.EquivalentTo expectedPaths)
                     })),
             twoSilos = true
         )
