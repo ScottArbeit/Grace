@@ -1668,6 +1668,99 @@ module HelpDoesNotReadConfigTests =
         document.RootElement.GetProperty("Error").GetString()
         |> should equal "Limit must be positive."
 
+    /// Run the CLI with malformed JSON or a read lock and check that neither failure replaces the settings.
+    [<TestCase("on", "Normal", "malformed")>]
+    [<TestCase("off", "Normal", "malformed")>]
+    [<TestCase("on", "Normal", "locked")>]
+    [<TestCase("off", "Normal", "locked")>]
+    [<TestCase("on", "Json", "locked")>]
+    [<TestCase("off", "Json", "locked")>]
+    let ``history reports unreadable user settings without replacing the file`` (command: string, outputMode: string, problem: string) =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let path = Path.Combine(root, "userconfig.json")
+
+                let contents =
+                    match problem with
+                    | "malformed" -> """{"History":{"MaxEntries":37,"Enabled":flase}}"""
+                    | "locked" -> """{"History":{"MaxEntries":37,"Enabled":true}}"""
+                    | _ -> invalidArg (nameof problem) problem
+
+                let original = System.Text.Encoding.UTF8.GetBytes(contents)
+                File.WriteAllBytes(path, original)
+
+                let startInfo =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        WorkingDirectory = root,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                startInfo.Environment.Clear()
+
+                for name in
+                    [
+                        "SystemRoot"
+                        "PATH"
+                        "TEMP"
+                        "TMP"
+                        "TMPDIR"
+                        "DOTNET_ROOT"
+                        "HOME"
+                        "USERPROFILE"
+                    ] do
+                    match Environment.GetEnvironmentVariable(name) with
+                    | null -> ()
+                    | value -> startInfo.Environment[name] <- value
+
+                for argument in
+                    [
+                        Path.Combine(AppContext.BaseDirectory, "grace.dll")
+                        "--output"
+                        outputMode
+                        "history"
+                        command
+                    ] do
+                    startInfo.ArgumentList.Add(argument)
+
+                TestUserDirectory.addTo startInfo
+
+                let exitCode, stdout, stderr =
+                    // Windows can deny reads while still allowing a mistaken overwrite.
+                    use held =
+                        if problem = "locked" then
+                            let share = if OperatingSystem.IsWindows() then FileShare.Write else FileShare.None
+                            new FileStream(path, FileMode.Open, FileAccess.Read, share)
+                        else
+                            null
+
+                    use cli = Diagnostics.Process.Start(startInfo)
+                    let output = cli.StandardOutput.ReadToEndAsync()
+                    let error = cli.StandardError.ReadToEndAsync()
+
+                    if not (cli.WaitForExit(TimeSpan.FromSeconds(60.0))) then
+                        cli.Kill(true)
+                        cli.WaitForExit()
+                        Assert.Fail($"history {command} did not exit within 60 seconds.")
+
+                    cli.ExitCode, output.Result, error.Result
+
+                File.ReadAllBytes(path) |> should equal original
+                exitCode |> should not' (equal 0)
+
+                if outputMode = "Json" then
+                    let message = assertGraceErrorEnvelopeOnCleanStreams stdout stderr
+                    message |> should contain path
+                    message |> should contain "Failed to read user configuration"
+                else
+                    // The console can wrap a long path across lines.
+                    let compact text = Regex.Replace(text, @"\x1b\[[0-9;]*m|\s", String.Empty)
+                    let message = compact (stdout + stderr)
+                    message |> should contain (compact path)
+                    message |> should contain (compact "Failed to read user configuration")))
+
     /// A typo must leave the original bytes intact and produce one JSON error naming the file.
     [<TestCase("on")>]
     [<TestCase("off")>]
