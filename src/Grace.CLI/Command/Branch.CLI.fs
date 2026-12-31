@@ -5847,7 +5847,20 @@ module Branch =
         Grace.CLI.LocalStateDb.validateCompleteStatusTree status
         |> Result.defaultWith invalidOp
 
-        status, uploads
+        // Both trees have been validated through every descendant. Keep the Promotion's exact IDs
+        // for matching content, unless an interrupted update already committed to another root.
+        if
+            status.RootDirectoryBlake3Hash = parent.RootDirectoryBlake3Hash
+            && status.RootDirectorySha256Hash = parent.RootDirectorySha256Hash
+            && Option.forall ((=) parent.RootDirectoryId) retryRootId
+        then
+            let promotedStatus =
+                selectedReferenceTargetStatus child parent.Index.Values
+                |> Result.defaultWith invalidOp
+
+            promotedStatus, List<DirectoryVersion>()
+        else
+            status, uploads
 
     /// Reconstruct the exact target, even when the local status has since advanced.
     let private rebaseTarget (branch: BranchDto) (merged: GraceStatus) =
