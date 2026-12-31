@@ -1644,15 +1644,7 @@ module Review =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: ResolveFindingParameters) =
-                    let principal =
-                        if
-                            isNull context.User
-                            || isNull context.User.Identity
-                            || String.IsNullOrEmpty(context.User.Identity.Name)
-                        then
-                            Constants.GraceSystemUser
-                        else
-                            context.User.Identity.Name
+                    let principal = Attribution.recordedActor context.User
 
                     let resolutionState =
                         discriminatedUnionFromString<FindingResolutionState> parameters.ResolutionState

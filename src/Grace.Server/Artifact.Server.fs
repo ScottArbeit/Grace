@@ -73,17 +73,6 @@ module Artifact =
         else
             ArtifactType.Other rawArtifactType
 
-    /// Reads the authenticated principal name, falling back to the Grace system user for unauthenticated server work.
-    let private getPrincipal (context: HttpContext) =
-        if
-            isNull context.User
-            || isNull context.User.Identity
-            || String.IsNullOrWhiteSpace(context.User.Identity.Name)
-        then
-            Grace.Shared.Constants.GraceSystemUser
-        else
-            context.User.Identity.Name
-
     /// Reads a non-empty GUID query parameter and maps invalid or missing values to the supplied artifact error.
     let private parseGuidQueryParameter (context: HttpContext) (queryParameterName: string) (error: ArtifactError) =
         match context.TryGetQueryStringValue queryParameterName with
@@ -158,7 +147,7 @@ module Artifact =
                                     Some(Sha256Hash parameters.Sha256)
                             BlobPath = blobPath
                             CreatedAt = createdAt
-                            CreatedBy = UserId(getPrincipal context)
+                            CreatedBy = UserId(Attribution.recordedActor context.User)
                             WorkItemId =
                                 if String.IsNullOrWhiteSpace parameters.WorkItemId then
                                     None
