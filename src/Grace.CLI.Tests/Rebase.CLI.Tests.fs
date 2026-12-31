@@ -1513,6 +1513,27 @@ module RebaseTests =
                     Assert.That(differences, Is.Empty)
 
                 Assert.That(Services.wasLastScanForDifferencesSuccessful (), Is.True)
+
+                if scenario = "clean" then
+                    // A later Save and Promotion advance local status without another Working Directory Update.
+                    // The next parent Promotion returns to the exact root applied by the first Rebase.
+                    File.WriteAllText("a.txt", "later")
+                    let later = createRoot cfg (originalFiles.Add("a.txt", bytes "later"))
+                    trees[later.DirectoryVersionId] <- later.ToDirectoryVersion
+
+                    let advanced =
+                        Branch.selectedReferenceTargetStatus final [ later ]
+                        |> Result.defaultWith failwith
+
+                    (Services.writeGraceStatusFile advanced).GetAwaiter().GetResult()
+                    let advancedBranch = { branch with LatestReference = reference later; BasedOn = reference later }
+                    let returning = { parentBranch with LatestPromotion = reference after }
+                    let again = Branch.rebaseWith capture read download saveMerged record (Guid.NewGuid()) advancedBranch returning advanced "return"
+                    again.Result |> Result.defaultWith failwith
+                    Assert.That(File.ReadAllText("a.txt"), Is.EqualTo "parent")
+                    Assert.That(readStatusRoot (), Is.EqualTo after.DirectoryVersionId)
+                    Assert.That(saves.Count, Is.EqualTo 2)
+                    Assert.That(recorded |> Seq.map snd, Is.EqualTo [| originalPromotionId; returning.LatestPromotion.ReferenceId |])
             | _ ->
                 let error =
                     match outcome with

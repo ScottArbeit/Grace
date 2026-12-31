@@ -4438,6 +4438,15 @@ module LocalStateDb =
                                     if (readRecovery connection).IsSome then
                                         invalidOp "Another Rebase is unfinished."
 
+                                    // A later Promotion can return to a root applied by an earlier Rebase.
+                                    // Its operation ID repeats, but the completed update no longer describes
+                                    // the accepted files. Retire only that receipt as the new plan is saved.
+                                    if pending.Accepted.RootDirectoryId <> pending.Merged.RootDirectoryId then
+                                        executeNonQueryWithParams
+                                            connection
+                                            "DELETE FROM working_directory_update_completions WHERE operation_value = $operation_value AND finalization_state = 'Terminal';"
+                                            (fun parameters -> parameters.AddWithValue("$operation_value", pending.OperationId) |> ignore)
+
                                     writeRecovery connection { pending with Revision = committedRevision }
                                 | None -> ()
 
