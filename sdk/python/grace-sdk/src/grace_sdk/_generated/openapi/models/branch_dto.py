@@ -22,7 +22,8 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
-from grace_sdk._generated.openapi.models.branch_dto_updated_at import BranchDtoUpdatedAt
+from grace_sdk._generated.openapi.models.reference_api_dto import ReferenceApiDto
+from grace_sdk._generated.openapi.models.typed_reference_api_dto import TypedReferenceApiDto
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -35,7 +36,7 @@ class BranchDto(BaseModel):
     branch_id: Optional[UUID] = Field(default=None, alias="BranchId")
     branch_name: Optional[StrictStr] = Field(default=None, alias="BranchName")
     parent_branch_id: Optional[UUID] = Field(default=None, alias="ParentBranchId")
-    based_on: Optional[UUID] = Field(default=None, alias="BasedOn")
+    based_on: Optional[ReferenceApiDto] = Field(default=None, alias="BasedOn")
     repository_id: Optional[UUID] = Field(default=None, alias="RepositoryId")
     user_id: Optional[StrictStr] = Field(default=None, alias="UserId")
     promotion_enabled: Optional[StrictBool] = Field(default=None, alias="PromotionEnabled")
@@ -43,14 +44,15 @@ class BranchDto(BaseModel):
     checkpoint_enabled: Optional[StrictBool] = Field(default=None, alias="CheckpointEnabled")
     save_enabled: Optional[StrictBool] = Field(default=None, alias="SaveEnabled")
     tag_enabled: Optional[StrictBool] = Field(default=None, alias="TagEnabled")
-    latest_promotion: Optional[UUID] = Field(default=None, alias="LatestPromotion")
-    latest_commit: Optional[UUID] = Field(default=None, alias="LatestCommit")
-    latest_checkpoint: Optional[UUID] = Field(default=None, alias="LatestCheckpoint")
-    latest_save: Optional[UUID] = Field(default=None, alias="LatestSave")
+    latest_reference: Optional[ReferenceApiDto] = Field(default=None, alias="LatestReference")
+    latest_promotion: Optional[TypedReferenceApiDto] = Field(default=None, alias="LatestPromotion")
+    latest_commit: Optional[TypedReferenceApiDto] = Field(default=None, alias="LatestCommit")
+    latest_checkpoint: Optional[TypedReferenceApiDto] = Field(default=None, alias="LatestCheckpoint")
+    latest_save: Optional[TypedReferenceApiDto] = Field(default=None, alias="LatestSave")
     created_at: Optional[datetime] = Field(default=None, alias="CreatedAt")
-    updated_at: Optional[BranchDtoUpdatedAt] = Field(default=None, alias="UpdatedAt")
-    deleted_at: Optional[BranchDtoUpdatedAt] = Field(default=None, alias="DeletedAt")
-    __properties: ClassVar[List[str]] = ["Class", "BranchId", "BranchName", "ParentBranchId", "BasedOn", "RepositoryId", "UserId", "PromotionEnabled", "CommitEnabled", "CheckpointEnabled", "SaveEnabled", "TagEnabled", "LatestPromotion", "LatestCommit", "LatestCheckpoint", "LatestSave", "CreatedAt", "UpdatedAt", "DeletedAt"]
+    updated_at: Optional[datetime] = Field(default=None, alias="UpdatedAt")
+    deleted_at: Optional[datetime] = Field(default=None, alias="DeletedAt")
+    __properties: ClassVar[List[str]] = ["Class", "BranchId", "BranchName", "ParentBranchId", "BasedOn", "RepositoryId", "UserId", "PromotionEnabled", "CommitEnabled", "CheckpointEnabled", "SaveEnabled", "TagEnabled", "LatestReference", "LatestPromotion", "LatestCommit", "LatestCheckpoint", "LatestSave", "CreatedAt", "UpdatedAt", "DeletedAt"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -91,12 +93,34 @@ class BranchDto(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
-        # override the default output from pydantic by calling `to_dict()` of updated_at
-        if self.updated_at:
-            _dict['UpdatedAt'] = self.updated_at.to_dict()
-        # override the default output from pydantic by calling `to_dict()` of deleted_at
-        if self.deleted_at:
-            _dict['DeletedAt'] = self.deleted_at.to_dict()
+        # override the default output from pydantic by calling `to_dict()` of based_on
+        if self.based_on:
+            _dict['BasedOn'] = self.based_on.to_dict()
+        # override the default output from pydantic by calling `to_dict()` of latest_reference
+        if self.latest_reference:
+            _dict['LatestReference'] = self.latest_reference.to_dict()
+        # override the default output from pydantic by calling `to_dict()` of latest_promotion
+        if self.latest_promotion:
+            _dict['LatestPromotion'] = self.latest_promotion.to_dict()
+        # override the default output from pydantic by calling `to_dict()` of latest_commit
+        if self.latest_commit:
+            _dict['LatestCommit'] = self.latest_commit.to_dict()
+        # override the default output from pydantic by calling `to_dict()` of latest_checkpoint
+        if self.latest_checkpoint:
+            _dict['LatestCheckpoint'] = self.latest_checkpoint.to_dict()
+        # override the default output from pydantic by calling `to_dict()` of latest_save
+        if self.latest_save:
+            _dict['LatestSave'] = self.latest_save.to_dict()
+        # set to None if updated_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.updated_at is None and "updated_at" in self.model_fields_set:
+            _dict['UpdatedAt'] = None
+
+        # set to None if deleted_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.deleted_at is None and "deleted_at" in self.model_fields_set:
+            _dict['DeletedAt'] = None
+
         return _dict
 
     @classmethod
@@ -113,7 +137,7 @@ class BranchDto(BaseModel):
             "BranchId": obj.get("BranchId"),
             "BranchName": obj.get("BranchName"),
             "ParentBranchId": obj.get("ParentBranchId"),
-            "BasedOn": obj.get("BasedOn"),
+            "BasedOn": ReferenceApiDto.from_dict(obj["BasedOn"]) if obj.get("BasedOn") is not None else None,
             "RepositoryId": obj.get("RepositoryId"),
             "UserId": obj.get("UserId"),
             "PromotionEnabled": obj.get("PromotionEnabled"),
@@ -121,12 +145,13 @@ class BranchDto(BaseModel):
             "CheckpointEnabled": obj.get("CheckpointEnabled"),
             "SaveEnabled": obj.get("SaveEnabled"),
             "TagEnabled": obj.get("TagEnabled"),
-            "LatestPromotion": obj.get("LatestPromotion"),
-            "LatestCommit": obj.get("LatestCommit"),
-            "LatestCheckpoint": obj.get("LatestCheckpoint"),
-            "LatestSave": obj.get("LatestSave"),
+            "LatestReference": ReferenceApiDto.from_dict(obj["LatestReference"]) if obj.get("LatestReference") is not None else None,
+            "LatestPromotion": TypedReferenceApiDto.from_dict(obj["LatestPromotion"]) if obj.get("LatestPromotion") is not None else None,
+            "LatestCommit": TypedReferenceApiDto.from_dict(obj["LatestCommit"]) if obj.get("LatestCommit") is not None else None,
+            "LatestCheckpoint": TypedReferenceApiDto.from_dict(obj["LatestCheckpoint"]) if obj.get("LatestCheckpoint") is not None else None,
+            "LatestSave": TypedReferenceApiDto.from_dict(obj["LatestSave"]) if obj.get("LatestSave") is not None else None,
             "CreatedAt": obj.get("CreatedAt"),
-            "UpdatedAt": BranchDtoUpdatedAt.from_dict(obj["UpdatedAt"]) if obj.get("UpdatedAt") is not None else None,
-            "DeletedAt": BranchDtoUpdatedAt.from_dict(obj["DeletedAt"]) if obj.get("DeletedAt") is not None else None
+            "UpdatedAt": obj.get("UpdatedAt"),
+            "DeletedAt": obj.get("DeletedAt")
         })
         return _obj
