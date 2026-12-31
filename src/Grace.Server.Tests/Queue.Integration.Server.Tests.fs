@@ -206,6 +206,76 @@ module internal QueueIntegrationTestHelpers =
 [<NonParallelizable>]
 type QueueApiIntegrationTests() =
 
+    /// Hold the end of each HTTP body until both requests have started on the fresh Branch.
+    [<Test>]
+    member _.OverlappingFirstEnqueuesInitializeOnceAndKeepBothPromotionSets() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! branch = QueueIntegrationTestHelpers.createIsolatedBranchAsync repositoryId
+            let branchId = string branch.BranchId
+            let! first = QueueIntegrationTestHelpers.createPromotionSetAsync repositoryId branchId
+            let! second = QueueIntegrationTestHelpers.createPromotionSetAsync repositoryId branchId
+            let bothStarted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable started = 0
+
+            /// Flush a JSON prefix before waiting so even a fast server cannot finish either request alone.
+            let enqueue promotionSetId =
+                task {
+                    let parameters = QueueIntegrationTestHelpers.enqueueParameters repositoryId branchId promotionSetId
+                    use json = createJsonContent parameters
+                    let! bytes = json.ReadAsByteArrayAsync()
+
+                    use content =
+                        { new HttpContent() with
+                            override _.TryComputeLength(length) =
+                                length <- int64 bytes.Length
+                                true
+
+                            override _.SerializeToStreamAsync(stream, _) =
+                                task {
+                                    do! stream.WriteAsync(bytes, 0, 1)
+                                    do! stream.FlushAsync()
+
+                                    if System.Threading.Interlocked.Increment(&started) = 2 then
+                                        bothStarted.SetResult(())
+
+                                    do! bothStarted.Task.WaitAsync(TimeSpan.FromSeconds(30.0))
+                                    do! stream.WriteAsync(bytes, 1, bytes.Length - 1)
+                                }
+                                :> Task
+                        }
+
+                    content.Headers.ContentType <- json.Headers.ContentType
+                    use! response = QueueIntegrationTestHelpers.postAsync "/queue/enqueue" content
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+                }
+
+            let! _ = Task.WhenAll [| enqueue first; enqueue second |]
+            let! queue = QueueIntegrationTestHelpers.getQueueAsync repositoryId branchId
+            Assert.That(queue.TargetBranchId, Is.EqualTo(branch.BranchId))
+            Assert.That(queue.PolicySnapshotId, Is.EqualTo(PolicySnapshotId ""))
+            Assert.That(queue.PromotionSetIds, Is.EquivalentTo([ Guid.Parse first; Guid.Parse second ]))
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync HostState.Value (fun client ->
+                    task {
+                        let actor = client.GetGrain<Grace.Actors.Interfaces.IPromotionQueueActor>(branch.BranchId)
+                        let! events = actor.GetEvents(generateCorrelationId ())
+
+                        let initializations =
+                            events
+                            |> Seq.choose (fun entry ->
+                                match entry.Event with
+                                | PromotionQueueEventType.Initialized(id, _) -> Some id
+                                | _ -> Option.None)
+                            |> Seq.toList
+
+                        Assert.That(initializations, Is.EqualTo([ branch.BranchId ]))
+                    }
+                    :> Task)
+        }
+
     /// Verifies the queue status enqueue pause resume and dequeue follow hosted lifecycle scenario.
     [<Test>]
     member _.QueueStatusEnqueuePauseResumeAndDequeueFollowHostedLifecycle() =
