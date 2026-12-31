@@ -261,33 +261,14 @@ module Branch =
             member _.Log(logLevel, eventId, state, ex, formatter) = (branchLogger ()).Log(logLevel, eventId, state, ex, formatter)
         }
 
-    /// Prefix of the opaque Watch cursor: the creation time of the last Reference a client applied.
-    let private referenceEventCursorPrefix = "reference-v1:"
-
     /// Formats a whole second the way Cosmos stores Reference timestamps, so a string comparison selects that second onward.
     let private referenceQuerySecondPattern = NodaTime.Text.InstantPattern.CreateWithInvariantCulture("uuuu'-'MM'-'dd'T'HH':'mm':'ss")
 
     /// Encodes a Reference's creation time as the opaque Watch cursor that names it.
-    let internal referenceEventCursor (createdAt: NodaTime.Instant) = $"{referenceEventCursorPrefix}{NodaTime.Text.InstantPattern.ExtendedIso.Format createdAt}"
+    let internal referenceEventCursor = Grace.Shared.ReferenceCursor.encode
 
-    /// Interprets a Watch cursor only inside the server replay boundary. Older cursor formats are rejected, not translated.
-    let internal tryParseReferenceEventCursor (eventCursor: string) =
-        if String.IsNullOrWhiteSpace eventCursor then
-            Error Reference.ReferenceReplayCursorFailure.Malformed
-        elif eventCursor.StartsWith(referenceEventCursorPrefix, StringComparison.Ordinal) then
-            let parsed = NodaTime.Text.InstantPattern.ExtendedIso.Parse(eventCursor.Substring(referenceEventCursorPrefix.Length))
-
-            if parsed.Success then
-                Ok parsed.Value
-            else
-                Error Reference.ReferenceReplayCursorFailure.Malformed
-        elif
-            eventCursor.StartsWith("branch-event-", StringComparison.Ordinal)
-            || eventCursor.StartsWith("reference-", StringComparison.Ordinal)
-        then
-            Error Reference.ReferenceReplayCursorFailure.UnsupportedVersion
-        else
-            Error Reference.ReferenceReplayCursorFailure.Malformed
+    /// Decode the same cursor used by the stopped Reference transaction.
+    let internal tryParseReferenceEventCursor = Grace.Shared.ReferenceCursor.parse
 
     /// The inclusive lower bound for the replay query: the cursor's whole second. NodaTime trims trailing zeros from the
     /// stored fraction, so string order inside one second can differ from time order; replay sorts on the parsed time.
