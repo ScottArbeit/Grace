@@ -23270,6 +23270,62 @@ module WatchTests =
 
                 File.Exists(ipcFileName) |> should equal true))
 
+    /// Watch must listen to the server that GRACE_SERVER_URI names, and say so, when graceconfig.json names another one.
+    [<Test>]
+    let ``Watch receives notifications from the environment server when the Repository names another server`` () =
+        withTempRepo (fun root ->
+            ServerSelection.withUncontactedServer (fun configuredUri ->
+                ServerSelection.configureServer root configuredUri
+                writeTrustedRootOnlyWatchState (DirectoryVersionId.NewGuid())
+
+                let startedListener, uri = ServerSelection.startListener ()
+                use listener = startedListener
+                let requests = ConcurrentQueue<string>()
+                let server = ServerSelection.serveNotifications listener (Current().RepositoryId) requests "hello-watch"
+
+                let output = ConcurrentQueue<string>()
+                use received = new ManualResetEventSlim()
+
+                /// Keeps each line and notices the notification.
+                let read (line: DataReceivedEventArgs) =
+                    if not (isNull line.Data) then
+                        output.Enqueue line.Data
+
+                        if line.Data.Contains "From Grace Server: hello-watch" then
+                            received.Set()
+
+                use watch = new Process(StartInfo = ServerSelection.startInfo root uri [ "watch" ])
+                watch.OutputDataReceived.Add read
+                watch.ErrorDataReceived.Add read
+                Assert.That(watch.Start(), Is.True)
+
+                try
+                    watch.BeginOutputReadLine()
+                    watch.BeginErrorReadLine()
+                    let deadline = Stopwatch.StartNew()
+
+                    while not (received.Wait 100)
+                          && not watch.HasExited
+                          && deadline.Elapsed < TimeSpan.FromSeconds 60.0 do
+                        ()
+                finally
+                    if not watch.HasExited then
+                        watch.Kill true
+
+                    watch.WaitForExit()
+                    listener.Stop()
+                    server.GetAwaiter().GetResult()
+
+                let log = String.Join(Environment.NewLine, Seq.append output requests)
+                Assert.That(received.IsSet, Is.True, log)
+
+                Assert.That(
+                    output
+                    |> Seq.exists (fun line -> line.Contains $"signalRUrl: {uri}/notifications."),
+                    Is.True,
+                    log
+                )))
+
     /// Replay the same Reference after cancellation, a failed transfer or bad bytes. Only verified content may advance the cursor.
     [<TestCase("missing")>]
     [<TestCase("corrupt")>]
@@ -24103,10 +24159,14 @@ module WatchTests =
                     .GetAwaiter()
                     .GetResult()
 
-            /// Check both the local status and the remote cursor before permitting another timer pass.
-            let interrupted attempt =
+            /// Check the reported failure, local status and remote cursor before permitting another timer pass.
+            let interrupted (reason: string) attempt =
                 let error = Assert.Throws<InvalidOperationException>(Action attempt)
-                Assert.That(error.Message, Does.Contain "incoming.txt")
+                let reports = ResizeArray<string>()
+                Watch.reportReplayFailure token reports.Add error
+                Assert.That(reports, Has.Count.EqualTo 1)
+                Assert.That(reports[0], Does.Contain "incoming.txt")
+                Assert.That(reports[0], Does.Contain reason)
                 Assert.That(Watch.isGraceWatchResyncPendingForWatchTests (), Is.True)
                 Assert.That(File.ReadAllText path, Is.EqualTo "first")
                 Assert.That(Services.readGraceStatusFile().Result.RootDirectoryId, Is.EqualTo events[0].Reference.DirectoryId)
@@ -24114,9 +24174,9 @@ module WatchTests =
                 Assert.That(boundary.DirectoryId, Is.EqualTo events[0].Reference.DirectoryId)
                 Assert.That(boundary.EventCursor, Is.EqualTo "after-add")
 
-            interrupted (fun () -> (catchUp ()).GetAwaiter().GetResult() |> ignore)
+            interrupted "offline" (fun () -> (catchUp ()).GetAwaiter().GetResult() |> ignore)
             Assert.That(downloads.Count, Is.EqualTo 2)
-            interrupted tick
+            interrupted "corrupt" tick
             Assert.That(downloads.Count, Is.EqualTo 3)
             tick ()
             Assert.That(scans, Is.EqualTo 2)
@@ -24134,6 +24194,117 @@ module WatchTests =
     let private appliedReplayOutcome referenceId : Watch.CurrentBranchMaterializationCoordinatorOutcome =
         ({ ReferenceId = referenceId; Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied; Decision = None }
         : Watch.CurrentBranchMaterializationCoordinatorOutcome)
+
+    /// An edit made as soon as Watch announces success must survive replay of the merged Save.
+    [<TestCase(false, false, false);
+      TestCase(true, false, false);
+      TestCase(true, true, false);
+      TestCase(false, false, true);
+      Category("CurrentBranchCursorReplay")>]
+    let AutomaticRebaseImmediateEdit (recovered: bool, alreadyAcknowledged: bool, checkpoint: bool) =
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "local.txt")
+            File.WriteAllText(path, "original")
+            let merged = replayEvent "merged" 12
+            let other = { merged with Reference = { merged.Reference with ReferenceId = Guid.NewGuid() }; EventCursor = "earlier" }
+            let next = replayEvent "checkpoint" 13
+            let later = { next with Reference = { next.Reference with ReferenceType = ReferenceType.Checkpoint } }
+            let replaceRegistration = checkpoint || (recovered && not alreadyAcknowledged)
+            let terminal = if checkpoint then later.EventCursor else merged.EventCursor
+            let mutable boundary = replayBoundary (if alreadyAcknowledged then "merged" else "before")
+            let announcements = ResizeArray<string>()
+            use gate = new SemaphoreSlim(1, 1)
+
+            // This is the user's first opportunity to edit after the success message.
+            let completion =
+                Watch.AutomaticRebaseCompletion(
+                    gate,
+                    fun () ->
+                        announcements.Add boundary.EventCursor
+                        File.WriteAllText(path, "later")
+                )
+
+            let save = merged.Reference
+            let mutable recoveryWakes = 0
+            let mutable blocked = true
+            let mutable current = true
+
+            let clients: Watch.CurrentBranchReferenceReplayClients =
+                {
+                    ReadBoundary = fun () -> Task.FromResult(Some boundary)
+                    ResolveMissingBoundary = fun _ -> failwith "Lost cursor"
+                    Replay =
+                        fun prior ->
+                            let events =
+                                if prior.EventCursor = terminal then [||]
+                                elif checkpoint then [| other; merged; later |]
+                                elif prior.EventCursor = "before" then [| other; merged |]
+                                else [| merged |]
+
+                            let through = if replaceRegistration && blocked then terminal else "through"
+                            Task.FromResult(Ok(replayReturnValue prior events through))
+                    ProcessReference =
+                        fun payload _ ->
+                            if blocked && not replaceRegistration && payload.ReferenceId = save.ReferenceId then
+                                Task.FromResult(
+                                    { appliedReplayOutcome payload.ReferenceId with
+                                        Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
+                                    }
+                                )
+                            else
+                                File.WriteAllText(path, "original")
+                                Task.FromResult(appliedReplayOutcome payload.ReferenceId)
+                    AcknowledgeCursor =
+                        fun prior reference cursor _ ->
+                            boundary <- { prior with EventCursor = cursor }
+
+                            if
+                                replaceRegistration
+                                && blocked
+                                && reference.IsSome
+                                && cursor = merged.EventCursor
+                            then
+                                current <- false
+
+                            Task.FromResult(boundary)
+                }
+
+            /// Deliver the notification while the automatic command is still awaiting its Save response.
+            let replay () = completion.Replay((fun () -> current), clients, CancellationToken.None)
+            let mutable early = None
+
+            let rebase completed =
+                let wake = replay ()
+                Assert.That(wake.IsCompleted, Is.False)
+                early <- Some wake
+                completed (save.RepositoryId, save.BranchId, save.ReferenceId, recovered)
+                Task.FromResult(0)
+
+            let result = completion.Run(rebase, (fun () -> recoveryWakes <- recoveryWakes + 1), CancellationToken.None).Result
+            Assert.That(result, Is.Zero)
+            let first = early.Value.Result
+            Assert.That(recoveryWakes, Is.EqualTo(if recovered then 1 else 0))
+
+            if alreadyAcknowledged then
+                Assert.That(first.ScannedThroughAcknowledged, Is.True)
+            else
+                if replaceRegistration then
+                    Assert.That(first.ScannedThroughAcknowledged, Is.True)
+                    current <- true
+                else
+                    Assert.That(first.Reason, Is.EqualTo Watch.CurrentBranchReferenceReplayOutcomeReason.EventNotAcknowledged)
+
+                Assert.That(announcements, Is.Empty)
+                blocked <- false
+
+                if replaceRegistration then
+                    // The new registration reads the terminal cursor after local completion.
+                    Assert.That(boundary.EventCursor, Is.EqualTo terminal)
+
+                Assert.That((replay ()).Result.ScannedThroughAcknowledged, Is.True)
+
+            Assert.That(announcements, Is.EquivalentTo [| if recovered || checkpoint then "through" else "merged" |])
+            Assert.That(File.ReadAllText path, Is.EqualTo "later"))
 
     /// Creates a same-root coordinator outcome that acknowledges an event without materializing twice.
     let private sameRootReplayOutcome referenceId (payload: CurrentBranchReferenceNotification) : Watch.CurrentBranchMaterializationCoordinatorOutcome =

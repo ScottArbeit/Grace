@@ -27,6 +27,7 @@
     <Compile Include="Branch.CLI.Parsing.Tests.fs" />
     <Compile Include="Branch.CLI.Tests.fs" />
     <Compile Include="Promote.CLI.Tests.fs" />
+    <Compile Include="ServerSelection.fs" />
     <Compile Include="Rebase.CLI.Tests.fs" />
     <Compile Include="Connect.CLI.Parsing.Tests.fs" />
     <Compile Include="ConnectCache.CLI.Tests.fs" />
@@ -53,6 +54,7 @@
     <Compile Include="Validation.CLI.Tests.fs" />
     <Compile Include="Reminder.CLI.Tests.fs" />
     <Compile Include="Maintenance.CLI.Tests.fs" />
+    <Compile Include="UpdateIndex.CLI.Tests.fs" />
     <Compile Include="Doctor.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Tests.fs" />
