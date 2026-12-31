@@ -2725,10 +2725,12 @@ module HelpDoesNotReadConfigTests =
                 assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
                 |> should contain "missing.rsp"
 
-            let exitCode, _, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; "@missing.rsp" |]
-            handlerCalls |> should equal 0
-            exitCode |> should equal 1
-            standardError |> should contain "missing.rsp"
+            // The parser skips the file, so `-oJson` here is the text of `--source`, not a request for JSON.
+            for arguments in [ [| "@missing.rsp" |]; [| "--source"; "@missing.rsp"; "-oJson" |] ] do
+                let exitCode, _, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; yield! arguments |]
+                handlerCalls |> should equal 0
+                exitCode |> should equal 1
+                standardError |> should contain "missing.rsp"
 
             // Windows still accepts the names in the file it could read, so they add no errors of their own.
             if OperatingSystem.IsWindows() then

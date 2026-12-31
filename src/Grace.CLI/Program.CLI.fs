@@ -212,8 +212,15 @@ module GraceCommand =
             let groupPath = path |> List.take (path.Length - 1)
             CommandOutputContract.commandIdentity groupPath commandName
 
-    /// Replaces each response file (`@file`) with the arguments in it. Returns the arguments, the positions of those that came
-    /// from a file, and whether every file could be read. A file that can't be read stays as `@file`.
+    /// Says where an argument came from after response files are expanded.
+    type private ArgumentOrigin =
+        | Typed
+        | FromFile
+        /// A `@file` that couldn't be read.
+        | UnreadFile
+
+    /// Replaces each response file (`@file`) with the arguments in it, and says where each argument came from. A file that can't
+    /// be read stays as `@file`.
     ///
     /// A command without options reads the files as the real one does, because System.CommandLine expands them before it
     /// looks for option names. Without options it also leaves `--schema=true` whole. Text that a file puts first on the
@@ -245,39 +252,47 @@ module GraceCommand =
 
                 true)
 
-        let texts =
-            reader.Parse(args, configuration).Tokens
-            |> Seq.map (fun token -> token.Value)
-            |> Seq.toArray
+        reader.Parse(args, configuration).Tokens
+        |> Seq.map (fun token ->
+            let text = token.Value
 
-        /// Checks if text came from a response file.
-        let isMarked (text: string) = text.StartsWith(mark, StringComparison.Ordinal)
-
-        let expanded =
-            texts
-            |> Array.map (fun text -> if isMarked text then text.Substring mark.Length else text)
-
-        let fromFiles = texts |> Seq.indexed |> Seq.filter (snd >> isMarked) |> Seq.map fst |> Set.ofSeq
-
-        let isUnread (text: string) = text.StartsWith($"{mark}@", StringComparison.Ordinal)
-        expanded, fromFiles, not (texts |> Array.exists isUnread)
+            if text.StartsWith($"{mark}@", StringComparison.Ordinal) then
+                text.Substring mark.Length, UnreadFile
+            elif text.StartsWith(mark, StringComparison.Ordinal) then
+                text.Substring mark.Length, FromFile
+            else
+                text, Typed)
+        |> Seq.toArray
 
     /// Parses arguments that name response files. Also returns the arguments with the files expanded, and the positions of those
-    /// that came from a file.
+    /// that came from a file. A file that can't be read is left out of them, because the parser skips it: in
+    /// `-m @missing -oJson`, `-oJson` is the message.
     ///
     /// `normalizeNames` corrects option names after the files are expanded, because a file can name the command, or end with
     /// an option whose value is typed after it. When a file can't be read, the parser tries it again, so that it reports the
     /// file.
     let private parseWithResponseFiles (normalizeNames: string array -> string array) (rootCommand: RootCommand) (args: string array) =
-        let expanded, fromFiles, allRead = expandResponseFiles args
+        let expanded, origins = expandResponseFiles args |> Array.unzip
         let normalized = normalizeNames expanded
 
         let configuration = ParserConfiguration()
 
-        if allRead then
+        if not (origins |> Array.contains UnreadFile) then
             configuration.ResponseFileTokenReplacer <- null
 
-        rootCommand.Parse(normalized, configuration), normalized, fromFiles
+        let read, readOrigins =
+            Array.zip normalized origins
+            |> Array.filter (fun (_, origin) -> origin <> UnreadFile)
+            |> Array.unzip
+
+        let fromFiles =
+            readOrigins
+            |> Seq.indexed
+            |> Seq.filter (fun (_, origin) -> origin = FromFile)
+            |> Seq.map fst
+            |> Set.ofSeq
+
+        rootCommand.Parse(normalized, configuration), read, fromFiles
 
     /// Defines root parser introspection request from tokens behavior for Grace CLI startup and help output.
     let private introspectionRequestFromTokens (args: string array) =
