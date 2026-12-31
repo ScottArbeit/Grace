@@ -427,6 +427,23 @@ type RetireOnFailedSaveSiloTests() =
                                     let! failed = ColdGrainPlacement.onSilo first.Address (fun () -> writer.Send "first")
                                     assertFailed label failed
                                     assertSame Save container.Next $"{label} must reach storage."
+
+                                    // A failed command can return while Orleans is still unregistering the old activation.
+                                    // Only observe retirement. Requesting it here would mask a missing wrapper.
+                                    let management = first.GrainFactory.GetGrain<IManagementGrain> 0L
+                                    let elapsed = Diagnostics.Stopwatch.StartNew()
+                                    let mutable active = true
+
+                                    while active do
+                                        let! rows = management.GetDetailedGrainStatistics(null, addresses)
+                                        active <- rows |> Array.exists (fun row -> row.GrainId = writer.GrainId)
+
+                                        if active then
+                                            if elapsed.Elapsed > TimeSpan.FromSeconds 15. then
+                                                Assert.Fail $"{label} did not retire the original activation."
+
+                                            do! Task.Delay 50
+
                                     let! recovered = ColdGrainPlacement.onSilo second.Address reader.Read
                                     assertSame (List.ofArray addresses) (List.ofSeq calls) $"{label} must reload on the other silo."
                                     let expected = if failure = RefuseOnce then [] else [ "first" ]
