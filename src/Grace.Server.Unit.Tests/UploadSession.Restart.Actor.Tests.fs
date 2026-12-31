@@ -86,7 +86,7 @@ type internal VersionedBlobStore() =
     /// Writes `key` unconditionally, as an upload through a session's staging grant does.
     member this.Write key (payload: byte array) =
         version <- version + 1
-        this.Blobs[ key ] <- (Array.copy payload, $"\"v{version}\"")
+        this.Blobs[key] <- (Array.copy payload, $"\"v{version}\"")
 
     /// The container's contents as comparable values.
     member this.Snapshot() =
@@ -161,7 +161,7 @@ type UploadSessionRestartActorTests() =
     let storedEvents () =
         StoredGrainDocument<List<UploadSessionEvent>>(
             (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
-            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> document)),
+            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>>(unbox<string> document)),
             (fun () -> List<UploadSessionEvent>())
         )
 
@@ -183,9 +183,7 @@ type UploadSessionRestartActorTests() =
                 fileContentHash,
                 int64 fileBytes.Length,
                 storagePoolId,
-                [
-                    ContentBlock.Create(block.Address, 0L, int64 fileBytes.Length)
-                ]
+                [ ContentBlock.Create(block.Address, 0L, int64 fileBytes.Length) ]
             )
 
         { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
@@ -238,10 +236,7 @@ type UploadSessionRestartActorTests() =
             {
                 OperationId = "finalize"
                 Manifest = manifest
-                BlockPayloads =
-                    [|
-                        { Address = block.Address; Payload = block.Payload }
-                    |]
+                BlockPayloads = [| { Address = block.Address; Payload = block.Payload } |]
                 ClaimedMetadata = Array.empty
             }
 
@@ -258,10 +253,7 @@ type UploadSessionRestartActorTests() =
             activity.Start() |> ignore
 
             use services =
-                ServiceCollection()
-                    .AddGiraffe()
-                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                    .BuildServiceProvider()
+                ServiceCollection().AddGiraffe().AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
 
             let context = DefaultHttpContext()
             context.RequestServices <- services
@@ -272,9 +264,9 @@ type UploadSessionRestartActorTests() =
                 new MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, parameters.GetType(), Constants.JsonSerializerOptions))
 
             context.Response.Body <- new MemoryStream()
-            context.Items[ Constants.CorrelationId ] <- parameters.CorrelationId
+            context.Items[Constants.CorrelationId] <- parameters.CorrelationId
 
-            context.Items[ nameof GraceIds ] <-
+            context.Items[nameof GraceIds] <-
                 { GraceIds.Default with
                     OwnerId = session.OwnerId
                     OrganizationId = session.OrganizationId
@@ -285,15 +277,7 @@ type UploadSessionRestartActorTests() =
                     HasOwner = true
                 }
 
-            context.User <-
-                ClaimsPrincipal(
-                    ClaimsIdentity(
-                        [
-                            Claim(PrincipalMapper.GraceUserIdClaim, "tester")
-                        ],
-                        "test"
-                    )
-                )
+            context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "tester") ], "test"))
 
             let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
 
@@ -361,10 +345,10 @@ type UploadSessionRestartActorTests() =
         let mutable interruptFinalize = stopBeforeReminder
 
         let reminder =
-            ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo arguments ->
+            ActorTestHarness.dispatchProxy<IGatedReminderActor>(fun methodInfo arguments ->
                 match methodInfo.Name with
                 | "get_GrainContext" ->
-                    ActorTestHarness.dispatchProxy<IGrainContext> (fun methodInfo _ ->
+                    ActorTestHarness.dispatchProxy<IGrainContext>(fun methodInfo _ ->
                         match methodInfo.Name with
                         | "get_GrainId" -> box (GrainId.Create("reminder", "upload-session-restart"))
                         | name -> failwith $"Unexpected reminder context call {name}.")
@@ -392,7 +376,7 @@ type UploadSessionRestartActorTests() =
                 | name -> failwith $"Unexpected reminder call {name}.")
 
         let evidence =
-            ActorTestHarness.dispatchProxy<IContentBlockMetadataActor> (fun methodInfo arguments ->
+            ActorTestHarness.dispatchProxy<IContentBlockMetadataActor>(fun methodInfo arguments ->
                 if methodInfo.Name = "Get" then
                     this.LastEvidenceRead <- SystemClock.Instance.GetCurrentInstant()
                     this.OnEvidenceRead()
@@ -400,13 +384,13 @@ type UploadSessionRestartActorTests() =
                 methodInfo.Invoke(contentBlockMetadata, arguments))
 
         let dedupeManifest =
-            ActorTestHarness.dispatchProxy<IDedupeManifestActor> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<IDedupeManifestActor>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "Register" -> box Task.CompletedTask
                 | name -> failwith $"Unexpected dedupe manifest call {name}.")
 
         let dedupeBlockWindows =
-            ActorTestHarness.dispatchProxy<IDedupeBlockWindowsActor> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<IDedupeBlockWindowsActor>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "IndexBlock"
                 | "MetadataChanged" -> box Task.CompletedTask
@@ -415,7 +399,7 @@ type UploadSessionRestartActorTests() =
         let mutable current = Unchecked.defaultof<IUploadSessionActor>
 
         let reference =
-            ActorTestHarness.dispatchProxy<IConfirmationSessionReference> (fun methodInfo arguments ->
+            ActorTestHarness.dispatchProxy<IConfirmationSessionReference>(fun methodInfo arguments ->
                 if methodInfo.Name = "get_GrainContext" then
                     box ((current :?> IGrainBase).GrainContext)
                 else
@@ -446,13 +430,10 @@ type UploadSessionRestartActorTests() =
                     if not (this.OtherBlockEvents.ContainsKey key) then
                         this.OtherBlockEvents.Add(key, blockDocument ())
 
-                    let grain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(this.OtherBlockEvents[ key ].Activate())
+                    let grain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(this.OtherBlockEvents[key].Activate())
                     ActorTestHarness.attachGrain grain (GrainId.Create("contentblockmetadata", key)) factory ignore
 
-                    grain
-                        .OnActivateAsync(CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult()
+                    grain.OnActivateAsync(CancellationToken.None).GetAwaiter().GetResult()
 
                     otherBlocks.Add(key, grain)
                     grain
@@ -509,9 +490,7 @@ type UploadSessionRestartActorTests() =
                 let! first = activate ()
                 do! this.Upload first
 
-                let requestArrived =
-                    SystemClock.Instance.GetCurrentInstant()
-                    - Duration.FromMinutes 16L
+                let requestArrived = SystemClock.Instance.GetCurrentInstant() - Duration.FromMinutes 16L
 
                 let! _ = handle first finalize (metadata "finalize" requestArrived)
                 let verified = this.LastEvidenceRead
@@ -531,20 +510,16 @@ type UploadSessionRestartActorTests() =
                 Assert.That(finalized.Length, Is.EqualTo 1, "One durable Finalized event")
                 let stamp = finalized[0].Metadata.Timestamp
 
-                let due =
-                    stamp
-                    + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
+                let due = stamp + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(stamp, Is.GreaterThanOrEqualTo verified, "Finalized is stamped at or after the last evidence read")
                         Assert.That(upload.CompletedAt, Is.EqualTo(Some stamp), "CompletedAt after a fresh activation")
                         Assert.That(upload.CleanupReminderScheduledAt, Is.EqualTo(Some due), "CleanupReminderScheduledAt")
 
                         Assert.That(
-                            this.Reminders
-                            |> Seq.map (fun reminder -> reminder.ReminderTime)
-                            |> Seq.toArray,
+                            this.Reminders |> Seq.map (fun reminder -> reminder.ReminderTime) |> Seq.toArray,
                             Is.EqualTo [| due |],
                             "The cleanup reminder"
                         ))
@@ -564,9 +539,7 @@ type UploadSessionRestartActorTests() =
                 let! first = activate ()
                 do! this.Upload first
 
-                let requestArrived =
-                    SystemClock.Instance.GetCurrentInstant()
-                    + Duration.FromHours 1
+                let requestArrived = SystemClock.Instance.GetCurrentInstant() + Duration.FromHours 1
 
                 let! _ = handle first finalize (metadata "finalize" requestArrived)
                 let finished = SystemClock.Instance.GetCurrentInstant()
@@ -584,12 +557,10 @@ type UploadSessionRestartActorTests() =
                         | UploadSessionEventType.Finalized _ -> Some stored.Metadata.Timestamp
                         | _ -> None)
 
-                let due =
-                    stamp
-                    + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
+                let due = stamp + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(stamp, Is.GreaterThanOrEqualTo verified, "Finalized is stamped at or after the last evidence read")
                         Assert.That(stamp, Is.LessThanOrEqualTo finished, "Finalized is stamped by the grain's clock, before the request's instant")
                         Assert.That(replay.WasIdempotentReplay, Is.True, "The retry is a replay")
@@ -626,8 +597,8 @@ type UploadSessionRestartActorTests() =
                         try
                             let! _ = handle first finalize (metadata "finalize" (SystemClock.Instance.GetCurrentInstant()))
                             return false
-                        with
-                        | :? InvalidOperationException as error when error.Message = stoppedBeforeReminder -> return true
+                        with :? InvalidOperationException as error when error.Message = stoppedBeforeReminder ->
+                            return true
                     }
 
                 Assert.That(stopped, Is.EqualTo stopBeforeReminder, "The first request stopped before Reminder.Create")
@@ -636,9 +607,7 @@ type UploadSessionRestartActorTests() =
                 let! reloaded = restarted.Get "reloaded"
                 let completedAt = reloaded.CompletedAt.Value
 
-                let due =
-                    completedAt
-                    + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
+                let due = completedAt + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
 
                 let beforeReplay = this.ReminderWrites
                 let! replay = handle restarted finalize (metadata "retry" (completedAt + Duration.FromHours 1))
@@ -650,12 +619,12 @@ type UploadSessionRestartActorTests() =
                     events
                     |> Seq.choose (fun stored ->
                         match stored.Event with
-                        | UploadSessionEventType.CleanupReminderScheduled (_, reminderTime) -> Some reminderTime
+                        | UploadSessionEventType.CleanupReminderScheduled(_, reminderTime) -> Some reminderTime
                         | _ -> None)
                     |> Seq.toArray
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(replay.WasIdempotentReplay, Is.True, "The retry is a replay")
                         Assert.That(upload.CompletedAt, Is.EqualTo(Some completedAt), "CompletedAt survives the retry")
                         Assert.That(scheduled, Is.EqualTo [| due |], "One CleanupReminderScheduled, due a retention after completion")
@@ -769,10 +738,7 @@ type UploadSessionRestartActorTests() =
                 {
                     OperationId = "finalize-once"
                     Manifest = manifest
-                    BlockPayloads =
-                        [|
-                            { Address = block.Address; Payload = payload }
-                        |]
+                    BlockPayloads = [| { Address = block.Address; Payload = payload } |]
                     ClaimedMetadata = Array.empty
                 }
 
@@ -800,7 +766,7 @@ type UploadSessionRestartActorTests() =
                     |> Seq.length
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(corrupted, Is.True, "The payload changed after the decision")
 
                         Assert.That(
@@ -855,11 +821,7 @@ type UploadSessionRestartActorTests() =
             let siblingKey = stagingKey siblingSessionId block.Address
             let durableKey = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey block.Address)
 
-            let storage =
-                InMemoryStagingStore [ firstKey
-                                       secondKey
-                                       siblingKey
-                                       durableKey ]
+            let storage = InMemoryStagingStore [ firstKey; secondKey; siblingKey; durableKey ]
 
             storage.FailingDeletes.Add 2 |> ignore
             let containerKey = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
@@ -898,11 +860,7 @@ type UploadSessionRestartActorTests() =
                 try
                     let! first = activate ()
                     // Deliver a due expiry Reminder, after the full retention interval.
-                    let now =
-                        SystemClock
-                            .Instance
-                            .GetCurrentInstant()
-                            .Minus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
+                    let now = SystemClock.Instance.GetCurrentInstant().Minus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
 
                     let! _ = handle first startExpiring (metadata "start" now)
                     let! _ = handle first (intentFor "intent-first" block.Address block.Payload (int64 fileBytes.Length)) (metadata "intent-first" now)
@@ -919,9 +877,7 @@ type UploadSessionRestartActorTests() =
                     let writesBeforeCleanup = stored.Writes
                     let documentBeforeCleanup = stored.Document
 
-                    let! failed =
-                        (first :> IGraceReminderWithGuidKey)
-                            .ReceiveReminderAsync cleanup
+                    let! failed = (first :> IGraceReminderWithGuidKey).ReceiveReminderAsync cleanup
 
                     let deletesInFailedAttempt = storage.Deletes.ToArray()
                     let writesAfterFailure = stored.Writes
@@ -933,23 +889,19 @@ type UploadSessionRestartActorTests() =
                     // GetEvents returns the activation's live list, which the retry compacts in place.
                     let retainedEvents = retainedEvents |> Seq.toArray
 
-                    let! retried =
-                        (reloaded :> IGraceReminderWithGuidKey)
-                            .ReceiveReminderAsync cleanup
+                    let! retried = (reloaded :> IGraceReminderWithGuidKey).ReceiveReminderAsync cleanup
 
-                    let deletesInRetry =
-                        storage.Deletes.ToArray()
-                        |> Array.skip deletesInFailedAttempt.Length
+                    let deletesInRetry = storage.Deletes.ToArray() |> Array.skip deletesInFailedAttempt.Length
 
                     let! afterRetry = activate ()
                     let! deleted = afterRetry.Get "deleted"
                     let! compacted = afterRetry.GetEvents "compacted"
 
                     Assert.Multiple(
-                        Action (fun () ->
+                        Action(fun () ->
                             Assert.That(
                                 (match failed with
-                                 | Ok () -> "cleaned up"
+                                 | Ok() -> "cleaned up"
                                  | Error _ -> "failed"),
                                 Is.EqualTo "failed",
                                 "The cleanup whose second staging delete fails"
@@ -968,8 +920,7 @@ type UploadSessionRestartActorTests() =
                             Assert.That(
                                 retained.BlockUploadIntents
                                 |> Array.map (fun intent -> intent.ContentBlockAddress),
-                                Is.EqualTo [| block.Address
-                                              secondBlock.Address |],
+                                Is.EqualTo [| block.Address; secondBlock.Address |],
                                 "The reloaded session keeps both staging intents"
                             )
 
@@ -977,7 +928,7 @@ type UploadSessionRestartActorTests() =
 
                             Assert.That(
                                 (match retried with
-                                 | Ok () -> "cleaned up"
+                                 | Ok() -> "cleaned up"
                                  | Error error -> error.Error),
                                 Is.EqualTo "cleaned up",
                                 "The retry"
@@ -1005,12 +956,7 @@ type UploadSessionRestartActorTests() =
                                 "Every key the cleanup deleted is this session's staging key"
                             )
 
-                            Assert.That(
-                                storage.Existing,
-                                Is.EquivalentTo [ siblingKey
-                                                  durableKey ],
-                                "What storage keeps"
-                            ))
+                            Assert.That(storage.Existing, Is.EquivalentTo [ siblingKey; durableKey ], "What storage keeps"))
                     )
                 finally
                     Utilities.memoryCache.Remove containerKey
@@ -1058,9 +1004,7 @@ type UploadSessionRestartActorTests() =
                 let! _ = handle first intent (metadata "intent" now)
                 let ownedKey = stagingKey initial.Session.UploadSessionId
 
-                let storage =
-                    InMemoryStagingStore [ ownedKey
-                                           secondKey ]
+                let storage = InMemoryStagingStore [ ownedKey; secondKey ]
 
                 /// Deliver one Reminder to a fresh activation at `instant`; true means it was accepted.
                 let deliver instant reminder =
@@ -1068,9 +1012,7 @@ type UploadSessionRestartActorTests() =
                         now <- instant
                         let! current = activate ()
 
-                        let! result =
-                            (current :> IGraceReminderWithGuidKey)
-                                .ReceiveReminderAsync reminder
+                        let! result = (current :> IGraceReminderWithGuidKey).ReceiveReminderAsync reminder
 
                         return Result.isOk result
                     }
@@ -1133,7 +1075,7 @@ type UploadSessionRestartActorTests() =
                     let! deleted = reloaded.Get "deleted"
 
                     Assert.Multiple(
-                        Action (fun () ->
+                        Action(fun () ->
                             Assert.That(storage.Deletes, Is.EqualTo [| ownedKey |], "Staging deletes when retention ends")
                             Assert.That(storage.Existing, Is.EquivalentTo [ secondKey ], "The second session's staging copy stays")
                             Assert.That(saved().LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The stored session")
@@ -1202,12 +1144,12 @@ type UploadSessionRestartActorTests() =
 
                         if key = placement.ObjectKey then
                             reads <- reads + 1
-                            if scenario = "staging" then now <- deadline
+
+                            if scenario = "staging" then
+                                now <- deadline
 
                             if scenario = "closed" then
-                                (handle actor (UploadSessionCommand.Abandon "abandon") (metadata "abandon" now))
-                                    .GetAwaiter()
-                                    .GetResult()
+                                (handle actor (UploadSessionCommand.Abandon "abandon") (metadata "abandon" now)).GetAwaiter().GetResult()
                                 |> ignore
 
                         block.Payload
@@ -1218,14 +1160,10 @@ type UploadSessionRestartActorTests() =
                         Assert.That(key, Is.EqualTo finalKey)
                         puts <- puts + 1
 
-                        Assert.That(
-                            this
-                                .StoredBlock()
-                                .UploadHolds.Contains(repositoryId, session.UploadSessionId),
-                            Is.True
-                        )
+                        Assert.That(this.StoredBlock().UploadHolds.Contains(repositoryId, session.UploadSessionId), Is.True)
 
-                        if scenario = "put" then now <- deadline
+                        if scenario = "put" then
+                            now <- deadline
 
                         if not (storage.Existing.Add key) then
                             raise (Azure.RequestFailedException(409, "existing", "BlobAlreadyExists", null))
@@ -1297,9 +1235,7 @@ type UploadSessionRestartActorTests() =
                         now <- deadline
                         let! retry = invoke ()
                         Assert.That(retry, Is.EqualTo 400)
-                    elif scenario = "interrupted"
-                         || scenario = "shared"
-                         || scenario = "abandon" then
+                    elif scenario = "interrupted" || scenario = "shared" || scenario = "abandon" then
                         Assert.That(evidence.UploadHolds.Contains owner, Is.True)
 
                         if scenario = "interrupted" then
@@ -1315,12 +1251,7 @@ type UploadSessionRestartActorTests() =
                         let! saved = resumed.Get "saved"
                         Assert.That(saved.ConfirmedBlockUploads.Length, Is.EqualTo 1)
 
-                        Assert.That(
-                            saved.ConfirmedBlockUploads[0]
-                                .StoragePlacement
-                                .ETag,
-                            Is.EqualTo(Some "existing")
-                        )
+                        Assert.That(saved.ConfirmedBlockUploads[0].StoragePlacement.ETag, Is.EqualTo(Some "existing"))
 
                         let terminal =
                             if scenario = "abandon" then
@@ -1356,21 +1287,14 @@ type UploadSessionRestartActorTests() =
                     now <- retention.ReminderTime
                     let! closing = activate ()
 
-                    let! cleaned =
-                        (closing :> IGraceReminderWithGuidKey)
-                            .ReceiveReminderAsync retention
+                    let! cleaned = (closing :> IGraceReminderWithGuidKey).ReceiveReminderAsync retention
 
                     Assert.That(Result.isOk cleaned, Is.True, "The retention delivery")
                     Assert.That(storage.Deletes, Is.EqualTo [| placement.ObjectKey |], "Keys deleted by the retention cleanup")
                     Assert.That(storage.Existing, Is.EquivalentTo(if noPut then [] else [ finalKey ]), "What storage keeps")
                     Assert.That(this.StoredBlock().UploadHolds.Contains owner, Is.False)
 
-                    Assert.That(
-                        this
-                            .StoredBlock()
-                            .UploadHolds.Contains(repositoryId, sibling),
-                        Is.EqualTo shared
-                    )
+                    Assert.That(this.StoredBlock().UploadHolds.Contains(repositoryId, sibling), Is.EqualTo shared)
                 finally
                     Utilities.memoryCache.Remove cacheKey
             })
@@ -1436,9 +1360,7 @@ type UploadSessionRestartActorTests() =
         store.Write ownStaging[0] block.Payload
         store.Write ownStaging[1] ownBlock.Payload
 
-        let otherStaging =
-            (staging otherSessionId ownBlock.Address)
-                .ObjectKey
+        let otherStaging = (staging otherSessionId ownBlock.Address).ObjectKey
 
         store.Write otherStaging ownBlock.Payload
         let otherUpload = store.Snapshot()[otherStaging]
@@ -1526,9 +1448,7 @@ type UploadSessionRestartActorTests() =
 
                     Assert.That(before.TryFind otherStaging, Is.EqualTo(Some otherUpload), "The other session's staging before cleanup")
 
-                    let expected =
-                        ownStaging
-                        |> Array.fold (fun blobs key -> Map.remove key blobs) before
+                    let expected = ownStaging |> Array.fold (fun blobs key -> Map.remove key blobs) before
 
                     /// Everything outside the closed session's staging has the bytes and ETag it had before cleanup.
                     let checkKept step =
@@ -1569,13 +1489,11 @@ type UploadSessionRestartActorTests() =
                             let! current = activate ()
 
                             try
-                                let! result =
-                                    (current :> IGraceReminderWithGuidKey)
-                                        .ReceiveReminderAsync retention
+                                let! result = (current :> IGraceReminderWithGuidKey).ReceiveReminderAsync retention
 
                                 return Result.isOk result
-                            with
-                            | _ when interruptions > 0 -> return false
+                            with _ when interruptions > 0 ->
+                                return false
                         }
 
                     let! first = deliver ()
@@ -1700,18 +1618,11 @@ type UploadSessionRestartActorTests() =
                 let decision (status: int, body: string) =
                     Assert.That(status, Is.EqualTo 200, body)
 
-                    Text
-                        .Json
-                        .JsonSerializer
-                        .Deserialize<GraceReturnValue<UploadSessionDecision>>(
-                            body,
-                            Constants.JsonSerializerOptions
-                        )
-                        .ReturnValue
+                    Text.Json.JsonSerializer.Deserialize<GraceReturnValue<UploadSessionDecision>>(body, Constants.JsonSerializerOptions).ReturnValue
 
                 /// Folds the committed document, independently of the activation.
                 let saved () =
-                    ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> stored.Document.Value)
+                    ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>>(unbox<string> stored.Document.Value)
                     |> Seq.fold (fun dto e -> UploadSessionDto.UpdateDto e dto) UploadSessionDto.Default
 
                 now <- started.Plus(Duration.FromMinutes 10L)
@@ -1791,7 +1702,7 @@ type UploadSessionRestartActorTests() =
                 events
                 |> Seq.choose (fun e ->
                     match e.Event with
-                    | UploadSessionEventType.BlockUploadIntentRegistered (id, _) -> Some id
+                    | UploadSessionEventType.BlockUploadIntentRegistered(id, _) -> Some id
                     | _ -> None)
                 |> Seq.toArray
 
@@ -1851,14 +1762,14 @@ type UploadSessionRestartActorTests() =
                         commits.Clear()
 
                         if viaReminder then
-                            match! (current :> IGraceReminderWithGuidKey)
-                                .ReceiveReminderAsync reminder
-                                with
-                            | Ok () -> ()
+                            match! (current :> IGraceReminderWithGuidKey).ReceiveReminderAsync reminder with
+                            | Ok() -> ()
                             | Error error -> failwith error.Error
                         else
                             let! decision = handle current (UploadSessionCommand.DeletePhysicalState cleanupId) (metadata $"cleanup-{attempt}" now)
-                            if attempt > 0 then Assert.That(decision.WasIdempotentReplay, Is.True)
+
+                            if attempt > 0 then
+                                Assert.That(decision.WasIdempotentReplay, Is.True)
 
                         if attempt = 0 then
                             Assert.That(commits[0], Is.EqualTo(([| intentId |], [| cleanupId |])), "Commit deletion with the intent still present")
@@ -1988,10 +1899,11 @@ type UploadSessionRestartActorTests() =
                     /// The retirement event follows the merge in the same document.
                     let interrupt (events: List<ContentBlockMetadataEvent>) =
                         if
-                            events.Exists (fun e ->
+                            events.Exists(fun e ->
                                 match e.Event with
-                                | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) -> id = mergeId
-                                | _ -> false) then
+                                | ContentBlockMetadataEventType.PhysicalRangesMerged(id, _) -> id = mergeId
+                                | _ -> false)
+                        then
                             failwith "interrupted claimed merge"
 
                     let expectedStatus, mergeCommitted =
@@ -2034,7 +1946,7 @@ type UploadSessionRestartActorTests() =
                         unbox<ContentBlockMetadataEvent array> this.BlockEvents.Document.Value
                         |> Array.sumBy (fun recorded ->
                             match recorded.Event with
-                            | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) when id = mergeId -> 1
+                            | ContentBlockMetadataEventType.PhysicalRangesMerged(id, _) when id = mergeId -> 1
                             | _ -> 0)
 
                     Assert.That(merges (), Is.EqualTo(if mergeCommitted then 1 else 0))
@@ -2043,13 +1955,11 @@ type UploadSessionRestartActorTests() =
                     for attempt in 1..2 do
                         let! current = activate ()
 
-                        let! result =
-                            (current :> IGraceReminderWithGuidKey)
-                                .ReceiveReminderAsync reminder
+                        let! result = (current :> IGraceReminderWithGuidKey).ReceiveReminderAsync reminder
 
                         match result with
                         | Error error -> failwith error.Error
-                        | Ok () -> ()
+                        | Ok() -> ()
 
                         let! saved = current.Get "deleted"
                         Assert.That(saved.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted)
@@ -2095,19 +2005,13 @@ type UploadSessionRestartActorTests() =
                 try
                     let! _ = handle actor finalize (metadata "finish" now)
                     Assert.That(interrupted, Is.False)
-                with
-                | :? InvalidOperationException as error when
-                    interrupted
-                    && error.Message = stoppedBeforeReminder
-                    ->
+                with :? InvalidOperationException as error when interrupted && error.Message = stoppedBeforeReminder ->
                     ()
 
                 let! restarted = activate ()
                 now <- original.ReminderTime
 
-                let! result =
-                    (restarted :> IGraceReminderWithGuidKey)
-                        .ReceiveReminderAsync original
+                let! result = (restarted :> IGraceReminderWithGuidKey).ReceiveReminderAsync original
 
                 Assert.That(Result.isOk result, Is.True)
                 let! saved = restarted.Get "pending"
