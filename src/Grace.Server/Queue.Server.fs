@@ -396,6 +396,9 @@ module Queue =
                     | None ->
                         let graceError = GraceError.Create "The specified promotion set does not exist." correlationId
                         return! context |> result400BadRequest graceError
+                    | Some observablePromotionSet when observablePromotionSet.TargetBranchId <> targetBranchId ->
+                        let graceError = GraceError.Create "The PromotionSet belongs to a different Branch." correlationId
+                        return! context |> result400BadRequest graceError
                     | Some observablePromotionSet ->
                         inheritPromotionSetVisibilityMetadata metadata observablePromotionSet |> ignore
 

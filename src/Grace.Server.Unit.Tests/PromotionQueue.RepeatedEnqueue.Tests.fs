@@ -35,9 +35,11 @@ open System.Threading.Tasks
 type PromotionQueueRepeatedEnqueueTests() =
     let ownerId, organizationId, repositoryId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
     let branchId, first, second = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+    let otherBranchId, otherPromotionSet = Guid.NewGuid(), Guid.NewGuid()
 
     /// Runs `body` with a way to call a handler, the stored events, the published events and a way to restart the grain.
-    let withQueue
+    let withQueueExpecting
+        (expectedStatus: int)
         (body:
             (HttpHandler -> CommonParameters -> Task<string>)
                 -> (unit -> PromotionQueueEventType list)
@@ -65,7 +67,7 @@ type PromotionQueueRepeatedEnqueueTests() =
                         OwnerId = ownerId
                         OrganizationId = organizationId
                         RepositoryId = repositoryId
-                        TargetBranchId = branchId
+                        TargetBranchId = if promotionSetId = otherPromotionSet then otherBranchId else branchId
                         Visibility = ResourceVisibility.Public
                         Ownership = ResourceOwnership.RepositoryOwned
                     }
@@ -85,7 +87,10 @@ type PromotionQueueRepeatedEnqueueTests() =
 
                     if grain = typeof<IPromotionQueueActor> && key = branchId then
                         box queue
-                    elif grain = typeof<IPromotionSetActor> && (key = first || key = second) then
+                    elif
+                        grain = typeof<IPromotionSetActor>
+                        && (key = first || key = second || key = otherPromotionSet)
+                    then
                         box (promotionSet key)
                     else
                         failwith $"Unexpected grain {grain.Name} {key}.")
@@ -99,7 +104,7 @@ type PromotionQueueRepeatedEnqueueTests() =
                     queue <- grain
                 }
 
-            /// Sends one request with its own CorrelationId and returns the body of its successful answer.
+            /// Sends one request with its own CorrelationId and checks the expected HTTP status.
             let send (handler: HttpHandler) (parameters: CommonParameters) =
                 task {
                     let scope = Scope.Repository(ownerId, organizationId, repositoryId)
@@ -127,7 +132,7 @@ type PromotionQueueRepeatedEnqueueTests() =
                     let json = System.Text.Json.JsonSerializer.Serialize(parameters, parameters.GetType(), Constants.JsonSerializerOptions)
                     context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes json)
                     let! answer = EntityNotFoundAnswers.run handler context
-                    Assert.That(answer.Status, Is.EqualTo 200, answer.Body)
+                    Assert.That(answer.Status, Is.EqualTo expectedStatus, answer.Body)
                     return answer.Body
                 }
 
@@ -163,6 +168,9 @@ type PromotionQueueRepeatedEnqueueTests() =
         }
         :> Task
 
+    /// Runs a sequence of successful requests against one in-memory queue.
+    let withQueue body = withQueueExpecting 200 body
+
     /// The Enqueue request, which also initializes a queue that was never set up.
     let enqueue promotionSetId = EnqueueParameters(TargetBranchId = string branchId, PromotionSetId = string promotionSetId)
 
@@ -197,6 +205,19 @@ type PromotionQueueRepeatedEnqueueTests() =
         Assert.That($"%A{queued}", Is.EqualTo $"%A{expectedQueue}", "queue")
         Assert.That($"%A{stored}", Is.EqualTo $"%A{expectedEvents}", "stored events")
         Assert.That($"%A{published}", Is.EqualTo $"%A{expectedEvents}", "published events")
+
+    /// A visible PromotionSet for another Branch must leave the requested queue uninitialized.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnqueueForAnotherBranchLeavesQueueUninitialized() =
+        withQueueExpecting 400 (fun send stored published _ queue ->
+            task {
+                let! body = send Grace.Server.Queue.Enqueue (enqueue otherPromotionSet)
+                Assert.That(body, Does.Contain("The PromotionSet belongs to a different Branch."))
+                let! exists = queue.Exists "read"
+                Assert.That(exists, Is.False)
+                Assert.That(stored (), Is.Empty)
+                Assert.That(published (), Is.Empty)
+            })
 
     /// Two first requests can both reach initialization before either enqueues. Replay the serialized grain turns.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

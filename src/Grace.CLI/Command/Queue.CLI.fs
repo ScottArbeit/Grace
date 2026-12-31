@@ -408,7 +408,7 @@ module QueueCommand =
 
                         let! result = Queue.Enqueue(parameters)
 
-                        if not (parseResult |> json) && not (parseResult |> silent) then
+                        if Result.isOk result && not (parseResult |> json) && not (parseResult |> silent) then
                             AnsiConsole.MarkupLine($"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 
                         return result
