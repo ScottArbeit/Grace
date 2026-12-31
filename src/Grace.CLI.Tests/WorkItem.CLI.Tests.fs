@@ -940,7 +940,7 @@ module WorkItemCreateOutputTests =
     open Spectre.Console
 
     /// Runs create against a stand-in server answer. Returns the WorkItemId in the request and everything the command printed.
-    let private create (outputFormat: string) (extraArgs: string array) (answer: GraceResult<string>) =
+    let private create (outputFormat: string) (extraArgs: string array) (answer: string -> GraceResult<string>) =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
                 [|
@@ -979,10 +979,10 @@ module WorkItemCreateOutputTests =
 
         let mutable requestedId = String.Empty
 
-        /// Records the WorkItemId in the request and returns the chosen answer.
+        /// Records the WorkItemId so the test can compare the request with the rendered response.
         let createWorkItem (parameters: Parameters.WorkItem.CreateWorkItemParameters) =
             requestedId <- parameters.WorkItemId
-            Task.FromResult answer
+            Task.FromResult(answer requestedId)
 
         try
             Console.SetOut(writer)
@@ -997,8 +997,9 @@ module WorkItemCreateOutputTests =
 
         requestedId, writer.ToString()
 
-    /// The server's answer to a successful create.
-    let private created: GraceResult<string> = Ok(GraceReturnValue.Create "Synthetic success" "synthetic-correlation-id")
+    /// Mirrors the server's successful create response, including the ID from the request.
+    let private created (workItemId: string) =
+        Ok((GraceReturnValue.Create "Synthetic success" "synthetic-correlation-id").enhance("WorkItemId", Guid.Parse(workItemId)))
 
     /// Counts the lines that tell the user which WorkItemId was generated.
     let private countIdLines (workItemId: string) (output: string) =
@@ -1017,14 +1018,22 @@ module WorkItemCreateOutputTests =
 
         Assert.That(countIdLines requestedId output, Is.EqualTo(1), output)
 
-    /// Verifies that JSON output is still one document holding the server's answer.
+    /// Verifies that one JSON document contains both the server's answer and the generated ID.
     [<Test>]
     let ``create without an ID keeps JSON output to one document`` () =
-        let _, output = create "Json" [||] created
+        let requestedId, output = create "Json" [||] created
         use document = JsonDocument.Parse(output)
 
         document.RootElement.GetProperty("ReturnValue").GetString()
         |> should equal "Synthetic success"
+
+        let displayedId =
+            document.RootElement.GetProperty("Properties").EnumerateArray()
+            |> Seq.find (fun item -> item.GetProperty("Key").GetString() = "WorkItemId")
+            |> fun item -> item.GetProperty("Value").GetGuid()
+
+        displayedId |> should not' (equal Guid.Empty)
+        displayedId |> should equal (Guid.Parse(requestedId))
 
     /// Create returns a string, so selecting a property must print only the JSON projection error.
     [<TestCase("Normal")>]
@@ -1063,7 +1072,7 @@ module WorkItemCreateOutputTests =
     /// Verifies that a failed create doesn't show an ID for a WorkItem that may not exist.
     [<Test>]
     let ``failed create does not print a WorkItemId`` () =
-        let requestedId, output = create "Minimal" [||] (Error(GraceError.Create "Synthetic failure" "synthetic-correlation-id"))
+        let requestedId, output = create "Minimal" [||] (fun _ -> Error(GraceError.Create "Synthetic failure" "synthetic-correlation-id"))
         output |> should haveSubstring "Synthetic failure"
         output |> should not' (haveSubstring requestedId)
 

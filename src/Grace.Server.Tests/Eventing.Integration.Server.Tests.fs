@@ -147,9 +147,8 @@ module private EventingIntegrationHelpers =
         parameters.PromotionSetId <- $"{promotionSetId}"
         parameters.CorrelationId <- generateCorrelationId ()
 
-    /// Builds a run-owned, ready-to-apply public PromotionSet: a based Promotion on its own receiving Branch, and a new
-    /// target Branch with its own content. Returns the target Branch and the PromotionSet id; nothing has applied yet.
-    let createVisiblePromotionSetAsync () =
+    /// Prepare a public PromotionSet so a test can register a validation before submitting its inputs.
+    let prepareVisiblePromotionSetAsync () =
         task {
             let repositoryId = repositoryIds[0]
             let! receivingFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "receiving.txt" $"receiving {Guid.NewGuid():N}\n"
@@ -184,6 +183,13 @@ module private EventingIntegrationHelpers =
                     }
                 ]
 
+            return target, promotionSetId, inputs
+        }
+
+    /// Submit the based Promotion to compute a ready public PromotionSet without applying it.
+    let createVisiblePromotionSetAsync () =
+        task {
+            let! target, promotionSetId, inputs = prepareVisiblePromotionSetAsync ()
             let! _ = postOkBodyAsync "/promotion-set/update-input-promotions" inputs
             return target, promotionSetId
         }
@@ -195,15 +201,19 @@ module private EventingIntegrationHelpers =
             let repositoryId = repositoryIds[0]
             let apply = Parameters.PromotionSet.ApplyPromotionSetParameters()
             scopePromotionSet apply repositoryId promotionSetId
-            let! _ = postOkBodyAsync "/promotion-set/apply" apply
+            // An idempotent retry also returns 200. Identify the request that actually applied the set.
+            use request = new HttpRequestMessage(HttpMethod.Post, "/promotion-set/apply")
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, apply.CorrelationId)
+            request.Content <- createJsonContent apply
+            use! response = Client.SendAsync request
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
             let get = Parameters.PromotionSet.GetPromotionSetParameters()
             scopePromotionSet get repositoryId promotionSetId
             let! getBody = postOkBodyAsync "/promotion-set/get" get
 
-            let promotionSet =
-                (deserialize<GraceReturnValue<PromotionSetDto>> getBody)
-                    .ReturnValue
+            let promotionSet = (deserialize<GraceReturnValue<PromotionSetDto>> getBody).ReturnValue
 
             Assert.That(promotionSet.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
             Assert.That(promotionSet.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Public))
@@ -214,11 +224,12 @@ module private EventingIntegrationHelpers =
             let! eventsBody = postOkBodyAsync "/promotion-set/get-events" events
 
             return
-                (deserialize<GraceReturnValue<PromotionSetEvent array>> eventsBody)
-                    .ReturnValue
+                (deserialize<GraceReturnValue<PromotionSetEvent array>> eventsBody).ReturnValue
                 |> Array.choose (fun promotionSetEvent ->
                     match promotionSetEvent.Event with
-                    | PromotionSetEventType.Applied terminalReferenceId -> Microsoft.FSharp.Core.Option.Some terminalReferenceId
+                    | PromotionSetEventType.Applied terminalReferenceId ->
+                        Assert.That(promotionSetEvent.Metadata.CorrelationId, Is.EqualTo apply.CorrelationId)
+                        Microsoft.FSharp.Core.Option.Some terminalReferenceId
                     | _ -> Microsoft.FSharp.Core.Option.None)
                 |> Array.exactlyOne
         }
@@ -320,7 +331,8 @@ module private EventingIntegrationHelpers =
                         delivery.DedupeKey = dedupeKey
                         && delivery.Status <> WebhookDeliveryStatus.Pending)
 
-                if found.IsNone then do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                if found.IsNone then
+                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
 
             match found with
             | Microsoft.FSharp.Core.Option.Some delivery -> return delivery
@@ -371,9 +383,7 @@ module private EventingIntegrationHelpers =
         match graceEvent with
         | GraceEvent.ReferenceEvent referenceEvent when referenceEvent.Metadata.CorrelationId = correlationId ->
             match referenceEvent.Event with
-            | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, referenceType, _, _, _) ->
-                referenceId = expectedId
-                && referenceType = expectedType
+            | ReferenceEventType.Created(referenceId, _, _, _, _, _, _, _, referenceType, _, _, _) -> referenceId = expectedId && referenceType = expectedType
             | _ -> false
         | _ -> false
 
@@ -442,12 +452,7 @@ type ServiceBusEventingIntegrationTests() =
             do! AspireTestHost.sendGraceEventAsync state graceEvent metadata
             let! firstDelivery = EventingIntegrationHelpers.waitForDeliveryAsync rule dedupeKey (TimeSpan.FromSeconds(30.0))
 
-            Assert.That(
-                firstDelivery.Status,
-                Is
-                    .EqualTo(WebhookDeliveryStatus.RetryScheduled)
-                    .Or.EqualTo(WebhookDeliveryStatus.DeadLettered)
-            )
+            Assert.That(firstDelivery.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled).Or.EqualTo(WebhookDeliveryStatus.DeadLettered))
 
             Assert.That(firstDelivery.AttemptCount, Is.EqualTo(1), "Local-only webhook failure should be attempted once by the subscriber.")
             Assert.That(firstDelivery.LastError, Is.Not.EqualTo(Microsoft.FSharp.Core.Option.None))
@@ -522,17 +527,16 @@ type ServiceBusEventingIntegrationTests() =
             /// Records a ValidationResult event for this correlation id and reports whether the event was one.
             let recordValidationResult graceEvent =
                 let isValidationResult = EventingIntegrationHelpers.validationResultEventMatches correlationId graceEvent
-                if isValidationResult then validationResults.Add graceEvent
+
+                if isValidationResult then
+                    validationResults.Add graceEvent
+
                 isValidationResult
 
             let! _ =
-                AspireTestHost.waitForGraceEventAsync
-                    state
-                    (TimeSpan.FromSeconds(sourceTimeoutSeconds))
-                    $"{referenceTypeName} Created event"
-                    (fun graceEvent ->
-                        recordValidationResult graceEvent |> ignore
-                        EventingIntegrationHelpers.referenceCreatedEventMatches correlationId referenceType referenceId graceEvent)
+                AspireTestHost.waitForGraceEventAsync state (TimeSpan.FromSeconds(sourceTimeoutSeconds)) $"{referenceTypeName} Created event" (fun graceEvent ->
+                    recordValidationResult graceEvent |> ignore
+                    EventingIntegrationHelpers.referenceCreatedEventMatches correlationId referenceType referenceId graceEvent)
 
             do! AspireTestHost.waitForExactRelationshipWithinAsync state (TimeSpan.FromSeconds(45.0)) referenceRoot
 

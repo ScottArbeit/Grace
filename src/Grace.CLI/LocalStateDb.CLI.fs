@@ -1280,6 +1280,119 @@ module LocalStateDb =
         setMetaValue connection LocalStatusRevisionMetaKey $"{committedRevision}"
         committedRevision
 
+    /// The snapshots contain version metadata and object references. The object cache holds the bytes.
+    [<CLIMutable>]
+    type internal RebaseRecovery =
+        {
+            Scope: string
+            RepositoryId: Guid
+            BranchId: Guid
+            ParentBranchId: Guid
+            BasedOnId: Guid
+            PromotionId: Guid
+            ReferenceId: Guid
+            SaveId: Guid
+            SaveMessage: string
+            OperationId: string
+            Prior: GraceStatus
+            Accepted: GraceStatus
+            Merged: GraceStatus
+            Revision: int64
+            Applied: bool
+            Saved: bool
+        }
+
+    [<Literal>]
+    let private rebaseKey = "RebaseRecovery"
+
+    /// Omit computed properties such as ToDirectoryVersion and include zero-length file metadata.
+    let private recoveryJson =
+        let options = System.Text.Json.JsonSerializerOptions(Constants.JsonSerializerOptions)
+        options.IgnoreReadOnlyProperties <- true
+        options.DefaultIgnoreCondition <- System.Text.Json.Serialization.JsonIgnoreCondition.Never
+        options
+
+    /// Read only the unfinished operation for this local database.
+    let private readRecovery connection =
+        tryGetMetaValue connection rebaseKey
+        |> Option.map (fun value -> System.Text.Json.JsonSerializer.Deserialize<RebaseRecovery>(value, recoveryJson))
+
+    /// Save inside the same transaction as the corresponding local status.
+    let private writeRecovery connection (recovery: RebaseRecovery) =
+        setMetaValue connection rebaseKey (System.Text.Json.JsonSerializer.Serialize(recovery, recoveryJson))
+
+    /// A retry must see the last committed step even if the process died before removing the marker.
+    let internal readRebaseRecovery dbPath =
+        use connection = openConnection dbPath
+        readRecovery connection
+
+    /// A later Save must wait until the merged Save succeeds, even if the files have already committed.
+    let internal rebaseSavePending dbPath =
+        if File.Exists dbPath then
+            use connection = openReadOnlyConnection dbPath (shouldUseImmutableReadOnlySnapshot dbPath)
+
+            readRecovery connection
+            |> Option.exists (fun pending -> not pending.Applied || not pending.Saved)
+        else
+            false
+
+    /// Only the committed file application allows later local work while an acknowledgement is outstanding.
+    let internal rebaseRevisionMatches (pending: RebaseRecovery) revision = revision = pending.Revision || (pending.Applied && revision > pending.Revision)
+
+    /// Change only the exact operation and step whose request returned. Never replace a later status.
+    let private changeRebase dbPath (expected: RebaseRecovery) change =
+        use connection = openConnection dbPath
+        executeNonQuery connection "BEGIN IMMEDIATE;"
+
+        try
+            match readRecovery connection with
+            | Some actual when
+                actual.ReferenceId = expected.ReferenceId
+                && actual.OperationId = expected.OperationId
+                && actual.Applied = expected.Applied
+                && actual.Saved = expected.Saved
+                && actual.Revision = expected.Revision
+                && rebaseRevisionMatches actual (readLocalStatusRevisionInternal connection)
+                ->
+                change connection actual
+                executeNonQuery connection "COMMIT;"
+            | _ -> invalidOp "Local status or the unfinished Rebase changed during the request."
+        with _ ->
+            rollbackAfterFailure connection
+            reraise ()
+
+    /// Remove the local plan only after completion or a refusal before any working file changed.
+    let private clearRebase connection =
+        executeNonQueryWithParams connection "DELETE FROM meta WHERE key = $key;" (fun p -> p.AddWithValue("$key", rebaseKey) |> ignore)
+
+    /// Invalidate any concurrent preparation that still holds the refused operation's revision.
+    let internal cancelUnstartedRebase dbPath expected =
+        changeRebase dbPath expected (fun connection actual ->
+            if actual.Applied then
+                invalidOp "Cannot cancel an applied Rebase."
+
+            incrementLocalStatusRevision connection |> ignore
+            clearRebase connection)
+
+    /// A verified replay of an already committed root has no new status transaction.
+    let internal confirmUnchangedRebase dbPath expected =
+        changeRebase dbPath expected (fun connection actual ->
+            if actual.Accepted.RootDirectoryId <> actual.Merged.RootDirectoryId then
+                invalidOp "The unchanged Rebase does not match its saved root."
+
+            writeRecovery connection { actual with Applied = true })
+
+    /// Remember an acknowledged Save until the Rebase request also succeeds.
+    let internal advanceRebase dbPath expected =
+        changeRebase dbPath expected (fun connection actual ->
+            if not actual.Applied then
+                invalidOp "Cannot record a Rebase before applying its files."
+
+            if actual.Saved then
+                clearRebase connection
+            else
+                writeRecovery connection { actual with Saved = true })
+
     /// Parses Watch journal recovery metadata only when it preserves the nonnegative sequence invariant.
     let private tryParseWatchJournalAppliedThroughSequence (value: string) =
         match Int64.TryParse(value) with
@@ -2904,19 +3017,10 @@ module LocalStateDb =
             """
             (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
 
-    /// Applies object-cache directory metadata through the caller's already-open SQLite transaction.
+    /// Write every DirectoryVersion before checking child links so parents may precede their children in the batch.
+    /// Both passes and all child lookups use the caller's open transaction.
     let private upsertObjectCacheRows (connection: SqliteConnection) (directoriesToUpsert: LocalDirectoryVersion array) (switchIndex: GraceIndex option) =
-        let knownDirectoryIds = HashSet<string>(StringComparer.OrdinalIgnoreCase)
-
-        use knownDirectoryIdsCommand = connection.CreateCommand()
-        knownDirectoryIdsCommand.CommandText <- "SELECT directory_version_id FROM object_cache_directories;"
-
-        use knownDirectoryIdsReader = knownDirectoryIdsCommand.ExecuteReader()
-
-        while knownDirectoryIdsReader.Read() do
-            knownDirectoryIds.Add(knownDirectoryIdsReader.GetString(0)) |> ignore
-
-        knownDirectoryIdsReader.Close()
+        let knownDirectoryIds = HashSet<DirectoryVersionId>()
 
         directoriesToUpsert
         |> Array.iter (fun directory ->
@@ -2942,7 +3046,33 @@ module LocalStateDb =
                     parameters.AddWithValue("$last_write", directory.LastWriteTimeUtc.Ticks)
                     |> ignore)
 
-            knownDirectoryIds.Add(directoryVersionId) |> ignore)
+            knownDirectoryIds.Add(directory.DirectoryVersionId) |> ignore)
+
+        use findChild = connection.CreateCommand()
+        findChild.CommandText <- "SELECT 1 FROM object_cache_directories WHERE directory_version_id = $id LIMIT 1;"
+        let lookupId = findChild.Parameters.Add("$id", SqliteType.Text)
+
+        // Reuse the edge insert as well as the lookup when a parent has many previously cached children.
+        use upsertChild = connection.CreateCommand()
+
+        upsertChild.CommandText <-
+            "INSERT INTO object_cache_directory_children (parent_directory_version_id, child_directory_version_id, ordinal) VALUES ($parent_directory_version_id, $child_directory_version_id, $ordinal) ON CONFLICT(parent_directory_version_id, child_directory_version_id) DO UPDATE SET ordinal = excluded.ordinal;"
+
+        let parentParameter = upsertChild.Parameters.Add("$parent_directory_version_id", SqliteType.Text)
+        let childParameter = upsertChild.Parameters.Add("$child_directory_version_id", SqliteType.Text)
+        let ordinalParameter = upsertChild.Parameters.Add("$ordinal", SqliteType.Integer)
+
+        /// On an index miss, preserve the original case-insensitive check. SQLite still enforces the exact spelling of the foreign key.
+        let hasCaseInsensitiveMatch childId =
+            use command = connection.CreateCommand()
+            command.CommandText <- "SELECT directory_version_id FROM object_cache_directories;"
+            use reader = command.ExecuteReader()
+            let mutable found = false
+
+            while not found && reader.Read() do
+                found <- String.Equals(reader.GetString(0), childId, StringComparison.OrdinalIgnoreCase)
+
+            found
 
         directoriesToUpsert
         |> Array.iter (fun directory ->
@@ -2972,24 +3102,23 @@ module LocalStateDb =
 
                     directory.Files :> seq<LocalFileVersion>
 
+            parentParameter.Value <- directoryVersionId
+
             directory.Directories
             |> Seq.iteri (fun ordinal childDirectoryVersionId ->
                 let childId = childDirectoryVersionId.ToString()
 
-                if not (knownDirectoryIds.Contains(childId)) then
-                    invalidOp
-                        $"Cannot upsert object cache because child DirectoryVersionId {childDirectoryVersionId} is missing. Parent DirectoryVersionId: {directory.DirectoryVersionId}."
+                // The first pass and earlier lookups have already checked every ID in the set.
+                if knownDirectoryIds.Add(childDirectoryVersionId) then
+                    lookupId.Value <- childId
 
-                executeNonQueryWithParams
-                    connection
-                    "INSERT INTO object_cache_directory_children (parent_directory_version_id, child_directory_version_id, ordinal) VALUES ($parent_directory_version_id, $child_directory_version_id, $ordinal) ON CONFLICT(parent_directory_version_id, child_directory_version_id) DO UPDATE SET ordinal = excluded.ordinal;"
-                    (fun parameters ->
-                        parameters.AddWithValue("$parent_directory_version_id", directoryVersionId)
-                        |> ignore
+                    if isNull (findChild.ExecuteScalar()) && not (hasCaseInsensitiveMatch childId) then
+                        invalidOp
+                            $"Cannot upsert object cache because child DirectoryVersionId {childDirectoryVersionId} is missing. Parent DirectoryVersionId: {directory.DirectoryVersionId}."
 
-                        parameters.AddWithValue("$child_directory_version_id", childId) |> ignore
-
-                        parameters.AddWithValue("$ordinal", ordinal) |> ignore))
+                childParameter.Value <- childId
+                ordinalParameter.Value <- ordinal
+                upsertChild.ExecuteNonQuery() |> ignore)
 
             filesToInsert
             |> Seq.iter (fun file ->
@@ -3477,9 +3606,22 @@ module LocalStateDb =
                                     invalidOp "The existing Working Directory Update completion does not match the requested finalization state."
                             | None -> ()
 
+                            let committedRevision = incrementLocalStatusRevision connection
+
+                            // Roll back the status and the Rebase step together if the commit fails.
+                            match completion with
+                            | Some(_, operation, _) ->
+                                match readRecovery connection with
+                                | Some pending when pending.OperationId = WorkingDirectoryUpdate.Operation.value operation ->
+                                    if pending.Revision <> committedRevision - 1L || pending.Applied then
+                                        invalidOp "The local Rebase revision changed before commit."
+
+                                    writeRecovery connection { pending with Applied = true; Revision = committedRevision }
+                                | _ -> ()
+                            | None -> ()
+
                             beforeCommit ()
                             cancellationToken.ThrowIfCancellationRequested()
-                            let committedRevision = incrementLocalStatusRevision connection
                             executeNonQuery connection "COMMIT;"
                             return committedRevision
                         with ex ->
@@ -4151,6 +4293,7 @@ module LocalStateDb =
     let private applyStatusIncrementalCore
         (dbPath: string)
         (expectedRevision: int64 option)
+        (recovery: RebaseRecovery option)
         (newGraceStatus: GraceStatus)
         (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
         (differences: IEnumerable<FileSystemDifference>)
@@ -4289,6 +4432,24 @@ module LocalStateDb =
                                             directoryDeleteCommand.ExecuteNonQuery() |> ignore)
 
                                 let committedRevision = incrementLocalStatusRevision connection
+
+                                match recovery with
+                                | Some pending ->
+                                    if (readRecovery connection).IsSome then
+                                        invalidOp "Another Rebase is unfinished."
+
+                                    // A later Promotion can return to a root applied by an earlier Rebase.
+                                    // Its operation ID repeats, but the completed update no longer describes
+                                    // the accepted files. Retire only that receipt as the new plan is saved.
+                                    if pending.Accepted.RootDirectoryId <> pending.Merged.RootDirectoryId then
+                                        executeNonQueryWithParams
+                                            connection
+                                            "DELETE FROM working_directory_update_completions WHERE operation_value = $operation_value AND finalization_state = 'Terminal';"
+                                            (fun parameters -> parameters.AddWithValue("$operation_value", pending.OperationId) |> ignore)
+
+                                    writeRecovery connection { pending with Revision = committedRevision }
+                                | None -> ()
+
                                 executeNonQuery connection "COMMIT;"
                                 return committedRevision
                             with ex ->
@@ -4299,6 +4460,10 @@ module LocalStateDb =
                     })
         }
 
+    /// Persist the saved child status and the exact plan before WorkingDirectoryUpdate can touch a file.
+    let internal beginRebase dbPath (recovery: RebaseRecovery) directories differences =
+        applyStatusIncrementalCore dbPath (Some recovery.Revision) (Some recovery) recovery.Accepted directories differences
+
     /// Applies an incremental local status mutation and returns the revision it committed.
     let applyStatusIncrementalWithRevision
         (dbPath: string)
@@ -4306,7 +4471,7 @@ module LocalStateDb =
         (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
         (differences: IEnumerable<FileSystemDifference>)
         =
-        applyStatusIncrementalCore dbPath None newGraceStatus newDirectoryVersions differences
+        applyStatusIncrementalCore dbPath None None newGraceStatus newDirectoryVersions differences
 
     /// Applies an incremental local status mutation only if the committed revision is still `expectedRevision`, in the
     /// same transaction as the write. Returns the committed revision, or Error with the revision another writer committed.
@@ -4319,7 +4484,7 @@ module LocalStateDb =
         =
         task {
             try
-                let! committed = applyStatusIncrementalCore dbPath (Some expectedRevision) newGraceStatus newDirectoryVersions differences
+                let! committed = applyStatusIncrementalCore dbPath (Some expectedRevision) None newGraceStatus newDirectoryVersions differences
                 return Ok committed
             with LocalStatusRevisionMovedException(_, actual) ->
                 return Error actual
@@ -4524,6 +4689,7 @@ module LocalStateDb =
                             directory.SizeBytes
                             directory.LastWriteTimeUtc
 
+                    localDirectory.CreatedAt <- directory.CreatedAt
                     index.TryAdd(directory.DirectoryVersionId, localDirectory) |> ignore)
 
                 return
@@ -4802,6 +4968,7 @@ module LocalStateDb =
                                                 directory.SizeBytes
                                                 directory.LastWriteTimeUtc
 
+                                        localDirectory.CreatedAt <- directory.CreatedAt
                                         index.TryAdd(directory.DirectoryVersionId, localDirectory) |> ignore)
 
                                     return
@@ -4826,7 +4993,7 @@ module LocalStateDb =
             return result
         }
 
-    /// Verifies that a status snapshot is one complete rooted graph whose hashes cover every descendant.
+    /// Verifies one rooted graph with unique Repository sibling paths and hashes covering every descendant.
     let validateCompleteStatusTree (status: GraceStatus) =
         try
             if isNull status.Index then
@@ -4880,6 +5047,11 @@ module LocalStateDb =
                                     Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
                         }
                         |> Seq.toArray
+
+                    if entries.Length > 1 then
+                        match Grace.Shared.Services.tryFindRepositoryPathCollision (entries |> Seq.map (fun entry -> entry.RelativePath)) with
+                        | Some error -> invalidOp error
+                        | None -> ()
 
                     let expectedSha256 = Grace.Shared.Services.computeSha256ForDirectoryEntries directory.RelativePath entries
                     let expectedBlake3 = Grace.Shared.Services.computeBlake3ForDirectory directory.RelativePath entries

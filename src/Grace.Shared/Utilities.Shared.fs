@@ -121,21 +121,38 @@ module Utilities =
     /// Gets the first eight characters of a SHA256 hash.
     let getShortSha256Hash (sha256Hash: String) = if sha256Hash.Length >= 8 then sha256Hash.Substring(0, 8) else String.Empty
 
+    /// Shares one tag reader and one pair of names per case for each closed union type.
+    type private UnionCaseNames<'T> =
+        static let lookup =
+            let unionType = typeof<'T>
+
+            /// Use the declared type name, including its generic arity.
+            let names (case: UnionCaseInfo) = case.Name, $"{unionType.Name}.{case.Name}"
+
+            /// Keep F# reflection's handling of invalid types and null values, including None.
+            let reflect value =
+                let case, _ = FSharpValue.GetUnionFields(value, unionType)
+                names case
+
+            if FSharpType.IsUnion unionType then
+                let readTag = FSharpValue.PreComputeUnionTagReader unionType
+                let byTag = FSharpType.GetUnionCases unionType |> Array.map names
+                fun value -> if isNull value then reflect value else byTag[readTag value]
+            else
+                reflect
+
+        /// Read the case and type-qualified names without reading or retaining the payload.
+        static member Get(value: 'T) = lookup (box value)
+
     /// Converts both the type name and case name of a discriminated union to a string.
     ///
     /// Example: Animal.Dog -> "Animal.Dog"
-    let getDiscriminatedUnionFullName (x: 'T) =
-        let discriminatedUnionType = typeof<'T>
-        let (case, _) = FSharpValue.GetUnionFields(x, discriminatedUnionType)
-        $"{discriminatedUnionType.Name}.{case.Name}"
+    let getDiscriminatedUnionFullName (x: 'T) = UnionCaseNames<'T>.Get(x) |> snd
 
     /// Converts just the case name of a discriminated union to a string.
     ///
     /// Example: Animal.Dog -> "Dog"
-    let getDiscriminatedUnionCaseName (x: 'T) =
-        let discriminatedUnionType = typeof<'T>
-        let (case, _) = FSharpValue.GetUnionFields(x, discriminatedUnionType)
-        $"{case.Name}"
+    let getDiscriminatedUnionCaseName (x: 'T) = UnionCaseNames<'T>.Get(x) |> fst
 
     /// Creates the CLR default value for a supplied type.
     let defaultForType (t: Type) : obj = if t.IsValueType then Activator.CreateInstance t else null
@@ -211,21 +228,14 @@ module Utilities =
         | PlatformID.WinCE -> true
         | _ -> false
 
-    /// Returns the given path, replacing any Windows-style backslash characters (\) with forward-slash characters (/).
+    /// The one-minute interval previously used to cache normalized paths.
     let normalizedTimeSpan = TimeSpan.FromMinutes(1.0)
 
-    /// Converts backslashes to forward slashes, and caches the result for performance.
+    /// Converts backslashes to forward slashes without changing any other part of the path.
     let normalizeFilePath (filePath: string) =
-        let mutable result = String.Empty
-
-        if not <| memoryCache.TryGetValue(filePath, &result) then
-            let normalized = filePath.Replace(@"\", "/")
-
-            memoryCache.Set(filePath, normalized, normalizedTimeSpan) |> ignore
-
-            normalized
-        else
-            result
+        // Preserve the parameter name the cache reported for null paths.
+        ArgumentNullException.ThrowIfNull(filePath, "key")
+        filePath.Replace('\\', '/')
 
     /// Switches "/" to "\" when we're running on Windows.
     let getNativeFilePath (filePath: string) = if runningOnWindows then filePath.Replace("/", @"\") else filePath
@@ -244,31 +254,17 @@ module Utilities =
     let fileStreamOptionsWrite =
         FileStreamOptions(BufferSize = 8 * 1024, Mode = FileMode.Create, Access = FileAccess.Write, Share = FileShare.None, Options = FileOptions.Asynchronous)
 
-    /// Returns the directory of a file, relative to the root of the repository's working directory.
-    let getRelativeDirectory (filePath: string) rootDirectory =
-        let standardizedFilePath = normalizeFilePath filePath
-        let standardizedRootDirectory = normalizeFilePath rootDirectory
-        //logToConsole $"In getRelativeDirectory: standardizedFilePath: {standardizedFilePath}; standardizedRootDirectory: {standardizedRootDirectory}."
-        //let originalFileRelativePath =
-        //    if String.IsNullOrEmpty(standardizedRootDirectory) then standardizedFilePath else Path.GetRelativePath(standardizedRootDirectory, standardizedFilePath)
-        //logToConsole $"originalFileRelativePath: {originalFileRelativePath}."
-        let relativePathParts = standardizedFilePath.Split("/")
-        //logToConsole $"relativePathParts.Length: {relativePathParts.Length}"
-        if relativePathParts.Length = 1 then
+    /// Returns the part of the normalized path before the last slash, or "." if there is no slash.
+    /// The caller supplies a relative path, so the root only needs the original null check.
+    let getRelativeDirectory (filePath: string) (rootDirectory: string) =
+        let normalized = normalizeFilePath filePath
+        ArgumentNullException.ThrowIfNull(rootDirectory, "key")
+        let lastSlash = normalized.LastIndexOf('/')
+
+        if lastSlash < 0 then
             Constants.RootDirectoryPath
         else
-            let sb = stringBuilderPool.Get()
-
-            try
-                let relativeDirectoryPath =
-                    relativePathParts[0..^1]
-                    |> Array.fold (fun (sb: StringBuilder) currentPart -> sb.Append($"{currentPart}/")) sb
-
-                relativeDirectoryPath.Remove(relativeDirectoryPath.Length - 1, 1) |> ignore // Remove trailing slash.
-                //logToConsole $"relativeDirectoryPath.ToString(): {relativeDirectoryPath.ToString()}"
-                (relativeDirectoryPath.ToString())
-            finally
-                stringBuilderPool.Return(sb)
+            normalized.Substring(0, lastSlash)
 
     /// Returns the directory of a file, relative to the root of the repository's working directory.
     let getLocalRelativeDirectory (filePath: string) rootDirectory =

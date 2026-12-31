@@ -821,9 +821,12 @@ module BranchCommandTests =
                                     Array.append (selectedDirectories |> Array.map (fun directory -> directory.DirectoryVersionId)) unreadableIds
                                     |> Array.distinct
 
-                                 (GraceReturnValue.Create ids correlationId).enhance(nameof ReferenceId, selectedReference.ReferenceId)
-                                 |> serialize
-                                 |> Encoding.UTF8.GetBytes)
+                                 let version = GraceReturnValue.Create ids correlationId
+
+                                 if not (Array.isEmpty ids) then
+                                     version.enhance (nameof ReferenceId, selectedReference.ReferenceId) |> ignore
+
+                                 version |> serialize |> Encoding.UTF8.GetBytes)
                             elif line.Contains("/branch/GetReferences ") then
                                 200, "application/json", envelope Array.empty<ReferenceDto>
                             elif line.Contains("/storage/getDownloadUri ") then
@@ -1668,6 +1671,86 @@ module BranchCommandTests =
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
+    /// A missing hash must stop before a recursive read or any local or remote change.
+    [<TestCase("--sha256-hash", "Normal")>]
+    [<TestCase("--sha256-hash", "Json")>]
+    [<TestCase("--blake3-hash", "Normal")>]
+    [<TestCase("--blake3-hash", "Json")>]
+    let ``Hash switch reports a missing version without changing the working tree`` (selector: string, format: string) =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            let bytes = [| 1uy; 2uy; 3uy |]
+            let status, root = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "tracked.bin" bytes
+            let path = Path.Combine(configuration.RootDirectory, "tracked.bin")
+            File.WriteAllBytes(path, bytes)
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile status
+            |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+            let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile).GetAwaiter().GetResult()
+            let before = revision ()
+
+            let branch =
+                { BranchDto.Default with
+                    BranchId = configuration.BranchId
+                    BranchName = BranchName configuration.BranchName
+                    RepositoryId = configuration.RepositoryId
+                }
+
+            withSaveSwitchLoopback branch branch ReferenceDto.Default Array.empty Array.empty Array.empty Array.empty ignore (fun uri requests _ _ ->
+                configuration.ServerUri <- uri
+                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+
+                let start =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        WorkingDirectory = configuration.RootDirectory,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                TestUserDirectory.addTo start
+                start.Environment[Constants.EnvironmentVariables.GraceServerUri] <- uri
+                start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "grace.dll"))
+
+                for arg in withIds [| "branch"; "switch"; selector; String.replicate 64 "a"; "--output"; format |] do
+                    start.ArgumentList.Add(arg)
+
+                use child = Diagnostics.Process.Start(start)
+                let stdout = child.StandardOutput.ReadToEndAsync()
+                let stderr = child.StandardError.ReadToEndAsync()
+
+                if not (child.WaitForExit(30000)) then
+                    child.Kill(true)
+                    Assert.Fail("Branch switch timed out.")
+
+                let output = stdout.Result
+                Assert.That(child.ExitCode, Is.EqualTo(if OperatingSystem.IsWindows() then -1 else 255), output + stderr.Result)
+
+                requests
+                |> Seq.filter ((<>) oidcDiscoveryRequest)
+                |> Seq.toList
+                |> should equal [ "POST /branch/Get HTTP/1.1"; "POST /branch/GetVersion HTTP/1.1" ]
+
+                File.ReadAllBytes(path) |> should equal bytes
+                revision () |> should equal before
+                let after = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
+                after.RootDirectoryId |> should equal root.DirectoryVersionId
+
+                let expected = "Branch switch could not resolve a visible reference for file downloads from the selected directory version."
+
+                if format = "Json" then
+                    use json = JsonDocument.Parse(output)
+                    Assert.That(json.RootElement.GetProperty("Error").GetString(), Is.EqualTo expected)
+                    Assert.That(json.RootElement.GetProperty("CorrelationId").GetString(), Is.EqualTo correlationId)
+                else
+                    let plain = System.Text.RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+                    Assert.That(System.Text.RegularExpressions.Regex.Replace(plain, @"\s+", " "), Does.Contain expected)
+
+                Assert.That(output + stderr.Result, Does.Not.Contain("Stack trace"))))
+
     /// Proves a hash switch replaces changed directories, keeps unchanged ones, adds new ones, and removes the rest,
     /// and that normal output does not list each directory it processed.
     [<TestCase("--sha256-hash")>]
@@ -1832,6 +1915,7 @@ module BranchCommandTests =
         File.WriteAllText(path, serialize snapshot)
 
     /// Checks both directions on disk and in SQLite. A switch that loses Save must protect edits just like a switch that started without Save.
+    [<TestCase("--sha256-hash", false, false)>]
     [<TestCase("--blake3-hash", false, false)>]
     [<TestCase("--reference-id", false, false)>]
     [<TestCase("--to-branch-name", false, false)>]
@@ -1843,11 +1927,13 @@ module BranchCommandTests =
         withTempBranchSwitchRepo (fun () ->
             let configuration = Current()
             let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
-            let bytes = [| 1uy; 2uy; 3uy |]
+
+            /// Give each file distinct contents so restoring another file's bytes fails the check.
+            let bytesFor (relativePath: string) = Encoding.UTF8.GetBytes(relativePath)
 
             let directory path children =
                 let file = if path = Constants.RootDirectoryPath then "file.bin" else $"{path}/file.bin"
-                switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file bytes
+                switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file (bytesFor file)
 
             let originalId, originalName = configuration.BranchId, configuration.BranchName
             let byName = selector = "--to-branch-name"
@@ -1927,11 +2013,12 @@ module BranchCommandTests =
 
                 let selectorValue =
                     match selector with
+                    | "--sha256-hash" -> $"{tree[0].Sha256Hash}"
                     | "--blake3-hash" -> $"{tree[0].Blake3Hash}"
                     | "--reference-id" -> $"{reference.ReferenceId}"
                     | _ -> $"{branch.BranchName}"
 
-                withSwitchLoopback branchAtRead reference tree Array.empty Array.empty<byte> bytes (fun () -> ()) (fun serverUri requests _ _ ->
+                withSwitchLoopback branchAtRead reference tree Array.empty Array.empty Array.empty (fun () -> ()) (fun serverUri requests _ bodies ->
                     Current().ServerUri <- serverUri
                     Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
                     Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
@@ -1948,6 +2035,38 @@ module BranchCommandTests =
                         output |> should contain "a/b/c/file.bin"
                     elif exitCode <> 0 then
                         Assert.Fail($"{output}{Environment.NewLine}{String.Join(Environment.NewLine, requests)}")
+
+                    /// Read the selector before later lookups use the resolved Branch or Reference.
+                    let firstBody (route: string) =
+                        let index = requests |> Seq.findIndex (fun line -> line.Contains(route))
+                        Encoding.UTF8.GetString(bodies[index])
+
+                    match selector with
+                    | "--to-branch-name" ->
+                        let request = firstBody "/branch/Get " |> deserialize<GetBranchParameters>
+                        request.BranchName |> should equal destinationName
+                        request.BranchId |> should equal String.Empty
+                    | "--reference-id" ->
+                        let request = firstBody "/branch/GetReference " |> deserialize<GetReferenceParameters>
+                        request.ReferenceId |> should equal (string reference.ReferenceId)
+                    | _ ->
+                        let request = firstBody "/branch/GetVersion " |> deserialize<GetBranchVersionParameters>
+
+                        request.Sha256Hash
+                        |> should equal (if selector = "--sha256-hash" then tree[0].Sha256Hash else String.Empty)
+
+                        request.Blake3Hash
+                        |> should equal (if selector = "--blake3-hash" then tree[0].Blake3Hash else String.Empty)
+
+                        request.ReferenceId |> should equal String.Empty
+
+                    // Both selectors resolve to the same kind of Reference before GetVersion reads the tree.
+                    if not edited && (byName || selector = "--reference-id") then
+                        let request = firstBody "/branch/GetVersion " |> deserialize<GetBranchVersionParameters>
+                        request.BranchId |> should equal (string destinationId)
+                        request.ReferenceId |> should equal (string reference.ReferenceId)
+                        request.Sha256Hash |> should equal String.Empty
+                        request.Blake3Hash |> should equal String.Empty
 
                     if disableSave then
                         requests
@@ -1981,9 +2100,8 @@ module BranchCommandTests =
                      |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
                      |> Set.ofSeq)
 
-                File.ReadAllBytes(onDisk "kept/file.bin") |> should equal bytes
-
-                File.ReadAllBytes(onDisk "kept/shared/file.bin") |> should equal bytes
+                for path in [ "file.bin"; "kept/file.bin"; "kept/shared/file.bin" ] do
+                    File.ReadAllBytes(onDisk path) |> should equal (bytesFor path)
 
                 savedStatus
 
@@ -1998,7 +2116,7 @@ module BranchCommandTests =
                         ] do
                         Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
 
-                        File.WriteAllBytes(path, bytes)
+                        File.WriteAllBytes(path, bytesFor file.RelativePath)
 
                 LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
                 |> fun task -> task.GetAwaiter().GetResult() |> ignore
@@ -2025,7 +2143,7 @@ module BranchCommandTests =
 
                 for path in [ "a/file.bin"; "a/b/file.bin"; "a/b/c/file.bin" ] do
                     File.ReadAllBytes(onDisk path)
-                    |> should equal (if edited && path = "a/b/c/file.bin" then edit else bytes)
+                    |> should equal (if edited && path = "a/b/c/file.bin" then edit else bytesFor path)
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri)
 
@@ -3411,10 +3529,10 @@ module BranchCommandTests =
         Branch.formatListContentsVersionHash displayMode directoryBlake3Hash directorySha256Hash
         |> should equal "99998888 (SHA-256 11112222)"
 
-    /// Verifies that list contents formatter honors deprecated full sha display option.
+    /// Verifies that list contents formatter shows both full hashes when requested.
     [<Test>]
-    let ``list contents formatter honors deprecated full sha display option`` () =
-        let parseResult = parse [| "branch"; "list-contents"; "--full-sha" |]
+    let ``list contents formatter shows both full hashes when requested`` () =
+        let parseResult = parse [| "branch"; "list-contents"; "--full-hashes"; "--show-sha256" |]
 
         let displayMode = Common.HashOptions.bindVersionHashDisplayMode parseResult
 
@@ -3946,10 +4064,6 @@ module BranchCommandTests =
 
         assertJsonContainsFullDualHashes fullHashesParseResult
 
-        let deprecatedFullShaParseResult = parse [| "--output"; "Json"; "branch"; "list-contents"; "--full-sha" |]
-
-        assertJsonContainsFullDualHashes deprecatedFullShaParseResult
-
     /// Captures plain console text at a width that keeps every row on one line.
     let private captureWideText (action: unit -> unit) =
         let _, output =
@@ -3974,6 +4088,67 @@ module BranchCommandTests =
 
         output |> should contain "/app/[slug] "
         output |> should contain "|- [id].tsx"
+
+    /// Runs the recursive size command with a made-up SDK result and returns its exit code and complete stdout.
+    let private runRecursiveSize (outputMode: string) (result: GraceResult<int64>) =
+        let parsed = GraceCommand.fullRootCommand.Value.Parse(withIds [| "branch"; "get-recursive-size"; "--output"; outputMode |])
+
+        Assert.That(parsed.Errors, Is.Empty)
+        let action = Branch.GetRecursiveSize(fun _ -> Task.FromResult result)
+
+        captureOutput (fun () ->
+            AnsiConsole.Profile.Width <- 400
+            action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+
+    /// A successful Json result is one document that still holds the size, with no text around it.
+    [<Test>]
+    let ``recursive size json success is one document`` () =
+        let exitCode, output = runRecursiveSize "Json" (Ok(GraceReturnValue.Create 1234567L correlationId))
+
+        exitCode |> should equal 0
+        use document = JsonDocument.Parse(output)
+
+        document.RootElement.GetProperty("ReturnValue").GetInt64()
+        |> should equal 1234567L
+
+        document.RootElement.GetProperty("CorrelationId").GetString()
+        |> should equal correlationId
+
+    /// A failed Json result is one document that holds the original error, even when the error looks like formatting.
+    [<TestCase("Cannot read app/my%20file.")>]
+    [<TestCase("Cannot read [red]file[/] in app/[id].tsx.")>]
+    let ``recursive size json failure is one document with the original error`` (message: string) =
+        let error = GraceError.Create message correlationId
+        error.enhance ("Path", "app/[[copy]]/a%2Fb") |> ignore
+
+        let exitCode, output = runRecursiveSize "Json" (Error error)
+
+        exitCode |> should equal -1
+        use document = JsonDocument.Parse(output)
+
+        document.RootElement.GetProperty("Error").GetString() |> should equal message
+
+        document.RootElement.GetProperty("CorrelationId").GetString()
+        |> should equal correlationId
+
+        output |> should contain "app/[[copy]]/a%2Fb"
+
+    /// People still see the size, and the whole error with brackets and percent signs as typed.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``recursive size text output shows the size and the error as typed`` (outputMode: string) =
+        let successCode, success = runRecursiveSize outputMode (Ok(GraceReturnValue.Create 1234567L correlationId))
+        successCode |> should equal 0
+
+        success |> should contain $"Total file size: {1234567L:N0}"
+
+        let message = "Cannot read [red]file[/] in app/[id]/my%20file."
+        let failureCode, failure = runRecursiveSize outputMode (Error(GraceError.Create message correlationId))
+        failureCode |> should equal -1
+
+        failure |> should contain $"Error: {message}"
+        failure |> should contain $"CorrelationId: {correlationId}"
 
     /// Verifies that the References table prints brackets in a message as typed, including text that looks like a closing tag.
     [<TestCase("Normal")>]

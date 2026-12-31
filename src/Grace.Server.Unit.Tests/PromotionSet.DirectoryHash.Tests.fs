@@ -118,3 +118,98 @@ type PromotionSetDirectoryHashTests() =
 
         Assert.That(PromotionSet.fileVersionEquivalent (Some first) (Some second), Is.False)
         Assert.That(PromotionSet.fileVersionEquivalent (Some first) (Some matching), Is.True)
+
+    /// A rename and a competing edit must preserve one complete stored version, including its spelling.
+    [<TestCase("Accumulated");
+      TestCase("Incoming");
+      TestCase("blocked");
+      TestCase("mixed");
+      TestCase("override");
+      TestCase("duplicate");
+      TestCase("unknown");
+      TestCase("partial");
+      TestCase("deleteEdit");
+      TestCase("bothRenamed");
+      TestCase("oneSidedAdds");
+      TestCase("rejected");
+      TestCase("rename")>]
+    member _.ChooseStoredSpelling(scenario: string) =
+        let file path hash = FileVersion.CreateWithHashes path hash rootFileBlake3 "opaque" true 12L
+
+        let snapshot (files: FileVersion list) =
+            let index = Dictionary<string, FileVersion>(StringComparer.OrdinalIgnoreCase)
+
+            for version in files do
+                index.Add(version.RelativePath, version)
+
+            index
+
+        let original = snapshot [ file "Src/a.fs" "a"; file "Src/b.fs" "b" ]
+        let accumulated = snapshot [ file "src/a.fs" "a"; file "src/b.fs" "b" ]
+
+        let incoming =
+            if scenario = "rename" then
+                original
+            else
+                snapshot [ file "Src/a.fs" "a"; file "Src/b.fs" "edited" ]
+
+        let choice path side : Grace.Types.PromotionSet.ConflictResolutionDecision =
+            { FilePath = path; Accepted = true; OverrideContentArtifactId = None; SelectedVersion = System.Text.Json.Serialization.Skippable.Include side }
+
+        let ours = Grace.Types.PromotionSet.ConflictVersion.Accumulated
+        let theirs = Grace.Types.PromotionSet.ConflictVersion.Incoming
+        let a = choice "Src/a.fs" ours
+        let b = choice "Src/b.fs" ours
+
+        match scenario with
+        | "deleteEdit" -> accumulated.Remove "src/b.fs" |> ignore
+        | "bothRenamed" ->
+            accumulated["src/b.fs"] <- file "src/b.fs" "other"
+            incoming["Src/a.fs"] <- file "src/a.fs" "a"
+            incoming["Src/b.fs"] <- file "src/b.fs" "edited"
+        | "oneSidedAdds" ->
+            accumulated.Add("src/c.fs", file "src/c.fs" "c")
+            incoming.Add("Src/d.fs", file "Src/d.fs" "d")
+        | _ -> ()
+
+        let decisions =
+            match scenario with
+            | "Accumulated" -> [ a; b ]
+            | "Incoming" -> [ choice a.FilePath theirs; choice b.FilePath theirs ]
+            | "mixed" -> [ a; choice b.FilePath theirs ]
+            | "partial" -> [ b ]
+            | "deleteEdit" ->
+                [
+                    a
+                    { b with SelectedVersion = System.Text.Json.Serialization.Skippable.Skip; OverrideContentArtifactId = Some(Guid.NewGuid()) }
+                ]
+            | "oneSidedAdds" -> [ a; b; choice "src/c.fs" ours; choice "Src/d.fs" theirs ]
+            | "duplicate" -> [ a; b; choice "SRC/B.fs" theirs ]
+            | "override" -> [ a; { b with OverrideContentArtifactId = Some(Guid.NewGuid()) } ]
+            | "rejected" -> [ a; { b with Accepted = false } ]
+            | "unknown" -> [ a; b; choice "other" ours ]
+            | _ -> []
+
+        match PromotionSet.planFiles original accumulated incoming decisions with
+        | Error message when scenario = "oneSidedAdds" -> Assert.That(message, Does.Contain("Branch"))
+        | Error _ -> Assert.That(scenario, Is.AnyOf("mixed", "partial", "duplicate", "override", "unknown", "rejected", "deleteEdit"))
+        | Ok(files, conflicts) ->
+            match scenario with
+            | "bothRenamed" ->
+                Assert.That(conflicts, Has.Count.EqualTo 1)
+                Assert.That(conflicts[0].FilePath, Is.EqualTo "src/b.fs")
+            | "blocked" ->
+                let entries = conflicts |> Seq.map PromotionSet.entryFor |> Seq.toArray
+                Assert.That(entries, Has.Length.EqualTo 2)
+                Assert.That(entries[1].AccumulatedPath, Is.EqualTo(Some "src/b.fs"))
+                Assert.That(entries[1].IncomingPath, Is.EqualTo(Some "Src/b.fs"))
+            | "Accumulated"
+            | "Incoming"
+            | "rename" ->
+                Assert.That(conflicts, Is.Empty)
+                let expected = if scenario = "Incoming" then incoming else accumulated
+                Assert.That(files.Count, Is.EqualTo 2)
+
+                for pair in expected do
+                    Assert.That(files[pair.Key], Is.SameAs(pair.Value))
+            | _ -> Assert.Fail("Inconsistent choices passed preflight.")

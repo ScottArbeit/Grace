@@ -23,12 +23,12 @@ pub struct LibraryCatalogDto {
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
     #[serde(rename = "CreatedBy")]
     pub created_by: String,
-    #[serde(rename = "PreviousVersion")]
-    pub previous_version: uuid::Uuid,
+    #[serde(rename = "PreviousVersion", deserialize_with = "Option::deserialize")]
+    pub previous_version: Option<uuid::Uuid>,
 }
 
 impl LibraryCatalogDto {
-    pub fn new(repository_id: uuid::Uuid, version: uuid::Uuid, libraries: Vec<String>, created_at: chrono::DateTime<chrono::FixedOffset>, created_by: String, previous_version: uuid::Uuid) -> LibraryCatalogDto {
+    pub fn new(repository_id: uuid::Uuid, version: uuid::Uuid, libraries: Vec<String>, created_at: chrono::DateTime<chrono::FixedOffset>, created_by: String, previous_version: Option<uuid::Uuid>) -> LibraryCatalogDto {
         LibraryCatalogDto {
             repository_id,
             version,

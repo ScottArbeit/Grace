@@ -214,30 +214,40 @@ module GraceCommand =
 
     /// Parses the arguments, and also returns them with each response file (`@file`) replaced by the tokens that
     /// System.CommandLine read from it. ParseResult.Tokens can't stand in for these: it splits `--schema=true` in two.
-    let private parseWithExpandedArguments (rootCommand: RootCommand) (args: string array) =
+    ///
+    /// `normalizeNames` corrects the option names in each response file. It gets the file's tokens after the arguments that
+    /// come before the file, because those can name the command whose options apply.
+    let private parseWithExpandedArguments (normalizeNames: string array -> string array) (rootCommand: RootCommand) (args: string array) =
         let configuration = ParserConfiguration()
         let readResponseFile = configuration.ResponseFileTokenReplacer
-        let responseFileTokens = Dictionary<string, string seq>()
+        let responseFileTokens = Dictionary<string, string array>()
+
+        /// Replaces each response file read so far with its tokens.
+        let expand (arguments: string array) =
+            arguments
+            |> Array.collect (fun arg ->
+                match responseFileTokens.TryGetValue(arg) with
+                | true, tokens -> tokens
+                | _ -> [| arg |])
 
         configuration.ResponseFileTokenReplacer <-
             TryReplaceToken(fun path tokens error ->
                 let replaced = readResponseFile.Invoke(path, &tokens, &error)
 
                 if replaced then
-                    responseFileTokens[$"@{path}"] <- tokens
+                    let argument = $"@{path}"
+
+                    let preceding = args |> Array.takeWhile (fun arg -> arg <> argument) |> expand
+
+                    let normalized = normalizeNames (Array.append preceding (Seq.toArray tokens))
+                    let fileTokens = normalized[preceding.Length ..]
+                    responseFileTokens[argument] <- fileTokens
+                    tokens <- fileTokens
 
                 replaced)
 
         let parseResult = rootCommand.Parse(args, configuration)
-
-        let expandedArgs =
-            args
-            |> Array.collect (fun arg ->
-                match responseFileTokens.TryGetValue(arg) with
-                | true, tokens -> Seq.toArray tokens
-                | _ -> [| arg |])
-
-        parseResult, expandedArgs
+        parseResult, expand args
 
     /// Defines root parser introspection request from tokens behavior for Grace CLI startup and help output.
     let private introspectionRequestFromTokens (args: string array) =
@@ -262,8 +272,8 @@ module GraceCommand =
         | false, true -> Some(Ok CommandOutputContract.IntrospectionKind.Examples)
         | true, true -> Some(Error "--schema and --examples cannot be used together.")
 
-    /// Writes introspection error data through the CLI output contract.
-    let private writeIntrospectionError parseResult message =
+    /// Writes one Grace error with the invocation's correlation ID.
+    let private writeJsonError parseResult message =
         let error = GraceError.Create message (getCorrelationId parseResult)
         Common.writeJsonErrorStdout error
         -1
@@ -281,6 +291,8 @@ module GraceCommand =
             | "branch.enable-tag", OptionName.Enabled
             | "branch.enable-external", OptionName.Enabled
             | "branch.enable-auto-rebase", OptionName.Enabled
+            | "diff.blake3", OptionName.Blake3Hash1
+            | "diff.blake3", OptionName.Blake3Hash2
             | "diff.directoryid", OptionName.DirectoryVersionId1
             | "diff.sha", OptionName.Sha256Hash1
             | "diff.tag", OptionName.Tag
@@ -313,8 +325,76 @@ module GraceCommand =
                 let document = CommandOutputContract.introspectionDocument kind entry
                 Common.writeJsonStdout document
                 0
-            | None -> writeIntrospectionError parseResult $"Command '{identity.CommandId}' does not have CLI output contract metadata."
-        | errors -> writeIntrospectionError parseResult (String.concat Environment.NewLine errors)
+            | None -> writeJsonError parseResult $"Command '{identity.CommandId}' does not have CLI output contract metadata."
+        | errors -> writeJsonError parseResult (String.concat Environment.NewLine errors)
+
+    /// Preserve existing diagnostics when JSON was already requested. A selection supplied only by
+    /// a response file needs JSON too, without adding exception details to the output.
+    type private ErrorOutput =
+        | TextErrors
+        | RequestedJson
+        | ResponseFileSelection
+
+    /// Removes text such as the `-oJson` in `-m -oJson`, which looks like a request for JSON but is another option's value.
+    ///
+    /// A bare `--output`, `-o` or `--select` stays. After an option whose value was left out, as in `--source --output Json`,
+    /// the parser takes that name as the value, but the caller still asked for JSON.
+    let private withoutOptionLikeValues (args: string array) (parseResult: ParseResult) =
+        /// Pairs each option's name, as typed, with its values. It covers every option except `--output`, on every command.
+        let rec namedValues (commandResult: CommandResult) =
+            commandResult.Children
+            |> Seq.collect (fun child ->
+                match child with
+                | :? OptionResult as option when option.Option.Name <> OptionName.Output && not (isNull option.IdentifierToken) ->
+                    option.Tokens
+                    |> Seq.map (fun token -> option.IdentifierToken.Value, token.Value)
+                | :? CommandResult as command -> namedValues command
+                | _ -> Seq.empty)
+
+        let values = namedValues parseResult.RootCommandResult |> Set.ofSeq
+
+        /// Checks if an argument is only the name of an option that can ask for JSON.
+        let isBareName (arg: string) =
+            [ OptionName.Output; "-o"; OptionName.Select ]
+            |> List.exists (fun name -> name.Equals(arg, StringComparison.OrdinalIgnoreCase))
+
+        let options = ArgumentText.beforeSeparator args
+
+        options
+        |> Array.indexed
+        |> Array.filter (fun (index, arg) ->
+            index = 0
+            || isBareName arg
+            || not (values |> Set.contains (options[index - 1], arg)))
+        |> Array.map snd
+
+    /// The text check also covers malformed input, directly typed --select and failures before parsing finishes. Once
+    /// parsing finishes, it skips text that the parser gave to another option.
+    let private requestsJsonOutput (args: string array) (parseResult: ParseResult) =
+        let options = if isNull parseResult then args else withoutOptionLikeValues args parseResult
+
+        if ArgumentText.requestsJson options then
+            true
+        elif isNull parseResult then
+            false
+        else
+            match Services.getResultByName parseResult OptionName.Output with
+            | null -> false
+            | output ->
+                output.Tokens
+                |> Seq.exists (fun token -> token.Value.Equals("Json", StringComparison.OrdinalIgnoreCase))
+
+    /// The parsed option is present even when the response file omits its value.
+    let private errorOutput args parseResult =
+        if requestsJsonOutput args parseResult then
+            RequestedJson
+        elif not (isNull parseResult) && not (isNull (parseResult.GetResult(Options.select))) then
+            ResponseFileSelection
+        else
+            TextErrors
+
+    /// Parse errors use the same JSON envelope for either source of the request.
+    let internal requestsJsonErrors args parseResult = errorOutput args parseResult <> TextErrors
 
     /// Writes json parse error data through the CLI output contract.
     let private writeJsonParseError (parseResult: ParseResult) =
@@ -323,9 +403,25 @@ module GraceCommand =
             |> Seq.map (fun error -> error.Message)
             |> String.concat Environment.NewLine
 
-        let error = GraceError.Create message (getCorrelationId parseResult)
-        Common.writeJsonErrorStdout error
-        -1
+        writeJsonError parseResult message
+
+    /// Include the correlation ID without serializing the exception.
+    let private writeCommandFailure parseResult = writeJsonError parseResult "The command failed."
+
+    /// Let System.CommandLine handle non-JSON diagnostics. Handler exceptions can contain private details,
+    /// so only the fixed message and the correlation ID go into the Grace error.
+    let private invokeCommand (parseResult: ParseResult) (invoke: InvocationConfiguration -> Task<int>) =
+        if parseResult.Errors.Count > 0 || not (json parseResult) then
+            invoke parseResult.InvocationConfiguration
+        else
+            task {
+                try
+                    return! invoke (InvocationConfiguration(EnableDefaultExceptionHandler = false))
+                with
+                // Match System.CommandLine's silent cancellation exit.
+                | :? OperationCanceledException -> return 1
+                | _ -> return writeCommandFailure parseResult
+            }
 
     /// Writes json exception data through the CLI output contract.
     let private writeJsonException (parseResult: ParseResult) (ex: exn) =
@@ -339,9 +435,21 @@ module GraceCommand =
         Common.writeJsonErrorStdout error
         -1
 
+    /// Reports an exception raised outside the command handler.
+    let internal reportException args parseResult (ex: exn) =
+        match errorOutput args parseResult with
+        | RequestedJson -> writeJsonException parseResult ex
+        | ResponseFileSelection -> writeCommandFailure parseResult
+        | TextErrors ->
+            AnsiConsole.WriteException ex
+            -1
+
     /// Checks a `--select` request before the command runs: its syntax, whether the command supports it, and whether the
     /// command's declared result could hold the field. Returns the error to report, or `None` when the command may run.
-    let private tryValidateSelectRequest (parseResult: ParseResult) =
+    let private tryValidateSelectRequest
+        (findContract: CommandOutputContract.CommandIdentity -> CommandOutputContract.CommandContractEntry option)
+        (parseResult: ParseResult)
+        =
         match Common.tryGetSelect parseResult with
         | None -> None
         | Some selectorText ->
@@ -352,12 +460,12 @@ module GraceCommand =
             | Ok selector ->
                 let identity = commandIdentityFromCommandResult parseResult.CommandResult
 
-                match CommandOutputContract.tryFind identity with
+                match findContract identity with
                 | Some entry when entry.SupportsSelect ->
-                    if CommandOutputContract.returnValueAllowsPath entry (SelectProjection.segments selector) then
-                        None
-                    else
-                        Some(SelectProjection.notFound correlationId selector)
+                    match CommandOutputContract.checkReturnValuePath entry (SelectProjection.segments selector) with
+                    | Ok() -> None
+                    | Error SelectProjection.Missing -> Some(SelectProjection.notFound correlationId selector)
+                    | Error SelectProjection.Ambiguous -> Some(SelectProjection.ambiguous correlationId selector)
                 | Some _ -> Some(GraceError.Create $"Command '{identity.CommandId}' does not support --select in this release." correlationId)
                 | None -> Some(GraceError.Create $"Command '{identity.CommandId}' does not have CLI output contract metadata for --select." correlationId)
 
@@ -914,9 +1022,10 @@ module GraceCommand =
     /// as typed. When names are case-sensitive, only `--OUTPUT=value` changes. Expects arguments after alias expansion.
     ///
     /// The declared names come from the root and from each command on the way to the selected one, so a value that names
-    /// some other command's option is left alone. A value that names one of these options is still read as that option.
-    /// Commands are built only when a name typed with an uppercase letter isn't a root option, so ordinary input doesn't
-    /// delay the start bar.
+    /// some other command's option is left alone. So is a value that is exactly one of these names, such as the message in
+    /// `-m --Output`. With text attached, as in `-m --Output=Json`, it is still read as that option.
+    /// Commands are built only when a name typed with an uppercase letter isn't a root option or follows another option, so
+    /// ordinary input doesn't delay the start bar.
     let internal normalizeOptionNameCase (args: string array) (isCaseInsensitive: bool) =
         if isCaseInsensitive then
             /// Lists an option's name and aliases.
@@ -956,7 +1065,7 @@ module GraceCommand =
 
             let rootNames = lazy (rootOptions.Value |> Seq.collect namesOf |> Seq.toArray)
 
-            let commandNames =
+            let commandOptions =
                 lazy
                     (tryFindTopLevelCommandIndex args true
                      |> Option.bind (fun index ->
@@ -965,9 +1074,47 @@ module GraceCommand =
                          |> Option.map (fun (_, build) ->
                              let command = build ()
                              optionsOnPath (rootOptions.Value @ List.ofSeq command.Options) command (index + 1)))
-                     |> Option.defaultValue []
-                     |> Seq.collect namesOf
-                     |> Seq.toArray)
+                     |> Option.defaultValue rootOptions.Value)
+
+            let commandNames = lazy (commandOptions.Value |> Seq.collect namesOf |> Seq.toArray)
+
+            /// Checks if an option takes the next argument as its value even when that argument is an option's name. A
+            /// true/false option never does. When the command and the root declare the same name, this uses the command's
+            /// option, although the parser uses the root's before the command.
+            let requiresValue name =
+                commandOptions.Value
+                |> List.tryFindBack (isNameOf name)
+                |> Option.map (fun option -> option.Arity.MinimumNumberOfValues > 0 && option.ValueType <> typeof<bool>)
+
+            /// Checks if an argument ends with an option that still needs its value: `-m`, `--message=`, or `-fm` for `-f -m`.
+            let awaitsValue (arg: string) =
+                let name =
+                    if arg.EndsWith('=') || arg.EndsWith(':') then
+                        arg.Substring(0, arg.Length - 1)
+                    else
+                        arg
+
+                match requiresValue name with
+                | Some required -> required
+                | None ->
+                    let isBundle =
+                        arg.Length > 2
+                        && arg[0] = '-'
+                        && not (arg.StartsWith("--", StringComparison.Ordinal))
+
+                    isBundle
+                    && arg[1 .. arg.Length - 2]
+                       |> Seq.forall (fun letter -> requiresValue $"-{letter}" = Some false)
+                    && requiresValue $"-{arg[arg.Length - 1]}" = Some true
+
+            /// Checks if the parser reads a whole argument as the value of the option before it. In `-m -m --Output`, the
+            /// second `-m` is the value, so `--Output` is an option. An argument with text attached is never such a value.
+            let rec isValue index =
+                index > 0
+                && args[index].IndexOfAny([| '='; ':' |]) < 0
+                && args[index - 1].StartsWith("-", StringComparison.Ordinal)
+                && awaitsValue args[index - 1]
+                && not (isValue (index - 1))
 
             /// Finds the declared spelling of a name in one list, preferring an exact match.
             let tryFind (name: string) (names: string array) =
@@ -981,6 +1128,10 @@ module GraceCommand =
             |> ArgumentText.normalizeOptionNames (fun name ->
                 tryFind name rootNames.Value
                 |> Option.orElseWith (fun () -> tryFind name commandNames.Value))
+            |> Array.mapi (fun index normalized ->
+                let typed = args[index]
+
+                if normalized <> typed && isValue index then typed else normalized)
         else
             let outputEqualsPrefix = $"{OptionName.Output}="
 
@@ -1233,6 +1384,7 @@ module GraceCommand =
         match identity.CommandId with
         | "watch" -> isGraceWatchForeground parseResult
         | "diff.directoryid" -> Command.Diff.directoryIdUsesWorkingTree parseResult
+        | "diff.sha" -> Command.Diff.shaUsesWorkingTree parseResult
         | "owner.create"
         | "organization.create"
         | "repository.create"
@@ -1254,7 +1406,6 @@ module GraceCommand =
         | "diff.checkpoint"
         | "diff.save"
         | "diff.tag"
-        | "diff.sha"
         | "maintenance.update-index"
         | "maintenance.clear-journal"
         | "library.rename"
@@ -1275,13 +1426,6 @@ module GraceCommand =
         && (match tryInspectCurrentDirectoryConfiguration () with
             | Error(ConfigurationFileMalformed _) -> true
             | _ -> false)
-
-    /// Checks if the command is a `grace config` command.
-    let isGraceConfig (parseResult: ParseResult) =
-        if not <| isNull parseResult.CommandResult.Parent then
-            if parseResult.CommandResult.Parent.GetValue("config") then true else false
-        else
-            false
 
     /// Canonicalizes documented output values before parser validation on platforms with case-insensitive CLI policy.
     let internal normalizeOutputArguments (args: string array) (isCaseInsensitive: bool) =
@@ -1374,9 +1518,8 @@ module GraceCommand =
             RecordInvocation: HistoryStorage.PreloadedUserConfiguration option -> HistoryStorage.RecordInput -> unit
         }
 
-    /// Runs one Grace CLI invocation with the given command tree builder and history. Tests supply a tree whose handlers are
-    /// fakes, so they can check whether a command would have run without running it.
-    let internal runWithCommands (buildCommands: string option -> RootCommand) (invocationHistory: InvocationHistory) (args: string array) =
+    /// Tests can supply a synthetic output contract, inert handlers and history for one invocation.
+    let internal runWithCommands findContract (buildCommands: string option -> RootCommand) (invocationHistory: InvocationHistory) (args: string array) =
         let startTime = getCurrentInstant ()
 
         // Read an existing user configuration (warming Grace's JSON serializer) on a background thread while the command runs,
@@ -1421,7 +1564,10 @@ module GraceCommand =
                         | [| "--version" |] -> createRootCommand []
                         | _ -> buildCommands (tryGetTopLevelCommandFromArgs argvToParse false)
 
-                    let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
+                    /// Windows ignores the case of option names in a response file, as it does for typed ones.
+                    let normalizeNames arguments = if isCaseInsensitive then normalizeOptionNameCase arguments true else arguments
+
+                    let parsed, expandedArgv = parseWithExpandedArguments normalizeNames rootCommand argvToParse
                     parseResult <- parsed
                     parseSucceeded <- parseResult.Errors.Count = 0
 
@@ -1436,18 +1582,18 @@ module GraceCommand =
                     | Some(Error message) ->
                         isIntrospection <- true
                         Services.parseResult <- parseResult
-                        returnValue <- writeIntrospectionError parseResult message
+                        returnValue <- writeJsonError parseResult message
                         raise (IntrospectionExit returnValue)
                     | None ->
                         // Write the ParseResult to Services as global context for the CLI.
                         Services.parseResult <- parseResult
 
-                        if parseResult.Errors.Count > 0 && ArgumentText.requestsJson argvToParse then
+                        if parseResult.Errors.Count > 0 && requestsJsonErrors argvToParse parseResult then
                             returnValue <- writeJsonParseError parseResult
                             raise (IntrospectionExit returnValue)
 
                         if parseResult.Errors.Count = 0 then
-                            match tryValidateSelectRequest parseResult with
+                            match tryValidateSelectRequest findContract parseResult with
                             | Some error ->
                                 Common.writeJsonErrorStdout error
                                 returnValue <- -1
@@ -1591,7 +1737,7 @@ module GraceCommand =
                         || parseResult |> isVersionRequest
                         || parseResult |> isGraceUpdate
                     then
-                        let invokedReturnValue = parseResult.Invoke()
+                        let! invokedReturnValue = invokeCommand parseResult (fun configuration -> Task.FromResult(parseResult.Invoke(configuration)))
                         returnValue <- invokedReturnValue
                     else if
                         configurationFileExists ()
@@ -1648,7 +1794,7 @@ module GraceCommand =
                                     | None -> ()
 
                                 // Now we can invoke the command!
-                                let! invokedReturnValue = parseResult.InvokeAsync()
+                                let! invokedReturnValue = invokeCommand parseResult (fun configuration -> parseResult.InvokeAsync(configuration))
                                 returnValue <- invokedReturnValue
 
                                 // Stuff to do after the command has been invoked:
@@ -1719,7 +1865,7 @@ module GraceCommand =
                                     |> List.exists (fun allowed -> topLevel.Equals(allowed, comparison))))
 
                         if isAllowed then
-                            let! invokedReturnValue = parseResult.InvokeAsync()
+                            let! invokedReturnValue = invokeCommand parseResult (fun configuration -> parseResult.InvokeAsync(configuration))
                             returnValue <- invokedReturnValue
                             ()
                         else
@@ -1744,14 +1890,7 @@ module GraceCommand =
                 with
                 | IntrospectionExit exitCode -> return exitCode
                 | ex ->
-                    if ArgumentText.requestsJson argvNormalized then
-                        returnValue <- writeJsonException parseResult ex
-                    else
-                        AnsiConsole.WriteException ex
-                        //logToAnsiConsole Colors.Error $"ex.Message: {ex.Message}"
-                        //logToAnsiConsole Colors.Error $"{ex.StackTrace}"
-                        returnValue <- -1
-
+                    returnValue <- reportException argvNormalized parseResult ex
                     return returnValue
             finally
                 let finishTime = getCurrentInstant ()
@@ -1786,7 +1925,8 @@ module GraceCommand =
             .Result
 
     /// Runs one Grace CLI invocation, using the given history for its user configuration read and history write.
-    let internal runWithHistory (invocationHistory: InvocationHistory) (args: string array) = runWithCommands buildRootCommand invocationHistory args
+    let internal runWithHistory (invocationHistory: InvocationHistory) (args: string array) =
+        runWithCommands CommandOutputContract.tryFind buildRootCommand invocationHistory args
 
     /// This is the main entry point for Grace CLI. It uses the current user's configuration and history.
     [<EntryPoint>]

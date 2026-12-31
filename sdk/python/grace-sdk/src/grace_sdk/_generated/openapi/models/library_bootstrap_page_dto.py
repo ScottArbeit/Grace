@@ -19,7 +19,7 @@ import re  # noqa: F401
 import json
 
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
 from grace_sdk._generated.openapi.models.library_catalog_dto import LibraryCatalogDto
@@ -36,7 +36,7 @@ class LibraryBootstrapPageDto(BaseModel):
     boundary_cursor: Annotated[str, Field(min_length=1, strict=True, max_length=2048)] = Field(description="Opaque repository cursor. Clients must not parse or compare its contents.", alias="BoundaryCursor")
     library_catalog: LibraryCatalogDto = Field(alias="LibraryCatalog")
     items: List[LibraryItemDto] = Field(alias="Items")
-    next_page_token: Annotated[str, Field(min_length=1, strict=True, max_length=2048)] = Field(description="Opaque token for continuing one immutable bootstrap page sequence.", alias="NextPageToken")
+    next_page_token: Optional[Annotated[str, Field(min_length=1, strict=True, max_length=2048)]] = Field(description="Opaque token for continuing one immutable bootstrap page sequence.", alias="NextPageToken")
     __properties: ClassVar[List[str]] = ["BootstrapId", "BoundaryCursor", "LibraryCatalog", "Items", "NextPageToken"]
 
     model_config = ConfigDict(
@@ -88,6 +88,11 @@ class LibraryBootstrapPageDto(BaseModel):
                 if _item_items:
                     _items.append(_item_items.to_dict())
             _dict['Items'] = _items
+        # set to None if next_page_token (nullable) is None
+        # and model_fields_set contains the field
+        if self.next_page_token is None and "next_page_token" in self.model_fields_set:
+            _dict['NextPageToken'] = None
+
         return _dict
 
     @classmethod

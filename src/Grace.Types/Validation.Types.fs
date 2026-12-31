@@ -17,7 +17,6 @@ module Validation =
     /// Use Grace's JSON codec because the generated Orleans copier loses the union case.
     [<KnownType("GetKnownTypes")>]
     type ValidationExecutionMode =
-        | Synchronous
         | AsyncCallback
 
         /// Returns known nested union types for serializers.
@@ -230,7 +229,7 @@ module Validation =
                 match validationSetEvent.Event with
                 | ValidationSetEventType.Created validationSet -> validationSet
                 | ValidationSetEventType.Updated validationSet -> validationSet
-                | ValidationSetEventType.LogicalDeleted (_, deleteReason) ->
+                | ValidationSetEventType.LogicalDeleted(_, deleteReason) ->
                     { current with DeletedAt = Some validationSetEvent.Metadata.Timestamp; DeleteReason = deleteReason }
 
             let onBehalfOf =

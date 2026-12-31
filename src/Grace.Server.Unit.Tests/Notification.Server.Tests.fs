@@ -2271,9 +2271,49 @@ type NotificationServerTests() =
                 Assert.That(parentNotificationIndex, Is.GreaterThan(parentLookupIndex), "Parent checkpoint notification must remain after parent lookup."))
         )
 
-    /// Verifies that save current-branch broadcasts are ordered after branch-specific diff readiness.
+    /// A first Save has no predecessor. Later Saves compare only the two newest roots in query order.
+    [<TestCase(0)>]
+    [<TestCase(1)>]
+    [<TestCase(2)>]
+    member _.SavePreparesOnlyTheLatestSavePair(count: int) =
+        task {
+            let newest, previous = Guid.NewGuid(), Guid.NewGuid()
+
+            let saves =
+                [| newest; previous |]
+                |> Array.take count
+                |> Array.map (fun id -> { ReferenceDto.Default with DirectoryId = id; ReferenceType = ReferenceType.Save })
+
+            let comparisons = ResizeArray<DirectoryVersionId * DirectoryVersionId>()
+
+            /// Record each requested comparison without reading file content.
+            let compareVersions first second =
+                comparisons.Add(first, second)
+                Task.FromResult()
+
+            do! Subscriber.prepareSaveDiff compareVersions saves
+
+            if count = 2 then
+                Assert.That(comparisons, Has.Count.EqualTo(1))
+                Assert.That(comparisons[0], Is.EqualTo((newest, previous)))
+            else
+                Assert.That(comparisons, Is.Empty)
+        }
+
+    /// A failed comparison must still reach the subscriber's retry handling.
     [<Test>]
-    member _.SaveCurrentBranchNotificationRunsAfterDiffReadiness() =
+    member _.SavePropagatesComparisonFailure() =
+        task {
+            let failure = InvalidOperationException("Comparison failed")
+            let saves = [| ReferenceDto.Default; ReferenceDto.Default |]
+            let comparison = Subscriber.prepareSaveDiff (fun _ _ -> Task.FromException<unit>(failure)) saves
+            let! actual = Assert.ThrowsAsync<InvalidOperationException>(fun () -> comparison :> Task)
+            Assert.That(actual, Is.SameAs(failure))
+        }
+
+    /// Only the Save pair may be prepared before delivery. Commit and Checkpoint comparisons belong to GetDiff.
+    [<Test>]
+    member _.SaveCurrentBranchNotificationRunsAfterSaveDiff() =
         let notificationServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Notification.Server.fs"))
         let notificationSource = File.ReadAllText notificationServerPath
         let saveStart = notificationSource.IndexOf("| ReferenceType.Save ->", StringComparison.Ordinal)
@@ -2285,8 +2325,7 @@ type NotificationServerTests() =
         let saveBranch = notificationSource.Substring(saveStart, tagStart - saveStart)
         let parentNotificationIndex = saveBranch.IndexOf(".NotifyOnSave(", StringComparison.Ordinal)
         let saveDiffIndex = saveBranch.IndexOf("let! latestTwoSaves = getSaves branchDto.RepositoryId branchId 2 correlationId", StringComparison.Ordinal)
-        let commitDiffIndex = saveBranch.IndexOf("match! getLatestCommit branchDto.RepositoryId branchDto.BranchId", StringComparison.Ordinal)
-        let checkpointDiffIndex = saveBranch.IndexOf("match! getLatestCheckpoint branchDto.RepositoryId branchDto.BranchId", StringComparison.Ordinal)
+        let preparationIndex = saveBranch.IndexOf("prepareSaveDiff", StringComparison.Ordinal)
         let currentBranchNotificationIndex = saveBranch.IndexOf("do! emitCurrentBranchReference branchDto", StringComparison.Ordinal)
 
         let parentLookupIndex =
@@ -2294,16 +2333,20 @@ type NotificationServerTests() =
 
         Assert.Multiple(
             Action(fun () ->
-                Assert.That(parentNotificationIndex, Is.GreaterThanOrEqualTo(0), "Save handling must preserve parent notification.")
-                Assert.That(saveDiffIndex, Is.GreaterThanOrEqualTo(0), "Save-to-save diff work should remain in the Save branch.")
-                Assert.That(commitDiffIndex, Is.GreaterThan(saveDiffIndex), "Save-to-commit diff work should remain after save diff setup.")
-                Assert.That(checkpointDiffIndex, Is.GreaterThan(commitDiffIndex), "Save-to-checkpoint diff work should remain after commit comparison.")
+                Assert.That(saveBranch, Does.Not.Contain("getLatestCommit"), "A Save must leave the Commit comparison to GetDiff.")
+                Assert.That(saveBranch, Does.Not.Contain("getLatestCheckpoint"), "A Save must leave the Checkpoint comparison to GetDiff.")
 
                 Assert.That(
-                    currentBranchNotificationIndex,
-                    Is.GreaterThan(checkpointDiffIndex),
-                    "Current-branch save payloads must follow save diff readiness."
+                    Regex.Matches(saveBranch, @"\bdiffTwoDirectoryVersions\b").Count,
+                    Is.EqualTo(1),
+                    "Only the consecutive Save comparison should reach the Diff actor."
                 )
+
+                Assert.That(parentNotificationIndex, Is.GreaterThanOrEqualTo(0), "Save handling must preserve parent notification.")
+                Assert.That(saveDiffIndex, Is.GreaterThanOrEqualTo(0), "Save-to-save diff work should remain in the Save branch.")
+                Assert.That(preparationIndex, Is.GreaterThan(saveDiffIndex), "Prepare the diff after reading the latest Saves.")
+
+                Assert.That(currentBranchNotificationIndex, Is.GreaterThan(preparationIndex), "Current-branch save payloads must follow save diff readiness.")
 
                 Assert.That(parentLookupIndex, Is.GreaterThan(currentBranchNotificationIndex), "Parent lookup must not suppress same-branch save delivery.")
                 Assert.That(parentNotificationIndex, Is.GreaterThan(parentLookupIndex), "Parent save notification must remain after parent lookup."))
