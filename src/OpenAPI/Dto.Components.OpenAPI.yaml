@@ -47,31 +47,6 @@
             value:
               $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
 
-    DiffDto:
-      description: (automatically generated)
-      type: object
-      properties:
-        Class:
-          type: string
-        HasDifferences:
-          type: boolean
-        DirectoryId1:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryId
-        Directory1CreatedAt:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
-        DirectoryId2:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryId
-        Directory2CreatedAt:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
-        Differences:
-          type: array
-          items:
-            $ref: Shared.Components.OpenAPI.yaml#/components/schemas/FileSystemDifference
-        FileDiffs:
-          type: array
-          items:
-            $ref: Shared.Components.OpenAPI.yaml#/components/schemas/FileDiff
-
     OrganizationDto:
       description: (automatically generated)
       type: object
@@ -154,6 +129,8 @@
           type: string
         StorageContainerName:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/StorageContainerName
+        RepositoryType:
+          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility
         RepositoryVisibility:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility
         RepositoryStatus:

@@ -1,0 +1,14 @@
+{
+  "null": {
+    "StorageAccountName": "storageaccount",
+    "StorageContainerName": "container",
+    "ObjectKey": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+    "ETag": null
+  },
+  "tagged": {
+    "StorageAccountName": "storageaccount",
+    "StorageContainerName": "container",
+    "ObjectKey": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+    "ETag": "tag"
+  }
+}

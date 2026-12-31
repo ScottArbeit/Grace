@@ -3,7 +3,6 @@ namespace Grace.SDK
 open Grace.SDK.Common
 open Grace.Shared.Parameters.Policy
 open Grace.Types.Policy
-open System.Threading.Tasks
 
 /// SDK entry point for reading and acknowledging branch policy snapshots.
 type Policy() =

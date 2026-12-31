@@ -776,7 +776,7 @@ type CacheServerIntegrationTests() =
                             organizationId
                         |]
 
-                let! _ = requireGrace None token graceServerBaseAddress source [| "repository"; "init"; "--directory"; source |]
+                let! _ = requireGrace None token graceServerBaseAddress source [| "repository"; "init" |]
 
                 let branchParameters = BranchServerTestHelpers.getBranchParameters (string repositoryId) ""
                 branchParameters.BranchName <- "main"
