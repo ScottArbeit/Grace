@@ -16,22 +16,32 @@ open System.Runtime.Loader
 [<TestFixture; NonParallelizable>]
 type ConfigurationSharedTests() =
 
-    /// Runs an action with a disposable repository directory as the current directory.
-    let withConfigurationFile (contents: string) action =
+    let searchRoot = "Grace.Tests.RepositorySearchRoot"
+
+    /// Keeps the startup restriction until the caller explicitly allows this disposable repository.
+    let withRepository (contents: string) action =
         let root = Path.Combine(TestContext.CurrentContext.WorkDirectory, $"configuration-{Guid.NewGuid():N}")
         let configurationPath = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
         let previousDirectory = Environment.CurrentDirectory
+        let initial = AppContext.GetData searchRoot
+        Assert.That(initial, Is.EqualTo("none"))
 
-        Directory.CreateDirectory(Path.GetDirectoryName configurationPath)
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName configurationPath) |> ignore
 
         try
             File.WriteAllText(configurationPath, contents)
             Environment.CurrentDirectory <- root
-            action configurationPath
+            action root configurationPath
         finally
+            AppContext.SetData(searchRoot, initial)
             Environment.CurrentDirectory <- previousDirectory
             Directory.Delete(root, recursive = true)
+
+    /// Allows the existing file tests to inspect only their own repository.
+    let withConfigurationFile contents action =
+        withRepository contents (fun root path ->
+            AppContext.SetData(searchRoot, root)
+            action path)
 
     /// Loads a separate copy of Grace.Shared, so its colors are chosen again, and returns its Configuration module.
     let loadConfigurationModule () =
@@ -40,21 +50,11 @@ type ConfigurationSharedTests() =
         assembly.GetType("Grace.Shared.Client.Configuration", throwOnError = true)
 
     /// Reads the color for important text from a loaded Configuration module.
-    let importantColor (configurationModule: Type) =
-        configurationModule
-            .GetNestedType("Colors")
-            .GetProperty("Important")
-            .GetValue(null)
-        :?> string
+    let importantColor (configurationModule: Type) = configurationModule.GetNestedType("Colors").GetProperty("Important").GetValue(null) :?> string
 
     /// Calls Current() and returns the exception that its caller would catch.
     let currentFailure (configurationModule: Type) =
-        let reflected =
-            Assert.Throws<TargetInvocationException> (fun () ->
-                configurationModule
-                    .GetMethod("Current")
-                    .Invoke(null, Array.empty)
-                |> ignore)
+        let reflected = Assert.Throws<TargetInvocationException>(fun () -> configurationModule.GetMethod("Current").Invoke(null, Array.empty) |> ignore)
 
         reflected.InnerException
 
@@ -63,7 +63,7 @@ type ConfigurationSharedTests() =
         let configurationModule = loadConfigurationModule ()
         let failure = currentFailure configurationModule
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(failure, Is.TypeOf<InvalidOperationException>())
             Assert.That(failure.Message, Does.Contain(configurationPath: string))
             Assert.That(failure.Message, Does.Not.Contain("Stack trace"))
@@ -71,6 +71,34 @@ type ConfigurationSharedTests() =
             Assert.That(importantColor configurationModule, Is.EqualTo(DefaultTheme.DisplayColorOptions[DisplayColor.Important])))
 
         failure
+
+    /// Reads Colors first in a fresh assembly for each limit, before Current can cache a repository.
+    [<Test>]
+    member _.FirstColorLookupRespectsStartupAndRepositoryLimits() =
+        let chosen = Theme.Create "Ancestor" (Array.create 8 (Color.FromArgb(0x12, 0x34, 0x56)))
+        let contents = Utilities.serialize (GraceConfiguration(Themes = [| chosen |]))
+        let fallback = DefaultTheme.DisplayColorOptions[DisplayColor.Important]
+        Assert.That(fallback, Is.Not.EqualTo("#123456"))
+
+        withRepository contents (fun ancestor _ ->
+            let allowed = Path.Combine(ancestor, "allowed")
+            let work = Directory.CreateDirectory(Path.Combine(allowed, "work"))
+            Environment.CurrentDirectory <- work.FullName
+
+            // The first load uses the test host's original runtime setting.
+            Assert.That(loadConfigurationModule () |> importantColor, Is.EqualTo(fallback))
+
+            AppContext.SetData(searchRoot, ancestor)
+            Assert.That(loadConfigurationModule () |> importantColor, Is.EqualTo("#123456"))
+
+            AppContext.SetData(searchRoot, allowed)
+            Assert.That(loadConfigurationModule () |> importantColor, Is.EqualTo(fallback))
+
+            let local = Theme.Create "Local" (Array.create 8 (Color.FromArgb(0x65, 0x43, 0x21)))
+            let directory = Directory.CreateDirectory(Path.Combine(allowed, Constants.GraceConfigDirectory))
+            let path = Path.Combine(directory.FullName, Constants.GraceConfigFileName)
+            File.WriteAllText(path, Utilities.serialize (GraceConfiguration(Themes = [| local |])))
+            Assert.That(loadConfigurationModule () |> importantColor, Is.EqualTo("#654321")))
 
     /// A theme saved in a valid configuration file still supplies the colors.
     [<Test>]
@@ -105,17 +133,9 @@ type ConfigurationSharedTests() =
 
             File.WriteAllText(path, """{"Prefetch":["main"]}""")
 
-            let corrected =
-                configurationModule
-                    .GetMethod("Current")
-                    .Invoke(null, Array.empty)
+            let corrected = configurationModule.GetMethod("Current").Invoke(null, Array.empty)
 
-            let prefetch =
-                corrected
-                    .GetType()
-                    .GetProperty("Prefetch")
-                    .GetValue(corrected)
-                :?> string array
+            let prefetch = corrected.GetType().GetProperty("Prefetch").GetValue(corrected) :?> string array
 
             Assert.That(prefetch, Is.EqualTo([| "main" |])))
 
@@ -125,5 +145,4 @@ type ConfigurationSharedTests() =
         withConfigurationFile (Utilities.serialize (GraceConfiguration())) (fun configurationPath ->
             use _ = new FileStream(configurationPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
-            assertUnreadableConfiguration configurationPath
-            |> ignore)
+            assertUnreadableConfiguration configurationPath |> ignore)

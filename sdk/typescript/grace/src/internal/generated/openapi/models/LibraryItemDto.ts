@@ -71,25 +71,25 @@ export interface LibraryItemDto {
      * @type {LibraryNamespaceDto}
      * @memberof LibraryItemDto
      */
-    Namespace: LibraryNamespaceDto;
+    Namespace: LibraryNamespaceDto | null;
     /**
      *
      * @type {LibraryContentVersionDto}
      * @memberof LibraryItemDto
      */
-    Content: LibraryContentVersionDto;
+    Content: LibraryContentVersionDto | null;
     /**
      * Opaque repository cursor. Clients must not parse or compare its contents.
      * @type {string}
      * @memberof LibraryItemDto
      */
-    ContentRevision: string;
+    ContentRevision: string | null;
     /**
      *
      * @type {LibraryTombstoneDto}
      * @memberof LibraryItemDto
      */
-    Tombstone: LibraryTombstoneDto;
+    Tombstone: LibraryTombstoneDto | null;
 }
 
 

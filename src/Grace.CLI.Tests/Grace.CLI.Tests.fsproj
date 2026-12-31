@@ -13,6 +13,8 @@
 	</PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="ProfileCleanup.fs" />
+    <Compile Include="UserDirectoryIsolation.fs" />
     <Compile Include="UserDirectoryIsolation.Tests.fs" />
     <Compile Include="UserConfigurationParsing.Tests.fs" />
     <Compile Include="SyntheticWatchLock.Tests.fs" />
@@ -25,6 +27,7 @@
     <Compile Include="Branch.CLI.Parsing.Tests.fs" />
     <Compile Include="Branch.CLI.Tests.fs" />
     <Compile Include="Promote.CLI.Tests.fs" />
+    <Compile Include="ServerSelection.fs" />
     <Compile Include="Rebase.CLI.Tests.fs" />
     <Compile Include="Connect.CLI.Parsing.Tests.fs" />
     <Compile Include="ConnectCache.CLI.Tests.fs" />
@@ -51,10 +54,12 @@
     <Compile Include="Validation.CLI.Tests.fs" />
     <Compile Include="Reminder.CLI.Tests.fs" />
     <Compile Include="Maintenance.CLI.Tests.fs" />
+    <Compile Include="UpdateIndex.CLI.Tests.fs" />
     <Compile Include="Doctor.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Tests.fs" />
     <Compile Include="Organization.CLI.Tests.fs" />
+    <Compile Include="Repository.CLI.Tests.fs" />
     <Compile Include="LibraryLocalState.Tests.fs" />
     <Compile Include="LibraryWatch.Tests.fs" />
     <Compile Include="LibraryBaseline.Tests.fs" />
@@ -85,6 +90,7 @@
 		<PackageReference Include="FsCheck" Version="3.6.0" />
 		<PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
 		<PackageReference Include="FsUnit" Version="8.0.0" />
+		<PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.0.0" />
 		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
 		<PackageReference Include="NUnit" Version="5.0.0" />
 		<PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
@@ -109,4 +115,6 @@
 	<ItemGroup>
 		<PackageReference Update="FSharp.Core" Version="11.0.102" />
 	</ItemGroup>
+
+	<Import Project="UserDirectoryIsolation.targets" />
 </Project>

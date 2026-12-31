@@ -35,8 +35,7 @@ module CacheConnectFillTests =
     let private ensureGraceConfig root =
         let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
 
-        Directory.CreateDirectory(graceDirectory)
-        |> ignore
+        Directory.CreateDirectory(graceDirectory) |> ignore
 
         File.WriteAllText(Path.Combine(graceDirectory, Constants.GraceConfigFileName), "{}")
 
@@ -80,8 +79,8 @@ module CacheConnectFillTests =
                 if Directory.Exists(tempDir) then
                     try
                         Directory.Delete(tempDir, true)
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
         }
 
     /// Returns a private-contract value or fails at the construction boundary.
@@ -129,24 +128,19 @@ module CacheConnectFillTests =
     /// Initializes and reads the production local-state sentinel from a repository that has no local database.
     let private readFreshConnectStatus (configuration: GraceConfiguration) =
         task {
-            File.Exists(configuration.GraceStatusFile)
-            |> should equal false
+            File.Exists(configuration.GraceStatusFile) |> should equal false
 
             let! status = Services.readGraceStatusFile ()
 
-            File.Exists(configuration.GraceStatusFile)
-            |> should equal true
+            File.Exists(configuration.GraceStatusFile) |> should equal true
 
             status.Index.Count |> should equal 0
 
-            status.RootDirectoryId
-            |> should equal DirectoryVersionId.Empty
+            status.RootDirectoryId |> should equal DirectoryVersionId.Empty
 
-            status.RootDirectorySha256Hash
-            |> should equal (Sha256Hash String.Empty)
+            status.RootDirectorySha256Hash |> should equal (Sha256Hash String.Empty)
 
-            status.RootDirectoryBlake3Hash
-            |> should equal (Blake3Hash String.Empty)
+            status.RootDirectoryBlake3Hash |> should equal (Blake3Hash String.Empty)
 
             return status
         }
@@ -212,11 +206,7 @@ module CacheConnectFillTests =
     /// Lists a working copy's files, outside its .grace directory, by relative path and lowercase BLAKE3 hash.
     let private workingCopyFiles (root: string) =
         Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-        |> Seq.map (fun path ->
-            Path
-                .GetRelativePath(root, path)
-                .Replace('\\', '/'),
-            path)
+        |> Seq.map (fun path -> Path.GetRelativePath(root, path).Replace('\\', '/'), path)
         |> Seq.filter (fun (relativePath, _) -> not (relativePath.StartsWith($"{Constants.GraceConfigDirectory}/", StringComparison.Ordinal)))
         |> Seq.map (fun (relativePath, path) -> relativePath, ContentAddress.computeBlake3Hex (File.ReadAllBytes(path)))
         |> Map.ofSeq
@@ -276,12 +266,11 @@ module CacheConnectFillTests =
             |> should equal (Ok(): Result<unit, string>)
 
             let manifest =
-                WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "nested")
-                                                                          WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                              targetFile.RelativePath,
-                                                                              targetFile.Sha256Hash,
-                                                                              targetFile.Blake3Hash
-                                                                          ) ]
+                WorkingDirectoryUpdateContracts.PreparedManifest.create
+                    [
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "nested")
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(targetFile.RelativePath, targetFile.Sha256Hash, targetFile.Blake3Hash)
+                    ]
                 |> required
 
             let target =
@@ -301,19 +290,11 @@ module CacheConnectFillTests =
             let retrieval =
                 match
                     ConnectCache.selectRetrieval
-                        (GraceCommand.fullRootCommand.Value.Parse(
-                            [|
-                                "connect"
-                                "--cache-required"
-                                "--cache-uri"
-                                "http://127.0.0.1:5341/"
-                            |]
-                        ))
+                        (GraceCommand.fullRootCommand.Value.Parse([| "connect"; "--cache-required"; "--cache-uri"; "http://127.0.0.1:5341/" |]))
                         (fun _ -> invalidOp "An explicit --cache-uri must not read GRACE_CACHE_URI.")
-                    with
-                | Ok (ConnectCache.Required cacheUri as retrieval) ->
-                    cacheUri
-                    |> should equal (Uri("http://127.0.0.1:5341/"))
+                with
+                | Ok(ConnectCache.Required cacheUri as retrieval) ->
+                    cacheUri |> should equal (Uri("http://127.0.0.1:5341/"))
 
                     retrieval
                 | other -> invalidOp $"Expected Cache-required retrieval, got {other}."
@@ -321,8 +302,7 @@ module CacheConnectFillTests =
             let testRoot = Path.Combine(Path.GetTempPath(), $"grace-connect-cache-fill-{Guid.NewGuid():N}")
             let stagingDirectory = Path.Combine(testRoot, "staging")
 
-            Directory.CreateDirectory(stagingDirectory)
-            |> ignore
+            Directory.CreateDirectory(stagingDirectory) |> ignore
 
             // A dummy configured directory stands in for the one the test starts in. Its configuration and backup must come
             // through the test byte for byte: cleanup only resets the in-process configuration and never writes either file.
@@ -331,8 +311,7 @@ module CacheConnectFillTests =
             let startingConfigFile = Path.Combine(startingGraceDirectory, Constants.GraceConfigFileName)
             let startingBackupFile = Path.Combine(startingGraceDirectory, $"{Constants.GraceConfigFileName}.backup")
 
-            Directory.CreateDirectory(startingGraceDirectory)
-            |> ignore
+            Directory.CreateDirectory(startingGraceDirectory) |> ignore
 
             saveConfigFile startingConfigFile (GraceConfiguration())
             File.WriteAllText(startingBackupFile, "dummy backup of a dummy configuration")
@@ -353,16 +332,12 @@ module CacheConnectFillTests =
                 use baseFactory = new WebApplicationFactory<Grace.Cache.Program>()
 
                 use factory =
-                    baseFactory.WithWebHostBuilder (fun builder ->
+                    baseFactory.WithWebHostBuilder(fun builder ->
                         builder
                             .UseSetting("Cache:DatabasePath", Path.Combine(testRoot, "cache.db"))
                             .UseSetting("Cache:ManagedRoot", Path.Combine(testRoot, "managed"))
                             .UseSetting("GRACE_SERVER_URI", "http://server/")
-                            .ConfigureServices(
-                                Action<IServiceCollection> (fun services ->
-                                    services.AddSingleton<HttpClient>(upstreamClient)
-                                    |> ignore)
-                            )
+                            .ConfigureServices(Action<IServiceCollection>(fun services -> services.AddSingleton<HttpClient>(upstreamClient) |> ignore))
                         |> ignore)
 
                 use cacheClient = new HttpClient(factory.Server.CreateHandler())
@@ -467,7 +442,6 @@ module CacheConnectFillTests =
                                                         preparedContent
                                                         cursor
                                                         force
-                                                        correlationId
                                                         cancellationToken
                                                         WorkingDirectoryUpdate.Connect.none
 
@@ -487,12 +461,11 @@ module CacheConnectFillTests =
                                     CancellationToken.None
 
                             match result with
-                            | Ok (WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                            | Ok(WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
                             | Ok outcome -> Assert.Fail($"Expected Updated, got {outcome}.")
                             | Error error -> Assert.Fail($"Unexpected Connect failure: {error.Error}")
 
-                            workingCopyFiles configuration.RootDirectory
-                            |> should equal expectedFiles
+                            workingCopyFiles configuration.RootDirectory |> should equal expectedFiles
 
                             Directory.EnumerateFileSystemEntries(stagingDirectory)
                             |> Seq.isEmpty
@@ -525,8 +498,8 @@ module CacheConnectFillTests =
                 if Directory.Exists(testRoot) then
                     try
                         Directory.Delete(testRoot, true)
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
         }
 
 /// Checks, through the real in-process Grace.Cache fill route, which callers a Cache with no free place still serves.
@@ -563,7 +536,7 @@ module CacheFullTests =
         member _.RedemptionAsked permit = (redemptionSignal permit).Task
 
         /// Lets this ZIP's download finish.
-        member _.Release name = released[ name ].SetResult()
+        member _.Release name = released[name].SetResult()
 
         /// Lists the ZIPs the Cache downloaded, in order.
         member _.SourceGets = sourceGets.ToArray()
@@ -580,9 +553,7 @@ module CacheFullTests =
 
                     let permitParts = redemption.Permit.Split('/')
 
-                    (redemptionSignal redemption.Permit)
-                        .TrySetResult()
-                    |> ignore
+                    (redemptionSignal redemption.Permit).TrySetResult() |> ignore
 
                     if permitParts[1] = "refused" then
                         return new HttpResponseMessage(HttpStatusCode.Forbidden)
@@ -603,11 +574,9 @@ module CacheFullTests =
                 | _ ->
                     let name = request.RequestUri.AbsolutePath.TrimStart('/')
                     sourceGets.Enqueue name
-                    started[ name ].TrySetResult() |> ignore
+                    started[name].TrySetResult() |> ignore
                     // The limit only stops a broken Cache from hanging the test; a passing run never reaches it.
-                    do!
-                        released[name]
-                            .Task.WaitAsync(TimeSpan.FromSeconds 30.0)
+                    do! released[name].Task.WaitAsync(TimeSpan.FromSeconds 30.0)
 
                     let response = new HttpResponseMessage(HttpStatusCode.OK)
                     response.Content <- new ByteArrayContent(zips[name].Bytes)
@@ -622,8 +591,11 @@ module CacheFullTests =
             let repositoryId = Guid.NewGuid()
 
             let zips =
-                Map.ofList [ "a", createSourceZip repositoryId "ZIP a"
-                             "b", createSourceZip repositoryId "ZIP b" ]
+                Map.ofList
+                    [
+                        "a", createSourceZip repositoryId "ZIP a"
+                        "b", createSourceZip repositoryId "ZIP b"
+                    ]
 
             let testRoot = Path.Combine(Path.GetTempPath(), $"grace-cache-full-{Guid.NewGuid():N}")
             Directory.CreateDirectory(testRoot) |> ignore
@@ -634,17 +606,13 @@ module CacheFullTests =
                 use baseFactory = new WebApplicationFactory<Grace.Cache.Program>()
 
                 use factory =
-                    baseFactory.WithWebHostBuilder (fun builder ->
+                    baseFactory.WithWebHostBuilder(fun builder ->
                         builder
                             .UseSetting("Cache:DatabasePath", Path.Combine(testRoot, "cache.db"))
                             .UseSetting("Cache:ManagedRoot", Path.Combine(testRoot, "managed"))
                             .UseSetting("GRACE_SERVER_URI", "http://server/")
                             .UseSetting("GRACE_CACHE_MAX_CONCURRENT_FILLS", "1")
-                            .ConfigureServices(
-                                Action<IServiceCollection> (fun services ->
-                                    services.AddSingleton<HttpClient>(upstreamClient)
-                                    |> ignore)
-                            )
+                            .ConfigureServices(Action<IServiceCollection>(fun services -> services.AddSingleton<HttpClient>(upstreamClient) |> ignore))
                         |> ignore)
 
                 use cacheClient = new HttpClient(factory.Server.CreateHandler(), BaseAddress = Uri("http://127.0.0.1/"))
@@ -699,6 +667,6 @@ module CacheFullTests =
                 if Directory.Exists(testRoot) then
                     try
                         Directory.Delete(testRoot, true)
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
         }

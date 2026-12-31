@@ -916,6 +916,8 @@ type Repository() =
 
                 startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
 
+                Grace.CLI.Tests.TestUserDirectory.addTo startInfo
+
                 for argument in
                     [
                         cliAssembly

@@ -20,7 +20,7 @@ import json
 
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
 from typing import Optional, Set
@@ -36,7 +36,7 @@ class LibraryCatalogDto(BaseModel):
     libraries: Annotated[List[StrictStr], Field(max_length=128)] = Field(alias="Libraries")
     created_at: datetime = Field(alias="CreatedAt")
     created_by: StrictStr = Field(alias="CreatedBy")
-    previous_version: UUID = Field(alias="PreviousVersion")
+    previous_version: Optional[UUID] = Field(alias="PreviousVersion")
     __properties: ClassVar[List[str]] = ["RepositoryId", "Version", "Libraries", "CreatedAt", "CreatedBy", "PreviousVersion"]
 
     model_config = ConfigDict(
@@ -78,6 +78,11 @@ class LibraryCatalogDto(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if previous_version (nullable) is None
+        # and model_fields_set contains the field
+        if self.previous_version is None and "previous_version" in self.model_fields_set:
+            _dict['PreviousVersion'] = None
+
         return _dict
 
     @classmethod

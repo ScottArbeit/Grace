@@ -22,23 +22,17 @@ import {
 } from './OwnerType.js';
 
 /**
- * Parameters for the /owner/setType endpoint.
+ *
  * @export
  * @interface SetOwnerTypeParameters
  */
 export interface SetOwnerTypeParameters {
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
+     *
+     * @type {OwnerType}
      * @memberof SetOwnerTypeParameters
      */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof SetOwnerTypeParameters
-     */
-    Principal?: string;
+    OwnerType?: OwnerType;
     /**
      *
      * @type {string}
@@ -53,10 +47,16 @@ export interface SetOwnerTypeParameters {
     OwnerName?: string;
     /**
      *
-     * @type {OwnerType}
+     * @type {string}
      * @memberof SetOwnerTypeParameters
      */
-    OwnerType?: OwnerType;
+    CorrelationId?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof SetOwnerTypeParameters
+     */
+    Principal?: string;
 }
 
 
@@ -78,11 +78,11 @@ export function SetOwnerTypeParametersFromJSONTyped(json: any, ignoreDiscriminat
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
+        'OwnerType': json['OwnerType'] == null ? undefined : OwnerTypeFromJSON(json['OwnerType']),
         'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
-        'OwnerType': json['OwnerType'] == null ? undefined : OwnerTypeFromJSON(json['OwnerType']),
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -97,10 +97,10 @@ export function SetOwnerTypeParametersToJSONTyped(value?: SetOwnerTypeParameters
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
+        'OwnerType': OwnerTypeToJSON(value['OwnerType']),
         'OwnerId': value['OwnerId'],
         'OwnerName': value['OwnerName'],
-        'OwnerType': OwnerTypeToJSON(value['OwnerType']),
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }

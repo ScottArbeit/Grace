@@ -46,7 +46,7 @@ module BranchServerTestHelpers =
             let settings = AnsiConsoleSettings()
             settings.Out <- AnsiConsoleOutput(writer)
             AnsiConsole.Console <- AnsiConsole.Create(settings)
-            let exitCode = Grace.CLI.GraceCommand.main args
+            let exitCode = Grace.CLI.Tests.TestUserDirectory.runMain args
             exitCode, writer.ToString()
         finally
             Console.SetOut(originalOut)
@@ -4336,11 +4336,11 @@ type BranchServer() =
                     })
         }
 
-    /// Repository creation from nested existing code records exact status only after its matching Save and event boundary succeed.
+    /// Init with or without the configured Repository name saves the working file and records status only after publication.
     [<Test; NonParallelizable>]
     member _.ProductionRepositoryInitializationCommitsExactStateOnlyAfterPublication() =
         task {
-            let runInitialization outputMode shouldFailBeforeSave =
+            let runInitialization outputMode shouldFailBeforeSave useRepositoryName =
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
                     task {
                         do! BranchServerTestHelpers.configureSdkForServerAsync ()
@@ -4363,12 +4363,13 @@ type BranchServer() =
 
                             Directory.CreateDirectory(Path.GetDirectoryName(nestedFilePath)) |> ignore
 
-                            File.WriteAllText(nestedFilePath, "nested repository initialization")
+                            let payload = Encoding.UTF8.GetBytes($"nested repository initialization {Guid.NewGuid():N}")
+                            File.WriteAllBytes(nestedFilePath, payload)
                             let newRepositoryId = Guid.NewGuid()
                             let newRepositoryName = $"ExistingCode{Guid.NewGuid():N}"
 
                             let createExitCode =
-                                Grace.CLI.GraceCommand.main
+                                Grace.CLI.Tests.TestUserDirectory.runMain
                                     [|
                                         "repository"
                                         "create"
@@ -4397,16 +4398,20 @@ type BranchServer() =
                                 Grace.CLI.Command.Repository.setBeforeRepositoryInitializationSaveForTests (fun () ->
                                     invalidOp "forced repository initialization publication failure")
 
-                            let initExitCode, initOutput =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout
+                            let initArgs =
+                                if useRepositoryName then
                                     [|
                                         "repository"
                                         "init"
-                                        "--directory"
-                                        repositoryConfiguration.RootDirectory
+                                        "--repository-name"
+                                        newRepositoryName
                                         "--output"
                                         outputMode
                                     |]
+                                else
+                                    [| "repository"; "init"; "--output"; outputMode |]
+
+                            let initExitCode, initOutput = BranchServerTestHelpers.runGraceCommandWithCapturedStdout initArgs
 
                             Grace.CLI.Command.Repository.resetBeforeRepositoryInitializationSaveForTests ()
 
@@ -4473,6 +4478,8 @@ type BranchServer() =
                                 Assert.That(initializedBoundary.Value.Blake3Hash, Is.EqualTo(initializedStatus.RootDirectoryBlake3Hash))
                                 Assert.That(initializedBoundary.Value.EventCursor, Is.Not.Empty)
                                 let! branch = BranchServerTestHelpers.getBranchAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
+                                Assert.That(branch.LatestSave.ReferenceType, Is.EqualTo(ReferenceType.Save))
+                                Assert.That(branch.LatestSave.DirectoryId, Is.EqualTo(initializedStatus.RootDirectoryId))
 
                                 let! closureResponse =
                                     BranchServerTestHelpers.listContentsByShaAndBlake3HashResponseAsync
@@ -4494,6 +4501,21 @@ type BranchServer() =
                                     |> Set.ofSeq
 
                                 Assert.That((serverIds = localIds), Is.True)
+
+                                let expectedPath = RelativePath $"{nestedDirectoryPath}/existing.txt"
+                                let expectedHash = BranchServerTestHelpers.sha256Hex payload
+
+                                let localFile =
+                                    initializedStatus.Index.Values
+                                    |> Seq.collect (fun d -> d.Files)
+                                    |> Seq.exactlyOne
+
+                                let savedFile = closure |> Seq.collect (fun d -> d.DirectoryVersion.Files) |> Seq.exactlyOne
+
+                                Assert.That(localFile.RelativePath, Is.EqualTo(expectedPath))
+                                Assert.That(localFile.Sha256Hash, Is.EqualTo(expectedHash))
+                                Assert.That(savedFile.RelativePath, Is.EqualTo(expectedPath))
+                                Assert.That(savedFile.Sha256Hash, Is.EqualTo(expectedHash))
 
                                 // Issue 394: init and maintenance root summaries report the root BLAKE3 hash by default and both full hashes in JSON.
                                 let rootBlake3Hash = string initializedStatus.RootDirectoryBlake3Hash
@@ -4539,11 +4561,12 @@ type BranchServer() =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
 
-            do! runInitialization "Json" false
-            do! runInitialization "Json" true
-            do! runInitialization "Minimal" false
-            do! runInitialization "Silent" false
-            do! runInitialization "Normal" false
+            do! runInitialization "Json" false false
+            do! runInitialization "Json" true false
+            do! runInitialization "Minimal" false false
+            do! runInitialization "Silent" false false
+            do! runInitialization "Normal" false false
+            do! runInitialization "Normal" false true
         }
 
     /// Issue 1142: in a new repository with no saves and no local status, `grace branch save` is the first save and its files are visible in the branch.
@@ -4570,7 +4593,7 @@ type BranchServer() =
                             let newRepositoryId = Guid.NewGuid()
 
                             let createExitCode =
-                                Grace.CLI.GraceCommand.main
+                                Grace.CLI.Tests.TestUserDirectory.runMain
                                     [|
                                         "repository"
                                         "create"
@@ -4662,7 +4685,7 @@ type BranchServer() =
             do! runFirstSave "Normal"
         }
 
-    /// Explicit Doctor repair restores exact nested identities, then ordinary Save and one-time remote replay remain healthy.
+    /// Doctor restores exact nested identities. After a local Save, Watch downloads a file absent from this cache and applies the remote Save once.
     [<Test; NonParallelizable>]
     member _.ProductionDoctorRepairRestoresExactStateThenSaveAndReplaySucceed() =
         task {
@@ -4812,7 +4835,7 @@ type BranchServer() =
 
                         Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () -> File.AppendAllText(nestedPath, "stale"))
 
-                        let changedBytesExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                        let changedBytesExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedBytesExitCode, Is.EqualTo(-1))
@@ -4825,7 +4848,7 @@ type BranchServer() =
                         Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () ->
                             File.WriteAllText(configPath, originalConfig.Replace(branch.BranchId.ToString(), changedBranchId)))
 
-                        let changedConfigExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                        let changedConfigExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedConfigExitCode, Is.EqualTo(-1))
@@ -4838,7 +4861,7 @@ type BranchServer() =
                         Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () ->
                             File.WriteAllText(configPath, originalConfig.Replace(configuration.ServerUri, changedServerUri)))
 
-                        let changedServerExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                        let changedServerExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedServerExitCode, Is.EqualTo(-1))
@@ -4857,7 +4880,8 @@ type BranchServer() =
                         try
                             Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () -> Environment.CurrentDirectory <- alternateRoot)
 
-                            let changedRootAndStatusPathExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                            let changedRootAndStatusPathExitCode =
+                                Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                             Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                             Assert.That(changedRootAndStatusPathExitCode, Is.EqualTo(-1))
@@ -4881,7 +4905,7 @@ type BranchServer() =
 
                             command.ExecuteNonQuery() |> ignore
 
-                        let sqliteFailureExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                        let sqliteFailureExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Assert.That(sqliteFailureExitCode, Is.EqualTo(-1))
                         let! statusAfterSqliteFailure = Grace.CLI.LocalStateDb.readStatusMeta configuration.GraceStatusFile
@@ -4899,7 +4923,7 @@ type BranchServer() =
                             beginWriter.CommandText <- "BEGIN IMMEDIATE;"
                             beginWriter.ExecuteNonQuery() |> ignore
 
-                            let activeWriterExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                            let activeWriterExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                             Assert.That(activeWriterExitCode, Is.EqualTo(-1))
                             use rollbackWriter = activeWriter.CreateCommand()
@@ -4928,13 +4952,13 @@ type BranchServer() =
                         Assert.That(File.Exists(configuration.GraceStatusFile), Is.False)
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, "not-a-valid-pat")
 
-                        let serverFailureExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                        let serverFailureExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, publicCliToken)
                         Assert.That(serverFailureExitCode, Is.EqualTo(-1))
                         Assert.That(File.Exists(configuration.GraceStatusFile), Is.False)
 
-                        let repairExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                        let repairExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                         Assert.That(repairExitCode, Is.EqualTo(0))
                         resetConfiguration ()
@@ -5080,11 +5104,7 @@ type BranchServer() =
 
                             do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId remotePayload remoteFileVersion
                             let remoteObjectCachePath = Grace.CLI.Services.getLocalObjectCachePathForFileVersion remoteFileVersion
-
-                            Directory.CreateDirectory(Path.GetDirectoryName(remoteObjectCachePath))
-                            |> ignore
-
-                            File.WriteAllBytes(remoteObjectCachePath, remotePayload)
+                            let remotePath = Path.Combine(configuration.RootDirectory, string remoteRelativePath)
                             let remoteRoot = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId Constants.RootDirectoryPath remoteFileVersion
                             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ remoteRoot ]
 
@@ -5094,8 +5114,11 @@ type BranchServer() =
                             let! remoteSaveBody = remoteSave.Content.ReadAsStringAsync()
                             Assert.That(remoteSave.StatusCode, Is.EqualTo(HttpStatusCode.OK), remoteSaveBody)
 
+                            // Only the remote writer has supplied these bytes. Replay must fetch them before applying the Save.
+                            Assert.That(File.Exists(remoteObjectCachePath), Is.False)
+                            Assert.That(File.Exists(remotePath), Is.False)
                             do! Grace.CLI.Command.Watch.replayCurrentBranchReferenceEventsForHostedTests System.Threading.CancellationToken.None
-                            let remotePath = Path.Combine(configuration.RootDirectory, string remoteRelativePath)
+                            Assert.That(Convert.ToHexString(File.ReadAllBytes(remoteObjectCachePath)), Is.EqualTo(Convert.ToHexString(remotePayload)))
                             Assert.That(Convert.ToHexString(File.ReadAllBytes(remotePath)), Is.EqualTo(Convert.ToHexString(remotePayload)))
 
                             let! replayedBoundary =
@@ -5145,8 +5168,10 @@ type BranchServer() =
 
                             File.WriteAllBytes(configuration.GraceStatusFile, Encoding.UTF8.GetBytes("corrupt local state"))
                             let! referencesBeforeCorruptRepair = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{branch.BranchId}"
+                            // The remote Save is the only new Reference across both replay passes.
+                            Assert.That(referencesBeforeCorruptRepair, Has.Length.EqualTo(referencesAfterLocalSave.Length + 1))
 
-                            let corruptRepairExitCode = Grace.CLI.GraceCommand.main [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
+                            let corruptRepairExitCode = Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"; "--repair-local-state"; "--output"; "Json" |]
 
                             Assert.That(corruptRepairExitCode, Is.EqualTo(0))
 
