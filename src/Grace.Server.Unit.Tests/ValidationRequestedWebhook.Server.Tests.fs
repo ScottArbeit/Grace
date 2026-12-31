@@ -247,6 +247,19 @@ module private ValidationRequestedWebhookHelpers =
                 do! Subscriber.emitValidationRequestedEventsWith resolveContext readValidationSets sendWebhook (recordingHub notifications) envelope graceEvent
             }
 
+        /// Handles one message from `queue`, as the server does for its Service Bus subscription.
+        member this.DrainQueue queue =
+            WebhookDispatch.drainQueueOnceAsync
+                queue
+                (fun _ _ -> Task.FromResult(List.toArray rules))
+                NullLogger.Instance
+                configuration
+                hostEnvironment
+                transport
+                (recheck (fun () -> this.PromotionSet))
+                1
+                CancellationToken.None
+
         /// Runs the retries due by the far future.
         member this.Retry() =
             WebhookDispatch.processScheduledRetriesAsync
@@ -479,6 +492,65 @@ type ValidationRequestedWebhookTests() =
             Assert.That(server.Requests, Has.Length.EqualTo(if staysPublic then 2 else 1))
 
             if staysPublic then
+                Assert.That(server.Requests[1].PayloadJson, Is.EqualTo server.Requests[0].PayloadJson)
+        }
+
+    /// A request waiting in the retry queue survives a restart. It is sent again with the same body while its PromotionSet
+    /// stays public. Once the PromotionSet is private, the message is removed and nothing is sent.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.``a queued retry checks that the PromotionSet is still public``(staysPublic: bool) =
+        task {
+            let set = ValidationRequestedWebhookHelpers.validationSet [ ValidationRequestedWebhookHelpers.callback "tests" "1.0" ]
+            let rule = ValidationRequestedWebhookHelpers.requestedRule Option.None
+
+            let server =
+                ValidationRequestedWebhookHelpers.Simulation([ rule ], [ set ], [ OutboundWebhookResult.TransientFailure(Some 503, "receiver offline") ])
+
+            let waiting = Queue<byte array>()
+
+            let queue: RetryQueue =
+                {
+                    Blobs = WebhookDispatchTestHelpers.noBlobs
+                    Schedule =
+                        fun body _ _ ->
+                            waiting.Enqueue body
+                            Task.CompletedTask
+                    Receive =
+                        fun _ ->
+                            Task.FromResult(
+                                Some
+                                    {
+                                        Body = waiting.Peek()
+                                        LockedUntil = fun () -> DateTimeOffset.UtcNow.AddMinutes 1.0
+                                        WaitForRenewal = fun delay token -> Task.Delay(delay, token)
+                                        Renew = fun _ -> failwith "Unexpected renewal."
+                                        Settle =
+                                            fun replacement _ ->
+                                                waiting.Dequeue() |> ignore
+                                                replacement |> Option.iter (fun (body, _) -> waiting.Enqueue body)
+                                                Task.CompletedTask
+                                    }
+                            )
+                }
+
+            server.RetryQueue <- Some queue
+            do! server.Process(ValidationRequestedWebhookHelpers.stepsUpdated, Some 1)
+            Assert.That(waiting, Has.Count.EqualTo 1)
+
+            // A restart forgets every delivery that is only in memory.
+            WebhookStore.clearForTests ()
+
+            if not staysPublic then
+                server.PromotionSet <- { server.PromotionSet with Visibility = ResourceVisibility.Private }
+
+            let! retried = server.DrainQueue queue
+            Assert.That(retried.DeliveredCount, Is.EqualTo(if staysPublic then 1 else 0))
+            Assert.That(waiting, Is.Empty)
+            Assert.That(server.Requests, Has.Length.EqualTo(if staysPublic then 2 else 1))
+
+            if staysPublic then
+                Assert.That(server.Requests[1].DeliveryId, Is.EqualTo server.Requests[0].DeliveryId)
                 Assert.That(server.Requests[1].PayloadJson, Is.EqualTo server.Requests[0].PayloadJson)
         }
 
