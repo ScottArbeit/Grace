@@ -1,6 +1,8 @@
 namespace Grace.Server.Tests
 
 open Giraffe
+open Grace.Actors.Branch
+open Grace.Shared.Constants
 open Grace.Server
 open Grace.Server.Security
 open Grace.Server.Unit.Tests
@@ -34,24 +36,16 @@ type BranchPromotionModeRouteTests() =
         let context = DefaultHttpContext()
         context.RequestServices <- services
 
-        context.User <-
-            ClaimsPrincipal(
-                ClaimsIdentity(
-                    [
-                        Claim(PrincipalMapper.GraceUserIdClaim, "promotion-mode-test")
-                    ],
-                    "test"
-                )
-            )
+        context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "promotion-mode-test") ], "test"))
 
         context.Request.Method <- "POST"
         context.Request.Path <- PathString "/branch/setPromotionMode"
         context.Request.ContentType <- "application/json"
         context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes body)
         context.Response.Body <- new MemoryStream()
-        context.Items[ Constants.CorrelationId ] <- correlationId
+        context.Items[Constants.CorrelationId] <- correlationId
 
-        context.Items[ nameof GraceIds ] <-
+        context.Items[nameof GraceIds] <-
             { GraceIds.Default with
                 RepositoryId = repositoryId
                 RepositoryIdString = string repositoryId
@@ -69,7 +63,7 @@ type BranchPromotionModeRouteTests() =
             let commands = List<BranchCommand>()
 
             let branchActor =
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor>(fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "Handle" ->
                         commands.Add(unbox<BranchCommand> arguments[0])
@@ -79,8 +73,10 @@ type BranchPromotionModeRouteTests() =
 
             let factory =
                 ActorTestHarness.grainFactory (fun grainInterface key ->
-                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor>
-                       && unbox<Guid> key = branchId then
+                    if
+                        grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor>
+                        && unbox<Guid> key = branchId
+                    then
                         box branchActor
                     else
                         failwith $"Unexpected grain {grainInterface.Name}/{key}.")
@@ -152,11 +148,25 @@ type BranchPromotionModeRouteTests() =
             let returnValue = Utilities.deserialize<GraceReturnValue<string>> responseBody
             Assert.That(returnValue.ReturnValue, Is.EqualTo "Branch command succeeded.")
 
-            Assert.That(
-                (commands = [
-                    BranchCommand.SetPromotionMode expectedMode
-                ]),
-                Is.True,
-                $"Commands: {commands}"
-            )
+            Assert.That((commands = [ BranchCommand.SetPromotionMode expectedMode ]), Is.True, $"Commands: {commands}")
         }
+
+/// Checks the mode using only Branch state and the saved Reference classification.
+type BranchPromotionModeTests() =
+    /// Mode changes affect new References immediately. An exact retry keeps the result saved under the previous mode.
+    [<Test>]
+    member _.PromotionSetRequirementFollowsBranchModeChanges() =
+        let changeMode mode branch =
+            BranchDto.UpdateDto ({ Event = PromotionModeSet mode; Metadata = EventMetadata.New "mode-change" GraceSystemUser }: BranchEvent) branch
+
+        let initial = BranchDto.Default
+        let grouped = initial |> changeMode BranchPromotionMode.GroupOnly
+        let hybrid = grouped |> changeMode BranchPromotionMode.Hybrid
+        let individual = grouped |> changeMode BranchPromotionMode.IndividualOnly
+
+        Assert.That(requiresPromotionSet initial.PromotionMode (Some NewReference), Is.False)
+        Assert.That(requiresPromotionSet grouped.PromotionMode (Some NewReference), Is.True)
+        Assert.That(requiresPromotionSet grouped.PromotionMode (Some MatchingRetry), Is.False)
+        Assert.That(requiresPromotionSet grouped.PromotionMode (Some ConflictingReference), Is.True)
+        Assert.That(requiresPromotionSet hybrid.PromotionMode (Some NewReference), Is.False)
+        Assert.That(requiresPromotionSet individual.PromotionMode (Some NewReference), Is.False)
