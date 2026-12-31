@@ -2518,6 +2518,117 @@ module HelpDoesNotReadConfigTests =
             standardError |> should equal String.Empty
             standardOut.Trim() |> should equal "0")
 
+    /// `-oJson` after `--source` is the source text. The handler receives it, and errors keep the Normal format.
+    [<Test>]
+    let ``option text that looks like Json output leaves errors in Normal format`` () =
+        withTempDir (fun _ ->
+            let mutable received = None
+
+            /// Keeps the text the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(parseResult.GetValue(Common.Options.source))
+                0
+
+            let args = [| "alias"; "list"; "--source"; "-oJson" |]
+            let exitCode, _, standardError, handlerCalls = runWithCountingHandler handler args
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            received |> should equal (Some "-oJson")
+
+            let exitCode, standardOut, standardError, handlerCalls = runWithCountingHandler handler [| yield! args; "--bogus" |]
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "--bogus"
+            standardOut |> should contain "alias list [options]")
+
+    /// Option names in a response file follow the same rule as typed ones: Windows ignores their case, and values stay as
+    /// written. The command itself can come from an earlier response file.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``response file option names follow the platform's case rule`` (commandFromFile: bool) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            /// Writes one argument on each line and returns the argument that reads the file.
+            let responseFile (name: string) (lines: string array) =
+                let path = Path.Combine(root, name)
+                File.WriteAllLines(path, lines)
+                $"@{path}"
+
+            let command =
+                if commandFromFile then
+                    [| responseFile "command.rsp" [| "branch"; "get" |] |]
+                else
+                    [| "branch"; "get" |]
+
+            let options = responseFile "options.rsp" [| "--Output"; "Json"; "--Branch-Name"; "--Force"; "--SOURCE=Fix:Login" |]
+            let mutable received = None
+
+            /// Keeps the values the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <-
+                    Some(
+                        parseResult.GetValue(Common.Options.output),
+                        Services.getValueByName<string> parseResult OptionName.BranchName,
+                        parseResult.GetValue(Common.Options.source)
+                    )
+
+                0
+
+            let _, _, _, handlerCalls = runWithCountingHandler handler [| yield! command; options |]
+            let _, standardOut, standardError, errorCalls = runWithCountingHandler handler [| yield! command; options; "--bogus" |]
+            errorCalls |> should equal 0
+
+            if OperatingSystem.IsWindows() then
+                handlerCalls |> should equal 1
+                received |> should equal (Some("Json", "--Force", "Fix:Login"))
+
+                assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+                |> should contain "--bogus"
+            else
+                handlerCalls |> should equal 0
+                standardError |> should contain "--Output")
+
+    /// A value that is exactly an option's name keeps its case when it comes from a response file, whether the option that
+    /// takes it is in the file or typed before it. The option after it still works.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``response file text that names an option keeps its case`` (sourceIsTyped: bool) =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "value.rsp")
+            let mutable received = None
+
+            /// Keeps the values the command would have used.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(parseResult.GetValue(Common.Options.source), parseResult.GetValue(Common.Options.output))
+                0
+
+            let typed, lines =
+                if sourceIsTyped then
+                    [| "--source" |], [| "--Output"; "--output"; "Json" |]
+                else
+                    Array.empty, [| "--source"; "--Output"; "--output"; "Json" |]
+
+            File.WriteAllLines(responseFile, lines)
+
+            let exitCode, _, standardError, handlerCalls = runWithCountingHandler handler [| "alias"; "list"; yield! typed; $"@{responseFile}" |]
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            received |> should equal (Some("--Output", "Json")))
+
+    /// Text after `--` in a response file isn't an option name, so it keeps its case and doesn't ask for JSON.
+    [<Test>]
+    let ``response file text after the separator is unchanged`` () =
+        withTempDir (fun root ->
+            let responseFile = Path.Combine(root, "text.rsp")
+            File.WriteAllLines(responseFile, [| "--"; "--Output"; "Json" |])
+            let exitCode, _, standardError, handlerCalls = runWithCountingHandler (fun _ -> 0) [| "alias"; "list"; $"@{responseFile}" |]
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "'--Output'")
+
     /// Run the same throwing handler with the parser's usual settings for every output mode.
     [<TestCase("--output", "Json", true, true)>]
     [<TestCase("--output", "Json", false, true)>]
@@ -2610,9 +2721,71 @@ module HelpDoesNotReadConfigTests =
                 handlerOut |> should equal String.Empty
                 handlerError |> should contain message)
 
+    /// Runs the public command from Issue #1747 as a separate process, so this covers grace.dll's own entry point. The
+    /// arguments don't parse, so the command never contacts a server.
+    [<Test>]
+    let ``grace branch get prints parse errors in the requested format`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            /// Runs `grace branch get --bogus` with these arguments added.
+            let run (arguments: string array) =
+                let startInfo = Diagnostics.ProcessStartInfo("dotnet", WorkingDirectory = root, RedirectStandardOutput = true, RedirectStandardError = true)
+
+                for argument in
+                    [|
+                        Path.Combine(AppContext.BaseDirectory, "grace.dll")
+                        "branch"
+                        "get"
+                        "--bogus"
+                        yield! arguments
+                    |] do
+                    startInfo.ArgumentList.Add(argument)
+
+                TestUserDirectory.addTo startInfo
+                use cli = Diagnostics.Process.Start(startInfo)
+                let standardOut = cli.StandardOutput.ReadToEndAsync()
+                let standardError = cli.StandardError.ReadToEndAsync()
+                let command = String.Join(' ', arguments)
+
+                if not (cli.WaitForExit(TimeSpan.FromSeconds(60.0))) then
+                    cli.Kill(true)
+                    Assert.Fail($"grace branch get --bogus {command} did not exit within 60 seconds.")
+
+                let output, error = standardOut.GetAwaiter().GetResult(), standardError.GetAwaiter().GetResult()
+                TestContext.Out.WriteLine($"> grace branch get --bogus {command}\nexit code {cli.ExitCode}\nstdout: {output.Trim()}\nstderr: {error.Trim()}\n")
+                cli.ExitCode, output, error
+
+            File.WriteAllLines(Path.Combine(root, "output.rsp"), [| "--output"; "Json" |])
+
+            for arguments in
+                [
+                    [| "--output"; "Json" |]
+                    [| "--output=Json" |]
+                    [| "--output:Json" |]
+                    [| "-o"; "Json" |]
+                    [| "-o=Json" |]
+                    [| "-o:Json" |]
+                    [| "-oJson" |]
+                    [| "@output.rsp" |]
+                ] do
+                let exitCode, standardOut, standardError = run arguments
+                exitCode |> should not' (equal 0)
+
+                assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+                |> should contain "--bogus"
+
+            for arguments in [ [| "--output"; "Normal" |]; [| "--"; "--output"; "Json" |] ] do
+                let exitCode, standardOut, standardError = run arguments
+                exitCode |> should equal 1
+                standardError |> should contain "--bogus"
+                standardOut |> should contain "branch get [options]")
+
     /// Text given to an option reaches the handler exactly as typed. `--source` is an ordinary text option on every command.
     [<TestCase("--source|--Force now works on Windows", "--Force now works on Windows")>]
     [<TestCase("--source|--Force", "--Force")>]
+    [<TestCase("--source|--Output", "--Output")>]
+    [<TestCase("--source|--Help", "--Help")>]
     [<TestCase("--source:Fix Login", "Fix Login")>]
     [<TestCase("--source:Fix=Login", "Fix=Login")>]
     [<TestCase("--source=Fix:Login", "Fix:Login")>]
