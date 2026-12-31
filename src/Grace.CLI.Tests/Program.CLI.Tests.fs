@@ -3718,6 +3718,11 @@ module HelpDoesNotReadConfigTests =
                 use document = JsonDocument.Parse(stdout)
                 let value = document.RootElement.GetProperty("Properties").GetProperty("ApprovalSummary")
                 value.ValueKind |> should equal JsonValueKind.Object
+                let rendered = deserialize<Grace.Types.Webhooks.PromotionSetApprovalSummary>(value.GetRawText())
+
+                rendered.State
+                |> should equal Grace.Types.Webhooks.PromotionSetApprovalState.Pending
+
                 value.GetProperty("ApprovalRequestId").GetGuid() |> should equal requestId
                 value.GetProperty("RequiredResponder").GetString() |> should equal "maintainer"
             else
