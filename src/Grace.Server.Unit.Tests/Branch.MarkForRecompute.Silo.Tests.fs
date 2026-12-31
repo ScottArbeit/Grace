@@ -3068,6 +3068,15 @@ type BranchMarkForRecomputeSiloTests() =
                     do! notifyAdvance fixture "first"
                     Assert.That(recomputed fixture, Is.EqualTo([| b |]))
                     Assert.That(fixture.Queued(), Is.EqualTo([ b; stuck; d ]))
+
+                    // Someone applies the stuck set again while it is still queued.
+                    let stuckActor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy stuck fixture.RepositoryId "apply-stuck"
+                    let! repeat = stuckActor.Apply Option.None (EventMetadata.New "apply-stuck" "apply-reviewer")
+                    Assert.That(value repeat, Does.Contain "already applied")
+                    Assert.That(fixture.History stuck, Is.EqualTo history)
+                    let! unmoved = fixture.Branch("unmoved").Get "unmoved"
+                    Assert.That(unmoved.LatestPromotion.ReferenceId, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+
                     let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy b fixture.RepositoryId "apply-b"
                     let! result = actor.Apply Option.None (EventMetadata.New "apply-b" "apply-reviewer")
                     value result |> ignore
@@ -3078,6 +3087,91 @@ type BranchMarkForRecomputeSiloTests() =
 
                     Assert.That(recomputed fixture, Is.EqualTo([| stuck; d; d; d |]))
                     Assert.That(fixture.History stuck, Is.EqualTo history)
+                })
+
+    /// A failed recompute saves the newer Promotion next to steps that were computed against an older one. Those steps, and
+    /// the steps of a blocked set, must get no answer.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FailedOrBlockedRecomputeGetsNoAnswer() =
+        let failed, blocked = Guid.NewGuid(), Guid.NewGuid()
+
+        runWaiting
+            [
+                failed, Some []
+                blocked,
+                Some
+                    [
+                        RecomputeStarted(Guid.NewGuid())
+                        Blocked(BinaryConflictRequiresManualOverride, Option.None)
+                    ]
+            ]
+            (fun fixture ->
+                task {
+                    let! before = readStepsOutOfDate fixture failed
+                    Assert.That(before, Is.EqualTo(Some "false"), "The first computation succeeded.")
+                    let! applied = fixture.Apply()
+                    value applied |> ignore
+                    let actor = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy failed fixture.RepositoryId "failed"
+                    let! computed = actor.Get "failed"
+
+                    // Without the submitted files, the recompute against the newer Promotion fails.
+                    fixture.Versions.TryRemove(computed.Steps[0].OriginalPromotion.DirectoryVersionId)
+                    |> ignore
+
+                    do! notifyAdvance fixture "advance"
+
+                    match List.last (fixture.History failed) with
+                    | RecomputeFailed(_, computedAgainst) -> Assert.That(computedAgainst, Is.EqualTo(fixture.AppliedTerminal().ReferenceId))
+                    | other -> Assert.Fail($"The recompute did not fail: {other}")
+
+                    let! kept = actor.Get "failed"
+                    Assert.That(kept.Steps, Is.EqualTo computed.Steps, "The old steps remain.")
+
+                    let! afterFailure = readStepsOutOfDate fixture failed
+                    let! afterBlock = readStepsOutOfDate fixture blocked
+                    Assert.That((afterFailure, afterBlock) = (Option.None, Option.None), Is.True, $"Failed: %A{afterFailure}. Blocked: %A{afterBlock}.")
+                })
+
+    /// An old notification can replace the Succeeded status, but Apply never recomputes an applied set. A set whose last
+    /// save has an unknown outcome may be applied too.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AppliedOrUnknownOutcomeGetsNoAnswer() =
+        let b, stuck = Guid.NewGuid(), Guid.NewGuid()
+        let promotion = Guid.NewGuid()
+
+        runWaiting
+            [
+                b, Some []
+                stuck,
+                Some
+                    [
+                        ApplyStarted
+                        Applied promotion
+                        RecomputeStarted promotion
+                        StepsUpdated([], promotion)
+                    ]
+            ]
+            (fun fixture ->
+                task {
+                    let! applied = fixture.Apply()
+                    value applied |> ignore
+                    let! waiting = readStepsOutOfDate fixture b
+                    Assert.That(waiting, Is.EqualTo(Some "true"))
+                    let! afterApply = readStepsOutOfDate fixture stuck
+
+                    let deliver = InProcessSilo.Incoming
+
+                    InProcessSilo.Incoming <-
+                        Func<_, _>(fun context ->
+                            if context.TargetId = fixture.SetGrainId b && context.MethodName = "GetOutcome" then
+                                context.Result <- box (Option.None: PromotionSetOutcome option)
+                                Task.CompletedTask
+                            else
+                                deliver.Invoke context)
+
+                    let! unknown = readStepsOutOfDate fixture b
+                    InProcessSilo.Incoming <- deliver
+                    Assert.That((afterApply, unknown) = (Option.None, Option.None), Is.True, $"Applied: %A{afterApply}. Unknown outcome: %A{unknown}.")
                 })
 
     /// A Branch that can't be read must not fail the PromotionSet read, or let it claim that the steps are current.

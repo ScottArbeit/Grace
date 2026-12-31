@@ -3764,15 +3764,6 @@ type ManifestContributionAccountingServerTests() =
                     use activity = new Diagnostics.Activity("inspect")
                     activity.Start() |> ignore
 
-                    // This Branch can't be read, so the route logs that it couldn't check whether the steps are out of date.
-                    let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
-                    Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
-
-                    use _ =
-                        { new IDisposable with
-                            member _.Dispose() = Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
-                        }
-
                     let evaluator =
                         { new Grace.Server.Security.IGracePermissionEvaluator with
                             member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check."

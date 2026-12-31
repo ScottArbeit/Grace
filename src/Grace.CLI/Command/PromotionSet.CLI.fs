@@ -395,8 +395,13 @@ module PromotionSetCommand =
         | Option.Some summary when summary.State <> PromotionSetApprovalState.NotRequired -> ApprovalCommand.renderApprovalSummary parseResult summary
         | _ -> ()
 
-    /// Renders promotion set list results only when the selected output mode includes human-readable console text.
-    let internal renderPromotionSetList (parseResult: ParseResult) (items: (PromotionSetDto * PromotionSetApprovalSummary option) seq) =
+    /// Renders promotion set list results only when the selected output mode includes human-readable console text. The Status
+    /// of each set in `outOfDate` says that its steps are out of date.
+    let private renderPromotionSetListMarking
+        (outOfDate: Set<PromotionSetId>)
+        (parseResult: ParseResult)
+        (items: (PromotionSetDto * PromotionSetApprovalSummary option) seq)
+        =
         if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("PromotionSetId") |> ignore
@@ -418,16 +423,26 @@ module PromotionSetCommand =
                     |> Option.map string
                     |> Option.defaultValue "-"
 
+                let status = getDiscriminatedUnionCaseName promotionSet.Status
+
                 table.AddRow(
                     Markup.Escape(promotionSet.PromotionSetId.ToString()),
                     Markup.Escape(promotionSet.TargetBranchId.ToString()),
-                    Markup.Escape(getDiscriminatedUnionCaseName promotionSet.Status),
+                    Markup.Escape(
+                        if outOfDate.Contains promotionSet.PromotionSetId then
+                            $"{status} (out of date)"
+                        else
+                            status
+                    ),
                     Markup.Escape(approvalState),
                     Markup.Escape(approvalRequestId)
                 )
                 |> ignore)
 
             AnsiConsole.Write(table)
+
+    /// Renders a promotion set list without marking any set as out of date.
+    let internal renderPromotionSetList parseResult items = renderPromotionSetListMarking Set.empty parseResult items
 
     /// Renders promotion set events results only when the selected output mode includes human-readable console text.
     let private renderPromotionSetEvents (parseResult: ParseResult) (promotionSetId: PromotionSetId) (events: PromotionSetEvent seq) =
@@ -529,11 +544,7 @@ module PromotionSetCommand =
                 | _ -> ()
             elif List.isEmpty result.ConflictedSteps then
                 if not isBlocked then
-                    let steps =
-                        if (stepsOutOfDateWarning promotionSet stepsOutOfDate).IsSome then
-                            "saved"
-                        else
-                            "current"
+                    let steps = if stepsOutOfDate = Some false then "current" else "saved"
 
                     AnsiConsole.MarkupLine($"[yellow]No conflicts found on the {steps} PromotionSet steps.[/]")
             else
@@ -938,7 +949,14 @@ module PromotionSetCommand =
                                     | Error _ -> Option.None)
                                 |> Array.toList
 
-                            renderPromotionSetList parseResult successful
+                            let outOfDate =
+                                promotionSets
+                                |> Seq.choose (function
+                                    | Ok value when tryStepsOutOfDateFromProperties value.Properties = Some true -> Some value.ReturnValue.PromotionSetId
+                                    | _ -> Option.None)
+                                |> Set.ofSeq
+
+                            renderPromotionSetListMarking outOfDate parseResult successful
                             return Ok(GraceReturnValue.Create successful graceIds.CorrelationId)
             with ex ->
                 return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))

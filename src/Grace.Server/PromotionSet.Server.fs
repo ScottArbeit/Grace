@@ -21,6 +21,7 @@ open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Logging.Abstractions
 open System
 open System.Collections.Generic
 open System.Threading.Tasks
@@ -511,7 +512,13 @@ module PromotionSet =
             try
                 return! Grace.Actors.PromotionSet.readStepsOutOfDate promotionSet correlationId
             with ex ->
-                let log = ApplicationContext.loggerFactory.CreateLogger("PromotionSet.Server")
+                let loggerFactory =
+                    if isNull ApplicationContext.loggerFactory then
+                        NullLoggerFactory.Instance :> ILoggerFactory
+                    else
+                        ApplicationContext.loggerFactory
+
+                let log = loggerFactory.CreateLogger("PromotionSet.Server")
 
                 log.LogWarning(
                     ex,

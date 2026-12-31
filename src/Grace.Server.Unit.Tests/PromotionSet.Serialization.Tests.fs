@@ -1095,14 +1095,28 @@ type PromotionSetQueueRecoveryTests() =
                     )
                 ))
 
-        let factory =
-            ActorTestHarness.grainFactory (fun _ _ ->
+        /// Reports a set that was never applied.
+        let promotionSet =
+            ActorTestHarness.dispatchProxy<IPromotionSetActor>(fun methodInfo _ ->
+                Assert.That(methodInfo.Name, Is.EqualTo "GetOutcome")
+
                 box (
-                    ActorTestHarness.turnGated<IPromotionLookupBranch>
-                        (SimulatedGrainTurns("branch", TimeSpan.FromSeconds 5.0))
-                        (GrainId.Create("branch", string branch))
-                        lookup
+                    System.Threading.Tasks.Task.FromResult(
+                        Some { CommittedStatus = PromotionSetStatus.Ready; AppliedReferenceId = Option.None; CommitPending = false }
+                    )
                 ))
+
+        let factory =
+            ActorTestHarness.grainFactory (fun grainInterface _ ->
+                if grainInterface = typeof<IPromotionSetActor> then
+                    box promotionSet
+                else
+                    box (
+                        ActorTestHarness.turnGated<IPromotionLookupBranch>
+                            (SimulatedGrainTurns("branch", TimeSpan.FromSeconds 5.0))
+                            (GrainId.Create("branch", string branch))
+                            lookup
+                    ))
 
         let step order root =
             {

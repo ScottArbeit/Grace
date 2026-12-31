@@ -134,30 +134,42 @@ module PromotionSet =
                 |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = root)))
 
     /// Reports whether Apply would have to recompute these steps because the receiving Branch has moved. None means there
-    /// is no answer: the set was applied or deleted, has no finished computation, or its installed Promotion can't be used.
+    /// is no answer: the set was applied or deleted, its latest computation didn't succeed, its last save has an unknown
+    /// outcome, or its installed Promotion can't be used. A failed or blocked computation keeps the earlier steps, but the
+    /// saved Promotion can belong to the attempt that failed.
     ///
     /// The Branch grain already keeps the Promotion that most sets build on, so this usually reads only memory. A private
     /// contributor-owned set can also build on its creator's private Promotions. The Branch doesn't keep those that came
     /// from a PromotionSet, so that set needs the same query as Apply.
     let internal readStepsOutOfDate (promotionSetDto: PromotionSetDto) correlationId =
         task {
-            if
-                promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId.IsNone
-                || promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing
-                || promotionSetDto.Status = PromotionSetStatus.Succeeded
-                || promotionSetDto.DeletedAt.IsSome
-            then
-                return Option.None
-            elif
+            let hasComputedSteps =
+                promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
+                && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId.IsSome
+                && promotionSetDto.Status <> PromotionSetStatus.Succeeded
+                && promotionSetDto.DeletedAt.IsNone
+
+            // An old notification may have replaced the Succeeded status. The outcome comes from the Applied event, and
+            // reading it doesn't wait for a running Apply.
+            let! outcome =
+                if hasComputedSteps then
+                    (Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetDto.PromotionSetId promotionSetDto.RepositoryId correlationId)
+                        .GetOutcome
+                        correlationId
+                else
+                    Task.FromResult Option.None
+
+            match outcome with
+            | Some { AppliedReferenceId = Option.None } when
                 promotionSetDto.Visibility = ResourceVisibility.Private
                 && promotionSetDto.Ownership = ResourceOwnership.ContributorOwned
-            then
+                ->
                 let! current = readCurrentTerminalPromotion promotionSetDto correlationId
 
                 return
                     current
                     |> Option.map (fun (id, root, _) -> not (stepsMatchBase promotionSetDto id root))
-            else
+            | Some { AppliedReferenceId = Option.None } ->
                 let! branchDto = (Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId correlationId).Get correlationId
                 let latest = branchDto.LatestPromotion
 
@@ -169,6 +181,7 @@ module PromotionSet =
                     return Option.None
                 else
                     return Some(not (stepsMatchBase promotionSetDto latest.ReferenceId (inheritedRoot branchDto)))
+            | _ -> return Option.None
         }
 
     /// Immutable inputs to the failed comparison. Earlier successful steps may have advanced the accumulated root.

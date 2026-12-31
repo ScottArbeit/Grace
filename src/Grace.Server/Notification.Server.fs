@@ -1334,7 +1334,8 @@ module Notification =
 
         /// Recomputes the first waiting PromotionSet after its receiving Branch advances, and removes applied sets that are
         /// still queued ahead of it. A blocked set counts as waiting. The sets behind it stay out of date until a later
-        /// advance finds them first or Apply recomputes them, so one advance costs the same however many sets are waiting.
+        /// advance finds them first or Apply recomputes them. The whole queue is still read, but the recompute and storage
+        /// work of one advance stays the same however many sets are waiting.
         let triggerQueuedPromotionSetRecompute (repositoryId: RepositoryId) (targetBranchId: BranchId) (reason: string) (correlationId: CorrelationId) =
             task {
                 try
