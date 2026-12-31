@@ -64,6 +64,12 @@ export interface FileDiff {
      */
     IsBinary: boolean;
     /**
+     * True when either text version uses a FileManifest. Use grace diff file to compare lines locally.
+     * @type {boolean}
+     * @memberof FileDiff
+     */
+    IsLineDiffDeferred: boolean;
+    /**
      *
      * @type {Array<Array<DiffPiece>>}
      * @memberof FileDiff
@@ -93,6 +99,7 @@ export function instanceOfFileDiff(value: object): value is FileDiff {
     if (!('FileSha2' in value) || value['FileSha2'] === undefined) return false;
     if (!('CreatedAt2' in value) || value['CreatedAt2'] === undefined) return false;
     if (!('IsBinary' in value) || value['IsBinary'] === undefined) return false;
+    if (!('IsLineDiffDeferred' in value) || value['IsLineDiffDeferred'] === undefined) return false;
     if (!('InlineDiff' in value) || value['InlineDiff'] === undefined) return false;
     if (!('SideBySideOld' in value) || value['SideBySideOld'] === undefined) return false;
     if (!('SideBySideNew' in value) || value['SideBySideNew'] === undefined) return false;
@@ -115,6 +122,7 @@ export function FileDiffFromJSONTyped(json: any, ignoreDiscriminator: boolean): 
         'FileSha2': json['FileSha2'],
         'CreatedAt2': (new Date(json['CreatedAt2'])),
         'IsBinary': json['IsBinary'],
+        'IsLineDiffDeferred': json['IsLineDiffDeferred'],
         'InlineDiff': json['InlineDiff'],
         'SideBySideOld': json['SideBySideOld'],
         'SideBySideNew': json['SideBySideNew'],
@@ -138,6 +146,7 @@ export function FileDiffToJSONTyped(value?: FileDiff | null, ignoreDiscriminator
         'FileSha2': value['FileSha2'],
         'CreatedAt2': value['CreatedAt2'].toISOString(),
         'IsBinary': value['IsBinary'],
+        'IsLineDiffDeferred': value['IsLineDiffDeferred'],
         'InlineDiff': value['InlineDiff'],
         'SideBySideOld': value['SideBySideOld'],
         'SideBySideNew': value['SideBySideNew'],

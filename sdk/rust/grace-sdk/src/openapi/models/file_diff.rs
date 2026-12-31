@@ -27,6 +27,9 @@ pub struct FileDiff {
     pub created_at2: chrono::DateTime<chrono::FixedOffset>,
     #[serde(rename = "IsBinary")]
     pub is_binary: bool,
+    /// True when either text version uses a FileManifest. Use grace diff file to compare lines locally.
+    #[serde(rename = "IsLineDiffDeferred")]
+    pub is_line_diff_deferred: bool,
     #[serde(rename = "InlineDiff")]
     pub inline_diff: Vec<Vec<models::DiffPiece>>,
     #[serde(rename = "SideBySideOld")]
@@ -36,7 +39,7 @@ pub struct FileDiff {
 }
 
 impl FileDiff {
-    pub fn new(relative_path: String, file_sha1: String, created_at1: chrono::DateTime<chrono::FixedOffset>, file_sha2: String, created_at2: chrono::DateTime<chrono::FixedOffset>, is_binary: bool, inline_diff: Vec<Vec<models::DiffPiece>>, side_by_side_old: Vec<Vec<models::DiffPiece>>, side_by_side_new: Vec<Vec<models::DiffPiece>>) -> FileDiff {
+    pub fn new(relative_path: String, file_sha1: String, created_at1: chrono::DateTime<chrono::FixedOffset>, file_sha2: String, created_at2: chrono::DateTime<chrono::FixedOffset>, is_binary: bool, is_line_diff_deferred: bool, inline_diff: Vec<Vec<models::DiffPiece>>, side_by_side_old: Vec<Vec<models::DiffPiece>>, side_by_side_new: Vec<Vec<models::DiffPiece>>) -> FileDiff {
         FileDiff {
             relative_path,
             file_sha1,
@@ -44,6 +47,7 @@ impl FileDiff {
             file_sha2,
             created_at2,
             is_binary,
+            is_line_diff_deferred,
             inline_diff,
             side_by_side_old,
             side_by_side_new,

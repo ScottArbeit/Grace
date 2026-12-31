@@ -408,6 +408,9 @@ components:
           $ref: '#/components/schemas/Instant'
         IsBinary:
           type: boolean
+        IsLineDiffDeferred:
+          type: boolean
+          description: True when either text version uses a FileManifest. Use grace diff file to compare lines locally.
         InlineDiff:
           type: array
           items:
@@ -433,6 +436,7 @@ components:
         - FileSha2
         - CreatedAt2
         - IsBinary
+        - IsLineDiffDeferred
         - InlineDiff
         - SideBySideOld
         - SideBySideNew
