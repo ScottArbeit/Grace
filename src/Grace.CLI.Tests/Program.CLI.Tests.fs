@@ -2922,6 +2922,74 @@ module HelpDoesNotReadConfigTests =
             standardError |> should equal String.Empty
             received |> should equal (Some expected))
 
+    /// Runs a command whose arguments can include a response file. Each `|` separates two arguments, and `@` is replaced by a
+    /// file that holds the given lines.
+    let private runWithResponseFile handler root (contents: string) (typed: string) =
+        let path = Path.Combine(root, "arguments.rsp")
+        File.WriteAllLines(path, contents.Split('|'))
+
+        typed.Split('|')
+        |> Array.map (fun arg -> if arg = "@" then $"@{path}" else arg)
+        |> runWithCountingHandler handler
+
+    /// Help text given to an option is that option's value. The command runs as it does with any other text, so an exception in
+    /// it still follows the JSON rule.
+    [<TestCase("", "--source|-h", "-h")>]
+    [<TestCase("", "--source|--help", "--help")>]
+    [<TestCase("", "--source|/?", "/?")>]
+    [<TestCase("--source", "@|--Help", "--Help")>]
+    [<TestCase("--source", "@|-h", "-h")>]
+    [<TestCase("--source|-h", "@", "-h")>]
+    let ``option text that looks like help follows the Json error rule`` (contents: string) (typed: string) (expected: string) =
+        withTempDir (fun root ->
+            let mutable received = None
+
+            /// Keeps the text the command would have used, then fails.
+            let handler (parseResult: CommandLine.ParseResult) =
+                received <- Some(parseResult.GetValue(Common.Options.source))
+                invalidOp "Synthetic list failure"
+
+            let _, standardOut, standardError, handlerCalls = runWithResponseFile handler root contents $"alias|list|--output|Json|{typed}"
+
+            handlerCalls |> should equal 1
+            received |> should equal (Some expected)
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should equal "The command failed.")
+
+    /// A message that looks like help doesn't skip the configuration check, so the command doesn't run without a repository.
+    [<TestCase("", "commit|-m|-h")>]
+    [<TestCase("", "commit|--message|--help")>]
+    [<TestCase("-m", "commit|@|--Help")>]
+    let ``a message that looks like help still needs a repository configuration`` (contents: string) (typed: string) =
+        withTempDir (fun root ->
+            let exitCode, _, _, handlerCalls = runWithResponseFile (fun _ -> 0) root contents typed
+            handlerCalls |> should equal 0
+            exitCode |> should equal -1)
+
+    /// A real request for help still prints help without running the command, even beside a message that looks like help.
+    [<TestCase("", "commit|-h", 0)>]
+    [<TestCase("", "commit|-m|text|--help", 0)>]
+    [<TestCase("", "commit|-m|-h|--help", 0)>]
+    [<TestCase("-m", "commit|@|-h|-h", 0)>]
+    [<TestCase("--help", "commit|@", 0)>]
+    [<TestCase("", "repository|set-record-saves|--record-saves|--help", 1)>]
+    let ``a request for help never runs the command`` (contents: string) (typed: string) (expectedExitCode: int) =
+        withTempDir (fun root ->
+            let exitCode, standardOut, _, handlerCalls = runWithResponseFile (fun _ -> 0) root contents typed
+            handlerCalls |> should equal 0
+            exitCode |> should equal expectedExitCode
+            standardOut |> should contain "Usage:")
+
+    /// The value of a `--select` in a response file never becomes the value of an `-o` typed before the file.
+    [<Test>]
+    let ``a response file selection does not complete a typed output option`` () =
+        withTempDir (fun root ->
+            let exitCode, _, standardError, handlerCalls = runWithResponseFile (fun _ -> 0) root "--select|Json" "alias|list|-o|@"
+            handlerCalls |> should equal 0
+            exitCode |> should equal 1
+            standardError |> should contain "'Json'")
+
     /// System.CommandLine returns 1 without a diagnostic when the handler observes cancellation.
     [<TestCase("Json")>]
     [<TestCase("Normal")>]

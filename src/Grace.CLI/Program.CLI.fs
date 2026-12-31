@@ -451,7 +451,8 @@ module GraceCommand =
                 tryFindAwaitingOption takesArgument tryFind args[index - 1]
                 |> Option.filter (fun _ -> tryFindValueOwner ignoreCase scopes args (index - 1) |> Option.isNone)
 
-    /// Removes text such as the `-oJson` in `-m -oJson`, which looks like a request for JSON but is another option's value.
+    /// Removes text such as the `-oJson` in `-m -oJson`, or the `-h` in `-m -h`, which looks like a request for JSON or help but
+    /// is another option's value.
     ///
     /// A bare `--output`, `-o` or `--select` stays. After an option whose value was left out, as in `--source --output Json`,
     /// the parser takes that name as the value, but the caller still asked for JSON. The value of `--output` stays too.
@@ -492,7 +493,8 @@ module GraceCommand =
                 expandedArgs
             else
                 withoutOptionLikeValues expandedArgs parseResult
-            |> Array.filter (fun arg -> selectIsTyped || not (isSelect arg))
+            // Keep the position, so that the text before and after `--select` isn't read as one option with its value.
+            |> Array.map (fun arg -> if isSelect arg && not selectIsTyped then String.Empty else arg)
 
         /// Checks if the parser gave `Json` to `--output`.
         let parsedJson () =
@@ -1683,10 +1685,11 @@ module GraceCommand =
                         | :? FeedbackSection as feedback -> Some feedback.HelpAction
                         | _ -> None
 
+                    // The parser can reject a help option, as in `--record-saves --help`, so look for the text too. Text such
+                    // as the `-h` in `-m -h` is an option's value, and that command runs as usual.
                     let hasHelpToken =
-                        argvNormalized
-                        |> Array.takeWhile (fun arg -> not <| arg.Equals("--", StringComparison.Ordinal))
-                        |> Array.exists (fun arg -> helpOptions.Contains(arg))
+                        withoutOptionLikeValues expandedArgv parseResult
+                        |> Array.exists helpOptions.Contains
 
                     let isHelpRequest = helpAction.IsSome || args.Length = 0 || hasHelpToken
 
