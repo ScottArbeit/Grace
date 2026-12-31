@@ -370,7 +370,6 @@ module BranchServerTestHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.BranchIds <- branchIds
-            parameters.MaxCount <- 100
             parameters.CorrelationId <- generateCorrelationId ()
 
             let! response = client.PostAsync("/repository/getBranchesByBranchId", createJsonContent parameters)
@@ -403,7 +402,6 @@ module BranchServerTestHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.BranchIds <- branchIds
-            parameters.MaxCount <- branchIds.Length
             parameters.CorrelationId <- generateCorrelationId ()
 
             let! response = Client.PostAsync("/repository/getBranchesByBranchId", createJsonContent parameters)

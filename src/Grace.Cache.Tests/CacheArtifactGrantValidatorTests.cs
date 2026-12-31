@@ -38,6 +38,41 @@ public sealed class CacheArtifactGrantValidatorTests
         Assert.That(handler.RequestCount, Is.EqualTo(2));
     }
 
+    /// <summary>Reports an unreadable key response as unavailable and retries on the next request.</summary>
+    [Test]
+    public async Task MalformedKeyJsonReportsUnavailableAndNextRequestSucceeds()
+    {
+        var now = DateTimeOffset.Parse("2026-08-26T12:00:00Z");
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var artifact = ArtifactGrantTypes.DirectoryVersionZipCacheArtifact.Create(
+            Guid.NewGuid(), Guid.NewGuid(), new string('a', 64));
+        var handler = new ValidationKeyHandler(("first", key), ("first", key)) { ReturnMalformedJson = true };
+        using var client = new HttpClient(handler);
+        using var validator = new CacheArtifactGrantValidator(new Uri("http://server/"), client, () => now);
+        var authorization = $"Bearer {CreateGrant("first", key, artifact, now)}";
+
+        var reads = 0;
+        // Substitute only the ZIP read so the test never opens a store.
+        IResult ReadZip(ArtifactGrantTypes.DirectoryVersionZipCacheArtifact granted)
+        {
+            reads++;
+            Assert.That(granted, Is.EqualTo(artifact));
+            return Results.File(new byte[] { 1, 2, 3 }, "application/zip");
+        }
+
+        var failed = await Host.authorizeZip(validator, authorization, artifact.Route, ReadZip);
+        Assert.That(((IStatusCodeHttpResult)failed).StatusCode, Is.EqualTo(503));
+        Assert.That(JsonSerializer.Serialize(((IValueHttpResult)failed).Value), Does.Contain("CacheArtifactGrantValidationKeyUnavailable"));
+        Assert.That(reads, Is.Zero);
+        Assert.That(handler.RequestCount, Is.EqualTo(1));
+
+        handler.ReturnMalformedJson = false;
+        var recovered = await Host.authorizeZip(validator, authorization, artifact.Route, ReadZip);
+        Assert.That(((IFileHttpResult)recovered).ContentType, Is.EqualTo("application/zip"));
+        Assert.That(reads, Is.EqualTo(1));
+        Assert.That(handler.RequestCount, Is.EqualTo(2));
+    }
+
     internal static string CreateGrant(string keyId, ECDsa key, ArtifactGrantTypes.DirectoryVersionZipCacheArtifact artifact, DateTimeOffset now)
     {
         static string Encode(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -59,11 +94,15 @@ public sealed class CacheArtifactGrantValidatorTests
 internal sealed class ValidationKeyHandler((string Id, ECDsa Key) first, (string Id, ECDsa Key) second) : HttpMessageHandler
 {
     internal bool UseSecond { get; set; }
+    internal bool ReturnMalformedJson { get; set; }
     internal int RequestCount { get; private set; }
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         RequestCount++;
+        if (ReturnMalformedJson)
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{", Encoding.UTF8, "application/json") });
+
         var selected = UseSecond ? second : first;
         var parameters = selected.Key.ExportParameters(false);
         static string Encode(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
