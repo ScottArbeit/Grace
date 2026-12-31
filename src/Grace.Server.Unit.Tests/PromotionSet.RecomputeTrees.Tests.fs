@@ -56,7 +56,7 @@ type InMemoryBlobServer private (app: WebApplication, blobs: ConcurrentDictionar
             let written = body.ToArray()
             response.Headers.ETag <- "\"1\""
             response.Headers.LastModified <- "Thu, 01 Jan 2026 00:00:00 GMT"
-            response.Headers[ "x-ms-blob-type" ] <- "BlockBlob"
+            response.Headers["x-ms-blob-type"] <- "BlockBlob"
 
             match context.Request.Method, blobs.TryGetValue path with
             | "PUT", _ ->
@@ -67,15 +67,16 @@ type InMemoryBlobServer private (app: WebApplication, blobs: ConcurrentDictionar
                 | "blocklist" ->
                     let list = Xml.Linq.XDocument.Load(new MemoryStream(written))
 
-                    blobs[path] <- list.Root.Elements()
-                                   |> Seq.map (fun block -> blocks[$"{path}?{block.Value}"])
-                                   |> Array.concat
+                    blobs[path] <-
+                        list.Root.Elements()
+                        |> Seq.map (fun block -> blocks[$"{path}?{block.Value}"])
+                        |> Array.concat
                 | _ -> blobs[path] <- written
 
                 response.StatusCode <- 201
             | _, (false, _) ->
                 response.StatusCode <- 404
-                response.Headers[ "x-ms-error-code" ] <- "BlobNotFound"
+                response.Headers["x-ms-error-code"] <- "BlobNotFound"
             | "HEAD", (_, blob) -> response.ContentLength <- blob.LongLength
             | "GET", (_, blob) ->
                 let range =
@@ -161,9 +162,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
     let hashes (text: string) =
         use stream = new MemoryStream(Encoding.UTF8.GetBytes text)
 
-        (computeHashesForFile stream "file")
-            .GetAwaiter()
-            .GetResult()
+        (computeHashesForFile stream "file").GetAwaiter().GetResult()
 
     let parentOf (path: string) =
         match path.LastIndexOf '/' with
@@ -174,8 +173,8 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
     let dispatch (grain: obj) (methodInfo: Reflection.MethodInfo) (arguments: obj array) =
         try
             methodInfo.Invoke(grain, arguments)
-        with
-        | :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+        with :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) ->
+            raise ex.InnerException
 
     /// Seed the raw Artifact separately from the compressed file that the actor must save.
     member _.SupplyOverride(bytes: byte array) =
@@ -243,9 +242,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 use zip = new GZipStream(stored, CompressionLevel.Fastest, true)
                 zip.Write(bytes, 0, bytes.Length)
 
-            blobServer.Blobs[
-                $"/blobs/{repository.RepositoryId}/{StorageKeys.wholeFileContentObjectKey file}"
-            ] <- stored.ToArray()
+            blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{StorageKeys.wholeFileContentObjectKey file}"] <- stored.ToArray()
 
             uploadedFiles[(path, text)] <- file
             file
@@ -256,7 +253,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
         let rec withParents path =
             seq {
                 yield path
-                if path <> "." then yield! withParents (parentOf path)
+
+                if path <> "." then
+                    yield! withParents (parentOf path)
             }
 
         let childPaths =
@@ -269,11 +268,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
             |> Array.groupBy parentOf
             |> dict
 
-        let filesByPath =
-            tree
-            |> Seq.toArray
-            |> Array.groupBy (fun item -> parentOf item.Key)
-            |> dict
+        let filesByPath = tree |> Seq.toArray |> Array.groupBy (fun item -> parentOf item.Key) |> dict
 
         let itemsAt path (items: IDictionary<string, 'T array>) =
             match items.TryGetValue path with
@@ -301,10 +296,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                         path
                         sha256
                         blake3
-                        (List<DirectoryVersionId>(
-                            children
-                            |> Seq.map (fun child -> child.DirectoryVersionId)
-                        ))
+                        (List<DirectoryVersionId>(children |> Seq.map (fun child -> child.DirectoryVersionId)))
                         (List<FileVersion> files)
                         (files |> Array.sumBy (fun file -> file.Size))
 
@@ -401,19 +393,17 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 let document = this.DocumentFor id
 
                 let relationships =
-                    ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                    ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                         failwith $"Unexpected relationship call {methodInfo.Name}.")
 
                 let actor = Grace.Actors.DirectoryVersion.DirectoryVersionActor(document.Activate(), relationships)
                 let grainId = GrainId.Create(GrainType.Create "directoryversion", GrainIdKeyExtensions.CreateGuidKey id)
                 ActorTestHarness.attachGrain actor grainId factory ignore
 
-                (actor.OnActivateAsync CancellationToken.None)
-                    .GetAwaiter()
-                    .GetResult()
+                (actor.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                 let grain =
-                    ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (dispatch actor)
+                    ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(dispatch actor)
                     |> ActorTestHarness.turnGated<IGatedDirectoryVersionActor> (SimulatedGrainTurns(string id, TimeSpan.FromSeconds 60.0)) grainId
 
                 grains[id] <- grain
@@ -433,7 +423,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
             let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 60.0)
 
             if kind = typeof<IBranchActor> then
-                ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "GetLatestPromotion" -> box (Task.FromResult ReferenceDto.Default)
                     | "Get" -> box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = this.Main })
@@ -441,15 +431,15 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                 |> box
             elif kind = typeof<IRepositoryActor> then
-                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ -> box (Task.FromResult repository))
+                ActorTestHarness.dispatchProxy<IRepositoryActor>(fun _ _ -> box (Task.FromResult repository))
                 |> ActorTestHarness.turnGated<IFirstBlockedRepositoryActor> turns grainId
                 |> box
             elif kind = typeof<IReferenceActor> then
-                ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ -> box (Task.FromResult references[key]))
+                ActorTestHarness.dispatchProxy<IReferenceActor>(fun _ _ -> box (Task.FromResult references[key]))
                 |> ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
                 |> box
             elif kind = typeof<IReminderActor> then
-                ActorTestHarness.dispatchProxy<IReminderActor> (fun _ _ -> box Task.CompletedTask)
+                ActorTestHarness.dispatchProxy<IReminderActor>(fun _ _ -> box Task.CompletedTask)
                 |> ActorTestHarness.turnGated<IGatedReminderActor> turns grainId
                 |> box
             elif kind = typeof<IArtifactActor> then
@@ -487,7 +477,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
 
         /// Answers the newest DirectoryVersion for a path, and no Promotions, so the Branch's BasedOn supplies main.
         let database =
-            Grace.Server.Unit.Tests.RecordingReferenceContainer (fun query _ ->
+            Grace.Server.Unit.Tests.RecordingReferenceContainer(fun query _ ->
                 let path =
                     query.GetQueryParameters()
                     |> Seq.tryPick (fun struct (name, value) -> if name = "@relativePath" then Some(string value) else Option.None)
@@ -495,16 +485,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 lock gate (fun () ->
                     match path with
                     | Some path when newestByPath.ContainsKey path ->
-                        let events =
-                            documents[newestByPath[path]]
-                                .Activate()
-                                .State.ToArray()
+                        let events = documents[newestByPath[path]].Activate().State.ToArray()
 
-                        [
-                            [|
-                                box (Grace.Actors.Services.DirectoryVersionEventValue(State = events))
-                            |]
-                        ]
+                        [ [| box (Grace.Actors.Services.DirectoryVersionEventValue(State = events)) |] ]
                     | _ -> [ Array.empty ]))
 
         ActorTestHarness.withActorContext factory.Value (fun () ->
@@ -514,10 +497,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 let previousServices = Grace.Actors.Context.hostServiceProvider
                 let containerKey = $"Con:{repository.StorageAccountName}-{repository.RepositoryId}"
 
-                use services =
-                    ServiceCollection()
-                        .AddSingleton<IConflictResolutionModelProvider>(model)
-                        .BuildServiceProvider()
+                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(model).BuildServiceProvider()
 
                 try
                     Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -592,8 +572,7 @@ module RecomputeCases =
                  | 1 when path.Contains '/' ->
                      let removed = path[.. path.LastIndexOf '/']
 
-                     tree
-                     |> Map.filter (fun other _ -> not (other.StartsWith removed))
+                     tree |> Map.filter (fun other _ -> not (other.StartsWith removed))
                  | 2
                  | 3 -> tree.Add($"{path[.. path.LastIndexOf '/']}new{random.Next 3}/file{random.Next 3}.txt", text ())
                  | _ -> tree.Add(path, text ())))
@@ -604,9 +583,7 @@ module RecomputeCases =
         let promote (basedOn: PromotedTree option) tree =
             let root = repository.SaveTree(tree, random.Next 4 > 0)
 
-            let baseReference =
-                basedOn
-                |> Option.map (fun promotion -> promotion.Reference)
+            let baseReference = basedOn |> Option.map (fun promotion -> promotion.Reference)
 
             { Tree = tree; Base = basedOn; Reference = repository.Promote(root, baseReference) }
 
@@ -630,8 +607,7 @@ module RecomputeCases =
             ||> List.fold (fun earlier _ ->
                 let basedOn = if random.Next 4 = 0 then earlier[random.Next earlier.Length] else earlier.Head
 
-                promote (Some basedOn) (edit random basedOn.Tree)
-                :: earlier)
+                promote (Some basedOn) (edit random basedOn.Tree) :: earlier)
             |> List.rev
 
         let main =
@@ -657,15 +633,13 @@ module RecomputeCases =
     let applyChange allowConflicts (promotion: PromotedTree) (current: FileTexts) =
         let before = promotion.Base.Value.Tree
 
-        let paths =
-            Seq.append before.Keys promotion.Tree.Keys
-            |> Seq.distinct
+        let paths = Seq.append before.Keys promotion.Tree.Keys |> Seq.distinct
 
         (Some(current, false), paths)
         ||> Seq.fold (fun result path ->
             match result with
             | Option.None -> Option.None
-            | Some (tree, resolved) ->
+            | Some(tree, resolved) ->
                 let was, now, incoming = before.TryFind path, current.TryFind path, promotion.Tree.TryFind path
                 let set text = tree |> Map.change path (fun _ -> text)
 
@@ -800,9 +774,7 @@ type PromotionSetRecomputeTreesTests() =
                         Assert.That(promotionSet.Status, Is.EqualTo PromotionSetStatus.Blocked, $"{where}: %A{answer}")
 
                         let blocked =
-                            (repository.PromotionSetDocument.Activate().State
-                             |> Seq.last)
-                                .BlockedDetails
+                            (repository.PromotionSetDocument.Activate().State |> Seq.last).BlockedDetails
                             |> Skippable.toOption
                             |> Option.get
 
@@ -835,7 +807,7 @@ type PromotionSetRecomputeTreesTests() =
                             current <- step.AppliedDirectoryVersionId
 
                 do!
-                    repository.Run (fun factory _ ->
+                    repository.Run(fun factory _ ->
                         task {
                             /// Runs one command on a new activation.
                             let handle correlationId allowConflicts (main: PromotedTree) command =
@@ -878,12 +850,6 @@ type PromotionSetRecomputeTreesTests() =
             for outcome in outcomes do
                 TestContext.Out.WriteLine $"{outcome.Key}: {outcome.Value}"
 
-            for outcome in
-                [
-                    "blocked"
-                    "save rejected"
-                    "NoConflicts"
-                    "AutoResolved"
-                ] do
+            for outcome in [ "blocked"; "save rejected"; "NoConflicts"; "AutoResolved" ] do
                 Assert.That(outcomes.GetValueOrDefault outcome, Is.GreaterThan 5, $"Too few cases reached '{outcome}'.")
         }
