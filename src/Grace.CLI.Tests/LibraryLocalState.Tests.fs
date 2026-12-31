@@ -3951,6 +3951,222 @@ module LibraryLocalStateTests =
         |> LibraryOperation.uploaded
         |> LibraryOperation.receive receipt
 
+    /// A's update arrives between B's two saves. Only the later, deliberate edit belongs to A's item.
+    [<TestCase("normal", "")>]
+    [<TestCase("download", "")>]
+    [<TestCase("normal", "new")>]
+    [<TestCase("download", "new")>]
+    [<TestCase("normal", "OLD")>]
+    [<TestCase("interrupt", "new")>]
+    [<TestCase("displace", "new")>]
+    let ``second conflict save survives the next capture without editing the original`` (scenario: string, renamedParent: string) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, initial, template = renameCopy ()
+            configuration.GraceDirectory <- Directory.CreateDirectory(Path.Combine(configuration.RootDirectory, ".grace")).FullName
+            let db = configuration.GraceStatusFile
+            let id = initial.RepositoryId
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let mutable path = Path.Combine(library, "item.bin")
+            let _, seed = prepared ()
+
+            /// Materialize a synthetic namespace change without contacting the server.
+            let place kind before after previous version =
+                let state = (readRepository db id).Value
+                let change = { seed.Accepted.Value with OperationId = Guid.NewGuid(); ChangeKind = kind; Item = version }
+                let operation = incoming state.AppliedCursor before after previous EchoState.Pending change
+                insertOperation db id operation
+                complete db state operation
+
+            let folder =
+                { template with
+                    ItemId = Guid.NewGuid()
+                    ItemKind = ItemKind.Directory
+                    Namespace = Some { template.Namespace.Value with Name = "old" }
+                    Content = None
+                    ContentRevision = None
+                    LastChangeCursor = "folder"
+                }
+
+            let item =
+                if renamedParent = "" then
+                    template
+                else
+                    let parent = { Kind = "item"; LibraryPath = None; ItemId = Some folder.ItemId }
+
+                    let child =
+                        { template with
+                            ItemId = Guid.NewGuid()
+                            Namespace = Some { template.Namespace.Value with Parent = parent }
+                            LastChangeCursor = "child"
+                        }
+
+                    Directory.CreateDirectory(Path.Combine(library, "old")) |> ignore
+                    place ChangeKind.CreateDirectory "Library/old" "Library/old" None folder
+                    path <- Path.Combine(library, "old", "item.bin")
+                    File.WriteAllBytes(path, sampleBytes)
+                    place seed.Accepted.Value.ChangeKind "Library/old/item.bin" "Library/old/item.bin" None child
+                    child
+
+            /// Capture the next local edit.
+            let save (bytes: byte array) =
+                File.WriteAllBytes(path, bytes)
+                Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+                pendingSaves configuration |> Array.last
+
+            let first = save [| 1uy |]
+            let name = $"item.conflict-{first.OperationId:N}.bin"
+            let copy = fileItem (Guid.NewGuid()) name [| 1uy |] "copy1"
+
+            let conflict =
+                Some
+                    {
+                        OriginalItemId = item.ItemId
+                        BaseContentVersionId = Some item.Content.Value.ContentVersionId
+                        BaseContentRevision = item.ContentRevision
+                    }
+
+            /// Store a synthetic server receipt.
+            let accept operation version provenance =
+                let accepted = acceptSave version provenance operation
+                updateOperation db id operation accepted
+                accepted.Accepted.Value
+
+            let firstChange = accept first copy conflict
+            let original = { fileItem item.ItemId "item.bin" [| 9uy |] "alice" with Namespace = item.Namespace }
+            let versions = Map.ofList [ "alice", [| 9uy |]; "copy1", [| 1uy |]; "copy2", [| 2uy |] ]
+            let editDuringApply = scenario = "download"
+            let downloads = ResizeArray<string>()
+
+            /// Simulate an editor writing during the conflict copy download.
+            let download (version: LibraryItemDto) =
+                downloads.Add(version.ContentRevision.Value)
+
+                if editDuringApply && version.ContentRevision = Some "copy2" then
+                    File.WriteAllBytes(path, [| 3uy |])
+
+                Task.FromResult versions[version.ContentRevision.Value]
+
+            /// Apply through the real local journal with both remote calls replaced.
+            let applyWith afterPublication change =
+                LibrarySynchronization.applyChangeUsing
+                    (fun _ _ _ -> Task.FromResult())
+                    download
+                    afterPublication
+                    System.Threading.CancellationToken.None
+                    configuration
+                    "synthetic"
+                    (readRepository db id).Value
+                    change
+
+            let apply = applyWith ignore
+            do! apply { firstChange with OperationId = Guid.NewGuid(); Item = original; Conflict = None }
+            Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte array>([| 9uy |]))
+            let second = save [| 2uy |]
+            Assert.That(LibrarySynchronization.editBase (readOperations db id) second, Is.EqualTo((Ok(Some copy): Result<LibraryItemDto option, Guid>)))
+            do! apply firstChange
+
+            if renamedParent <> "" then
+                let moved =
+                    { folder with
+                        Namespace = Some { folder.Namespace.Value with Name = renamedParent; NamespaceVersion = Guid.NewGuid() }
+                        LastChangeCursor = "moved"
+                    }
+
+                let temp = Path.Combine(library, "temp")
+                Directory.Move(Path.Combine(library, "old"), temp)
+                Directory.Move(temp, Path.Combine(library, renamedParent))
+                place ChangeKind.Rename "Library/old" ("Library/" + renamedParent) (Some folder) moved
+                path <- Path.Combine(library, renamedParent, "item.bin")
+
+            let latest = fileItem copy.ItemId name [| 2uy |] "copy2"
+            let change = accept second latest None
+            let raced = scenario = "displace"
+            let preservedName = Grace.Shared.Validation.Library.conflictName "Library/new" "item.bin" second.OperationId 0
+            let preservedPath = Path.Combine(library, "new", preservedName)
+
+            if scenario = "interrupt" then
+                let cursor = (readRepository db id).Value.AppliedCursor
+
+                /// Stop after the original is back on disk but before SQLite advances.
+                let interrupt () =
+                    Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte array>([| 9uy |]))
+                    Assert.That(File.ReadAllBytes(Path.Combine(library, name)), Is.EqualTo<byte array>([| 2uy |]))
+                    raise (OperationCanceledException())
+
+                try
+                    do! applyWith interrupt change
+                    Assert.Fail("Expected interruption before completion.")
+                with :? OperationCanceledException ->
+                    ()
+
+                Assert.That((readRepository db id).Value.AppliedCursor, Is.EqualTo(cursor))
+                Assert.That((pendingSaves configuration |> Array.exactlyOne).OperationId, Is.EqualTo(second.OperationId))
+                do! apply change
+                Assert.That(downloads, Is.EqualTo<string array>([| "alice"; "copy1"; "copy2"; "alice" |]))
+            elif raced then
+                let previous = LibraryFilesystem.beforeDisplace
+
+                try
+                    // Write only during restoration, after publishAtomic checks the original.
+                    LibraryFilesystem.beforeDisplace <-
+                        fun destination ->
+                            if destination = path then
+                                File.WriteAllBytes(destination, [| 4uy |])
+
+                    do! apply change
+                finally
+                    LibraryFilesystem.beforeDisplace <- previous
+
+                Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte array>([| 9uy |]))
+                Assert.That(File.ReadAllBytes(preservedPath), Is.EqualTo<byte array>([| 4uy |]))
+            else
+                do! apply change
+
+            Assert.That((readRepository db id).Value.AppliedCursor, Is.EqualTo(latest.LastChangeCursor))
+            let items = readItems db id
+            Assert.That(items |> Array.find (fun entry -> entry.ItemId = item.ItemId), Is.EqualTo(original))
+            Assert.That(items |> Array.find (fun entry -> entry.ItemId = copy.ItemId), Is.EqualTo(latest))
+            let captured = LibrarySynchronization.captureSaved configuration
+            let pending = pendingSaves configuration
+
+            if raced then
+                let kept = Array.exactlyOne pending
+                Assert.That(kept.SourcePath, Is.EqualTo("Library/new/" + preservedName))
+                Assert.That(kept.SourceObject.Value.Content, Is.EqualTo((objectReference [| 4uy |]).Content))
+                Assert.That(kept.MaterializedBase, Is.EqualTo(None))
+            elif captured then
+                let queued = Array.exactlyOne pending
+                Assert.That(queued.MaterializedBase, Is.EqualTo(Some original))
+                TestContext.WriteLine($"Queued edit of original with fingerprint {LibraryOperation.fingerprint queued.SourceObject.Value.Content}")
+                TestContext.WriteLine($"B's second Save had fingerprint {LibraryOperation.fingerprint second.SourceObject.Value.Content}")
+
+            Assert.That(captured, Is.EqualTo(editDuringApply || raced), "Only a later edit should be queued.")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+            Assert.That(File.ReadAllBytes(Path.Combine(configuration.RootDirectory, "Library", name)), Is.EqualTo<byte array>([| 2uy |]))
+
+            if not editDuringApply then
+                if not raced then
+                    Assert.That(pending, Is.Empty)
+
+                Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte array>([| 9uy |]))
+                save [| 3uy |] |> ignore
+            else
+                Assert.That(downloads, Is.EqualTo<string array>([| "alice"; "copy1"; "copy2" |]))
+
+            let third =
+                pendingSaves configuration
+                |> Array.filter (fun op -> op.SourcePath <> "Library/new/" + preservedName)
+                |> Array.exactlyOne
+
+            Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte array>([| 3uy |]))
+            Assert.That(third.SourceObject.Value.Content, Is.EqualTo((objectReference [| 3uy |]).Content))
+            Assert.That(third.MaterializedBase, Is.EqualTo(Some original))
+            Assert.That(third.PredecessorId, Is.EqualTo(None))
+        }
+
     /// Checks that a request edits exactly the given item version.
     let private assertEdits (item: LibraryItemDto) (request: Grace.Shared.Parameters.Library.SubmitLibraryChangeParameters) =
         Assert.That(request.ChangeKind, Is.EqualTo(ChangeKind.UpdateContent))

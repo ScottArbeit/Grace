@@ -48,6 +48,10 @@ For DebugLocal, set `grace__azure_service_bus__connectionstring` to a developmen
 `grace__azure_service_bus__subscription` to an existing development topic and subscription. The defaults are
 `graceeventstream` and `grace-server`.
 
+Webhook retries stay in server memory by default. After [verifying the storage lifecycle policy](../../infra/README.md#deployment-hold-for-existing-storage-accounts),
+set both webhook retry settings below to use Service Bus. Startup rejects a partial pair or reuse of the Grace event Topic.
+Fixed-port DebugLocal and DebugAzure forward explicit settings. Isolated DebugLocal runs clear both settings.
+
 For `Grace.Server.Tests` and `scripts/validate.ps1 -Full`, supply
 `GRACE_TEST_SERVICEBUS_CONNECTION_STRING` from a Standard test namespace. Use a namespace-scoped SAS policy with
 Manage, Send, and Listen. The tests create a unique topic and two subscriptions and delete the topic at teardown.
@@ -319,8 +323,11 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 - `grace__azure_service_bus__namespace`: Service Bus namespace.
 - `grace__azure_service_bus__topic`: Service Bus topic name.
 - `grace__azure_service_bus__subscription`: Service Bus subscription name.
+- `grace__azure_service_bus__webhook_retry_topic` selects the dedicated retry Topic, for example `gracewebhookretries`.
+- `grace__azure_service_bus__webhook_retry_subscription` selects its only Subscription, for example `grace-server`.
+  All Grace Server instances share that Subscription.
 
-Every `GraceEvent` goes to the topic as one JSON message, so other subscriptions on it receive the same events. A
+Every `GraceEvent` goes to the event Topic as one JSON message, so other subscriptions on it receive the same events. A
 `directoryVersionEvent` whose event is `created` carries only `DirectoryVersionId`, `OwnerId`, `OrganizationId`, and
 `RepositoryId`, along with the event metadata. A subscriber that needs the DirectoryVersion's files or child
 DirectoryVersions gets them from the Grace API with those IDs.

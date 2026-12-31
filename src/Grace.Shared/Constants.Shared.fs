@@ -462,6 +462,14 @@ module Constants =
         [<Literal>]
         let AzureServiceBusSubscription = "grace__azure_service_bus__subscription"
 
+        /// Dedicated Service Bus topic for scheduled webhook retries.
+        [<Literal>]
+        let WebhookRetryTopic = "grace__azure_service_bus__webhook_retry_topic"
+
+        /// Shared Grace Server subscription on the retry topic.
+        [<Literal>]
+        let WebhookRetrySubscription = "grace__azure_service_bus__webhook_retry_subscription"
+
         /// The environment variable that contains the debug environment flag.
         [<Literal>]
         let DebugEnvironment = "grace__debug_environment"

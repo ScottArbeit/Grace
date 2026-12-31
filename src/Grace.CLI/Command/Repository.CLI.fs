@@ -532,6 +532,13 @@ module Repository =
     /// Restores the production repository-initialization publication path after deterministic failure tests.
     let internal resetBeforeRepositoryInitializationSaveForTests () = beforeRepositoryInitializationSave <- fun () -> ()
 
+    /// Refuse init when the server reports content and preserve any lookup error.
+    let internal checkInitResponse correlationId (response: GraceResult<bool>) =
+        match response with
+        | Ok isEmpty when isEmpty.ReturnValue -> Ok()
+        | Ok _ -> Error(GraceError.Create (RepositoryError.getErrorMessage RepositoryIsAlreadyInitialized) correlationId)
+        | Error error -> Error error
+
     /// Checks the configuration, refuses a Repository that is already initialized, and then uploads the working directory.
     let internal initHandler (environment: InitEnvironment) (parseResult: ParseResult) =
         task {
@@ -559,12 +566,11 @@ module Repository =
 
                         let! repositoryIsEmpty = environment.IsRepositoryEmpty isEmptyParameters
 
-                        match repositoryIsEmpty with
-                        | Ok isEmpty when isEmpty.ReturnValue && Current().ObjectStorageProvider <> AzureBlobStorage ->
-                            let message = unsupportedStorageMessage (Current().ObjectStorageProvider)
-                            return Error(GraceError.Create message (getCorrelationId parseResult))
-                        | Ok isEmpty ->
-                            if isEmpty.ReturnValue = true then
+                        match checkInitResponse parameters.CorrelationId repositoryIsEmpty with
+                        | Error error -> return Error error
+                        | Ok() ->
+                            match Current().ObjectStorageProvider with
+                            | AzureBlobStorage ->
                                 let repositoryId = RepositoryId.Parse(parameters.RepositoryId)
 
                                 match parseResult |> hasOutput with
@@ -918,10 +924,7 @@ module Repository =
                                         writeInitSummary (HashOptions.bindVersionHashDisplayMode parseResult) output
 
                                     return Ok(GraceReturnValue.Create output (parseResult |> getCorrelationId))
-                            else
-                                return
-                                    Error(GraceError.Create (RepositoryError.getErrorMessage RepositoryIsAlreadyInitialized) (parseResult |> getCorrelationId))
-                        | Error error -> return Error error
+                            | provider -> return Error(GraceError.Create (unsupportedStorageMessage provider) (getCorrelationId parseResult))
                     // Take functionality from grace maint update... most of it is already there.
                     // We need to double-check that we have the correct owner/organization/repository because we're
                     //   going to be uploading files to object storage placed in containers named after the owner/organization/repository.
