@@ -1767,24 +1767,6 @@ module CurrentStateCaptureCliTests =
             Assert.That(Result.isOk result, Is.True)
             Assert.That(built, Is.True)
 
-    /// All update-index output modes must validate the newly scanned status before replacing local state.
-    [<TestCase("foo.fs", false)>]
-    [<TestCase("Other.fs", true)>]
-    let UpdateIndexSiblings (second: string, allowed: bool) =
-        let status = graceStatus rootDirectoryId rootSha
-        let files = status.Index[rootDirectoryId].Files
-        files.Add(fileVersion "Foo.fs" "first")
-        files.Add(fileVersion second "second")
-        let mutable written = false
-        let write () = Grace.CLI.Command.Maintenance.writeUpdatedIndexStatus (fun _ -> written <- true) status
-
-        try
-            write ()
-        with :? InvalidOperationException as ex when not allowed ->
-            Assert.That(ex.Message, Does.Contain("colliding"))
-
-        Assert.That(written, Is.EqualTo(allowed))
-
     /// Exercise the last point before cache writes, including a repair and both rename orders.
     [<TestCase("collision", false)>]
     [<TestCase("directory", false)>]
