@@ -32,10 +32,7 @@ type RepositoryContractTests() =
         |> Seq.sort
         |> Seq.toArray
 
-    let relativePath (path: string) =
-        Path
-            .GetRelativePath(repoRoot, path)
-            .Replace('\\', '/')
+    let relativePath (path: string) = Path.GetRelativePath(repoRoot, path).Replace('\\', '/')
 
     /// Strips F# comments (`//`, nested `(* ... *)`) and optionally string/char literals while preserving newlines so line
     /// numbers remain accurate for diagnostics. Fails, naming `path`, when a block comment never closes.
@@ -44,8 +41,10 @@ type RepositoryContractTests() =
         let sb = StringBuilder(len)
 
         let emitChar (c: char) =
-            if c = '\n' then sb.Append('\n') |> ignore
-            elif stripStringLiterals then sb.Append(' ') |> ignore
+            if c = '\n' then
+                sb.Append('\n') |> ignore
+            elif stripStringLiterals then
+                sb.Append(' ') |> ignore
 
         let emitRaw (c: char) = sb.Append(c) |> ignore
 
@@ -61,10 +60,7 @@ type RepositoryContractTests() =
         let rec skipTripleQuote (emitFn: char -> unit) i =
             if i >= len then
                 len
-            elif i + 2 < len
-                 && source[i] = '"'
-                 && source[i + 1] = '"'
-                 && source[i + 2] = '"' then
+            elif i + 2 < len && source[i] = '"' && source[i + 1] = '"' && source[i + 2] = '"' then
                 emitFn '"'
                 emitFn '"'
                 emitFn '"'
@@ -104,19 +100,18 @@ type RepositoryContractTests() =
 
         let trySkipCharLiteral i =
             if i + 2 < len && source[i] = '\'' then
-                if source[i + 1] <> '\\'
-                   && source[i + 1] <> '\''
-                   && source[i + 1] <> '\n'
-                   && source[i + 2] = '\'' then
+                if
+                    source[i + 1] <> '\\'
+                    && source[i + 1] <> '\''
+                    && source[i + 1] <> '\n'
+                    && source[i + 2] = '\''
+                then
                     Some(i + 3)
                 elif source[i + 1] = '\\' then
                     // The character after the backslash belongs to the escape, even when it is a quote.
                     let mutable j = i + 3
 
-                    while j < len
-                          && j < i + 12
-                          && source[j] <> '\''
-                          && source[j] <> '\n' do
+                    while j < len && j < i + 12 && source[j] <> '\'' && source[j] <> '\n' do
                         j <- j + 1
 
                     if j < len && source[j] = '\'' then Some(j + 1) else None
@@ -131,7 +126,9 @@ type RepositoryContractTests() =
         /// Skips the comment that opens at `start`. F# reads text and character literals inside comments as literals, so
         /// comment markers inside them do not count.
         let skipBlockComment start =
-            let emitNewline c = if c = '\n' then sb.Append('\n') |> ignore
+            let emitNewline c =
+                if c = '\n' then
+                    sb.Append('\n') |> ignore
 
             let rec skip depth i =
                 if depth = 0 then
@@ -164,9 +161,7 @@ type RepositoryContractTests() =
         let rec scanCode stopOnCloseBrace braceDepth i =
             if i >= len then
                 len
-            elif stopOnCloseBrace
-                 && source[i] = '}'
-                 && braceDepth = 1 then
+            elif stopOnCloseBrace && source[i] = '}' && braceDepth = 1 then
                 sb.Append(' ') |> ignore
                 i + 1
             elif stopOnCloseBrace && source[i] = '{' then
@@ -175,26 +170,17 @@ type RepositoryContractTests() =
             elif stopOnCloseBrace && source[i] = '}' then
                 sb.Append('}') |> ignore
                 scanCode true (braceDepth - 1) (i + 1)
-            elif i + 1 < len
-                 && source[i] = '/'
-                 && source[i + 1] = '/' then
+            elif i + 1 < len && source[i] = '/' && source[i + 1] = '/' then
                 let next = skipLineComment (i + 2)
                 scanCode stopOnCloseBrace braceDepth next
             elif isMultiplyOperator i then
                 sb.Append("(*)") |> ignore
                 scanCode stopOnCloseBrace braceDepth (i + 3)
-            elif i + 1 < len
-                 && source[i] = '('
-                 && source[i + 1] = '*' then
+            elif i + 1 < len && source[i] = '(' && source[i + 1] = '*' then
                 let next = skipBlockComment i
                 scanCode stopOnCloseBrace braceDepth next
-            elif i + 1 < len
-                 && source[i] = '$'
-                 && source[i + 1] = '"' then
-                let isTriple =
-                    i + 3 < len
-                    && source[i + 2] = '"'
-                    && source[i + 3] = '"'
+            elif i + 1 < len && source[i] = '$' && source[i + 1] = '"' then
+                let isTriple = i + 3 < len && source[i + 2] = '"' && source[i + 3] = '"'
 
                 if isTriple then
                     if not stripStringLiterals then
@@ -213,13 +199,11 @@ type RepositoryContractTests() =
 
                     let next = scanInterpolated false false (i + 2)
                     scanCode stopOnCloseBrace braceDepth next
-            elif i + 2 < len
-                 && ((source[i] = '$'
-                      && source[i + 1] = '@'
-                      && source[i + 2] = '"')
-                     || (source[i] = '@'
-                         && source[i + 1] = '$'
-                         && source[i + 2] = '"')) then
+            elif
+                i + 2 < len
+                && ((source[i] = '$' && source[i + 1] = '@' && source[i + 2] = '"')
+                    || (source[i] = '@' && source[i + 1] = '$' && source[i + 2] = '"'))
+            then
                 if not stripStringLiterals then
                     sb.Append(source.Substring(i, 3)) |> ignore
                 else
@@ -227,19 +211,14 @@ type RepositoryContractTests() =
 
                 let next = scanInterpolated false true (i + 3)
                 scanCode stopOnCloseBrace braceDepth next
-            elif i + 2 < len
-                 && source[i] = '"'
-                 && source[i + 1] = '"'
-                 && source[i + 2] = '"' then
+            elif i + 2 < len && source[i] = '"' && source[i + 1] = '"' && source[i + 2] = '"' then
                 let emitFn = if stripStringLiterals then emitChar else emitRaw
                 emitFn '"'
                 emitFn '"'
                 emitFn '"'
                 let next = skipTripleQuote emitFn (i + 3)
                 scanCode stopOnCloseBrace braceDepth next
-            elif i + 1 < len
-                 && source[i] = '@'
-                 && source[i + 1] = '"' then
+            elif i + 1 < len && source[i] = '@' && source[i + 1] = '"' then
                 let emitFn = if stripStringLiterals then emitChar else emitRaw
                 emitFn '@'
                 emitFn '"'
@@ -268,11 +247,13 @@ type RepositoryContractTests() =
 
             if i >= len then
                 len
-            elif isTriple
-                 && i + 2 < len
-                 && source[i] = '"'
-                 && source[i + 1] = '"'
-                 && source[i + 2] = '"' then
+            elif
+                isTriple
+                && i + 2 < len
+                && source[i] = '"'
+                && source[i + 1] = '"'
+                && source[i + 2] = '"'
+            then
                 emitFn '"'
                 emitFn '"'
                 emitFn '"'
@@ -285,10 +266,7 @@ type RepositoryContractTests() =
                     scanInterpolated isTriple isVerbatim (i + 2)
                 else
                     i + 1
-            elif not isTriple
-                 && not isVerbatim
-                 && source[i] = '\\'
-                 && i + 1 < len then
+            elif not isTriple && not isVerbatim && source[i] = '\\' && i + 1 < len then
                 emitFn source[i]
                 emitFn source[i + 1]
                 scanInterpolated isTriple isVerbatim (i + 2)
@@ -403,25 +381,19 @@ type RepositoryContractTests() =
 
         let targets =
             seq {
-                if Path
-                    .GetExtension(documentPath)
-                       .Equals(".toml", StringComparison.OrdinalIgnoreCase) then
+                if Path.GetExtension(documentPath).Equals(".toml", StringComparison.OrdinalIgnoreCase) then
                     for candidate in pathToken.Matches(text) |> Seq.cast<Match> do
                         yield candidate.Value
 
-                    for pattern in
-                        [
-                            markdownLink
-                            referenceLink
-                            quotedGuide
-                        ] do
+                    for pattern in [ markdownLink; referenceLink; quotedGuide ] do
                         for candidate in pattern.Matches(text) |> Seq.cast<Match> do
                             yield candidate.Groups["target"].Value
                 else
                     let document = Markdown.Parse(text)
 
                     for link in document.Descendants<LinkInline>() do
-                        if not (isNull link.Url) then yield link.Url
+                        if not (isNull link.Url) then
+                            yield link.Url
 
                     // Definitions can be unused and are stored separately from the block tree.
                     let definitions = document.GetLinkReferenceDefinitions(false)
@@ -434,45 +406,33 @@ type RepositoryContractTests() =
             }
         // Preserve the existing rooted literal-reference rule within each line.
         // Relative Markdown references come from destinations, not titles or prose fragments.
-        (text.Split('\n')
-         |> Array.exists (fun line -> rootedGuide.IsMatch(line)))
+        (text.Split('\n') |> Array.exists (fun line -> rootedGuide.IsMatch(line)))
         || (targets
             |> Seq.exists (fun raw ->
-                let pathAndSuffix =
-                    Uri
-                        .UnescapeDataString(raw.TrimEnd('.', ',', ';'))
-                        .Split([| '#'; '?' |])
+                let pathAndSuffix = Uri.UnescapeDataString(raw.TrimEnd('.', ',', ';')).Split([| '#'; '?' |])
 
-                let token = pathAndSuffix[ 0 ].Replace('\\', '/')
+                let token = pathAndSuffix[0].Replace('\\', '/')
                 let mutable absoluteUri = Unchecked.defaultof<Uri>
 
-                let isRemote =
-                    Uri.TryCreate(token, UriKind.Absolute, &absoluteUri)
-                    && not absoluteUri.IsFile
+                let isRemote = Uri.TryCreate(token, UriKind.Absolute, &absoluteUri) && not absoluteUri.IsFile
 
                 if isRemote then
                     false
                 elif
-                    not
-                        (
-                            token.EndsWith("AGENTS.md", StringComparison.OrdinalIgnoreCase)
-                            || token.Contains("skills/grace", StringComparison.OrdinalIgnoreCase)
-                        )
+                    not (
+                        token.EndsWith("AGENTS.md", StringComparison.OrdinalIgnoreCase)
+                        || token.Contains("skills/grace", StringComparison.OrdinalIgnoreCase)
+                    )
                 then
                     false
                 else
                     let target = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(documentPath), token))
 
-                    let relative =
-                        Path
-                            .GetRelativePath(repoRoot, target)
-                            .Replace('\\', '/')
+                    let relative = Path.GetRelativePath(repoRoot, target).Replace('\\', '/')
 
                     relative.StartsWith("skills/grace/", StringComparison.OrdinalIgnoreCase)
                     || (relative.StartsWith("src/", StringComparison.OrdinalIgnoreCase)
-                        && Path
-                            .GetFileName(target)
-                            .Equals("AGENTS.md", StringComparison.OrdinalIgnoreCase))))
+                        && Path.GetFileName(target).Equals("AGENTS.md", StringComparison.OrdinalIgnoreCase))))
 
     /// Checks that valid F# which resembles a comment or string start does not hide the code after it.
     [<TestCase("let product = List.reduce (*) factors")>]
@@ -485,12 +445,10 @@ type RepositoryContractTests() =
         for stripStringLiterals in [ false; true ] do
             let source = $"{precedingCode}\nlet visible = 1 (* hidden *)"
 
-            let lines =
-                (stripFSharpTrivia stripStringLiterals "Sample.fs" source)
-                    .Split('\n')
+            let lines = (stripFSharpTrivia stripStringLiterals "Sample.fs" source).Split('\n')
 
             Assert.That(lines.Length, Is.EqualTo(source.Split('\n').Length))
-            Assert.That(lines[ lines.Length - 1 ].Trim(), Is.EqualTo "let visible = 1", $"stripStringLiterals = {stripStringLiterals}")
+            Assert.That(lines[lines.Length - 1].Trim(), Is.EqualTo "let visible = 1", $"stripStringLiterals = {stripStringLiterals}")
 
     /// Checks that names inside real comments and text stay out of the scanned code.
     [<TestCase("(* outer (* hidden *) hidden\n hidden *)")>]
@@ -510,7 +468,7 @@ type RepositoryContractTests() =
     member _.FSharpScannerRejectsUnclosedComment(source: string) =
         for stripStringLiterals in [ false; true ] do
             let error =
-                Assert.Throws<Exception> (fun () ->
+                Assert.Throws<Exception>(fun () ->
                     stripFSharpTrivia stripStringLiterals (Path.Combine(srcRoot, "Sample.fs")) source
                     |> ignore)
 
@@ -547,12 +505,7 @@ type RepositoryContractTests() =
         // PromotionSet.Types.fs grandfathers OpenRouterConflictResolutionModelProvider until moved out in its own refactor.
         let nonGrandfatheredTypesFiles =
             typesFiles
-            |> Array.filter (fun path ->
-                not (
-                    Path
-                        .GetFileName(path)
-                        .Equals("PromotionSet.Types.fs", StringComparison.OrdinalIgnoreCase)
-                ))
+            |> Array.filter (fun path -> not (Path.GetFileName(path).Equals("PromotionSet.Types.fs", StringComparison.OrdinalIgnoreCase)))
 
         let netHttpMatches = findMatches nonGrandfatheredTypesFiles (stripFSharpTrivia true) (Regex(@"\bSystem\.Net\.Http\b"))
 
@@ -582,12 +535,7 @@ type RepositoryContractTests() =
 
         let fsMatches = findMatches fsFiles (stripFSharpTrivia false) (Regex(@"^\s*#nowarn\b.*3511"))
 
-        let projectFiles =
-            Seq.append
-                (enumerateFiles srcRoot "*.fsproj")
-                [|
-                    Path.Combine(srcRoot, "Directory.Build.props")
-                |]
+        let projectFiles = Seq.append (enumerateFiles srcRoot "*.fsproj") [| Path.Combine(srcRoot, "Directory.Build.props") |]
 
         let projectMatches = findMatches projectFiles (fun _ content -> content.Replace("\r\n", "\n")) (Regex(@"<NoWarn>[^<]*3511"))
 
@@ -645,14 +593,13 @@ type RepositoryContractTests() =
                         if path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) then
                             File.ReadAllText(path) |> stripCSharpComments
                         else
-                            File.ReadAllText(path)
-                            |> stripFSharpTrivia false path
+                            File.ReadAllText(path) |> stripFSharpTrivia false path
 
                     let lines = text.Split('\n')
 
                     for index in 0 .. lines.Length - 1 do
                         if pattern.IsMatch(lines[index]) then
-                            yield $"{relativePath path}:{index + 1}: {lines[ index ].Trim()}"
+                            yield $"{relativePath path}:{index + 1}: {lines[index].Trim()}"
             ]
 
         Assert.That(
@@ -783,10 +730,7 @@ type RepositoryContractTests() =
 
             Assert.That(git.ExitCode, Is.EqualTo 0, error.GetAwaiter().GetResult())
 
-            output
-                .GetAwaiter()
-                .GetResult()
-                .Split('\u0000', StringSplitOptions.RemoveEmptyEntries)
+            output.GetAwaiter().GetResult().Split('\u0000', StringSplitOptions.RemoveEmptyEntries)
             |> Array.filter (fun path ->
                 path.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
                 || path.EndsWith(".toml", StringComparison.OrdinalIgnoreCase))
