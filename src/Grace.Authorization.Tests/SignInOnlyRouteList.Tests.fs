@@ -156,24 +156,6 @@ type SignInOnlyRouteListTests() =
                         "setRecordSaves"
                     ]
                 gaps
-                    "/branch"
-                    [
-                        "getEvents"
-                        "getExternals"
-                        "getCheckpoints"
-                        "getCommits"
-                        "getDiffsForReferenceType"
-                        "getParentBranch"
-                        "getPromotions"
-                        "getRecursiveSize"
-                        "getReference"
-                        "getReferences"
-                        "getSaves"
-                        "getTags"
-                        "getVersion"
-                        "listContents"
-                    ]
-                gaps
                     "/promotion-set"
                     [
                         "get"

@@ -1404,7 +1404,7 @@ module Application =
                                 route "/get" (composeHandlers requireBranchRead Branch.Get)
                                 |> addMetadata typeof<Branch.GetBranchParameters>
 
-                                route "/getEvents" Branch.GetEvents
+                                route "/getEvents" (composeHandlers requireBranchRead Branch.GetEvents)
                                 |> addMetadata typeof<Branch.GetBranchParameters>
 
                                 route "/getConnect" (composeHandlers requireRepositoryRead (composeHandlers requireBranchRead Branch.GetConnect))
@@ -1419,43 +1419,43 @@ module Application =
                                 route "/replayReferenceEvents" (composeHandlers requireBranchRead Branch.ReplayReferenceEvents)
                                 |> addMetadata typeof<Branch.ReplayReferenceEventsParameters>
 
-                                route "/getExternals" Branch.GetExternals
+                                route "/getExternals" (composeHandlers requireBranchRead Branch.GetExternals)
                                 |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                                route "/getCheckpoints" Branch.GetCheckpoints
+                                route "/getCheckpoints" (composeHandlers requireBranchRead Branch.GetCheckpoints)
                                 |> addMetadata typeof<Branch.GetBranchParameters>
 
-                                route "/getCommits" Branch.GetCommits
+                                route "/getCommits" (composeHandlers requireBranchRead Branch.GetCommits)
                                 |> addMetadata typeof<Branch.GetBranchParameters>
 
-                                route "/getDiffsForReferenceType" Branch.GetDiffsForReferenceType
+                                route "/getDiffsForReferenceType" (composeHandlers requireBranchRead Branch.GetDiffsForReferenceType)
                                 |> addMetadata typeof<Branch.GetDiffsForReferenceTypeParameters>
 
-                                route "/getParentBranch" Branch.GetParentBranch
+                                route "/getParentBranch" (composeHandlers requireBranchRead Branch.GetParentBranch)
                                 |> addMetadata typeof<Branch.GetBranchParameters>
 
-                                route "/getPromotions" Branch.GetPromotions
+                                route "/getPromotions" (composeHandlers requireBranchRead Branch.GetPromotions)
                                 |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                                route "/getRecursiveSize" Branch.GetRecursiveSize
+                                route "/getRecursiveSize" (composeHandlers requireBranchRead Branch.GetRecursiveSize)
                                 |> addMetadata typeof<Branch.ListContentsParameters>
 
-                                route "/getReference" Branch.GetReference
+                                route "/getReference" (composeHandlers requireBranchRead Branch.GetReference)
                                 |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                                route "/getReferences" Branch.GetReferences
+                                route "/getReferences" (composeHandlers requireBranchRead Branch.GetReferences)
                                 |> addMetadata typeof<Branch.GetReferencesParameters>
 
-                                route "/getSaves" Branch.GetSaves
+                                route "/getSaves" (composeHandlers requireBranchRead Branch.GetSaves)
                                 |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                                route "/getTags" Branch.GetTags
+                                route "/getTags" (composeHandlers requireBranchRead Branch.GetTags)
                                 |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                                route "/getVersion" Branch.GetVersion
+                                route "/getVersion" (composeHandlers requireBranchRead Branch.GetVersion)
                                 |> addMetadata typeof<Branch.GetBranchVersionParameters>
 
-                                route "/listContents" Branch.ListContents
+                                route "/listContents" (composeHandlers requireBranchRead Branch.ListContents)
                                 |> addMetadata typeof<Branch.ListContentsParameters>
 
                                 route "/promote" (composeHandlers requireBranchWriteOrAdmin Branch.Promote)
