@@ -155,6 +155,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
         )
 
     let promotionSetDocument: StoredGrainDocument<List<StoredPromotionSetEvent>> = jsonDocument ()
+    let overrides = Dictionary<ArtifactId, Grace.Types.Artifact.ArtifactMetadata>()
 
     /// The SHA-256 and BLAKE3 hashes of a file's text.
     let hashes (text: string) =
@@ -175,6 +176,31 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
             methodInfo.Invoke(grain, arguments)
         with
         | :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+
+    /// Seed the raw Artifact separately from the compressed file that the actor must save.
+    member _.SupplyOverride(bytes: byte array) =
+        let id = Guid.NewGuid()
+        let path = $"overrides/{id}"
+        blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{path}"] <- Array.copy bytes
+
+        overrides[id] <-
+            { Grace.Types.Artifact.ArtifactMetadata.Default with
+                ArtifactId = id
+                RepositoryId = repository.RepositoryId
+                BlobPath = path
+                Size = bytes.LongLength
+            }
+
+        id
+
+    /// Read the text payload named by the computed FileVersion.
+    member _.ReadTextBytes(file: FileVersion) =
+        let bytes = blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{StorageKeys.wholeFileContentObjectKey file}"]
+        use stream = new MemoryStream(bytes)
+        use zip = new GZipStream(stream, CompressionMode.Decompress)
+        use content = new MemoryStream()
+        zip.CopyTo content
+        content.ToArray()
 
     /// The Promotion that the receiving Branch currently holds.
     member val Main = ReferenceDto.Default with get, set
@@ -427,8 +453,10 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 |> ActorTestHarness.turnGated<IGatedReminderActor> turns grainId
                 |> box
             elif kind = typeof<IArtifactActor> then
-                ActorTestHarness.dispatchProxy<IArtifactActor> (fun _ _ ->
-                    box (Task.FromResult(Ok(GraceReturnValue.Create "Created." "artifact"): GraceResult<string>)))
+                ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult(Some overrides[key]))
+                    | _ -> box (Task.FromResult(Ok(GraceReturnValue.Create "Created." "artifact"): GraceResult<string>)))
                 |> ActorTestHarness.turnGated<IFirstBlockedArtifactActor> turns grainId
                 |> box
             else
@@ -673,6 +701,65 @@ module RecomputeCases =
 /// Computes PromotionSets whose steps start from many different Promotions, through real PromotionSet and
 /// DirectoryVersion grains.
 type PromotionSetRecomputeTreesTests() =
+
+    /// A manual override must complete the blocked step and preserve every byte beyond the model's input limit.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ManualOverrideCompletesStepWithWholeFile() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts false
+            let path = "notes.txt"
+
+            /// Promote one version of the same text file.
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ path, text ], true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) (String('i', 12001))
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+            let text = String('m', 12000) + "\r\nfinal line Ω  \n"
+            let bytes = Encoding.UTF8.GetBytes text
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! first = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "blocked" "alice")
+                        let! blocked = actor.Get "before"
+                        Assert.That(Result.isError first, Is.True)
+                        Assert.That(blocked.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                        let stepId = (List.exactlyOne blocked.Steps).StepId
+
+                        let decision =
+                            {
+                                FilePath = path
+                                Accepted = true
+                                OverrideContentArtifactId = Some(repository.SupplyOverride bytes)
+                                SelectedVersion = Skippable.Skip
+                            }
+
+                        let! restarted = repository.ActivatePromotionSet factory
+
+                        let! result =
+                            restarted.Handle (PromotionSetCommand.ResolveConflicts(stepId, "blocked", [ decision ])) (EventMetadata.New "resolve" "alice")
+
+                        Assert.That(Result.isOk result, Is.True, $"%A{result}")
+                        let! saved = repository.ActivatePromotionSet factory
+                        let! ready = saved.Get "after"
+                        Assert.That(ready.Status, Is.EqualTo PromotionSetStatus.Ready)
+                        Assert.That(ready.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+                        let step = List.exactlyOne ready.Steps
+                        Assert.That(step.StepId, Is.EqualTo stepId)
+                        Assert.That(step.ConflictStatus, Is.EqualTo StepConflictStatus.AutoResolved)
+                        let file = (repository.Saved step.AppliedDirectoryVersionId).Files |> Seq.exactlyOne
+                        Assert.That(file.RelativePath, Is.EqualTo path)
+                        Assert.That(repository.ReadTextBytes file, Is.EqualTo bytes)
+                        Assert.That(file.Size, Is.EqualTo bytes.LongLength)
+                    }
+                    :> Task)
+        }
 
     /// Each step must apply exactly its own Promotion's change to the result of the step before it, whatever Promotion it
     /// was based on. That holds after a step conflicts, after storage rejects a save part way and the PromotionSet is
