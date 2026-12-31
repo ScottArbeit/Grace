@@ -882,13 +882,15 @@ module RepositoryContentCounter =
 
         /// Start returns the decision from before range processing. Read the saved result before clearing the increment.
         member private this.FinishFirstFanOut(ranges: ManifestContributionWorkflowRange array, metadata: EventMetadata) : Task<GraceResult<unit>> =
+            let grainFactory = this.GrainFactory
+
             task {
                 let completed () = Ok(GraceReturnValue.Create () metadata.CorrelationId)
 
                 match counter.PendingFirstFanOut with
                 | None -> return completed ()
                 | Some pending ->
-                    let workflow = this.GrainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
+                    let workflow = grainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
 
                     match!
                         workflow.Start
@@ -922,6 +924,26 @@ module RepositoryContentCounter =
                             return Error(graceError metadata.CorrelationId "The saved first fan-out has not completed at the expected revision.")
             }
 
+        /// A helper can finish the first add and replace LastCompletedChange before the originator writes its link.
+        /// The current increment still identifies that add even after Redis loses its result.
+        member private this.IsCompletedFirstAdd(workflowId, metadata: EventMetadata) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                match counter.LastCompletedChange with
+                | Some last when counter.Count > 0L && last.PreviousCount > 0L ->
+                    let workflow = grainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
+                    let! saved = workflow.Get metadata.CorrelationId
+
+                    return
+                        saved.StartOperationId = Some workflowId
+                        && saved.Direction = ManifestContributionDirection.Increment
+                        && saved.LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
+                        && saved.CounterRevision > 0L
+                        && saved.CounterRevision < counter.Revision
+                | _ -> return false
+            }
+
         interface IRepositoryContentCounterActor with
             /// Reuse the originating workflow identity even when a different holder supplies the manifest.
             member this.ResumeFirstFanOut ranges metadata = this.FinishFirstFanOut(ranges, metadata)
@@ -938,9 +960,10 @@ module RepositoryContentCounter =
                     | _ when String.IsNullOrWhiteSpace workflowOperationId || Array.isEmpty ranges ->
                         return Error(graceError metadata.CorrelationId "A DirectoryVersion contribution requires a workflow and blocks.")
                     | _ ->
-                        let replay =
-                            counter.PendingFirstFanOut
-                            |> Option.exists (fun pending -> pending.Change.OperationId = operationId command)
+                        let! replay =
+                            match tryFindCompletedChange counter (operationId command) with
+                            | Some change -> Task.FromResult(changeMatchesCommand change command)
+                            | None -> this.IsCompletedFirstAdd(workflowOperationId, metadata)
 
                         match! this.FinishFirstFanOut(ranges, metadata) with
                         | Error error -> return Error error

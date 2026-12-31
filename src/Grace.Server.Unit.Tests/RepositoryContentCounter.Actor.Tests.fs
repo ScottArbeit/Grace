@@ -617,47 +617,53 @@ type RepositoryContentCounterActorTests() =
                     else
                         box (ActorTestHarness.acceptingStorageMeter ()))
 
-            let activate () = ActorTestHarness.activateCounter document unavailableRedis key factory
-            let save id = (activate ()).AddDirectoryVersionReference (add id) $"reference:{id}:fanout" ranges (metadata "save")
-
-            let loseReply id =
+            do! ActorTestHarness.withActorContext factory (fun () ->
                 task {
-                    document.AfterCommit <- fun _ -> raise (TimeoutException())
+                    let activate () = ActorTestHarness.activateCounter document unavailableRedis key factory
+                    let save id = (activate ()).AddDirectoryVersionReference (add id) $"reference:{id}:fanout" ranges (metadata "save")
 
-                    try
-                        let! _ = save id
-                        Assert.Fail("Expected the reply to be lost after the write.")
-                    with :? TimeoutException ->
-                        ()
+                    let loseReply id =
+                        task {
+                            document.AfterCommit <- fun _ -> raise (TimeoutException())
 
-                    document.AfterCommit <- ignore
-                }
+                            try
+                                let! _ = save id
+                                Assert.Fail("Expected the reply to be lost after the write.")
+                            with :? TimeoutException ->
+                                ()
 
-            do! loseReply "A"
-            let! pending = (activate ()).Get "pending"
-            Assert.That(pending.PendingFirstFanOut.Value.Change.OperationId, Is.EqualTo "A")
-            Assert.That(pending.PendingTrackedAdd.IsNone, Is.True)
-            let next = if case = "original" then "A" else "B"
+                            document.AfterCommit <- ignore
+                        }
 
-            if stale then
-                let! rejected = save next
-                Assert.That(Result.isError rejected, Is.True)
-                Assert.That(document.Writes, Is.EqualTo 1)
-                stale <- false
+                    do! loseReply "A"
+                    let! pending = (activate ()).Get "pending"
+                    Assert.That(pending.PendingFirstFanOut.Value.Change.OperationId, Is.EqualTo "A")
+                    Assert.That(pending.PendingTrackedAdd.IsNone, Is.True)
+                    let next = if case = "original" then "A" else "B"
 
-            if case = "lost-clear" then
-                do! loseReply next
+                    if stale then
+                        let! rejected = save next
+                        Assert.That(Result.isError rejected, Is.True)
+                        Assert.That(document.Writes, Is.EqualTo 1)
+                        stale <- false
 
-            let! saved = save next
-            Assert.That(Result.isOk saved, Is.True)
-            let! current = (activate ()).Get "after"
-            Assert.That(current.PendingFirstFanOut.IsNone, Is.True)
-            Assert.That(current.Count, Is.EqualTo(if next = "A" then 1L else 2L))
-            Assert.That(document.Writes, Is.EqualTo(if next = "A" then 2 else 3))
-            Assert.That(starts.Count, Is.EqualTo(if case = "stale" then 2 else 1))
+                    if case = "lost-clear" then
+                        do! loseReply next
 
-            for start in starts do
-                Assert.That(start, Is.EqualTo(("reference:A:fanout", 1L, ranges)))
+                    let! saved = save next
+                    Assert.That(Result.isOk saved, Is.True)
+                    // A still has no link when B finished A's workflow and replaced the last counter operation.
+                    let! retried = save "A"
+                    Assert.That(Result.isOk retried, Is.True)
+                    let! current = (activate ()).Get "after"
+                    Assert.That(current.PendingFirstFanOut.IsNone, Is.True)
+                    Assert.That(current.Count, Is.EqualTo(if next = "A" then 1L else 2L))
+                    Assert.That(document.Writes, Is.EqualTo(if next = "A" then 2 else 3))
+                    Assert.That(starts.Count, Is.EqualTo(if case = "stale" then 2 else 1))
+
+                    for start in starts do
+                        Assert.That(start, Is.EqualTo(("reference:A:fanout", 1L, ranges)))
+                })
         }
 
     /// Verifies repeated counter changes retain only the latest bounded completion snapshot.
