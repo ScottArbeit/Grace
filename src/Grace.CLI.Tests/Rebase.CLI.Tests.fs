@@ -709,6 +709,8 @@ module RebaseTests =
             let child =
                 match scenario with
                 | _ when savedPair -> originalFiles
+                | "upload-error"
+                | "late-edit"
                 | "conflict"
                 | "saved" -> starting.Add("b.txt", bytes "child")
                 | "delete-change"
@@ -838,7 +840,10 @@ module RebaseTests =
             let mutable retryRoot = Guid.Empty
             let fail reason = GraceError.Create reason "test"
 
-            /// Returns only the descendants reachable from this synthetic root.
+            /// Records synthetic tree reads separately from the writes.
+            let reads = ResizeArray<Guid>()
+
+            /// Enumerates a stored root and its descendants.
             let rec tree id =
                 seq {
                     match trees.TryGetValue id with
@@ -852,6 +857,8 @@ module RebaseTests =
 
             /// A newly uploaded root normally has no visible Reference until the merged Save.
             let read id =
+                reads.Add id
+
                 if id = retryRoot then
                     calls.Add "unreferenced"
                     Task.FromResult(Error(fail "No visible Reference for the merged root."))
@@ -1405,6 +1412,25 @@ module RebaseTests =
                         parent
 
                 Assert.That((disk = expected), Is.True, "Working bytes")
+
+                if scenario = "clean" || scenario = "nested" || firstPromotion then
+                    let saved = mergedRoot.Value
+                    let operations = String.Join(",", calls)
+
+                    TestContext.Progress.WriteLine(
+                        $"Tree reads {reads.Count}, calls {operations}, parent {after.DirectoryVersionId}, saved {saved.DirectoryVersionId}, hash {saved.Blake3Hash}"
+                    )
+
+                    Assert.That(saved.Blake3Hash, Is.EqualTo after.Blake3Hash)
+                    Assert.That(saved.DirectoryVersionId, Is.EqualTo after.DirectoryVersionId)
+                    Assert.That(final.Index.Keys, Is.EquivalentTo(tree after.DirectoryVersionId |> Seq.map (fun dv -> dv.DirectoryVersionId)))
+                    Assert.That(recorded |> Seq.map snd, Is.EqualTo [| originalPromotionId |])
+
+                    if not firstPromotion then
+                        Assert.That(calls.Contains "upload", Is.False)
+                elif scenario = "saved" || scenario = "disjoint" then
+                    Assert.That(final.RootDirectoryId, Is.Not.EqualTo after.DirectoryVersionId)
+                    Assert.That(calls.Contains "upload", Is.True)
 
                 if scenario = "nested" || scenario = "parent-add" || scenario = "child-add" then
                     Assert.That(File.ReadAllText("new/c.txt"), Is.EqualTo "nested")
