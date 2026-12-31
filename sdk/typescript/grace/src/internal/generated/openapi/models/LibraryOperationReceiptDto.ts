@@ -64,19 +64,19 @@ export interface LibraryOperationReceiptDto {
      * @type {LibraryChangeDto}
      * @memberof LibraryOperationReceiptDto
      */
-    Change: LibraryChangeDto;
+    Change: LibraryChangeDto | null;
     /**
      *
      * @type {string}
      * @memberof LibraryOperationReceiptDto
      */
-    ReasonCode: string;
+    ReasonCode: string | null;
     /**
      *
      * @type {LibraryCatalogDto}
      * @memberof LibraryOperationReceiptDto
      */
-    CurrentLibraryCatalog: LibraryCatalogDto;
+    CurrentLibraryCatalog: LibraryCatalogDto | null;
 }
 
 

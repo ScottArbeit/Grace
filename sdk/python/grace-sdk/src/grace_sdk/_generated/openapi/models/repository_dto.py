@@ -41,6 +41,7 @@ class RepositoryDto(BaseModel):
     storage_pool_id: Optional[StrictStr] = Field(default=None, description="StoragePool-wide CAS scope identifier. Public clients treat this as server-provided placement evidence and must not use it to select storage accounts, containers, buckets, prefixes, or write authorization directly.", alias="StoragePoolId")
     storage_account_name: Optional[StrictStr] = Field(default=None, alias="StorageAccountName")
     storage_container_name: Optional[StrictStr] = Field(default=None, alias="StorageContainerName")
+    repository_type: Optional[RepositoryVisibility] = Field(default=None, alias="RepositoryType")
     repository_visibility: Optional[RepositoryVisibility] = Field(default=None, alias="RepositoryVisibility")
     repository_status: Optional[RepositoryStatus] = Field(default=None, alias="RepositoryStatus")
     branches: Optional[List[StrictStr]] = Field(default=None, alias="Branches")
@@ -48,7 +49,7 @@ class RepositoryDto(BaseModel):
     default_branch_name: Optional[StrictStr] = Field(default=None, alias="DefaultBranchName")
     save_days: Optional[Union[StrictFloat, StrictInt]] = Field(default=None, alias="SaveDays")
     checkpoint_days: Optional[Union[StrictFloat, StrictInt]] = Field(default=None, alias="CheckpointDays")
-    __properties: ClassVar[List[str]] = ["Class", "RepositoryId", "OwnerId", "OrganizationId", "RepositoryName", "ObjectStorageProvider", "StoragePoolId", "StorageAccountName", "StorageContainerName", "RepositoryVisibility", "RepositoryStatus", "Branches", "DefaultServerApiVersion", "DefaultBranchName", "SaveDays", "CheckpointDays"]
+    __properties: ClassVar[List[str]] = ["Class", "RepositoryId", "OwnerId", "OrganizationId", "RepositoryName", "ObjectStorageProvider", "StoragePoolId", "StorageAccountName", "StorageContainerName", "RepositoryType", "RepositoryVisibility", "RepositoryStatus", "Branches", "DefaultServerApiVersion", "DefaultBranchName", "SaveDays", "CheckpointDays"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -110,6 +111,7 @@ class RepositoryDto(BaseModel):
             "StoragePoolId": obj.get("StoragePoolId"),
             "StorageAccountName": obj.get("StorageAccountName"),
             "StorageContainerName": obj.get("StorageContainerName"),
+            "RepositoryType": obj.get("RepositoryType"),
             "RepositoryVisibility": obj.get("RepositoryVisibility"),
             "RepositoryStatus": obj.get("RepositoryStatus"),
             "Branches": obj.get("Branches"),
