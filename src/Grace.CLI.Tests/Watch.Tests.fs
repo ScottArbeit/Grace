@@ -24136,13 +24136,21 @@ module WatchTests =
         : Watch.CurrentBranchMaterializationCoordinatorOutcome)
 
     /// An edit made as soon as Watch announces success must survive replay of the merged Save.
-    [<TestCase(false, false); TestCase(true, false); TestCase(true, true); Category("CurrentBranchCursorReplay")>]
-    let AutomaticRebaseImmediateEdit (recovered: bool, alreadyAcknowledged: bool) =
+    [<TestCase(false, false, false);
+      TestCase(true, false, false);
+      TestCase(true, true, false);
+      TestCase(false, false, true);
+      Category("CurrentBranchCursorReplay")>]
+    let AutomaticRebaseImmediateEdit (recovered: bool, alreadyAcknowledged: bool, checkpoint: bool) =
         withTempRepo (fun root ->
             let path = Path.Combine(root, "local.txt")
             File.WriteAllText(path, "original")
             let merged = replayEvent "merged" 12
             let other = { merged with Reference = { merged.Reference with ReferenceId = Guid.NewGuid() }; EventCursor = "earlier" }
+            let next = replayEvent "checkpoint" 13
+            let later = { next with Reference = { next.Reference with ReferenceType = ReferenceType.Checkpoint } }
+            let replaceRegistration = checkpoint || (recovered && not alreadyAcknowledged)
+            let terminal = if checkpoint then later.EventCursor else merged.EventCursor
             let mutable boundary = replayBoundary (if alreadyAcknowledged then "merged" else "before")
             let announcements = ResizeArray<string>()
             use gate = new SemaphoreSlim(1, 1)
@@ -24168,24 +24176,16 @@ module WatchTests =
                     Replay =
                         fun prior ->
                             let events =
-                                if prior.EventCursor = "merged" then [||]
+                                if prior.EventCursor = terminal then [||]
+                                elif checkpoint then [| other; merged; later |]
                                 elif prior.EventCursor = "before" then [| other; merged |]
                                 else [| merged |]
 
-                            Task.FromResult(
-                                Ok(
-                                    replayReturnValue
-                                        prior
-                                        events
-                                        (if not current || (recovered && not alreadyAcknowledged && blocked) then
-                                             "merged"
-                                         else
-                                             "through")
-                                )
-                            )
+                            let through = if replaceRegistration && blocked then terminal else "through"
+                            Task.FromResult(Ok(replayReturnValue prior events through))
                     ProcessReference =
                         fun payload _ ->
-                            if blocked && not recovered && payload.ReferenceId = save.ReferenceId then
+                            if blocked && not replaceRegistration && payload.ReferenceId = save.ReferenceId then
                                 Task.FromResult(
                                     { appliedReplayOutcome payload.ReferenceId with
                                         Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
@@ -24198,7 +24198,12 @@ module WatchTests =
                         fun prior reference cursor _ ->
                             boundary <- { prior with EventCursor = cursor }
 
-                            if recovered && blocked && reference.IsSome && cursor = merged.EventCursor then
+                            if
+                                replaceRegistration
+                                && blocked
+                                && reference.IsSome
+                                && cursor = merged.EventCursor
+                            then
                                 current <- false
 
                             Task.FromResult(boundary)
@@ -24223,7 +24228,7 @@ module WatchTests =
             if alreadyAcknowledged then
                 Assert.That(first.ScannedThroughAcknowledged, Is.True)
             else
-                if recovered then
+                if replaceRegistration then
                     Assert.That(first.ScannedThroughAcknowledged, Is.True)
                     current <- true
                 else
@@ -24232,13 +24237,13 @@ module WatchTests =
                 Assert.That(announcements, Is.Empty)
                 blocked <- false
 
-                if recovered then
+                if replaceRegistration then
                     // The new registration reads the terminal cursor after local completion.
-                    Assert.That(boundary.EventCursor, Is.EqualTo merged.EventCursor)
+                    Assert.That(boundary.EventCursor, Is.EqualTo terminal)
 
                 Assert.That((replay ()).Result.ScannedThroughAcknowledged, Is.True)
 
-            Assert.That(announcements, Is.EquivalentTo [| if recovered then "through" else "merged" |])
+            Assert.That(announcements, Is.EquivalentTo [| if recovered || checkpoint then "through" else "merged" |])
             Assert.That(File.ReadAllText path, Is.EqualTo "later"))
 
     /// Creates a same-root coordinator outcome that acknowledges an event without materializing twice.

@@ -7411,10 +7411,16 @@ module Watch =
                         | Some _, None -> recoveredBoundary
                         | _ -> false
 
-                    if acknowledged && wakeStillCurrent () then
-                        pending <- None
+                    if acknowledged then
                         mergedCursor <- None
-                        announce ()
+
+                        if wakeStillCurrent () then
+                            pending <- None
+                            announce ()
+                        else
+                            // This interval may advance past the Save before the next registration.
+                            // The next complete replay can report it just like an already recorded Save.
+                            pending <- pending |> Option.map (fun (repo, branch, id, _) -> repo, branch, id, true)
 
                     return accepted
                 }
