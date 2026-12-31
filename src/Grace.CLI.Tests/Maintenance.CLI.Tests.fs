@@ -793,7 +793,7 @@ module MaintenanceCliTests =
     [<TestCase("maintenance update-index")>]
     [<TestCase("maintenance update-index --output Json")>]
     [<TestCase("maintenance update-index --output Silent")>]
-    [<TestCase("repository init --directory .")>]
+    [<TestCase("repository init")>]
     let ``incomplete scan stops before publishing or replacing local state`` (command: string) =
         let requests = ConcurrentQueue<string>()
 
@@ -828,6 +828,10 @@ module MaintenanceCliTests =
                 | _ -> run arguments
 
             Assert.That(code, Is.Not.Zero, stdout)
+
+            // Switch can log the locked path and then fail for a different reason. Require the read failure itself.
+            if command.StartsWith("branch switch ", StringComparison.Ordinal) then
+                Assert.That(stdout + stderr, Does.Contain("Error reading"))
 
             if not (command.EndsWith("Silent", StringComparison.Ordinal)) then
                 Assert.That(stdout + stderr, Does.Contain("edited.txt"))
