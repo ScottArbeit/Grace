@@ -1044,7 +1044,11 @@ module Diff =
             task {
                 try
                     return! WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
-                with ex when quietComparison parseResult ->
+                with
+                | :? IOException as ex ->
+                    reportComparisonError parseResult ex.Message
+                    return 1
+                | ex when quietComparison parseResult ->
                     reportComparisonError parseResult (ex.GetBaseException().Message)
                     return 1
             }
