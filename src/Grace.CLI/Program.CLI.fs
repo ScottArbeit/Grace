@@ -503,7 +503,9 @@ module GraceCommand =
                 output.Tokens
                 |> Seq.exists (fun token -> token.Value.Equals("Json", StringComparison.OrdinalIgnoreCase))
 
-        if ArgumentText.requestsJson options then
+        // The text check ignores case and works on malformed input, so it applies only to what the caller typed. The parser
+        // decides for a response file.
+        if ArgumentText.requestsJson typedArgs && ArgumentText.requestsJson options then
             RequestedJson
         elif isNull parseResult then
             TextErrors

@@ -686,6 +686,17 @@ module JsonOutputRequestTests =
         let args = [| "--bogus"; token |]
         Assert.That(GraceCommand.requestsJsonErrors args args (root.Parse(args)), Is.EqualTo(expected))
 
+    /// In a response file, only an output option that the parser accepts asks for JSON. Where names are case-sensitive, `--Output`
+    /// isn't one, so its error stays as text.
+    [<TestCase("--output", true)>]
+    [<TestCase("--Output", false)>]
+    let ``a response file asks for Json only through the parser`` (name: string) (expected: bool) =
+        let root, _ = syntheticRoot ()
+        let expanded = [| "--bogus"; name; "Json" |]
+        let parsed = root.Parse(expanded)
+        Assert.That(parsed.Errors, Is.Not.Empty)
+        Assert.That(GraceCommand.requestsJsonErrors [| "@arguments.rsp" |] expanded parsed, Is.EqualTo(expected))
+
     /// Text that the parser gave to another option isn't a request for JSON, but a real request beside it still counts.
     [<TestCase("-m -oJson", false)>]
     [<TestCase("-m -OJSON", false)>]
