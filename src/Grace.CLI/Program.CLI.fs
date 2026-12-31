@@ -1071,11 +1071,13 @@ module GraceCommand =
 
             let commandNames = lazy (commandOptions.Value |> Seq.collect namesOf |> Seq.toArray)
 
-            /// Checks if an option requires a value. When a command and the root declare the same name, the command's applies.
+            /// Checks if an option takes the next argument as its value even when that argument is an option's name. A
+            /// true/false option never does. When the command and the root declare the same name, this uses the command's
+            /// option, although the parser uses the root's before the command.
             let requiresValue name =
                 commandOptions.Value
                 |> List.tryFindBack (isNameOf name)
-                |> Option.map (fun option -> option.Arity.MinimumNumberOfValues > 0)
+                |> Option.map (fun option -> option.Arity.MinimumNumberOfValues > 0 && option.ValueType <> typeof<bool>)
 
             /// Checks if an argument ends with an option that still needs its value: `-m`, `--message=`, or `-fm` for `-f -m`.
             let awaitsValue (arg: string) =

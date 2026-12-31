@@ -513,6 +513,16 @@ module OptionNameCaseTests =
         Services.getValueByName<string> parseResult OptionName.Output
         |> should equal output
 
+    /// Verifies help still works in any case right after a true/false option. The parser never gives such an option the next
+    /// option's name as its value, even when a value is required. Each command is only parsed, never run.
+    [<TestCase("repository|delete|--force|--Help")>]
+    [<TestCase("maintenance|list-contents|--list-files|--Help")>]
+    let ``help after a true or false option works in any case`` (typed: string) =
+        let args = GraceCommand.normalizeArguments (typed.Split('|')) true
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(args)
+
+        Assert.That(parseResult.Action, Is.InstanceOf<System.CommandLine.Help.HelpAction>())
+
     /// Verifies every long option Grace declares still works in uppercase on the command that declares it.
     [<Test>]
     let ``every declared option name works in uppercase on its own command`` () =
