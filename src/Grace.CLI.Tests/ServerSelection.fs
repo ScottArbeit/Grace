@@ -47,6 +47,11 @@ module ServerSelection =
         stop.Cancel()
         server.GetAwaiter().GetResult()
 
+        // A connection can still be queued when the loop stops.
+        while listener.Pending() do
+            use _client = listener.AcceptTcpClient()
+            Interlocked.Increment contacts |> ignore
+
         Assert.That(contacts.Value, Is.Zero, $"A command contacted the server in graceconfig.json instead of GRACE_SERVER_URI. {failure}")
 
         if not (isNull failure) then
@@ -74,18 +79,21 @@ module ServerSelection =
         startInfo
 
     /// Starts an HttpListener on a free loopback port and returns it with its address. HttpListener can't bind port 0, so this
-    /// tries random ports until one binds, instead of choosing a port and releasing it first.
-    let rec startListener () =
-        let uri = $"http://127.0.0.1:{Random.Shared.Next(20000, 60000)}"
-        let listener = new HttpListener()
-        listener.Prefixes.Add(uri + "/")
+    /// tries up to 20 random ports until one binds, instead of choosing a port and releasing it first.
+    let startListener () =
+        let rec attempt remaining =
+            let uri = $"http://127.0.0.1:{Random.Shared.Next(20000, 60000)}"
+            let listener = new HttpListener()
+            listener.Prefixes.Add(uri + "/")
 
-        try
-            listener.Start()
-            listener, uri
-        with :? HttpListenerException ->
-            listener.Close()
-            startListener ()
+            try
+                listener.Start()
+                listener, uri
+            with :? HttpListenerException when remaining > 1 ->
+                listener.Close()
+                attempt (remaining - 1)
+
+        attempt 20
 
     /// Ends each SignalR JSON message.
     let private recordSeparator = "\u001e"
