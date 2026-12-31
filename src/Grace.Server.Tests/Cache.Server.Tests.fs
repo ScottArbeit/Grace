@@ -723,11 +723,9 @@ type CacheServerIntegrationTests() =
         Assert.That(hasPermitProperty disclosure, Is.True, "permit field")
 
     /// Verify the actual stored object independently of the CLI's gzip reader, which accepts a missing trailer.
-    [<Test>]
-    member _.StoredCliTextPassesGzipVerification() =
+    member private _.VerifyStoredCliText(id: Guid, expected: byte array) =
         task {
             let state = Option.get HostState
-            let id = Guid.NewGuid()
             let repositoryId = string id
             let root = Directory.CreateTempSubdirectory("grace-stored-gzip-").FullName
             let mutable keepRoot = false
@@ -743,7 +741,6 @@ type CacheServerIntegrationTests() =
                 saveConfigFile (Path.Combine(directory.FullName, Constants.GraceConfigFileName)) config
 
                 let name = "notes.txt"
-                let expected = Encoding.UTF8.GetBytes($"Stored text for {id:N}\n")
                 File.WriteAllBytes(Path.Combine(root, name), expected)
 
                 /// Keep CLI output out of the assertion, including any storage addresses.
@@ -805,6 +802,24 @@ type CacheServerIntegrationTests() =
                 if not keepRoot then
                     deleteTree root
         }
+
+    /// Check a small text file unique to this Repository.
+    [<Test>]
+    member this.StoredCliTextPassesGzipVerification() =
+        let id = Guid.NewGuid()
+        this.VerifyStoredCliText(id, Encoding.UTF8.GetBytes($"Stored text for {id:N}\n"))
+
+    /// Even an empty file must have a complete gzip stream in storage.
+    [<Test>]
+    member this.StoredCliEmptyTextPassesGzipVerification() = this.VerifyStoredCliText(Guid.NewGuid(), Array.empty<byte>)
+
+    /// Use seeded, varied text to span many DEFLATE blocks while staying below the default 1 MiB manifest threshold.
+    [<Test>]
+    member this.StoredCliMultiblockTextPassesGzipVerification() =
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 \n"
+        let random = Random(1680)
+        let expected = Array.init (512 * 1024 + 1) (fun _ -> byte (alphabet[random.Next(alphabet.Length)]))
+        this.VerifyStoredCliText(Guid.NewGuid(), expected)
 
     /// Proves the real `grace connect` gets a repository's files through a real Grace Cache process and Server: a cold
     /// connect fills the Cache with one ZIP download from object storage, a warm one reads none, and both write the
