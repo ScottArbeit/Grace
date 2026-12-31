@@ -224,7 +224,6 @@ module Storage =
                     match! readStringResponseWithLifecycle response correlationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) with
                     | Ok downloadUriReturnValue ->
                         let blobUriWithSasToken = downloadUriReturnValue.ReturnValue
-                        //logToConsole $"response.StatusCode: {response.StatusCode}; blobUriWithSasToken: {blobUriWithSasToken}"
 
                         let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, objectFileName)
 

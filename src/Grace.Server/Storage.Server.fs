@@ -2276,15 +2276,7 @@ module Storage =
                     let log = ApplicationContext.loggerFactory.CreateLogger("Storage.Server")
 
                     if log.IsEnabled(LogLevel.Debug) then
-                        let sb = stringBuilderPool.Get()
-
-                        try
-                            for kvp in uris do
-                                sb.AppendLine($"fileVersion: {kvp.Key}; uploadUri: {kvp.Value}") |> ignore
-
-                            log.LogDebug("In GetUploadUri(): Created {count} uri's for these files: {uploadUris}", uris.Count, sb.ToString())
-                        finally
-                            stringBuilderPool.Return(sb)
+                        log.LogDebug("Created {count} upload URIs for files: {relativePaths}", uris.Count, String.Join(", ", uris.Keys))
 
                     context.SetStatusCode StatusCodes.Status200OK
                     return! context.WriteJsonAsync uris
