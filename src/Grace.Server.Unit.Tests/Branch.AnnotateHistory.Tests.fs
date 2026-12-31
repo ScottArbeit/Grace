@@ -109,15 +109,24 @@ type BranchAnnotateHistoryTests() =
       TestCase("nested wide");
       TestCase("distributed");
       TestCase("changed path");
+      TestCase("deep");
+      TestCase("deep large");
       TestCase("large positive")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.AnnotateAcrossMissingTrees(scenario: string) = this.Annotate(true, None, scenario)
 
     /// Runs Annotate and retries failed requests with in-memory responses for all storage and permission checks.
     member private _.Annotate(foldersAreReadable: bool, failure: (int * string) option, scenario: string) =
-        let count = if scenario = "original" || scenario = "large positive" then 40 else 1000
+        let deep = scenario.StartsWith("deep", StringComparison.Ordinal)
+
+        let count =
+            if scenario = "original" || scenario = "large positive" || deep then
+                40
+            else
+                1000
+
         let ownerId, organizationId, repositoryId, branchId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
-        let annotatedPath = "src/app/file.txt"
+        let annotatedPath = if deep then "src/a/b/c/d/e/f/g/h/file.txt" else "src/app/file.txt"
 
         let repository =
             { RepositoryDto.Default with
@@ -198,6 +207,33 @@ type BranchAnnotateHistoryTests() =
 
                 let changingSiblings = List.toArray siblings
 
+                let deepChild =
+                    if deep then
+                        let mutable id = folder "src/a/b/c/d/e/f/g/h" [] [ store annotatedPath "a\nb\nc\n" ]
+
+                        for path in
+                            [
+                                "src/a/b/c/d/e/f/g"
+                                "src/a/b/c/d/e/f"
+                                "src/a/b/c/d/e"
+                                "src/a/b/c/d"
+                                "src/a/b/c"
+                                "src/a/b"
+                            ] do
+                            id <- folder path [ id ] []
+
+                        id
+                    else
+                        stable
+
+                let side =
+                    if scenario = "deep large" then
+                        [ folder "other" [ for i in 1..4100 -> folder $"other/{i}" [] [] ] [] ]
+                    else
+                        []
+
+                let mutable deepParent = folder "src" [ folder "src/a" [ deepChild ] [] ] []
+
                 for index in 0 .. count - 1 do
                     match index with
                     | 10 -> app <- folder "src/app" [] [ store annotatedPath "a\nB\n" ]
@@ -211,6 +247,11 @@ type BranchAnnotateHistoryTests() =
                     let root =
                         if scenario = "original" then
                             folder "." [ folder "src" [ neighbor; app ] [] ] []
+                        elif deep then
+                            if index % 2 = 0 then
+                                deepParent <- folder "src" [ folder "src/a" [ deepChild ] [] ] []
+
+                            folder "." (deepParent :: side) [ store "readme" $"{index}" ]
                         elif scenario = "nested wide" then
                             let other = folder "other" [ for i in 1..10 -> folder $"other/{i}" [] [] ] []
                             folder "." [ other; stable ] []
@@ -513,6 +554,7 @@ type BranchAnnotateHistoryTests() =
                             Assert.That(gets, Is.LessThanOrEqualTo 515)
                         elif
                             scenario = "wide"
+                            || deep
                             || scenario = "nested wide"
                             || scenario = "large positive"
                             || scenario = "distributed"

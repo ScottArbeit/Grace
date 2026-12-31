@@ -895,6 +895,14 @@ module Branch =
         let normalizedPath = normalizeAnnotationPath path
         let known = Dictionary<DirectoryVersionId, AnnotationSubtree>()
         let hints = Dictionary<DirectoryVersionId, bool>()
+        let hits = Dictionary<DirectoryVersionId, struct (Sha256Hash * Blake3Hash * FileVersion)>()
+
+        /// A positive path need not describe the siblings. Never use these entries to establish absence.
+        let saveHit (version: DirectoryVersion) file =
+            if hits.Count >= maxEntries then
+                hits.Clear()
+
+            hits[version.DirectoryVersionId] <- struct (version.Sha256Hash, version.Blake3Hash, file)
 
         /// A path prefix selects a child to probe. It never establishes absence.
         let isOnPath (version: DirectoryVersion) = normalizedPath.StartsWith($"{normalizeAnnotationPath version.RelativePath}/", StringComparison.Ordinal)
@@ -1060,6 +1068,53 @@ module Branch =
                     if visited.Count = listing.Length then
                         remember reference pending root |> ignore
 
+        /// Keep a deep path independently of the full-tree cache. Only follow unambiguous links to the selected file.
+        let rememberPath (reference: Reference.ReferenceDto) (listing: DirectoryVersion.DirectoryVersionDto array) (file: FileVersion) =
+            let pathNodes = Dictionary<DirectoryVersionId, DirectoryVersion>()
+            let mutable valid = reference.RepositoryId = repositoryDto.RepositoryId
+
+            for dto in listing do
+                let version = dto.DirectoryVersion
+
+                if version.DirectoryVersionId = reference.DirectoryId || isOnPath version then
+                    valid <-
+                        valid
+                        && version.RepositoryId = repositoryDto.RepositoryId
+                        && version.DirectoryVersionId <> DirectoryVersionId.Empty
+                        && pathNodes.Count < maxEntries
+                        && pathNodes.TryAdd(version.DirectoryVersionId, version)
+
+            let chain = ResizeArray<DirectoryVersion>()
+            let mutable id = reference.DirectoryId
+            let mutable found = false
+
+            while valid && not found do
+                match pathNodes.TryGetValue id with
+                | false, _ -> valid <- false
+                | true, version ->
+                    pathNodes.Remove id |> ignore
+                    chain.Add version
+
+                    if version.Files.Exists(fun entry -> obj.ReferenceEquals(entry, file)) then
+                        found <- true
+                    else
+                        match
+                            version.Directories
+                            |> Seq.filter pathNodes.ContainsKey
+                            |> Seq.truncate 2
+                            |> Seq.toList
+                        with
+                        | [ child ] -> id <- child
+                        | _ -> valid <- false
+
+            if
+                found
+                && chain[0].Sha256Hash = reference.Sha256Hash
+                && chain[0].Blake3Hash = reference.Blake3Hash
+            then
+                for version in chain do
+                    saveHit version file
+
         /// The listing decides match order and reports missing links on a miss, even if speculation failed.
         let findInListing (referenceDto: Reference.ReferenceDto) =
             task {
@@ -1077,6 +1132,21 @@ module Branch =
                 try
                     updateHints referenceDto listing
                     rememberListing referenceDto listing
+
+                    match file with
+                    | Some selected when
+                        listing
+                        |> Seq.collect (fun dto -> dto.DirectoryVersion.Files)
+                        |> Seq.filter isAtPath
+                        |> Seq.truncate 2
+                        |> Seq.length
+                            =
+                            1
+                        ->
+                        match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete referenceDto.DirectoryId listing correlationId with
+                        | Ok _ -> rememberPath referenceDto listing selected
+                        | Error _ -> ()
+                    | _ -> ()
                 with _ ->
                     cancellationToken.ThrowIfCancellationRequested()
                     readsDirectoryVersions <- false
@@ -1100,7 +1170,8 @@ module Branch =
 
                     match fetched.TryGetValue id with
                     | true, version -> return Some version
-                    | _ when attempts >= readLimit || id = DirectoryVersionId.Empty ->
+                    | _ when attempts >= readLimit -> return None
+                    | _ when id = DirectoryVersionId.Empty ->
                         uncertain <- true
                         return None
                     | _ ->
@@ -1138,6 +1209,13 @@ module Branch =
                         match! read id with
                         | None -> return None
                         | Some version when id <> reference.DirectoryId && not (isOnPath version) -> return None
+                        | Some version when
+                            (match hits.TryGetValue id with
+                             | true, struct (sha, blake, _) -> sha = version.Sha256Hash && blake = version.Blake3Hash
+                             | _ -> false)
+                            ->
+                            let struct (_, _, file) = hits[id]
+                            return Some file
                         | Some version ->
                             match version.Files |> Seq.filter isAtPath |> Seq.truncate 2 |> Seq.toList with
                             | [ file ] -> return Some file
@@ -1222,6 +1300,9 @@ module Branch =
 
                     match file with
                     | Some file ->
+                        for id in visited do
+                            saveHit fetched[id] file
+
                         extraReadsLeft <- maxExtraRequests
                         return Some(Some file)
                     | None ->
