@@ -5,6 +5,7 @@ open Grace.Types.Library
 open System
 open System.Collections.Concurrent
 open System.Collections.Immutable
+open System.IO
 open System.Threading
 open System.Threading.Tasks
 
@@ -25,9 +26,7 @@ module internal LibraryWatch =
         if consecutiveFailures <= 0 then
             TimeSpan.Zero
         else
-            let seconds =
-                5.0
-                * Math.Pow(2.0, float (min (consecutiveFailures - 1) 10))
+            let seconds = 5.0 * Math.Pow(2.0, float (min (consecutiveFailures - 1) 10))
 
             TimeSpan.FromSeconds(min seconds 300.0)
 
@@ -48,8 +47,7 @@ module internal LibraryWatch =
 
                     try
                         do! register ()
-                    with
-                    | ex ->
+                    with ex ->
                         Interlocked.Exchange(&registered, 0) |> ignore
                         return raise ex
             }
@@ -133,17 +131,28 @@ module internal LibraryWatch =
             LockAttempts = 0
             NextCatalogRefresh = now + catalogInterval
             CatalogFailures = 0
-            MayHaveFailures =
-                Set.ofList [ SyncFailureSource.Watch
-                             SyncFailureSource.Catalog ]
+            MayHaveFailures = Set.ofList [ SyncFailureSource.Watch; SyncFailureSource.Catalog ]
         }
 
-    /// Leave locked observations queued for classification on the next attempt. Another path can still wake sync.
-    let hasNewObservation (pending: ConcurrentDictionary<string, unit>) (state: State) =
+    /// A Changed callback or a retry must not overwrite a queued create, delete or rename.
+    let observe (pending: ConcurrentDictionary<string, WatcherChangeTypes>) change path =
+        if change = WatcherChangeTypes.Changed then
+            pending.TryAdd(path, change) |> ignore
+        else
+            pending[path] <- change
+
+    /// Creating a locked file can also change its immediate parent. Leave both queued until the retry.
+    /// A different edit or a change to an entry's name or existence still needs a scan now.
+    let hasNewObservation (pending: ConcurrentDictionary<string, WatcherChangeTypes>) (state: State) =
+        let waiting (path: string) =
+            state.LockedPaths.Contains path
+            || state.LockedPaths
+               |> Seq.exists (fun locked -> StringComparer.OrdinalIgnoreCase.Equals(Path.GetDirectoryName(locked), path))
+
         not pending.IsEmpty
         && (state.LockedPaths.IsEmpty
             || pending
-               |> Seq.exists (fun entry -> not (state.LockedPaths.Contains entry.Key)))
+               |> Seq.exists (fun entry -> entry.Value <> WatcherChangeTypes.Changed || not (waiting entry.Key)))
 
     /// Start the delay at completion. New locks start at five seconds and ordinary progress resets the delay.
     let private afterRun (now: DateTime) (locked: string list) (state: State) =
@@ -158,9 +167,7 @@ module internal LibraryWatch =
         { state with SyncFailures = 0; LockedPaths = paths; LockAttempts = attempts; NextSync = now + delay }
 
     /// Reports whether an exception means Watch itself is stopping, which is the only thing allowed to propagate.
-    let private isStopping (cancellationToken: CancellationToken) (ex: exn) =
-        ex :? OperationCanceledException
-        && cancellationToken.IsCancellationRequested
+    let private isStopping (cancellationToken: CancellationToken) (ex: exn) = ex :? OperationCanceledException && cancellationToken.IsCancellationRequested
 
     /// Records a failure that the failing step didn't record itself, then logs it. Never throws.
     let private reportFailure (ports: Ports) source (tickStartTicks: int64) (ex: exn) =
@@ -180,8 +187,8 @@ module internal LibraryWatch =
                 |> Option.defaultValue ""
 
             ports.Log $"Library sync failed: {failure.Message}{path} Next step: {failure.NextStep}"
-        with
-        | recordingFailure -> ports.Log $"Library sync failed: {ex.Message} (Grace couldn't record this for status: {recordingFailure.Message})"
+        with recordingFailure ->
+            ports.Log $"Library sync failed: {ex.Message} (Grace couldn't record this for status: {recordingFailure.Message})"
 
     /// Clears a recorded failure after a success of the same kind, if one might be recorded. Never throws.
     let private clearIfNeeded (ports: Ports) source (state: State) =
@@ -189,8 +196,7 @@ module internal LibraryWatch =
             try
                 ports.ClearFailure source
                 { state with MayHaveFailures = state.MayHaveFailures.Remove source }
-            with
-            | ex ->
+            with ex ->
                 ports.Log $"Grace couldn't clear a resolved Library failure from status: {ex.Message}"
                 state
         else
@@ -201,11 +207,7 @@ module internal LibraryWatch =
         task {
             let now = ports.Now()
 
-            let tickStartTicks =
-                NodaTime
-                    .Instant
-                    .FromDateTimeUtc(now.ToUniversalTime())
-                    .ToUnixTimeTicks()
+            let tickStartTicks = NodaTime.Instant.FromDateTimeUtc(now.ToUniversalTime()).ToUnixTimeTicks()
 
             let mutable state = state
 
@@ -213,9 +215,7 @@ module internal LibraryWatch =
             // A thrown failure delays all sync work. A lock delays only a retry of the same files.
             let waitingForLocks = state.LockAttempts > 0 && not (observed || woke)
 
-            let inBackoff =
-                (state.SyncFailures > 0 || waitingForLocks)
-                && now < state.NextSync
+            let inBackoff = (state.SyncFailures > 0 || waitingForLocks) && now < state.NextSync
 
             if not inBackoff then
                 // Watch's own steps. Their failures are recorded as Watch failures and cleared when the steps next succeed.
@@ -244,8 +244,7 @@ module internal LibraryWatch =
                     else
                         // A paused or disabled copy has nothing to retry.
                         state <- clearIfNeeded ports SyncFailureSource.Watch { state with SyncFailures = 0; LockedPaths = noLocks; LockAttempts = 0 }
-                with
-                | ex when not (isStopping cancellationToken ex) ->
+                with ex when not (isStopping cancellationToken ex) ->
                     reportFailure ports SyncFailureSource.Watch tickStartTicks ex
                     let failures = state.SyncFailures + 1
 
@@ -261,8 +260,7 @@ module internal LibraryWatch =
                     try
                         let! locked = ports.Run()
                         state <- afterRun (ports.Now()) locked state
-                    with
-                    | ex when not (isStopping cancellationToken ex) ->
+                    with ex when not (isStopping cancellationToken ex) ->
                         reportFailure ports SyncFailureSource.Sync tickStartTicks ex
                         let failures = state.SyncFailures + 1
                         // The backoff starts when the failed attempt ends, so a slow failure still gets its full rest.
@@ -281,8 +279,7 @@ module internal LibraryWatch =
                             ports
                             SyncFailureSource.Catalog
                             { state with Catalog = catalog; CatalogFailures = 0; NextCatalogRefresh = ports.Now() + catalogInterval }
-                with
-                | ex when not (isStopping cancellationToken ex) ->
+                with ex when not (isStopping cancellationToken ex) ->
                     let failure =
                         { LibrarySynchronization.describeFailure SyncFailureSource.Catalog None None ex with
                             NextStep = "Grace Watch keeps using the last Library catalog it read and retries automatically."
@@ -291,8 +288,7 @@ module internal LibraryWatch =
                     try
                         ports.RecordFailure failure
                         ports.Log $"Library catalog read failed: {failure.Message} Next step: {failure.NextStep}"
-                    with
-                    | recordingFailure ->
+                    with recordingFailure ->
                         ports.Log $"Library catalog read failed: {ex.Message} (Grace couldn't record this for status: {recordingFailure.Message})"
 
                     let failures = state.CatalogFailures + 1

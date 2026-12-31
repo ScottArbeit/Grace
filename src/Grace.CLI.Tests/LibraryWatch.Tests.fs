@@ -17,11 +17,11 @@ open System.Threading.Tasks
 module LibraryLockRetryTests =
 
     /// Release the file without another observation, or keep it locked through a reconnect at the maximum delay.
-    let private simulate observed editDuration incompletePull reconnect =
+    let private simulate observed editDuration incompletePull reconnect parentEvents =
         task {
             let start = DateTime.UnixEpoch
             let catalog = LibraryCatalogDto.CreateInitial(Guid.Empty, NodaTime.Instant.FromUnixTimeTicks(0L), "watch")
-            let pending = Collections.Concurrent.ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
+            let pending = Collections.Concurrent.ConcurrentDictionary<string, WatcherChangeTypes>(StringComparer.OrdinalIgnoreCase)
             let calls = List<int>()
             let classifiedEdits = List<int>()
             let registrations = List<int>()
@@ -31,7 +31,7 @@ module LibraryLockRetryTests =
             let mutable catchingUp = true
 
             if observed then
-                pending["Library/HELD.txt"] <- ()
+                pending["Library/HELD.txt"] <- WatcherChangeTypes.Changed
 
             let registration =
                 LibraryWatch.Registration(
@@ -66,6 +66,8 @@ module LibraryLockRetryTests =
                     EnsureRegistered = registration.EnsureRegistered
                     Classify =
                         fun () ->
+                            pending.TryRemove("Library") |> ignore
+
                             if not locked then
                                 pending.TryRemove("Library/held.txt") |> ignore
 
@@ -100,8 +102,12 @@ module LibraryLockRetryTests =
                 if second = 18 && not reconnect then
                     locked <- false
 
+                if second = 1 then
+                    for change in parentEvents do
+                        LibraryWatch.observe pending change "LIBRARY"
+
                 if second = 7 && Option.isSome editDuration then
-                    pending["Library/other.txt"] <- ()
+                    pending["Library/other.txt"] <- WatcherChangeTypes.Changed
 
                 if reconnect && second = 316 then
                     registration.Reconnected()
@@ -121,12 +127,20 @@ module LibraryLockRetryTests =
             return calls, registrations
         }
 
-    /// A requeued observation and catchingUp must both respect the delay. Success restores ordinary pulls.
+    /// A Changed callback for the immediate parent at second one must not shorten the first retry delay.
     [<TestCase(false); TestCase(true)>]
     let ``a persistent lock spaces syncs until the file becomes readable`` observed =
         task {
-            let! calls, _ = simulate observed None false false
+            let! calls, _ = simulate observed None false false [ WatcherChangeTypes.Changed ]
             Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35 ]))
+        }
+
+    /// A parent rename, creation or deletion still wakes Watch even if a Changed callback arrives last.
+    [<TestCase(WatcherChangeTypes.Created); TestCase(WatcherChangeTypes.Deleted); TestCase(WatcherChangeTypes.Renamed)>]
+    let ``a parent entry change interrupts the retry delay`` change =
+        task {
+            let! calls, _ = simulate true None false false [ WatcherChangeTypes.Changed; change; WatcherChangeTypes.Changed ]
+            Assert.That(calls, Is.EqualTo([ 0; 1; 11; 31 ]))
         }
 
     /// A deferred name needs another capture even if a different file is still locked.
@@ -140,7 +154,7 @@ module LibraryLockRetryTests =
     [<Test>]
     let ``a lock never delays a different edit or the next page`` () =
         task {
-            let! calls, _ = simulate true (Some 0) true false
+            let! calls, _ = simulate true (Some 0) true false [ WatcherChangeTypes.Changed ]
             Assert.That(calls |> Seq.take 4, Is.EqualTo([ 0; 1; 6; 7 ]))
         }
 
@@ -148,7 +162,7 @@ module LibraryLockRetryTests =
     [<Test>]
     let ``a slow unrelated edit gets one run before the locked file retries`` () =
         task {
-            let! calls, _ = simulate true (Some 10) false false
+            let! calls, _ = simulate true (Some 10) false false [ WatcherChangeTypes.Changed ]
             Assert.That(calls, Is.EqualTo([ 0; 5; 7; 37 ]))
         }
 
@@ -156,7 +170,7 @@ module LibraryLockRetryTests =
     [<Test>]
     let ``reconnect wakes registration once during a five minute lock delay`` () =
         task {
-            let! calls, registrations = simulate true None false true
+            let! calls, registrations = simulate true None false true []
             Assert.That(registrations, Is.EqualTo([ 0; 316 ]))
             Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35; 75; 155; 315; 316; 616 ]))
         }
@@ -352,7 +366,7 @@ module LibraryWatchTests =
             let! configuration, startup = workingCopy "enabled"
             let calls = Calls()
             let mutable now = DateTime.UnixEpoch
-            let pending = Collections.Concurrent.ConcurrentDictionary<string, unit>()
+            let pending = Collections.Concurrent.ConcurrentDictionary<string, WatcherChangeTypes>()
             let timer = ports configuration (fun () -> now) calls (fun () -> Task.FromResult startup) (fun () -> Task.CompletedTask)
             let! idle = LibraryWatch.tick timer CancellationToken.None false false (LibraryWatch.initialState now startup)
 
@@ -360,7 +374,7 @@ module LibraryWatchTests =
                 { timer with
                     ReadStatus =
                         fun () ->
-                            pending["Library/edit.txt"] <- ()
+                            pending["Library/edit.txt"] <- WatcherChangeTypes.Changed
                             timer.ReadStatus()
                     Classify =
                         fun () ->
@@ -446,9 +460,9 @@ module LibraryWatchTests =
             File.WriteAllText(other, "readable edit")
             let calls = Calls()
             let now = DateTime.UtcNow
-            let observations = Collections.Concurrent.ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
-            observations[path] <- ()
-            observations[other] <- ()
+            let observations = Collections.Concurrent.ConcurrentDictionary<string, WatcherChangeTypes>(StringComparer.OrdinalIgnoreCase)
+            observations[path] <- WatcherChangeTypes.Changed
+            observations[other] <- WatcherChangeTypes.Changed
 
             /// Drain the actual Watch queue before each sync.
             let classify () = Watch.classifyLibraryObservations configuration observations CancellationToken.None :> Task

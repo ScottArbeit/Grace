@@ -311,18 +311,18 @@ module Watch =
     let mutable private activeWatchIgnoreSnapshot: WatchIgnoreSnapshot option = None
 
     /// Coalesces advisory Library callbacks until the existing timer can classify their terminal echoes.
-    let private libraryObservedPaths = ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
+    let private libraryObservedPaths = ConcurrentDictionary<string, WatcherChangeTypes>(StringComparer.OrdinalIgnoreCase)
 
     /// Reads queued Library callbacks without draining them during handler tests.
     let internal libraryObservedPathsForWatchTests () = libraryObservedPaths.Keys |> Seq.toArray
 
     /// Requeues locked paths for the next attempt. Other failures keep the whole batch for the existing retry.
-    let internal classifyLibraryObservations configuration (pending: ConcurrentDictionary<string, unit>) cancellationToken =
+    let internal classifyLibraryObservations configuration (pending: ConcurrentDictionary<string, WatcherChangeTypes>) cancellationToken =
         task {
             let observations = pending.Keys |> Seq.toArray
 
             /// Coalesce retries with any new observation of the same path.
-            let retry path = pending[path] <- ()
+            let retry path = LibraryWatch.observe pending WatcherChangeTypes.Changed path
 
             observations |> Array.iter (fun path -> pending.TryRemove(path) |> ignore)
 
@@ -8259,11 +8259,18 @@ module Watch =
                 signalRBranchSubscriptionRefreshSemaphore.Release() |> ignore
         }
 
+    /// Preserve entry changes when the fallback classifier discovers a Library after the first routing check.
+    let private libraryChange =
+        function
+        | Changed -> WatcherChangeTypes.Changed
+        | CreatedOrChanged -> WatcherChangeTypes.Created
+        | Deleted -> WatcherChangeTypes.Deleted
+
     /// Admits one raw callback only after the shared classifier selects its complete side-effect boundary.
     let private admitRawLocalObservation fallbackKind fullPath seenAt =
         match classifyRawLocalObservation fallbackKind fullPath with
         | LocalStateArtifact -> recordLocalStatusRevisionCheckObservation ()
-        | Library -> libraryObservedPaths[fullPath] <- ()
+        | Library -> LibraryWatch.observe libraryObservedPaths (libraryChange fallbackKind) fullPath
         | GraceInternal
         | Ignored -> ()
         | Eligible when isLocalObservationCandidateSchedulingActive () -> acceptLocalObservationCandidate fallbackKind fullPath seenAt
@@ -8271,13 +8278,13 @@ module Watch =
         | Eligible -> ()
 
     /// Check Library ownership from the active snapshot without reading tracked delete evidence during an update.
-    let private tryQueueLibraryObservation fullPath =
+    let private tryQueueLibraryObservation change fullPath =
         match activeWatchIgnoreSnapshot with
         | Some snapshot when not (Array.isEmpty snapshot.Libraries) ->
             let input = repositoryPathClassifierInputForWatch snapshot
 
             if classifyRepositoryPath input RepositoryPathKind.RemovalReconciliationPath fullPath = Library then
-                libraryObservedPaths[fullPath] <- ()
+                LibraryWatch.observe libraryObservedPaths change fullPath
                 true
             else
                 false
@@ -8286,7 +8293,7 @@ module Watch =
     /// Library edits still need capture while Watch suspends version-controlled work.
     let private observeFilesystemPath kind fullPath =
         if
-            not (tryQueueLibraryObservation fullPath)
+            not (tryQueueLibraryObservation (libraryChange kind) fullPath)
             && canCaptureFilesystemObservation ()
             && updateNotInProgress ()
         then
@@ -8332,8 +8339,8 @@ module Watch =
 
     /// A rename can cross a Library root. Keep one capture decision and timestamp for the ordinary paths.
     let OnRenamed (args: RenamedEventArgs) =
-        let oldLibrary = tryQueueLibraryObservation args.OldFullPath
-        let newLibrary = tryQueueLibraryObservation args.FullPath
+        let oldLibrary = tryQueueLibraryObservation WatcherChangeTypes.Renamed args.OldFullPath
+        let newLibrary = tryQueueLibraryObservation WatcherChangeTypes.Renamed args.FullPath
 
         if
             not (oldLibrary && newLibrary)
