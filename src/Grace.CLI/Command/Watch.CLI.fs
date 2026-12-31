@@ -234,6 +234,28 @@ module Watch =
                                 | _ -> false)
             }
 
+        /// A reply can have been captured before this copy finished a later Save. Use local publication
+        /// order only to defer that reply, never to infer a server cursor or acknowledge a missing event.
+        member _.HasLaterLocalRoot(payload: CurrentBranchReferenceNotification, status: GraceStatus) =
+            lock ledgerLock (fun () ->
+                pruneExpired (utcNow ())
+                let mutable after = false
+
+                insertionOrder
+                |> Seq.exists (fun token ->
+                    let entry = entries[token]
+
+                    if after then
+                        entry.ReferenceId.IsSome
+                        && entry.Identity.RepositoryId = payload.RepositoryId
+                        && entry.Identity.BranchId = payload.BranchId
+                        && entry.Identity.DirectoryId = status.RootDirectoryId
+                        && entry.Identity.Sha256Hash = status.RootDirectorySha256Hash
+                        && entry.Identity.Blake3Hash = status.RootDirectoryBlake3Hash
+                    else
+                        after <- completedReferenceMatchesPayload entry payload
+                        false))
+
         /// Discards all process-local evidence and releases notifications waiting on incomplete saves.
         member _.Clear() =
             lock ledgerLock (fun () ->
@@ -6766,8 +6788,6 @@ module Watch =
         | WaitingForSafePoint = 4
         /// Watch could not trust local IPC/status authority even after degraded resync revalidation.
         | WaitingForDegradedResync = 5
-        /// The exact completed Reference was emitted by this Watch process and never entered coordinator work.
-        | LocalSelfEchoConsumed = 6
 
     /// Carries the terminal coordinator result for one exact same-branch Reference notification.
     type internal CurrentBranchMaterializationCoordinatorOutcome =
@@ -6980,6 +7000,7 @@ module Watch =
 
     /// Processes one exact same-branch Reference notification behind the serialized materialization lane.
     let private processCurrentBranchMaterializationNotification
+        sameRootOnly
         (clients: CurrentBranchMaterializationCoordinatorClients)
         (payload: CurrentBranchReferenceNotification)
         =
@@ -6987,7 +7008,8 @@ module Watch =
             let current = Current()
 
             let shouldApplyDecision reason =
-                reason = LatestCurrentBranchReferenceDecisionReason.RemoteMaterializationRequired
+                (not sameRootOnly
+                 && reason = LatestCurrentBranchReferenceDecisionReason.RemoteMaterializationRequired)
                 || reason = LatestCurrentBranchReferenceDecisionReason.SameRoot
 
             let outcome reason decision = { ReferenceId = payload.ReferenceId; Reason = reason; Decision = Some decision }
@@ -7139,40 +7161,22 @@ module Watch =
 
     /// Serializes current-branch materialization so queued References revalidate only when they own the lane.
     let private runCurrentBranchMaterializationCoordinator
+        sameRootOnly
         (clients: CurrentBranchMaterializationCoordinatorClients)
         (payload: CurrentBranchReferenceNotification)
         =
         task {
-            let! completedLocalSave = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
             do! currentBranchMaterializationCoordinatorLane.WaitAsync()
 
             try
-                // An earlier replay event may have replaced the root since this process completed the Save.
-                let localStatus = graceStatus
+                let! outcome = processCurrentBranchMaterializationNotification sameRootOnly clients payload
 
-                if
-                    completedLocalSave
-                    && localStatus.RootDirectoryId = payload.DirectoryId
-                    && localStatus.RootDirectorySha256Hash = payload.Sha256Hash
-                    && localStatus.RootDirectoryBlake3Hash = payload.Blake3Hash
-                then
-                    retireCurrentBranchWaitTransition payload
+                match outcome.Reason with
+                | CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
+                | CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForDegradedResync -> ()
+                | _ -> retireCurrentBranchWaitTransition payload
 
-                    return
-                        {
-                            ReferenceId = payload.ReferenceId
-                            Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed
-                            Decision = None
-                        }
-                else
-                    let! outcome = processCurrentBranchMaterializationNotification clients payload
-
-                    match outcome.Reason with
-                    | CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
-                    | CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForDegradedResync -> ()
-                    | _ -> retireCurrentBranchWaitTransition payload
-
-                    return outcome
+                return outcome
             finally
                 currentBranchMaterializationCoordinatorLane.Release() |> ignore
         }
@@ -7200,7 +7204,7 @@ module Watch =
             ReadBoundary: unit -> Task<ReferenceMaterializationBoundaryDto option>
             ResolveMissingBoundary: CancellationToken -> Task<ReferenceMaterializationBoundaryDto option>
             Replay: ReferenceMaterializationBoundaryDto -> Task<Result<GraceReturnValue<ReferenceReplayDto>, GraceError>>
-            ProcessReference: CurrentBranchReferenceNotification -> string -> Task<CurrentBranchMaterializationCoordinatorOutcome>
+            ProcessReference: bool -> CurrentBranchReferenceNotification -> string -> Task<CurrentBranchMaterializationCoordinatorOutcome>
             AcknowledgeCursor:
                 ReferenceMaterializationBoundaryDto
                     -> CurrentBranchReferenceNotification option
@@ -7212,13 +7216,54 @@ module Watch =
     /// Reports whether the coordinator outcome permits the matching eligible event cursor to advance.
     let private currentBranchReplayEventReachedTerminalAcknowledgement (outcome: CurrentBranchMaterializationCoordinatorOutcome) =
         match outcome.Reason, outcome.Decision with
-        | CurrentBranchMaterializationCoordinatorOutcomeReason.Applied, _
-        | CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed, _ -> true
+        | CurrentBranchMaterializationCoordinatorOutcomeReason.Applied, _ -> true
         | CurrentBranchMaterializationCoordinatorOutcomeReason.LatestEligibleReferenceRejected, Some decision when
             decision.Reason = LatestCurrentBranchReferenceDecisionReason.SameRoot
             ->
             true
         | _ -> false
+
+    /// A completed Watch Save already applied its status locally. Only a consecutive run of such events
+    /// ending at the current root can share one same-root update. Never cross another writer's event.
+    let private completedLocalSavePrefix (boundary: ReferenceMaterializationBoundaryDto) (events: ReferenceReplayEventDto array) =
+        task {
+            let mutable index = 0
+            let mutable matched = 0
+            let mutable local = true
+
+            while local && index < events.Length && matched = 0 do
+                let entry = events[index]
+                let payload = entry.Reference
+
+                if
+                    String.IsNullOrWhiteSpace entry.EventCursor
+                    || payload.ReferenceType <> ReferenceType.Save
+                    || (currentBranchReferenceProtocolValidationDecision boundary.RepositoryId boundary.BranchId payload).IsSome
+                then
+                    local <- false
+                else
+                    let! completed = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+                    local <- completed
+                    let status = graceStatus
+
+                    if
+                        completed
+                        && status.RootDirectoryId = payload.DirectoryId
+                        && status.RootDirectorySha256Hash = payload.Sha256Hash
+                        && status.RootDirectoryBlake3Hash = payload.Blake3Hash
+                    then
+                        matched <- index + 1
+
+                index <- index + 1
+
+            let superseded =
+                local
+                && matched = 0
+                && index > 0
+                && localCurrentBranchReferenceEchoLedger.HasLaterLocalRoot(events[index - 1].Reference, graceStatus)
+
+            return matched, superseded
+        }
 
     /// Replays one immutable server interval sequentially and advances only terminally acknowledged opaque cursors. A
     /// wake that is no longer current once it holds the replay gate, or after it reads its boundary, replays nothing.
@@ -7290,9 +7335,10 @@ module Watch =
                                     }
                             else
                                 let mutable currentBoundary = initialBoundary
-                                let mutable eventIndex = 0
+                                let! localCount, superseded = completedLocalSavePrefix initialBoundary replay.Events
+                                let mutable eventIndex = max 0 (localCount - 1)
                                 let mutable acknowledgedEventCount = 0
-                                let mutable responseIntervalOpen = true
+                                let mutable responseIntervalOpen = not superseded
 
                                 while responseIntervalOpen && eventIndex < replay.Events.Length do
                                     cancellationToken.ThrowIfCancellationRequested()
@@ -7301,14 +7347,14 @@ module Watch =
                                     if String.IsNullOrWhiteSpace replayEvent.EventCursor then
                                         responseIntervalOpen <- false
                                     else
-                                        let! outcome = clients.ProcessReference replayEvent.Reference replayEvent.EventCursor
+                                        let! outcome = clients.ProcessReference (eventIndex < localCount) replayEvent.Reference replayEvent.EventCursor
 
                                         if currentBranchReplayEventReachedTerminalAcknowledgement outcome then
                                             let! acceptedBoundary =
                                                 clients.AcknowledgeCursor currentBoundary (Some replayEvent.Reference) replayEvent.EventCursor cancellationToken
 
                                             currentBoundary <- acceptedBoundary
-                                            acknowledgedEventCount <- acknowledgedEventCount + 1
+                                            acknowledgedEventCount <- eventIndex + 1
                                             eventIndex <- eventIndex + 1
                                         else
                                             responseIntervalOpen <- false
@@ -7912,8 +7958,9 @@ module Watch =
 
                                     Grace.SDK.Branch.ReplayReferenceEvents parameters
                         ProcessReference =
-                            fun payload eventCursor ->
+                            fun sameRootOnly payload eventCursor ->
                                 runCurrentBranchMaterializationCoordinator
+                                    sameRootOnly
                                     {
                                         InspectLocalStatus = inspectGraceWatchStatus
                                         RequestDegradedResync = requestGraceWatchExplicitResync
@@ -7993,11 +8040,12 @@ module Watch =
     let internal currentBranchReferenceNotificationTargetsCurrentBranchForWatchTests payload = currentBranchReferenceNotificationTargetsCurrentBranch payload
 
     /// Exposes the active cursor-backed materialization coordinator to focused Watch replay tests.
-    let internal processCurrentBranchReferenceReplayWithClientsForWatchTests inspectLocalStatus requestDegradedResync applyReference payload =
+    let internal processReplayWithRootCheckForWatchTests sameRootOnly inspectLocalStatus requestDegradedResync applyReference payload =
         task {
             if currentBranchReferenceNotificationTargetsCurrentBranch payload then
                 let! outcome =
                     runCurrentBranchMaterializationCoordinator
+                        sameRootOnly
                         { InspectLocalStatus = inspectLocalStatus; RequestDegradedResync = requestDegradedResync; ApplyReference = applyReference }
                         payload
 
@@ -8005,6 +8053,9 @@ module Watch =
             else
                 return None
         }
+
+    /// Exercises ordinary remote replay without requiring a same-root acknowledgement.
+    let internal processCurrentBranchReferenceReplayWithClientsForWatchTests = processReplayWithRootCheckForWatchTests false
 
     /// How many times one registration runs again because the hub connection changed under it.
     let private maxSignalRRegistrationRestarts = 3

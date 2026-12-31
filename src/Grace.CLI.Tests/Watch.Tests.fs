@@ -20841,9 +20841,9 @@ module WatchTests =
 
         handles |> should haveLength 3
 
-    /// Suppress a completed local Save only while Watch still has its exact root.
+    /// Dirty work still blocks replay of a local Save after another event changes the root.
     [<Test; Category("CurrentBranchSelfReferenceEcho"); Category("CurrentBranchReferenceReplay")>]
-    let ``replay consumes a local Save only while its root is current`` () =
+    let ``replay waits for dirty work after another event replaces a local Save`` () =
         withTempRepo (fun root ->
             Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ()
 
@@ -20863,26 +20863,6 @@ module WatchTests =
                 Watch.setGraceStatusForWatchTests savedStatus
                 let intent = Watch.recordLocalCurrentBranchReferenceIntentForWatchTests payload
                 Watch.completeLocalCurrentBranchReferenceIntentForWatchTests intent payload.ReferenceId
-                let mutable coordinatorCalls = 0
-
-                let unexpected name =
-                    coordinatorCalls <- coordinatorCalls + 1
-                    Task.FromException<'T>(InvalidOperationException($"Exact replay self echo reached {name}."))
-
-                let outcome =
-                    (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests
-                        (fun () -> unexpected "local-status inspection")
-                        (fun _ -> coordinatorCalls <- coordinatorCalls + 1)
-                        (fun _ _ -> unexpected "materialization apply")
-                        payload)
-                        .GetAwaiter()
-                        .GetResult()
-
-                outcome.Value.Reason
-                |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed
-
-                coordinatorCalls |> should equal 0
-
                 // An earlier event has since replaced the root, but the same Save is still in the ledger.
                 let previous = liveWatchStatus (Guid.NewGuid())
 
@@ -20910,7 +20890,7 @@ module WatchTests =
                     (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests
                         (fun () -> Task.FromResult(inspection))
                         (fun _ -> Assert.Fail("Dirty status must not request resync."))
-                        (fun _ _ -> unexpected "materialization while dirty")
+                        (fun _ _ -> failwith "materialization while dirty")
                         payload)
                         .GetAwaiter()
                         .GetResult()
@@ -24011,6 +23991,174 @@ module WatchTests =
             }
             "cursor-replay-test"
 
+    /// Replay must not restore a previous local Save over a later completed one while the cursor catches up.
+    [<TestCase(false); TestCase(true); Category("CurrentBranchCursorReplay")>]
+    let ``Watch acknowledges completed local Saves without rolling back the bulk addition`` (includeEarlier: bool) =
+        withTempRepo (fun root ->
+            let current = Current()
+            let token = CancellationToken.None
+            use gate = new SemaphoreSlim(1, 1)
+            Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
+            writeLiveWatchStatusFile () |> ignore
+            let empty = Services.readGraceStatusFile().Result
+            let bulk = Directory.CreateDirectory(Path.Combine(root, "bulk"))
+            let paths = Array.init 200 (fun i -> Path.Combine(bulk.FullName, $"{i:D3}.txt"))
+            paths |> Array.iteri (fun i path -> File.WriteAllText(path, string i))
+            let changes = (Services.scanForDifferences empty).Result
+            let saved, _ = (Services.getNewGraceStatusAndDirectoryVersions empty changes).Result
+            Services.writeGraceStatusFile(saved).GetAwaiter().GetResult()
+            Watch.setGraceStatusForWatchTests saved
+
+            Services.updateGraceWatchInterprocessFile saved None
+            |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+            /// Complete a fabricated Save at the same point where Watch has committed its local status.
+            let completed cursor (status: GraceStatus) =
+                let payload =
+                    { localSelfReferenceNotification current.RepositoryId current.BranchId cursor with
+                        DirectoryId = status.RootDirectoryId
+                        Sha256Hash = status.RootDirectorySha256Hash
+                        Blake3Hash = status.RootDirectoryBlake3Hash
+                    }
+
+                let intent = Watch.recordLocalCurrentBranchReferenceIntentForWatchTests payload
+                Watch.completeLocalCurrentBranchReferenceIntentForWatchTests intent payload.ReferenceId
+                { ReferenceReplayEventDto.Default with EventCursor = cursor; Reference = payload }
+
+            let events =
+                [|
+                    if includeEarlier then
+                        completed "empty" empty
+                    completed "bulk" saved
+                |]
+
+            /// Run the actual update and acknowledgement. No remote bytes should be needed for this local history.
+            let processReference sameRootOnly payload cursor =
+                let apply reference status =
+                    Watch.applyCurrentBranchReferenceWithClients
+                        (fun _ -> failwith "Replay attempted to restore the earlier empty Save over bulk.")
+                        (fun _ -> failwith "Unexpected manifest")
+                        (fun _ _ _ -> failwith "Unexpected download")
+                        reference
+                        status
+                        cursor
+                        token
+
+                task {
+                    let! outcome =
+                        Watch.processReplayWithRootCheckForWatchTests
+                            sameRootOnly
+                            Services.inspectGraceWatchStatus
+                            Watch.requestGraceWatchExplicitResyncForWatchTests
+                            apply
+                            payload
+
+                    return Option.get outcome
+                }
+
+            /// Read the cursor from the disposable copy, including after the real SQLite acknowledgement.
+            let read () = LocalStateDb.readRemoteReferenceBoundary current.GraceStatusFile current.RepositoryId current.BranchId
+
+            let clients: Watch.CurrentBranchReferenceReplayClients =
+                {
+                    ReadBoundary = read
+                    ResolveMissingBoundary = fun _ -> failwith "Lost cursor"
+                    Replay = fun boundary -> Task.FromResult(Ok(replayReturnValue boundary events "bulk"))
+                    ProcessReference = processReference
+                    AcknowledgeCursor = Watch.acknowledgeCurrentBranchReferenceReplayCursorForWatchTests
+                }
+
+            /// A delayed response or a root change during admission must leave the same cursor available for retry.
+            let expectRetry attempt =
+                let before = (read ()).Result
+                let result = (Watch.replayCurrentBranchReferenceEventsWithClientsForWatchTests gate attempt token).GetAwaiter().GetResult()
+                Assert.That(result.Reason, Is.EqualTo Watch.CurrentBranchReferenceReplayOutcomeReason.EventNotAcknowledged)
+                Assert.That((read ()).Result, Is.EqualTo before)
+
+            if includeEarlier then
+                // The server captured only the first Save before the second one finished locally.
+                expectRetry { clients with Replay = fun boundary -> Task.FromResult(Ok(replayReturnValue boundary events[..0] "empty")) }
+            else
+                /// Simulate a different published root by the time the coordinator inspects the selected Save.
+                let changed sameRootOnly payload _ =
+                    task {
+                        let! result =
+                            Watch.processReplayWithRootCheckForWatchTests
+                                sameRootOnly
+                                (fun () -> Task.FromResult(watchStatusInspection (liveWatchStatus empty.RootDirectoryId)))
+                                (fun reason -> failwith reason)
+                                (fun _ _ -> failwith "A same-root acknowledgement became a replacement.")
+                                payload
+
+                        return Option.get result
+                    }
+
+                expectRetry { clients with ProcessReference = changed }
+
+            let outcome = (Watch.replayCurrentBranchReferenceEventsWithClientsForWatchTests gate clients token).GetAwaiter().GetResult()
+            Assert.That(outcome.AcknowledgedEventCount, Is.EqualTo events.Length)
+            let boundary = (read ()).Result.Value
+            Assert.That(boundary.EventCursor, Is.EqualTo "bulk")
+            Assert.That(boundary.DirectoryId, Is.EqualTo saved.RootDirectoryId)
+            File.WriteAllText(Path.Combine(root, "next.txt"), "next")
+            let followUp, _ = (Services.getNewGraceStatusAndDirectoryVersions saved (Services.scanForDifferences saved).Result).Result
+
+            let files =
+                followUp.Index.Values
+                |> Seq.collect (fun directory -> directory.Files)
+                |> Seq.map (fun file -> string file.RelativePath)
+
+            Assert.That(files, Is.EquivalentTo(Array.append [| "next.txt" |] (paths |> Array.map (fun path -> "bulk/" + Path.GetFileName(path)))))
+
+            paths
+            |> Array.iteri (fun i path -> Assert.That(File.ReadAllText path, Is.EqualTo(string i))))
+
+    /// An intervening remote event must still be visited before returning to this copy's latest Save.
+    [<Test; Category("CurrentBranchCursorReplay")>]
+    let ``Watch preserves server order across an intervening remote Save`` () =
+        withTempRepo (fun _ ->
+            use gate = new SemaphoreSlim(1, 1)
+            let boundary = replayBoundary "before"
+            let events = [| replayEvent "first" 1; replayEvent "remote" 2; replayEvent "last" 3 |]
+            let last = events[2].Reference
+
+            for payload in [| events[0].Reference; last |] do
+                let intent = Watch.recordLocalCurrentBranchReferenceIntentForWatchTests payload
+                Watch.completeLocalCurrentBranchReferenceIntentForWatchTests intent payload.ReferenceId
+
+            Watch.setGraceStatusForWatchTests
+                { GraceStatus.Default with
+                    RootDirectoryId = last.DirectoryId
+                    RootDirectorySha256Hash = last.Sha256Hash
+                    RootDirectoryBlake3Hash = last.Blake3Hash
+                }
+
+            let visited = ResizeArray<string>()
+
+            let clients: Watch.CurrentBranchReferenceReplayClients =
+                {
+                    ReadBoundary = fun () -> Task.FromResult(Some boundary)
+                    ResolveMissingBoundary = fun _ -> failwith "Lost cursor"
+                    Replay = fun _ -> Task.FromResult(Ok(replayReturnValue boundary events "last"))
+                    ProcessReference =
+                        fun _ payload cursor ->
+                            visited.Add cursor
+
+                            Task.FromResult(
+                                {
+                                    ReferenceId = payload.ReferenceId
+                                    Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied
+                                    Decision = None
+                                }
+                            )
+                    AcknowledgeCursor = fun previous _ cursor _ -> Task.FromResult({ previous with EventCursor = cursor })
+                }
+
+            (Watch.replayCurrentBranchReferenceEventsWithClientsForWatchTests gate clients CancellationToken.None).GetAwaiter().GetResult()
+            |> ignore
+
+            Assert.That(visited.ToArray(), Is.EqualTo [| "first"; "remote"; "last" |]))
+
     /// Catch up from the saved cursor. Only a completed timer resync may retry the interrupted change.
     [<Test; Category("CurrentBranchCursorReplay")>]
     let ``Watch timer resumes missed References after repeated download failures`` () =
@@ -24072,7 +24220,7 @@ module WatchTests =
                 Task.FromResult(Ok(replayReturnValue boundary remaining "through"))
 
             /// Run the coordinator, cache verification and working tree update with synthetic server responses.
-            let processReference (payload: CurrentBranchReferenceNotification) cursor =
+            let processReference _ (payload: CurrentBranchReferenceNotification) cursor =
                 let _, remote, cache, content =
                     versions
                     |> Array.find (fun (event, _, _, _) -> event.Reference.ReferenceId = payload.ReferenceId)
@@ -24236,7 +24384,7 @@ module WatchTests =
                             fun replayFrom ->
                                 replayCalls <- replayCalls + 1
                                 Task.FromResult(Ok(replayReturnValue replayFrom Array.empty replayFrom.EventCursor))
-                        ProcessReference = fun payload _ -> Task.FromResult(appliedReplayOutcome payload.ReferenceId)
+                        ProcessReference = fun _ payload _ -> Task.FromResult(appliedReplayOutcome payload.ReferenceId)
                         AcknowledgeCursor = fun expected _ cursor _ -> Task.FromResult({ expected with EventCursor = cursor })
                     }
 
@@ -24337,7 +24485,7 @@ module WatchTests =
                             fun replayFrom ->
                                 replayedBranches.Add(Current().BranchId)
                                 Task.FromResult(Ok(replayReturnValue replayFrom Array.empty replayFrom.EventCursor))
-                        ProcessReference = fun payload _ -> Task.FromResult(appliedReplayOutcome payload.ReferenceId)
+                        ProcessReference = fun _ payload _ -> Task.FromResult(appliedReplayOutcome payload.ReferenceId)
                         AcknowledgeCursor = fun expected _ cursor _ -> Task.FromResult({ expected with EventCursor = cursor })
                     }
 
@@ -24426,7 +24574,7 @@ module WatchTests =
                             Assert.That(boundary.EventCursor, Is.EqualTo("opaque-matching-root"))
                             Task.FromResult(Ok(replayReturnValue boundary [| laterEvent |] "opaque-later-event"))
                     ProcessReference =
-                        fun payload eventCursor ->
+                        fun _ payload eventCursor ->
                             processed.Add(payload.ReferenceId, eventCursor)
                             Task.FromResult(appliedReplayOutcome payload.ReferenceId)
                     AcknowledgeCursor =
@@ -24482,7 +24630,7 @@ module WatchTests =
                             let scannedThrough = if futureAvailable then futureEvent.EventCursor else boundary.EventCursor
                             Task.FromResult(Ok(replayReturnValue boundary events scannedThrough))
                     ProcessReference =
-                        fun payload eventCursor ->
+                        fun _ payload eventCursor ->
                             processed.Add(payload.ReferenceId, eventCursor)
                             Task.FromResult(appliedReplayOutcome payload.ReferenceId)
                     AcknowledgeCursor =
@@ -24542,7 +24690,7 @@ module WatchTests =
                     ResolveMissingBoundary = fun _ -> Task.FromResult(None)
                     Replay = fun current -> Task.FromResult(Ok(replayReturnValue current [| event |] "opaque-after-partial-match"))
                     ProcessReference =
-                        fun currentPayload _ ->
+                        fun _ currentPayload _ ->
                             let decision =
                                 Services.revalidateAcceptedCurrentBranchReferenceMaterialization
                                     currentPayload.RepositoryId
@@ -24654,7 +24802,7 @@ module WatchTests =
                             let events = if boundary.EventCursor = "opaque-n" then [| event |] else Array.empty
                             Task.FromResult(Ok(replayReturnValue boundary events "opaque-scanned"))
                     ProcessReference =
-                        fun payload eventCursor ->
+                        fun _ payload eventCursor ->
                             processed.Add(payload.ReferenceId, eventCursor)
                             Task.FromResult(appliedReplayOutcome payload.ReferenceId)
                     AcknowledgeCursor =
@@ -24712,7 +24860,7 @@ module WatchTests =
                             let events = if boundary.EventCursor = "opaque-before" then [| event |] else Array.empty
                             Task.FromResult(Ok(replayReturnValue boundary events "opaque-closed"))
                     ProcessReference =
-                        fun payload _ ->
+                        fun _ payload _ ->
                             task {
                                 processCount <- processCount + 1
                                 applyStarted.TrySetResult(()) |> ignore
@@ -24760,7 +24908,7 @@ module WatchTests =
                     ReadBoundary = fun () -> Task.FromResult(Some boundary)
                     ResolveMissingBoundary = fun _ -> Task.FromResult(None)
                     Replay = fun current -> Task.FromResult(Ok(replayReturnValue current [| event |] "opaque-after-wait"))
-                    ProcessReference = fun payload _ -> Task.FromResult(waitingReplayOutcome payload.ReferenceId)
+                    ProcessReference = fun _ payload _ -> Task.FromResult(waitingReplayOutcome payload.ReferenceId)
                     AcknowledgeCursor =
                         fun _ _ _ _ ->
                             acknowledgementCount <- acknowledgementCount + 1
@@ -24792,7 +24940,7 @@ module WatchTests =
                     ResolveMissingBoundary = fun _ -> Task.FromResult(None)
                     Replay = fun current -> Task.FromResult(Ok(replayReturnValue current [| event |] "opaque-scan-closed"))
                     ProcessReference =
-                        fun payload _ ->
+                        fun _ payload _ ->
                             processCount <- processCount + 1
                             Task.FromResult(sameRootReplayOutcome payload.ReferenceId payload)
                     AcknowledgeCursor =
@@ -24842,7 +24990,7 @@ module WatchTests =
                     ResolveMissingBoundary = fun _ -> Task.FromResult(None)
                     Replay = fun current -> Task.FromResult(Ok(replayReturnValue current [| event |] "opaque-after-cancel"))
                     ProcessReference =
-                        fun payload _ ->
+                        fun _ payload _ ->
                             cancellation.Cancel()
                             Task.FromResult(appliedReplayOutcome payload.ReferenceId)
                     AcknowledgeCursor =
