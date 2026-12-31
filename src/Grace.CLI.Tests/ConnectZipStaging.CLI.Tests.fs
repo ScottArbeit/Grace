@@ -213,6 +213,27 @@ module ConnectZipStagingTests =
 
         WorkingDirectoryUpdate.PreparedContent.dispose preparedContent
 
+    /// Connect must still recover text uploaded before PR #1946 closed the gzip writer before upload.
+    [<Test>]
+    let ``staging reads text uploaded by the old gzip writer`` () =
+        let path = "readme.txt"
+        let expected = Encoding.UTF8.GetBytes("Om Sai Ram")
+        // Captured after FlushAsync and before disposal using the upload sequence at e01897f1.
+        let stored = Convert.FromHexString("1F8B080000000000020AF2CF55084ECC54084ACC05000000FFFF")
+        let result, _, _ = stage (manifest [ fileEntry path expected ]) (createZip [ path, Some stored ])
+        let prepared = required result
+
+        try
+            use text =
+                WorkingDirectoryUpdate.PreparedContent.openRead prepared (RelativePath path)
+                |> required
+
+            use actual = new MemoryStream()
+            text.CopyTo(actual)
+            actual.ToArray() |> should equal expected
+        finally
+            WorkingDirectoryUpdate.PreparedContent.dispose prepared
+
     /// Verifies missing, extra, and duplicate non-directory entries cannot produce prepared content.
     [<Test>]
     let ``staging requires exact archive file coverage`` () =
