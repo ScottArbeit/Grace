@@ -17,7 +17,7 @@ open System.Text.Json
 open System.Threading.Tasks
 
 /// Groups shared helpers for queue integration test helpers.
-module private QueueIntegrationTestHelpers =
+module internal QueueIntegrationTestHelpers =
     /// Builds get branch parameters for route calls.
     let getBranchParameters (repositoryId: string) (branchId: string) =
         let parameters = Parameters.Branch.GetBranchParameters()
@@ -49,14 +49,13 @@ module private QueueIntegrationTestHelpers =
         parameters
 
     /// Builds enqueue parameters for route calls.
-    let enqueueParameters (repositoryId: string) (branchId: string) (promotionSetId: string) (policySnapshotId: string) =
+    let enqueueParameters (repositoryId: string) (branchId: string) (promotionSetId: string) =
         let parameters = Parameters.Queue.EnqueueParameters()
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId
         parameters.TargetBranchId <- branchId
         parameters.PromotionSetId <- promotionSetId
-        parameters.PolicySnapshotId <- policySnapshotId
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
@@ -68,17 +67,6 @@ module private QueueIntegrationTestHelpers =
         parameters.RepositoryId <- repositoryId
         parameters.TargetBranchId <- branchId
         parameters.PromotionSetId <- promotionSetId
-        parameters.CorrelationId <- generateCorrelationId ()
-        parameters
-
-    /// Builds seed policy snapshot parameters for route calls.
-    let seedPolicySnapshotParameters (repositoryId: string) (branchId: string) (policySnapshotId: string) =
-        let parameters = Grace.Server.Policy.SeedPolicySnapshotParameters()
-        parameters.OwnerId <- ownerId
-        parameters.OrganizationId <- organizationId
-        parameters.RepositoryId <- repositoryId
-        parameters.TargetBranchId <- branchId
-        parameters.PolicySnapshotId <- policySnapshotId
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
@@ -157,19 +145,6 @@ module private QueueIntegrationTestHelpers =
             return promotionSetId
         }
 
-    /// Seeds policy snapshot for integration test setup.
-    let seedPolicySnapshotAsync (repositoryId: string) (branchId: string) =
-        task {
-            let policySnapshotId = $"{Guid.NewGuid():N}{Guid.NewGuid():N}"
-            let! response = postAsync "/policy/_seedSnapshot" (createJsonContent (seedPolicySnapshotParameters repositoryId branchId policySnapshotId))
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-
-            Assert.That(body, Does.Contain(policySnapshotId))
-
-            return policySnapshotId
-        }
-
     /// Gets queue with body from the running test server.
     let getQueueWithBodyAsync (repositoryId: string) (branchId: string) =
         task {
@@ -191,8 +166,7 @@ module private QueueIntegrationTestHelpers =
 
             try
                 return deserialize<PromotionQueue> queueJson, body
-            with
-            | ex ->
+            with ex ->
                 Assert.Fail($"Expected queue status JSON to deserialize as PromotionQueue. Body: {body}. Error: {ex.Message}")
                 return PromotionQueue.Default, body
         }
@@ -239,18 +213,17 @@ type QueueApiIntegrationTests() =
             let repositoryId = repositoryIds[0]
             let! branch = QueueIntegrationTestHelpers.createIsolatedBranchAsync repositoryId
             let branchId = $"{branch.BranchId}"
-            let! policySnapshotId = QueueIntegrationTestHelpers.seedPolicySnapshotAsync repositoryId branchId
             let! promotionSetId = QueueIntegrationTestHelpers.createPromotionSetAsync repositoryId branchId
 
             let! enqueueBody =
                 QueueIntegrationTestHelpers.postOkWithBodyAsync
                     "/queue/enqueue"
-                    (createJsonContent (QueueIntegrationTestHelpers.enqueueParameters repositoryId branchId promotionSetId policySnapshotId))
+                    (createJsonContent (QueueIntegrationTestHelpers.enqueueParameters repositoryId branchId promotionSetId))
 
             let! enqueued, enqueuedBody = QueueIntegrationTestHelpers.getQueueWithBodyAsync repositoryId branchId
             let lifecycleMessage = $"Enqueue body: {enqueueBody}{Environment.NewLine}Status body: {enqueuedBody}"
             Assert.That(enqueued.TargetBranchId, Is.EqualTo(branch.BranchId), lifecycleMessage)
-            Assert.That(enqueued.PolicySnapshotId, Is.EqualTo(PolicySnapshotId policySnapshotId), lifecycleMessage)
+            Assert.That(enqueued.PolicySnapshotId, Is.EqualTo(PolicySnapshotId ""), lifecycleMessage)
             Assert.That(enqueued.State, Is.EqualTo(QueueState.Idle), lifecycleMessage)
             Assert.That(enqueued.PromotionSetIds, Does.Contain(Guid.Parse promotionSetId), lifecycleMessage)
 
@@ -282,71 +255,24 @@ type QueueApiIntegrationTests() =
             Assert.That(dequeued.PromotionSetIds, Is.Empty)
         }
 
-    /// Verifies the queue enqueue rejects missing snapshot for initialization and invalid promotion set input scenario.
+    /// Invalid and unknown PromotionSets still fail before queue initialization.
     [<Test>]
-    member _.QueueEnqueueRejectsMissingSnapshotForInitializationAndInvalidPromotionSetInput() =
+    member _.QueueEnqueueRejectsInvalidAndUnknownPromotionSets() =
         task {
             let repositoryId = repositoryIds[0]
-            let! missingSnapshotBranch = QueueIntegrationTestHelpers.createIsolatedBranchAsync repositoryId
-            let missingSnapshotBranchId = $"{missingSnapshotBranch.BranchId}"
-            let! staleSnapshotBranch = QueueIntegrationTestHelpers.createIsolatedBranchAsync repositoryId
-            let staleSnapshotBranchId = $"{staleSnapshotBranch.BranchId}"
             let invalidPromotionBranchId = $"{Guid.NewGuid()}"
-            let! promotionSetId = QueueIntegrationTestHelpers.createPromotionSetAsync repositoryId missingSnapshotBranchId
-
-            let! missingSnapshotResponse =
-                QueueIntegrationTestHelpers.postAsync
-                    "/queue/enqueue"
-                    (createJsonContent (QueueIntegrationTestHelpers.enqueueParameters repositoryId missingSnapshotBranchId promotionSetId String.Empty))
-
-            do! QueueIntegrationTestHelpers.assertBadRequestContainsAsync "PolicySnapshotId is required to initialize the queue." missingSnapshotResponse
-
-            let! noCurrentPolicyPromotionSetId = QueueIntegrationTestHelpers.createPromotionSetAsync repositoryId staleSnapshotBranchId
-
-            let! noCurrentPolicyResponse =
-                QueueIntegrationTestHelpers.postAsync
-                    "/queue/enqueue"
-                    (createJsonContent (
-                        QueueIntegrationTestHelpers.enqueueParameters
-                            repositoryId
-                            staleSnapshotBranchId
-                            noCurrentPolicyPromotionSetId
-                            $"policy-{Guid.NewGuid():N}"
-                    ))
-
-            do! QueueIntegrationTestHelpers.assertBadRequestContainsAsync "Queue initialization requires a current policy snapshot." noCurrentPolicyResponse
-
-            let! realPolicySnapshotId = QueueIntegrationTestHelpers.seedPolicySnapshotAsync repositoryId staleSnapshotBranchId
-
-            let! staleSnapshotResponse =
-                QueueIntegrationTestHelpers.postAsync
-                    "/queue/enqueue"
-                    (createJsonContent (
-                        QueueIntegrationTestHelpers.enqueueParameters
-                            repositoryId
-                            staleSnapshotBranchId
-                            noCurrentPolicyPromotionSetId
-                            $"stale-{Guid.NewGuid():N}"
-                    ))
-
-            do! QueueIntegrationTestHelpers.assertBadRequestContainsAsync "PolicySnapshotId does not match the current policy snapshot." staleSnapshotResponse
-            Assert.That(realPolicySnapshotId, Is.Not.Empty)
 
             let! invalidPromotionResponse =
                 QueueIntegrationTestHelpers.postAsync
                     "/queue/enqueue"
-                    (createJsonContent (
-                        QueueIntegrationTestHelpers.enqueueParameters repositoryId invalidPromotionBranchId "not-a-promotion-set" $"policy-{Guid.NewGuid():N}"
-                    ))
+                    (createJsonContent (QueueIntegrationTestHelpers.enqueueParameters repositoryId invalidPromotionBranchId "not-a-promotion-set"))
 
             do! QueueIntegrationTestHelpers.assertBadRequestContainsAsync (QueueError.getErrorMessage QueueError.InvalidPromotionSetId) invalidPromotionResponse
 
             let! stalePromotionResponse =
                 QueueIntegrationTestHelpers.postAsync
                     "/queue/enqueue"
-                    (createJsonContent (
-                        QueueIntegrationTestHelpers.enqueueParameters repositoryId invalidPromotionBranchId $"{Guid.NewGuid()}" $"policy-{Guid.NewGuid():N}"
-                    ))
+                    (createJsonContent (QueueIntegrationTestHelpers.enqueueParameters repositoryId invalidPromotionBranchId $"{Guid.NewGuid()}"))
 
             do! QueueIntegrationTestHelpers.assertBadRequestContainsAsync "The specified promotion set does not exist." stalePromotionResponse
         }

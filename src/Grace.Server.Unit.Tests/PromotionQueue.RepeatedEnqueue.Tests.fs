@@ -30,12 +30,11 @@ open System.Threading.Tasks
 ///
 /// Real: the Enqueue, Dequeue, Status and RetryCandidate handlers, the caller's permission check, and the PromotionQueue
 /// grain over a stored document that enforces ETags. Events go through Grace's own publisher to a recording sender.
-/// Substituted: the PromotionSet grains, which accept every recompute, and the Policy grain.
+/// Substituted: the PromotionSet grains, which accept every recompute. Any Policy grain lookup fails.
 [<NonParallelizable>]
 type PromotionQueueRepeatedEnqueueTests() =
     let ownerId, organizationId, repositoryId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
     let branchId, first, second = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
-    let snapshot = { PolicySnapshot.Default with PolicySnapshotId = PolicySnapshotId "snapshot-1735"; TargetBranchId = branchId }
 
     /// Runs `body` with a way to call a handler, the stored events, the published events and a way to restart the grain.
     let withQueue
@@ -44,6 +43,7 @@ type PromotionQueueRepeatedEnqueueTests() =
                 -> (unit -> PromotionQueueEventType list)
                 -> (unit -> PromotionQueueEventType list)
                 -> (unit -> Task)
+                -> IPromotionQueueActor
                 -> Task)
         =
         task {
@@ -79,20 +79,12 @@ type PromotionQueueRepeatedEnqueueTests() =
                         box (Task.FromResult result)
                     | name -> failwith $"Unexpected PromotionSet call {name}.")
 
-            let policy =
-                ActorTestHarness.dispatchProxy<IPolicyActor>(fun methodInfo _ ->
-                    match methodInfo.Name with
-                    | "GetCurrent" -> box (Task.FromResult(Option.Some snapshot))
-                    | name -> failwith $"Unexpected Policy call {name}.")
-
             let factory =
                 ActorTestHarness.grainFactory (fun grain key ->
                     let key = unbox<Guid> key
 
                     if grain = typeof<IPromotionQueueActor> && key = branchId then
                         box queue
-                    elif grain = typeof<IPolicyActor> && key = branchId then
-                        box policy
                     elif grain = typeof<IPromotionSetActor> && (key = first || key = second) then
                         box (promotionSet key)
                     else
@@ -163,7 +155,7 @@ type PromotionQueueRepeatedEnqueueTests() =
 
                         try
                             do! activate ()
-                            do! body send stored published activate
+                            do! body send stored published activate queue
                         finally
                             restore ()
                             Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
@@ -172,8 +164,7 @@ type PromotionQueueRepeatedEnqueueTests() =
         :> Task
 
     /// The Enqueue request, which also initializes a queue that was never set up.
-    let enqueue promotionSetId =
-        EnqueueParameters(TargetBranchId = string branchId, PromotionSetId = string promotionSetId, PolicySnapshotId = string snapshot.PolicySnapshotId)
+    let enqueue promotionSetId = EnqueueParameters(TargetBranchId = string branchId, PromotionSetId = string promotionSetId)
 
     /// The queued PromotionSets that `grace queue status` reports.
     let status (send: HttpHandler -> CommonParameters -> Task<string>) =
@@ -191,7 +182,7 @@ type PromotionQueueRepeatedEnqueueTests() =
             return (deserialize<GraceReturnValue<CandidateActionResult>> body).ReturnValue.AppliedOperations
         }
 
-    let initialized = Initialized(branchId, snapshot.PolicySnapshotId)
+    let initialized = Initialized(branchId, PolicySnapshotId "")
 
     /// Checks the queue that status reports, and that the same events were stored and published. Every check reports, and
     /// comparing %A text makes a failure show both lists.
@@ -207,10 +198,34 @@ type PromotionQueueRepeatedEnqueueTests() =
         Assert.That($"%A{stored}", Is.EqualTo $"%A{expectedEvents}", "stored events")
         Assert.That($"%A{published}", Is.EqualTo $"%A{expectedEvents}", "published events")
 
+    /// Two first requests can both reach initialization before either enqueues. Replay the serialized grain turns.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.InterleavedFirstEnqueuesInitializeOnceAndKeepBothPromotionSets() =
+        withQueue (fun _ stored published _ queue ->
+            task {
+                let metadata id = EventMetadata.New id "test"
+                let! a = queue.InitializeForRoute branchId "" (metadata "a:initialize")
+                let! b = queue.InitializeForRoute branchId "" (metadata "b:initialize")
+                let! firstResult = queue.EnqueueForRoute first (metadata "a")
+                let! secondResult = queue.EnqueueForRoute second (metadata "b")
+
+                for result in [ a; b; firstResult; secondResult ] do
+                    Assert.That(Result.isOk result, Is.True, $"%A{result}")
+
+                let! current = queue.Get "read"
+
+                check
+                    current.PromotionSetIds
+                    [ first; second ]
+                    (stored ())
+                    (published ())
+                    [ initialized; PromotionSetEnqueued first; PromotionSetEnqueued second ]
+            })
+
     /// A second enqueue succeeds without a second entry or event, and a dequeued PromotionSet can be enqueued again.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RepeatedEnqueueKeepsOneEntryUntilDequeued() =
-        withQueue (fun send stored published restart ->
+        withQueue (fun send stored published restart _ ->
             task {
                 let! _ = send Grace.Server.Queue.Enqueue (enqueue first)
                 let! _ = send Grace.Server.Queue.Enqueue (enqueue second)
@@ -238,7 +253,7 @@ type PromotionQueueRepeatedEnqueueTests() =
     /// Retrying a queued PromotionSet succeeds and leaves the queue, its events and its order alone.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.CandidateRetryLeavesQueuedPromotionSetInPlace() =
-        withQueue (fun send stored published _ ->
+        withQueue (fun send stored published _ _ ->
             task {
                 let! _ = send Grace.Server.Queue.Enqueue (enqueue first)
                 let! _ = send Grace.Server.Queue.Enqueue (enqueue second)
@@ -253,7 +268,7 @@ type PromotionQueueRepeatedEnqueueTests() =
     /// One retry sets up a missing queue and adds the PromotionSet to it.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.CandidateRetryInitializesMissingQueueAndEnqueues() =
-        withQueue (fun send stored published _ ->
+        withQueue (fun send stored published _ _ ->
             task {
                 let! operations = retry send first
 
