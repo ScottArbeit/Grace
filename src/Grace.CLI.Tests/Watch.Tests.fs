@@ -24103,10 +24103,14 @@ module WatchTests =
                     .GetAwaiter()
                     .GetResult()
 
-            /// Check both the local status and the remote cursor before permitting another timer pass.
-            let interrupted attempt =
+            /// Check the reported failure, local status and remote cursor before permitting another timer pass.
+            let interrupted (reason: string) attempt =
                 let error = Assert.Throws<InvalidOperationException>(Action attempt)
-                Assert.That(error.Message, Does.Contain "incoming.txt")
+                let reports = ResizeArray<string>()
+                Watch.reportReplayFailure token reports.Add error
+                Assert.That(reports, Has.Count.EqualTo 1)
+                Assert.That(reports[0], Does.Contain "incoming.txt")
+                Assert.That(reports[0], Does.Contain reason)
                 Assert.That(Watch.isGraceWatchResyncPendingForWatchTests (), Is.True)
                 Assert.That(File.ReadAllText path, Is.EqualTo "first")
                 Assert.That(Services.readGraceStatusFile().Result.RootDirectoryId, Is.EqualTo events[0].Reference.DirectoryId)
@@ -24114,9 +24118,9 @@ module WatchTests =
                 Assert.That(boundary.DirectoryId, Is.EqualTo events[0].Reference.DirectoryId)
                 Assert.That(boundary.EventCursor, Is.EqualTo "after-add")
 
-            interrupted (fun () -> (catchUp ()).GetAwaiter().GetResult() |> ignore)
+            interrupted "offline" (fun () -> (catchUp ()).GetAwaiter().GetResult() |> ignore)
             Assert.That(downloads.Count, Is.EqualTo 2)
-            interrupted tick
+            interrupted "corrupt" tick
             Assert.That(downloads.Count, Is.EqualTo 3)
             tick ()
             Assert.That(scans, Is.EqualTo 2)
