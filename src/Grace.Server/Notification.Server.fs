@@ -1297,7 +1297,44 @@ module Notification =
                     )
             }
 
-        /// Implements trigger queued promotion set recompute for the server request pipeline.
+        /// Handles one queued PromotionSet after its receiving Branch advances, and reports whether the set is still waiting to
+        /// be applied. Recompute only removes an already applied set from the queue. A missing or deleted set gets nothing. A
+        /// set that can't be read isn't known to be waiting, so it doesn't stop the sets behind it.
+        let private recomputeQueuedPromotionSet repositoryId promotionSetId reason (correlationId: CorrelationId) =
+            task {
+                try
+                    let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
+                    // Get waits for an Apply that is still running, so the outcome includes it.
+                    let! promotionSet = promotionSetActorProxy.Get correlationId
+                    // An old notification may have replaced the Succeeded status. The outcome comes from the Applied event.
+                    let! outcome = promotionSetActorProxy.GetOutcome correlationId
+
+                    let isApplied = outcome |> Option.exists (fun value -> value.AppliedReferenceId.IsSome)
+
+                    let isPresent =
+                        promotionSet.PromotionSetId <> PromotionSetId.Empty
+                        && promotionSet.DeletedAt.IsNone
+
+                    if isPresent || isApplied then
+                        do! triggerPromotionSetRecompute repositoryId promotionSetId reason correlationId
+
+                    return isPresent && outcome.IsSome && not isApplied
+                with ex ->
+                    log.LogError(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while reading queued PromotionSetId {PromotionSetId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        correlationId,
+                        promotionSetId
+                    )
+
+                    return false
+            }
+
+        /// Recomputes the first waiting PromotionSet after its receiving Branch advances, and removes applied sets that are
+        /// still queued ahead of it. A blocked set counts as waiting. The sets behind it stay out of date until a later
+        /// advance finds them first or Apply recomputes them, so one advance costs the same however many sets are waiting.
         let triggerQueuedPromotionSetRecompute (repositoryId: RepositoryId) (targetBranchId: BranchId) (reason: string) (correlationId: CorrelationId) =
             task {
                 try
@@ -1311,9 +1348,11 @@ module Notification =
                         let queuedPromotionSetIds = queue.PromotionSetIds |> Seq.distinct |> Seq.toArray
 
                         let mutable index = 0
+                        let mutable foundWaiting = false
 
-                        while index < queuedPromotionSetIds.Length do
-                            do! triggerPromotionSetRecompute repositoryId queuedPromotionSetIds[index] reason correlationId
+                        while not foundWaiting && index < queuedPromotionSetIds.Length do
+                            let! isWaiting = recomputeQueuedPromotionSet repositoryId queuedPromotionSetIds[index] reason correlationId
+                            foundWaiting <- isWaiting
                             index <- index + 1
                 with ex ->
                     log.LogError(

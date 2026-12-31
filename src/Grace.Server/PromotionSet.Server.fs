@@ -20,6 +20,7 @@ open Grace.Types.Webhooks
 open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
 open System
 open System.Collections.Generic
 open System.Threading.Tasks
@@ -503,6 +504,27 @@ module PromotionSet =
                 return! context |> result400BadRequest graceError
         }
 
+    /// Reports whether the receiving Branch has moved since these steps were computed. A failed check gives no answer, so
+    /// the PromotionSet can still be read and nobody is told that its steps are current.
+    let private tryReadStepsOutOfDate (promotionSet: PromotionSetDto) correlationId =
+        task {
+            try
+                return! Grace.Actors.PromotionSet.readStepsOutOfDate promotionSet correlationId
+            with ex ->
+                let log = ApplicationContext.loggerFactory.CreateLogger("PromotionSet.Server")
+
+                log.LogWarning(
+                    ex,
+                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not check whether the steps of PromotionSetId {PromotionSetId} are out of date.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    correlationId,
+                    promotionSet.PromotionSetId
+                )
+
+                return Option.None
+        }
+
     /// Coordinates process get processing for Grace Server.
     let private processGet (context: HttpContext) (parameters: GetPromotionSetParameters) (promotionSetId: PromotionSetId) =
         task {
@@ -568,6 +590,7 @@ module PromotionSet =
                     | Error(Some message) -> return! context |> result400BadRequest (GraceError.Create message correlationId)
                     | Ok page ->
                         let! approvalSummary = deriveApprovalSummary promotionSet correlationId
+                        let! stepsOutOfDate = tryReadStepsOutOfDate promotionSet correlationId
 
                         let graceReturnValue =
                             (GraceReturnValue.Create promotionSet correlationId)
@@ -583,6 +606,9 @@ module PromotionSet =
 
                         page
                         |> Option.iter (fun value -> graceReturnValue.enhance ("ConflictInspection", value) |> ignore)
+
+                        stepsOutOfDate
+                        |> Option.iter (fun value -> graceReturnValue.enhance ("StepsOutOfDate", value) |> ignore)
 
                         return! context |> result200Ok graceReturnValue
         }

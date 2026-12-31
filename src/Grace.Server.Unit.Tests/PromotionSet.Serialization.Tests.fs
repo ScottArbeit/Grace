@@ -1075,6 +1075,69 @@ type PromotionSetQueueRecoveryTests() =
         document.EnforceEtag <- true
         document
 
+    /// With no Promotion on the receiving Branch, the first step must match the root that the Branch inherits.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.WithoutAPromotionStepsAreComparedWithTheInheritedRoot(hasBase: bool) =
+        let branch, oldRoot, newRoot = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let mutable inherited = oldRoot
+
+        let lookup =
+            ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
+                Assert.That(methodInfo.Name, Is.EqualTo "Get")
+                let reference = { Grace.Types.Reference.ReferenceDto.Default with ReferenceId = Guid.NewGuid(); DirectoryId = inherited }
+
+                box (
+                    System.Threading.Tasks.Task.FromResult(
+                        if hasBase then
+                            { Grace.Types.Branch.BranchDto.Default with BasedOn = reference }
+                        else
+                            { Grace.Types.Branch.BranchDto.Default with LatestReference = reference }
+                    )
+                ))
+
+        let factory =
+            ActorTestHarness.grainFactory (fun _ _ ->
+                box (
+                    ActorTestHarness.turnGated<IPromotionLookupBranch>
+                        (SimulatedGrainTurns("branch", TimeSpan.FromSeconds 5.0))
+                        (GrainId.Create("branch", string branch))
+                        lookup
+                ))
+
+        let step order root =
+            {
+                StepId = Guid.NewGuid()
+                Order = order
+                OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = Guid.NewGuid() }
+                OriginalBasePromotionReferenceId = Guid.Empty
+                OriginalBaseDirectoryVersionId = Guid.Empty
+                ComputedAgainstBaseDirectoryVersionId = root
+                AppliedDirectoryVersionId = Guid.NewGuid()
+                ConflictSummaryArtifactId = Option.None
+                ConflictStatus = StepConflictStatus.NoConflicts
+            }
+
+        let dto =
+            { PromotionSetDto.Default with
+                PromotionSetId = Guid.NewGuid()
+                RepositoryId = Guid.NewGuid()
+                TargetBranchId = branch
+                Visibility = ResourceVisibility.Public
+                // Stored order must not matter.
+                Steps = [ step 1 (Guid.NewGuid()); step 0 oldRoot ]
+                ComputedAgainstParentTerminalPromotionReferenceId = Some Guid.Empty
+                StepsComputationStatus = StepsComputationStatus.Computed
+            }
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let! current = Grace.Actors.PromotionSet.readStepsOutOfDate dto "root"
+                Assert.That(current, Is.EqualTo(Some false))
+                inherited <- newRoot
+                let! moved = Grace.Actors.PromotionSet.readStepsOutOfDate dto "root"
+                Assert.That(moved, Is.EqualTo(Some true))
+            })
+
     /// Only a request from the queue itself can retire its activation between dispatches.
     [<TestCase("Rejected", "Succeeded")>]
     [<TestCase("LostReply", "Succeeded")>]
@@ -1103,9 +1166,7 @@ type PromotionSetQueueRecoveryTests() =
                 if kind = typeof<IPromotionQueueActor> && key.Equals branch then
                     box queue
                 elif kind = typeof<IPromotionSetActor> then
-                    let id = unbox<Guid> key
-                    dispatched.Add id
-                    box actors[id]
+                    box actors[unbox<Guid> key]
                 elif kind = typeof<IBranchActor> && key.Equals branch then
                     box (
                         ActorTestHarness.turnGated<IPromotionLookupBranch>
@@ -1119,6 +1180,14 @@ type PromotionSetQueueRecoveryTests() =
         ActorTestHarness.withActorContext factory (fun () ->
             task {
                 use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 10.)
+
+                InProcessSilo.Incoming <-
+                    Func<_, _>(fun context ->
+                        if context.MethodName = "Recompute" then
+                            dispatched.Add(context.TargetId.GetGuidKey())
+
+                        context.Invoke())
+
                 let metadata id = EventMetadata.New id "tester"
                 let q id event : PromotionQueueEvent = { Event = event; Metadata = metadata id }
 
@@ -1236,8 +1305,8 @@ type PromotionSetQueueRecoveryTests() =
                     queues.AfterCommit <- fun _ -> failSave "Lost dequeue acknowledgement"
 
                 do! dispatch "notify"
-                Assert.That(dispatched, Is.EqualTo([ a; b; c ]), "Dispatch must continue after A.")
-                Assert.That(reads, Is.EqualTo(2), "Only B and C should check the terminal.")
+                Assert.That(dispatched, Is.EqualTo([ a; b ]), "Dispatch must continue after A and stop at B, the first waiting set.")
+                Assert.That(reads, Is.EqualTo(1), "Only B should check the terminal.")
                 Assert.That(queues.Writes, Is.EqualTo(if outcome = "Rejected" then 0 else 1))
                 queues.BeforeCommit <- ignore
                 queues.AfterCommit <- ignore
@@ -1252,8 +1321,8 @@ type PromotionSetQueueRecoveryTests() =
                 let! after = queue.Get "after"
                 Assert.That(queues.RejectedWrites, Is.Zero, "Live notification retried with a stale ETag.")
                 Assert.That(after.PromotionSetIds, Is.EqualTo([ b; c ]), "Live retry must remove A and preserve B/C order.")
-                Assert.That(dispatched, Is.EqualTo(if outcome = "Rejected" then [ a; b; c ] else [ b; c ]))
-                Assert.That(reads, Is.EqualTo(4))
+                Assert.That(dispatched, Is.EqualTo(if outcome = "Rejected" then [ a; b ] else [ b ]))
+                Assert.That(reads, Is.EqualTo(2))
                 Assert.That(queues.Writes, Is.EqualTo(1))
                 let! history = queue.GetEvents "history"
                 Assert.That(history.Count, Is.EqualTo(5), "A rejected event must not leak into the next write.")
