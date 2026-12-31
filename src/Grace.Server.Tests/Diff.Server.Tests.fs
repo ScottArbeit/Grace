@@ -383,84 +383,6 @@ type DiffServer() =
             Assert.That((deserialize<GraceError> scopedBody).Error, Does.Contain("No DirectoryVersion matched Blake3Hash1 prefix"))
         }
 
-    /// Both CLI orders use the same Diff actor. Exercise each possible age order in its ID-sorted key.
-    [<TestCase(false); TestCase(true); NonParallelizable>]
-    member _.DiffCliPairsEachHashWithItsOwnDate(newerHasLowerId: bool) =
-        task {
-            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffDates"
-            let first, second = Guid.NewGuid(), Guid.NewGuid()
-            let lower, higher = min first second, max first second
-            let olderId, newerId = if newerHasLowerId then higher, lower else lower, higher
-            let path = RelativePath "notes/notes.txt"
-
-            /// Save a visible root whose date differs from the date of its file.
-            let save rootId rootDate fileDate (text: string) =
-                task {
-                    let bytes = Text.Encoding.UTF8.GetBytes text
-                    let sha = BranchServerTestHelpers.sha256Hex bytes
-                    let file = FileVersion.CreateWithHashes path sha (BranchServerTestHelpers.blake3Hex bytes) String.Empty false (int64 bytes.Length)
-                    file.CreatedAt <- fileDate
-                    do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId bytes file
-                    let child = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId "notes" file
-                    let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "/" [ child ]
-                    root.CreatedAt <- rootDate
-                    do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ child; root ]
-                    return root.Blake3Hash, (sha, fileDate)
-                }
-
-            let! older, olderPair = save olderId (Instant.FromUtc(2026, 1, 2, 0, 0)) (Instant.FromUtc(2026, 1, 1, 0, 0)) "older notes\n"
-            let! newer, newerPair = save newerId (Instant.FromUtc(2026, 1, 4, 0, 0)) (Instant.FromUtc(2026, 1, 3, 0, 0)) "newer notes\n"
-
-            do!
-                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
-                    task {
-                        let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
-                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
-
-                        for hash1, hash2 in [ older, newer; newer, older ] do
-                            use writer = new DiffOutput()
-
-                            let exitCode, output =
-                                BranchServerTestHelpers.runGraceCommandWithWriter
-                                    writer
-                                    [|
-                                        "diff"
-                                        "blake3"
-                                        "--owner-id"
-                                        ownerId
-                                        "--organization-id"
-                                        organizationId
-                                        "--repository-id"
-                                        repositoryId
-                                        "--blake3-hash-1"
-                                        hash1
-                                        "--blake3-hash-2"
-                                        hash2
-                                        "--output"
-                                        "Json"
-                                    |]
-
-                            let summary = writer.Summary(output)
-                            Assert.That(exitCode, Is.Zero, summary)
-
-                            use json =
-                                try
-                                    Text.Json.JsonDocument.Parse(output)
-                                with :? Text.Json.JsonException ->
-                                    raise (AssertionException($"Invalid Diff JSON. {summary}"))
-
-                            let diff = deserialize<DiffDto>(json.RootElement.GetProperty("ReturnValue").GetRawText())
-                            let file = Seq.exactlyOne diff.FileDiffs
-                            Assert.That(file.RelativePath, Is.EqualTo(path))
-
-                            Assert.That(
-                                [| (file.FileSha1, file.CreatedAt1); (file.FileSha2, file.CreatedAt2) |],
-                                Is.EqualTo([| olderPair; newerPair |]),
-                                summary
-                            )
-                    })
-        }
-
     /// Check ordered sections in both panes after the server compares two newly saved versions.
     [<TestCase(2); TestCase(3)>]
     member _.DiffReturnsContextInBothPanes(firstEdit: int) =
@@ -625,4 +547,85 @@ type DiffServer() =
             Assert.That(notes.IsBinary, Is.False)
 
             Assert.That(changedLines, Is.EquivalentTo [| "old line"; "new line" |])
+        }
+
+/// Run the CLI cases outside the parallel fixtures because they redirect process-wide stdout.
+[<NonParallelizable>]
+type DiffCliOutputTests() =
+    /// Both CLI orders use the same Diff actor. Exercise each possible age order in its ID-sorted key.
+    [<TestCase(false); TestCase(true)>]
+    member _.DiffCliPairsEachHashWithItsOwnDate(newerHasLowerId: bool) =
+        task {
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffDates"
+            let first, second = Guid.NewGuid(), Guid.NewGuid()
+            let lower, higher = min first second, max first second
+            let olderId, newerId = if newerHasLowerId then higher, lower else lower, higher
+            let path = RelativePath "notes/notes.txt"
+
+            /// Save a visible root whose date differs from the date of its file.
+            let save rootId rootDate fileDate (text: string) =
+                task {
+                    let bytes = Text.Encoding.UTF8.GetBytes text
+                    let sha = BranchServerTestHelpers.sha256Hex bytes
+                    let file = FileVersion.CreateWithHashes path sha (BranchServerTestHelpers.blake3Hex bytes) String.Empty false (int64 bytes.Length)
+                    file.CreatedAt <- fileDate
+                    do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId bytes file
+                    let child = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId "notes" file
+                    let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "/" [ child ]
+                    root.CreatedAt <- rootDate
+                    do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ child; root ]
+                    return root.Blake3Hash, (sha, fileDate)
+                }
+
+            let! older, olderPair = save olderId (Instant.FromUtc(2026, 1, 2, 0, 0)) (Instant.FromUtc(2026, 1, 1, 0, 0)) "older notes\n"
+            let! newer, newerPair = save newerId (Instant.FromUtc(2026, 1, 4, 0, 0)) (Instant.FromUtc(2026, 1, 3, 0, 0)) "newer notes\n"
+
+            do!
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+
+                        for hash1, hash2 in [ older, newer; newer, older ] do
+                            use writer = new DiffOutput()
+
+                            let exitCode, output =
+                                BranchServerTestHelpers.runGraceCommandWithWriter
+                                    writer
+                                    [|
+                                        "diff"
+                                        "blake3"
+                                        "--owner-id"
+                                        ownerId
+                                        "--organization-id"
+                                        organizationId
+                                        "--repository-id"
+                                        repositoryId
+                                        "--blake3-hash-1"
+                                        hash1
+                                        "--blake3-hash-2"
+                                        hash2
+                                        "--output"
+                                        "Json"
+                                    |]
+
+                            let summary = writer.Summary(output)
+                            Assert.That(exitCode, Is.Zero, summary)
+
+                            use json =
+                                try
+                                    Text.Json.JsonDocument.Parse(output)
+                                with :? Text.Json.JsonException ->
+                                    raise (AssertionException($"Invalid Diff JSON. {summary}"))
+
+                            let diff = deserialize<DiffDto>(json.RootElement.GetProperty("ReturnValue").GetRawText())
+                            let file = Seq.exactlyOne diff.FileDiffs
+                            Assert.That(file.RelativePath, Is.EqualTo(path))
+
+                            Assert.That(
+                                [| (file.FileSha1, file.CreatedAt1); (file.FileSha2, file.CreatedAt2) |],
+                                Is.EqualTo([| olderPair; newerPair |]),
+                                summary
+                            )
+                    })
         }
