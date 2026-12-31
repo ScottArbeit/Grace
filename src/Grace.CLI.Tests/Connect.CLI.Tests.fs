@@ -867,7 +867,13 @@ module ConnectTests =
 
     /// Serves one Repository with the named files from loopback, so Connect runs its real SDK calls, downloads and working-directory update offline.
     /// `refuse` receives each route with its request count, including this request, and can return a failure for it.
-    let private withConnectServerFor fileNames filtered (refuse: string -> int -> (HttpStatusCode * GraceError) option) (action: ConnectServer -> unit) =
+    let private withRepositoryServer
+        repositoryId
+        fileNames
+        filtered
+        (refuse: string -> int -> (HttpStatusCode * GraceError) option)
+        (action: ConnectServer -> unit)
+        =
         let bytes = Encoding.UTF8.GetBytes "permitted bytes"
 
         let file path =
@@ -898,7 +904,7 @@ module ConnectTests =
             { Grace.Types.Repository.RepositoryDto.Default with
                 OwnerId = owner.OwnerId
                 OrganizationId = organization.OrganizationId
-                RepositoryId = Guid.NewGuid()
+                RepositoryId = repositoryId
                 RepositoryName = "reader"
                 DefaultBranchName = "main"
                 ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
@@ -1036,6 +1042,9 @@ module ConnectTests =
             SqliteConnection.ClearAllPools()
             stop.Cancel()
             server.GetAwaiter().GetResult()
+
+    /// Give a fresh Connect its own Repository, while status can use the Repository already configured on disk.
+    let private withConnectServerFor fileNames filtered refuse action = withRepositoryServer (Guid.NewGuid()) fileNames filtered refuse action
 
     /// Serves a Repository with two files, which is enough for every test that does not interrupt an update.
     let private withConnectServer filtered refuse action = withConnectServerFor [| "one.bin"; "two.bin" |] filtered refuse action
@@ -1793,7 +1802,7 @@ module ConnectTests =
 
                 if finished then
                     // Only a completed Connect reaches the working-tree scan and needs a Library catalog.
-                    withConnectServer true (fun _ _ -> None) (fun server ->
+                    withRepositoryServer configuration.RepositoryId [| "selected.txt" |] true (fun _ _ -> None) (fun server ->
                         let exitCode, output = status ()
                         Assert.That(exitCode, Is.Zero, output)
                         Assert.That(output, Does.Contain "No differences")

@@ -379,6 +379,7 @@ type DiffWithReferenceCommandTests() =
     /// server received. `respond` can replace the status code and body for a route.
     let withRequestHandler (respond: string -> string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-diff-reference-tests-{Guid.NewGuid():N}")
+        let repositoryId = Guid.NewGuid()
         let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
         let configurationPath = Path.Combine(graceDirectory, Constants.GraceConfigFileName)
         let savedDirectory = Environment.CurrentDirectory
@@ -404,7 +405,7 @@ type DiffWithReferenceCommandTests() =
 
             match route.ToLowerInvariant() with
             | "/libraries/catalog/get" ->
-                let catalog = Grace.Types.Library.LibraryCatalogDto.CreateInitial(Guid.Empty, NodaTime.Instant.MinValue, "loopback")
+                let catalog = Grace.Types.Library.LibraryCatalogDto.CreateInitial(repositoryId, NodaTime.Instant.MinValue, "loopback")
                 200, serialize (GraceReturnValue.Create { catalog with Libraries = [| "library" |] } "server")
             | "/branch/getsaves"
             | "/branch/getcommits"
@@ -469,7 +470,7 @@ type DiffWithReferenceCommandTests() =
             let configuration = Current()
             configuration.OwnerId <- Guid.NewGuid()
             configuration.OrganizationId <- Guid.NewGuid()
-            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.RepositoryId <- repositoryId
             configuration.BranchId <- Guid.NewGuid()
             configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
             configuration.ServerUri <- uri

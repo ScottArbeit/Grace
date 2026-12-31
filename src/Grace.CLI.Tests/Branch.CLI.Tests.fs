@@ -1198,6 +1198,7 @@ module BranchCommandTests =
         [
             "POST /branch/Get HTTP/1.1"
             "POST /branch/Get HTTP/1.1"
+            "POST /libraries/catalog/get HTTP/1.1"
             "POST /storage/getUploadMetadataForFiles HTTP/1.1"
             "PUT /fixture-container/save-object?sig=fake HTTP/1.1"
             "POST /directory/SaveDirectoryVersions HTTP/1.1"
@@ -1208,7 +1209,6 @@ module BranchCommandTests =
             "POST /directory/GetDirectoryVersionsRecursive HTTP/1.1"
             "POST /storage/getDownloadUri HTTP/1.1"
             "GET /fixture-container/target-object?sig=fake HTTP/1.1"
-            "POST /libraries/catalog/get HTTP/1.1"
         ]
 
     /// Verify the selected root and retain the original request indices when excluding OIDC discovery.
@@ -1647,6 +1647,7 @@ module BranchCommandTests =
     [<Test>]
     let ``Save Reference switch command persists rereads and applies selected target`` () =
         withTempBranchSwitchRepo (fun () ->
+            use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
             let configuration = Current()
             let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
             let initialBytes = [| 1uy; 2uy; 3uy |]
@@ -2642,6 +2643,7 @@ module BranchCommandTests =
     [<Test>]
     let ``Save Reference switch command rejects drift before target mutation`` () =
         withTempBranchSwitchRepo (fun () ->
+            use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
             let configuration = Current()
             let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
             let initialBytes = [| 1uy; 2uy; 3uy |]
