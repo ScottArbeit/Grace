@@ -28,7 +28,9 @@ module private NotificationHubTestHelpers =
         builder
             .WithUrl(
                 $"{graceServerBaseAddress}/notifications",
-                fun (options: HttpConnectionOptions) -> if includeAuthentication then options.Headers.Add("x-grace-user-id", testUserId)
+                fun (options: HttpConnectionOptions) ->
+                    if includeAuthentication then
+                        options.Headers.Add("x-grace-user-id", testUserId)
             )
             .AddJsonProtocol(fun options -> options.PayloadSerializerOptions <- Constants.JsonSerializerOptions)
             .WithAutomaticReconnect()
@@ -106,8 +108,8 @@ module private NotificationHubTestHelpers =
                     if not response.IsSuccessStatusCode then
                         let! body = response.Content.ReadAsStringAsync()
                         TestContext.Error.WriteLine($"SignalR session cleanup failed: {response.StatusCode}; {body}")
-                with
-                | ex -> TestContext.Error.WriteLine($"SignalR session cleanup threw: {ex}")
+                with ex ->
+                    TestContext.Error.WriteLine($"SignalR session cleanup threw: {ex}")
         }
 
     let waitForAutomationEventAsync
@@ -135,23 +137,24 @@ module private NotificationHubTestHelpers =
             use subscription =
                 connection.On<AutomationEventEnvelope>(
                     "NotifyAutomationEvent",
-                    Action<AutomationEventEnvelope> (fun envelope ->
-                        if envelope.RepositoryId = Guid.Parse(repositoryId)
-                           && matchesExpectedEvent envelope then
+                    Action<AutomationEventEnvelope>(fun envelope ->
+                        if
+                            envelope.RepositoryId = Guid.Parse(repositoryId)
+                            && matchesExpectedEvent envelope
+                        then
                             completion.TrySetResult(envelope) |> ignore)
                 )
 
             use unexpectedSubscription =
                 unexpectedConnection.On<AutomationEventEnvelope>(
                     "NotifyAutomationEvent",
-                    Action<AutomationEventEnvelope> (fun envelope ->
+                    Action<AutomationEventEnvelope>(fun envelope ->
                         if matchesExpectedEvent envelope then
-                            unexpectedCompletion.TrySetResult(envelope)
-                            |> ignore)
+                            unexpectedCompletion.TrySetResult(envelope) |> ignore)
                 )
 
             use _registration =
-                cts.Token.Register (fun () ->
+                cts.Token.Register(fun () ->
                     completion.TrySetException(TimeoutException($"Timed out waiting for {expectedEventType} SignalR automation event."))
                     |> ignore)
 
@@ -215,8 +218,7 @@ type NotificationHubTests() =
                 (otherMarker: TaskCompletionSource<CurrentBranchReferenceNotification> option)
                 (payload: CurrentBranchReferenceNotification)
                 =
-                counts.AddOrUpdate(payload.ReferenceId, 1, (fun _ count -> count + 1))
-                |> ignore
+                counts.AddOrUpdate(payload.ReferenceId, 1, (fun _ count -> count + 1)) |> ignore
 
                 if payload.ReferenceId = targetReferenceId then
                     target
@@ -298,7 +300,7 @@ type NotificationHubTests() =
             do! otherConnection.InvokeAsync("RegisterCurrentBranch", repositoryGuid, otherBranch.BranchId, cts.Token)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(sourceCounts.GetValueOrDefault(fallbackReferenceId), Is.EqualTo(1))
                     Assert.That(peerCounts.GetValueOrDefault(fallbackReferenceId), Is.EqualTo(1))
                     Assert.That(otherCounts.GetValueOrDefault(fallbackReferenceId), Is.Zero)
@@ -348,8 +350,7 @@ type NotificationHubTests() =
                 Assert.That(envelope.EventType, Is.EqualTo(AutomationEventType.AgentWorkStarted))
                 Assert.That(envelope.CorrelationId, Is.Not.Empty)
                 Assert.That(envelope.DataJson, Does.Contain(operationId))
-            with
-            | ex ->
+            with ex ->
                 do! NotificationHubTestHelpers.tryStopAgentSessionAsync repositoryId agentId sessionId workItemId
                 return raise ex
 
@@ -386,13 +387,12 @@ module private WatchWalkthroughHelpers =
                     try
                         stream.Seek(0L, SeekOrigin.End) |> ignore
                         return stream
-                    with
-                    | _ ->
+                    with _ ->
                         stream.Dispose()
                         return null
                 | None -> return null
-            with
-            | _ -> return null
+            with _ ->
+                return null
         }
 
     /// Give this apply its own trace even when the test runner has already started an activity.
@@ -489,8 +489,7 @@ module private WatchWalkthroughHelpers =
         task {
             try
                 return! completion.WaitAsync(timeout)
-            with
-            | :? TimeoutException ->
+            with :? TimeoutException ->
                 Assert.Fail($"Timed out after {timeout.TotalSeconds:n0}s waiting for {description}.")
                 return Unchecked.defaultof<'T>
         }
@@ -526,11 +525,253 @@ module private WatchWalkthroughHelpers =
         let registration = Grace.CLI.Command.Watch.signalRRegistrationForWatchTests ()
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(registration.RegistrationCompleted, Is.True, $"{step}: Watch registration did not complete")
                 Assert.That(registration.BranchId, Is.EqualTo(branchId), $"{step}: Watch registered the wrong branch")
                 Assert.That(registration.TrustedParentBranchId, Is.EqualTo(parentBranchId), $"{step}: Watch trusts the wrong parent"))
         )
+
+/// Exercises the public CLI and a single Watch child under the hosted test's disposable profile.
+[<NonParallelizable>]
+type WatchParentChangeTests() =
+
+    /// Move C from A to B while Watch runs. Only B's terminal Promotion should start an automatic Rebase.
+    [<Test>]
+    member _.RunningWatchRebasesOnNewParentBAndIgnoresOldParentA() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! baseFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "common.txt" $"base {Guid.NewGuid():N}"
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile ]
+
+            /// Both parents begin with the same content and distinct Promotion identities.
+            let createParent name =
+                task {
+                    let! branch = BranchServerTestHelpers.createBranchAsync repositoryId main $"{name}{Guid.NewGuid():N}"
+                    do! BranchServerTestHelpers.enablePromotionAsync repositoryId branch
+                    do! BranchServerTestHelpers.enableAssignAsync repositoryId branch
+                    let! initial = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" branch root
+                    let! parent = BranchServerTestHelpers.getBranchAsync repositoryId (string branch.BranchId)
+                    Assert.That(parent.LatestPromotion.ReferenceId, Is.EqualTo(initial))
+                    return parent
+                }
+
+            let! parentA = createParent "Old"
+            let! parentB = createParent "New"
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId parentA $"Child{Guid.NewGuid():N}"
+            let seed = Guid.NewGuid()
+            do! NotificationHubTestHelpers.saveReferenceAsync Client repositoryId child seed "Connect Watch on C"
+            let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+            let copy = Directory.CreateTempSubdirectory("grace-watch-parent-")
+
+            /// Run the same Release CLI as Watch, in its own working copy. Never print the token or child environment.
+            let run arguments =
+                task {
+                    let! result = LibrarySynchronizationWindowsServerTests.runGraceWithTokenAsync (Some token) copy.FullName graceServerBaseAddress arguments
+                    Assert.That(result.ExitCode, Is.Zero, $"grace {Array.head arguments} failed in the Watch working copy.")
+                }
+
+            try
+                do!
+                    run
+                        [|
+                            "connect"
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                            "--repository-id"
+                            repositoryId
+                            "--branch-id"
+                            string child.BranchId
+                            "--server-address"
+                            graceServerBaseAddress
+                            "--reference-id"
+                            string seed
+                        |]
+
+                // Observe actual Repository broadcasts separately. An accepted Apply alone says nothing about delivery.
+                use observer = NotificationHubTestHelpers.createConnection true
+                let events = ConcurrentQueue<AutomationEventEnvelope>()
+
+                use subscription =
+                    observer.On<AutomationEventEnvelope>(
+                        "NotifyAutomationEvent",
+                        Action<AutomationEventEnvelope>(fun e ->
+                            if
+                                e.RepositoryId = Guid.Parse repositoryId
+                                && e.EventType = AutomationEventType.PromotionSetApplied
+                            then
+                                events.Enqueue e)
+                    )
+
+                use timeout = new CancellationTokenSource(TimeSpan.FromMinutes 2.)
+                do! observer.StartAsync(timeout.Token)
+                do! observer.InvokeAsync("RegisterRepository", Guid.Parse repositoryId, timeout.Token)
+                let started, output = LibrarySynchronizationWindowsServerTests.startWatch copy.FullName token
+                use watch = started
+
+                /// Spectre resets and reapplies ANSI styles at line wraps, even between a Branch name and its ID.
+                let transcript () = Text.RegularExpressions.Regex.Replace(String.Concat(output.ToArray()), @"\x1B\[[0-9;]*m|\s+", "")
+
+                /// A reconnect could hide a missing parent-change notification by registering from scratch.
+                let checkSession () =
+                    Assert.That(watch.HasExited, Is.False, "Watch exited during the parent change.")
+                    let text = transcript ()
+                    Assert.That(text, Does.Not.Contain("SignalRconnectionreconnect"))
+                    Assert.That(text, Does.Not.Contain("SignalRconnectionclosed"))
+                    Assert.That(text, Does.Not.Contain("Automaticrebasefailed"))
+                    Assert.That(text, Does.Not.Contain("Failedtoprocessautomationevent"))
+                    Assert.That(text, Does.Not.Contain("FailedtorefreshSignalRparent"))
+                    text
+
+                /// Wait for positive evidence from the command or the hosted Repository, with a new deadline per step.
+                let awaitEvidence description observed =
+                    task {
+                        let elapsed = Diagnostics.Stopwatch.StartNew()
+
+                        while not (observed (checkSession ())) && elapsed.Elapsed < TimeSpan.FromSeconds 90. do
+                            do! Task.Delay 200
+
+                        Assert.That(observed (checkSession ()), Is.True, $"Watch PID {watch.Id} timed out waiting for {description}.")
+                    }
+
+                /// A Commit sent before Watch joins B can be missed. Accept any of up to three distinct Commit IDs.
+                let confirmBGroup () =
+                    task {
+                        let! sibling = BranchServerTestHelpers.createBranchAsync repositoryId parentB $"Sibling{Guid.NewGuid():N}"
+                        let markers = ResizeArray<Guid>()
+                        let elapsed = Diagnostics.Stopwatch.StartNew()
+
+                        /// Match only a Commit sent by this run to B's parent group.
+                        let received (text: string) =
+                            markers
+                            |> Seq.tryFind (fun id -> text.Contains($"hasanewcommit;referenceId:{id}"))
+
+                        while received (checkSession ()) |> Option.isNone
+                              && elapsed.Elapsed < TimeSpan.FromSeconds 90. do
+                            if markers.Count < 3 && elapsed.Elapsed.TotalSeconds >= 20. * float markers.Count then
+                                let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId "marker.txt" $"{Guid.NewGuid():N}"
+                                let! markerRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ baseFile; file ]
+                                let! marker = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" sibling markerRoot
+                                markers.Add marker
+
+                            do! Task.Delay 200
+
+                        return
+                            received (checkSession ())
+                            |> Option.defaultWith (fun () -> failwith $"Watch PID {watch.Id} received no Commit from B's group.")
+                    }
+
+                /// Apply distinct changes and match the broadcast to this exact PromotionSet, Branch and terminal Reference.
+                let promote (parent: Grace.Types.Branch.BranchDto) name =
+                    task {
+                        let content = $"promotion {Guid.NewGuid():N}"
+                        let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId name content
+                        let! input = BranchServerTestHelpers.createBasedPromotionAsync repositoryId "ParentMove" [ baseFile ] [ file ]
+
+                        let! setId =
+                            WatchWalkthroughHelpers.applyPromotionSetAsync
+                                repositoryId
+                                parent
+                                {
+                                    BranchId = input.Receiving.BranchId
+                                    ReferenceId = input.PromotionReferenceId
+                                    DirectoryVersionId = input.PromotedRoot.DirectoryVersionId
+                                }
+
+                        let! updated = BranchServerTestHelpers.getBranchAsync repositoryId (string parent.BranchId)
+                        let terminal = updated.LatestPromotion.ReferenceId
+                        Assert.That(terminal, Is.Not.EqualTo(parent.LatestPromotion.ReferenceId))
+
+                        do!
+                            awaitEvidence $"PromotionSet {setId} on {parent.BranchId}" (fun _ ->
+                                events
+                                |> Seq.exists (fun e ->
+                                    use data = Text.Json.JsonDocument.Parse(e.DataJson)
+                                    let payload = data.RootElement
+
+                                    payload.GetProperty("promotionSetId").GetGuid() = Guid.Parse setId
+                                    && payload.GetProperty("targetBranchId").GetGuid() = parent.BranchId
+                                    && payload.GetProperty("terminalPromotionReferenceId").GetGuid() = terminal))
+
+                        return terminal, content
+                    }
+
+                /// Require both the start of this exact Rebase and the resulting file and server-side BasedOn.
+                let awaitRebase terminal name (content: string) count =
+                    task {
+                        let path = Path.Combine(copy.FullName, name)
+                        let start = $"Parentbranch{parentB.BranchId}stillmatchesbranch{child.BranchId};startingauto-rebase"
+
+                        do!
+                            awaitEvidence $"Rebase on B {terminal}" (fun text ->
+                                text.Contains($"Parentbranch{parentB.BranchId}receivedterminalpromotion{terminal}")
+                                && Text.RegularExpressions.Regex.Matches(text, start).Count = count
+                                && File.Exists(path))
+
+                        let elapsed = Diagnostics.Stopwatch.StartNew()
+                        let mutable basedOn = Guid.Empty
+
+                        while basedOn <> terminal && elapsed.Elapsed < TimeSpan.FromSeconds 90. do
+                            do! Task.Delay 500
+                            let! current = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                            basedOn <- current.BasedOn.ReferenceId
+
+                        Assert.That(basedOn, Is.EqualTo(terminal), "C did not finish rebasing on B.")
+                        Assert.That(File.ReadAllText(path), Is.EqualTo(content))
+                    }
+
+                try
+                    do!
+                        awaitEvidence "initial registration on A" (fun text ->
+                            text.Contains($"Listeningforchangesinparentbranch{parentA.BranchName}({parentA.BranchId})")
+                            && text.Contains("Startingtimer."))
+
+                    do!
+                        run
+                            [|
+                                "branch"
+                                "update-parent-branch"
+                                "--new-parent-branch-id"
+                                string parentB.BranchId
+                            |]
+
+                    let! moved = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                    Assert.That(moved.ParentBranchId, Is.EqualTo(parentB.BranchId))
+                    let! marker = confirmBGroup ()
+                    let! newPromotion, firstContent = promote parentB "from-b.txt"
+                    do! awaitRebase newPromotion "from-b.txt" firstContent 1
+                    let! oldPromotion, _ = promote parentA "from-a.txt"
+                    let! afterA = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                    Assert.That(afterA.BasedOn.ReferenceId, Is.EqualTo(newPromotion))
+                    Assert.That(Text.RegularExpressions.Regex.Matches(checkSession (), "startingauto-rebase").Count, Is.EqualTo(1))
+
+                    // Only after the Repository observer receives A, send another real PromotionSetApplied on
+                    // the same Repository stream. Require the same Watch to finish handling that later B event.
+                    let! secondPromotion, secondContent = promote parentB "later-b.txt"
+                    Assert.That(secondPromotion, Is.Not.EqualTo(newPromotion))
+                    do! awaitRebase secondPromotion "later-b.txt" secondContent 2
+                    let! finalChild = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                    let text = checkSession ()
+                    Assert.That(text, Does.Not.Contain($"Parentbranch{parentA.BranchId}receivedterminalpromotion{oldPromotion}"))
+                    Assert.That(Text.RegularExpressions.Regex.Matches(text, "startingauto-rebase").Count, Is.EqualTo(2))
+                    Assert.That(finalChild.ParentBranchId, Is.EqualTo(parentB.BranchId))
+                    Assert.That(finalChild.BasedOn.ReferenceId, Is.EqualTo(secondPromotion))
+                    Assert.That(File.ReadAllText(Path.Combine(copy.FullName, "from-b.txt")), Is.EqualTo(firstContent))
+                    Assert.That(File.Exists(Path.Combine(copy.FullName, "from-a.txt")), Is.False)
+
+                    TestContext.Progress.WriteLine(
+                        $"Watch PID {watch.Id}, C {child.BranchId}, B {parentB.BranchId} group Commit {marker}, B Rebases {newPromotion} and {secondPromotion}, intervening A {parentA.BranchId} broadcast {oldPromotion}, two starts."
+                    )
+                finally
+                    if not watch.HasExited then
+                        watch.Kill(true)
+
+                    watch.WaitForExit()
+            finally
+                copy.Delete(true)
+        }
 
 /// Covers the hosted Watch walkthrough for a user who holds only RepositoryReader.
 [<NonParallelizable>]
@@ -607,15 +848,7 @@ type WatchHostedWalkthroughTests() =
                                             (fun () -> Task.FromResult GraceStatus.Default)
                                             (fun _ ->
                                                 task {
-                                                    parentPromotion.TrySetResult(
-                                                        (envelope,
-                                                         Grace
-                                                             .Shared
-                                                             .Client
-                                                             .Configuration
-                                                             .Current()
-                                                             .BranchId)
-                                                    )
+                                                    parentPromotion.TrySetResult((envelope, Grace.Shared.Client.Configuration.Current().BranchId))
                                                     |> ignore
                                                 })
                                             envelope)
@@ -627,8 +860,10 @@ type WatchHostedWalkthroughTests() =
                                 connection.On<RepositoryId, ReferenceId>(
                                     "NotifyRepository",
                                     fun notifiedRepositoryId referenceId ->
-                                        if notifiedRepositoryId = repositoryGuid
-                                           && referenceId = reconnectMarkerReferenceId then
+                                        if
+                                            notifiedRepositoryId = repositoryGuid
+                                            && referenceId = reconnectMarkerReferenceId
+                                        then
                                             reconnectMarker.TrySetResult(()) |> ignore
 
                                         Task.CompletedTask
@@ -638,7 +873,7 @@ type WatchHostedWalkthroughTests() =
                             do! connection.StartAsync(cts.Token)
 
                             match! WatchWalkthroughHelpers.registerWatchBranch connection watchProcessId cts.Token with
-                            | Ok (Grace.CLI.Command.Watch.Registered (_, Some registeredParent)) ->
+                            | Ok(Grace.CLI.Command.Watch.Registered(_, Some registeredParent)) ->
                                 Assert.That(registeredParent.BranchId, Is.EqualTo(parentBranch.BranchId))
                             | other -> Assert.Fail($"Watch did not register branch {firstBranch.BranchId} with its parent: {other}")
 
@@ -649,11 +884,7 @@ type WatchHostedWalkthroughTests() =
                             do! connection.StopAsync(cts.Token)
                             do! closed.Task.WaitAsync(cts.Token)
 
-                            Assert.That(
-                                (Grace.CLI.Command.Watch.signalRRegistrationForWatchTests ())
-                                    .RegistrationCompleted,
-                                Is.False
-                            )
+                            Assert.That((Grace.CLI.Command.Watch.signalRRegistrationForWatchTests ()).RegistrationCompleted, Is.False)
 
                             do! connection.StartAsync(cts.Token)
                             let replacementConnectionId = connection.ConnectionId
@@ -691,7 +922,7 @@ type WatchHostedWalkthroughTests() =
                             let clearedRegistration = Grace.CLI.Command.Watch.signalRRegistrationForWatchTests ()
 
                             Assert.Multiple(
-                                Action (fun () ->
+                                Action(fun () ->
                                     Assert.That(clearedRegistration.RegistrationCompleted, Is.False, "the branch change left the old registration complete")
 
                                     Assert.That(
@@ -728,7 +959,7 @@ type WatchHostedWalkthroughTests() =
                                     $"parent Promotion of target branch {parentBranch.BranchId} from PromotionSet {promotionSetId}"
 
                             Assert.Multiple(
-                                Action (fun () ->
+                                Action(fun () ->
                                     Assert.That(envelope.EventType, Is.EqualTo(AutomationEventType.PromotionSetApplied))
                                     Assert.That(envelope.RepositoryId, Is.EqualTo(repositoryGuid))
                                     Assert.That(envelope.DataJson, Does.Contain($"{parentBranch.BranchId}"))

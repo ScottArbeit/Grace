@@ -1560,19 +1560,19 @@ module Application =
                                 route "/get" (composeHandlers requireOrganizationRead Organization.Get)
                                 |> addMetadata typeof<Organization.GetOrganizationParameters>
 
-                                route "/listRepositories" Organization.ListRepositories
+                                route "/listRepositories" (composeHandlers requireOrganizationRead Organization.ListRepositories)
                                 |> addMetadata typeof<Organization.GetOrganizationParameters>
 
-                                route "/setDescription" Organization.SetDescription
+                                route "/setDescription" (composeHandlers requireOrganizationAdmin Organization.SetDescription)
                                 |> addMetadata typeof<Organization.SetOrganizationDescriptionParameters>
 
                                 route "/setName" (composeHandlers requireOrganizationAdmin Organization.SetName)
                                 |> addMetadata typeof<Organization.SetOrganizationNameParameters>
 
-                                route "/setSearchVisibility" Organization.SetSearchVisibility
+                                route "/setSearchVisibility" (composeHandlers requireOrganizationAdmin Organization.SetSearchVisibility)
                                 |> addMetadata typeof<Organization.SetOrganizationSearchVisibilityParameters>
 
-                                route "/setType" Organization.SetType
+                                route "/setType" (composeHandlers requireOrganizationAdmin Organization.SetType)
                                 |> addMetadata typeof<Organization.SetOrganizationTypeParameters>
 
                                 route "/undelete" (composeHandlers requireOrganizationAdmin Organization.Undelete)
@@ -1596,11 +1596,11 @@ module Application =
                                 |> addMetadata typeof<Owner.GetOwnerParameters>
                                 |> PublishedApi.returns<Grace.Types.Owner.OwnerDto>
 
-                                route "/listOrganizations" Owner.ListOrganizations
+                                route "/listOrganizations" (composeHandlers requireOwnerRead Owner.ListOrganizations)
                                 |> addMetadata typeof<Owner.ListOrganizationsParameters>
                                 |> PublishedApi.returnsUnwrapped<IReadOnlyDictionary<OrganizationId, OrganizationName>>
 
-                                route "/setDescription" Owner.SetDescription
+                                route "/setDescription" (composeHandlers requireOwnerAdmin Owner.SetDescription)
                                 |> addMetadata typeof<Owner.SetOwnerDescriptionParameters>
                                 |> PublishedApi.returns<string>
 
@@ -1608,11 +1608,11 @@ module Application =
                                 |> addMetadata typeof<Owner.SetOwnerNameParameters>
                                 |> PublishedApi.returns<string>
 
-                                route "/setSearchVisibility" Owner.SetSearchVisibility
+                                route "/setSearchVisibility" (composeHandlers requireOwnerAdmin Owner.SetSearchVisibility)
                                 |> addMetadata typeof<Owner.SetOwnerSearchVisibilityParameters>
                                 |> PublishedApi.returns<string>
 
-                                route "/setType" Owner.SetType
+                                route "/setType" (composeHandlers requireOwnerAdmin Owner.SetType)
                                 |> addMetadata typeof<Owner.SetOwnerTypeParameters>
                                 |> PublishedApi.returns<string>
 
@@ -2373,6 +2373,7 @@ module Application =
                 .AddHostedService<ReminderService>()
                 .AddHostedService<Notification.Subscriber.GraceEventSubscriptionService>()
                 .AddSingleton<WebhookDispatch.IOutboundWebhookTransport, WebhookDispatch.HttpOutboundWebhookTransport>()
+                .AddSingleton<WebhookDispatch.RetryTopicConnection>()
                 .AddHostedService<WebhookRetryHostedService>()
                 .AddOrleans(fun siloBuilder ->
                     siloBuilder.Services.AddSerializer(fun serializerBuilder -> serializerBuilder.AddNodaTimeSerializers() |> ignore)

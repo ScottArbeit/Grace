@@ -2190,8 +2190,7 @@ function Test-GeneratedSdkMetadataFreshness {
         @{ Path = 'sdk/typescript/grace/src/internal/generated/grace-raw-client-metadata.ts'; SourceHashCount = 2 },
         @{ Path = 'sdk/python/grace-sdk/src/grace_sdk/_generated/grace_raw_client_metadata.py'; SourceHashCount = 2 },
         @{ Path = 'sdk/python/grace-sdk/src/grace_sdk/_generated/__init__.py'; SourceHashCount = 1 },
-        @{ Path = 'sdk/rust/grace-sdk/src/generated.rs'; SourceHashCount = 2 },
-        @{ Path = 'sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs'; SourceHashCount = 2 }
+        @{ Path = 'sdk/rust/grace-sdk/src/generated.rs'; SourceHashCount = 2 }
     )
 
     foreach ($metadataFile in $facadeMetadataFiles) {

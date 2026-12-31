@@ -50,6 +50,7 @@ pub enum GetOwnerError {
 #[serde(untagged)]
 pub enum ListOwnerOrganizationsError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -59,6 +60,7 @@ pub enum ListOwnerOrganizationsError {
 #[serde(untagged)]
 pub enum SetOwnerDescriptionError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -78,6 +80,7 @@ pub enum SetOwnerNameError {
 #[serde(untagged)]
 pub enum SetOwnerSearchVisibilityError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -87,6 +90,7 @@ pub enum SetOwnerSearchVisibilityError {
 #[serde(untagged)]
 pub enum SetOwnerTypeError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
