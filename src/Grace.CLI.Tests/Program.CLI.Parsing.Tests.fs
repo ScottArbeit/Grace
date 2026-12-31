@@ -484,6 +484,45 @@ module OptionNameCaseTests =
         Services.getValueByName<string> parseResult OptionName.Message
         |> should equal expected
 
+    /// Verifies text that is exactly an option's name keeps its case where the parser reads it as another option's value, and
+    /// that a name beside it still works in any case. Each command is only parsed, never run.
+    [<TestCase("commit|-m|--Output", OptionName.Message, "--Output", "Normal")>]
+    [<TestCase("commit|-m|--Message", OptionName.Message, "--Message", "Normal")>]
+    [<TestCase("branch|commit|--Message|--Output", OptionName.Message, "--Output", "Normal")>]
+    [<TestCase("branch|commit|--Message=|--Output", OptionName.Message, "--Output", "Normal")>]
+    [<TestCase("branch|commit|--Message:|--Output", OptionName.Message, "--Output", "Normal")>]
+    [<TestCase("commit|-m|--Output|--Output|Json", OptionName.Message, "--Output", "Json")>]
+    [<TestCase("--Output|Json|commit|-m|--Output", OptionName.Message, "--Output", "Json")>]
+    [<TestCase("--Source|--Output|commit|-m|Hi", OptionName.Source, "--Output", "Normal")>]
+    [<TestCase("connect|-fn|--Output", OptionName.RepositoryName, "--Output", "Normal")>]
+    [<TestCase("commit|-m|-m|--Output|Json", OptionName.Message, "-m", "Json")>]
+    [<TestCase("commit|-m|--Source|--Output|Json", OptionName.Message, "--Source", "Json")>]
+    [<TestCase("commit|-m|Hi|--Output|Json", OptionName.Message, "Hi", "Json")>]
+    [<TestCase("commit|--Message=Hi|--Output|Json", OptionName.Message, "Hi", "Json")>]
+    [<TestCase("connect|-nf|--Output|Json", OptionName.RepositoryName, "f", "Json")>]
+    [<TestCase("connect|-n|Hi|-f|--Output|Json", OptionName.RepositoryName, "Hi", "Json")>]
+    [<TestCase("branch|get|-n|Hi|--organization-name|--Output|Json", OptionName.RepositoryName, "Hi", "Json")>]
+    let ``a value that is exactly an option name keeps its case`` (typed: string) (option: string) (text: string) (output: string) =
+        let args = GraceCommand.normalizeArguments (typed.Split('|')) true
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(args)
+
+        parseResult.Errors |> should be Empty
+
+        Services.getValueByName<string> parseResult option |> should equal text
+
+        Services.getValueByName<string> parseResult OptionName.Output
+        |> should equal output
+
+    /// Verifies help still works in any case right after a true/false option. The parser never gives such an option the next
+    /// option's name as its value, even when a value is required. Each command is only parsed, never run.
+    [<TestCase("repository|delete|--force|--Help")>]
+    [<TestCase("maintenance|list-contents|--list-files|--Help")>]
+    let ``help after a true or false option works in any case`` (typed: string) =
+        let args = GraceCommand.normalizeArguments (typed.Split('|')) true
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(args)
+
+        Assert.That(parseResult.Action, Is.InstanceOf<System.CommandLine.Help.HelpAction>())
+
     /// Verifies every long option Grace declares still works in uppercase on the command that declares it.
     [<Test>]
     let ``every declared option name works in uppercase on its own command`` () =
@@ -625,6 +664,28 @@ module JsonOutputRequestTests =
         root.Options.Add(Option<bool>("--include-deleted", [| "-d" |]))
         let args = [| "--bogus"; token |]
         Assert.That(GraceCommand.requestsJsonErrors args (root.Parse(args)), Is.EqualTo(expected))
+
+    /// Text that the parser gave to another option isn't a request for JSON, but a real request beside it still counts.
+    [<TestCase("-m -oJson", false)>]
+    [<TestCase("-m -OJSON", false)>]
+    [<TestCase("-m -oJson -- -oJson", false)>]
+    [<TestCase("-m -oJson -o Normal", false)>]
+    [<TestCase("-m text -oJson", true)>]
+    [<TestCase("-m -oJson -oJson", true)>]
+    [<TestCase("-m -oJson --output Json", true)>]
+    [<TestCase("-m -oJson --output -oJson", true)>]
+    [<TestCase("-m=-oJson --output -oJson", true)>]
+    [<TestCase("-m --output Json", true)>]
+    [<TestCase("-m -o Json", true)>]
+    [<TestCase("-m --select Count", true)>]
+    [<TestCase("-m=-- -- --output Json", false)>]
+    let ``message text that looks like an output option is not a Json request`` (typed: string) (expected: bool) =
+        let root, _ = syntheticRoot ()
+        root.Options.Add(Option<string>(OptionName.Select))
+        let args = [| "--bogus"; yield! typed.Split(' ') |]
+        let parsed = root.Parse(args)
+        Assert.That(parsed.Errors, Is.Not.Empty)
+        Assert.That(GraceCommand.requestsJsonErrors args parsed, Is.EqualTo(expected))
 
     let private jsonForms =
         [
