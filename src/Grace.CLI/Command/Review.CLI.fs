@@ -146,9 +146,11 @@ module ReviewCommand =
     let private tryParseGuid (value: string) (error: ReviewError) (parseResult: ParseResult) =
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace(value)
-           || Guid.TryParse(value, &parsed) = false
-           || parsed = Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace(value)
+            || Guid.TryParse(value, &parsed) = false
+            || parsed = Guid.Empty
+        then
             Error(GraceError.Create (ReviewError.getErrorMessage error) (getCorrelationId parseResult))
         else
             Ok parsed
@@ -232,9 +234,11 @@ module ReviewCommand =
 
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace(candidateIdRaw)
-           || not (Guid.TryParse(candidateIdRaw, &parsed))
-           || parsed = Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace(candidateIdRaw)
+            || not (Guid.TryParse(candidateIdRaw, &parsed))
+            || parsed = Guid.Empty
+        then
             Error(GraceError.Create "CandidateId must be a valid non-empty Guid." (getCorrelationId parseResult))
         else
             Ok(parsed.ToString())
@@ -307,22 +311,17 @@ module ReviewCommand =
         for section in normalized.Sections do
             markdown.AppendLine() |> ignore
 
-            markdown.AppendLine($"## {section.Title}")
-            |> ignore
+            markdown.AppendLine($"## {section.Title}") |> ignore
 
-            markdown.AppendLine($"- Section: {section.Section}")
-            |> ignore
+            markdown.AppendLine($"- Section: {section.Section}") |> ignore
 
-            markdown.AppendLine($"- SourceState: {section.SourceState}")
-            |> ignore
+            markdown.AppendLine($"- SourceState: {section.SourceState}") |> ignore
 
             for entry in section.Entries do
                 if entry.Values.IsEmpty then
-                    markdown.AppendLine($"- {entry.Key}: NotAvailable")
-                    |> ignore
+                    markdown.AppendLine($"- {entry.Key}: NotAvailable") |> ignore
                 elif entry.Values.Length = 1 then
-                    markdown.AppendLine($"- {entry.Key}: {entry.Values[0]}")
-                    |> ignore
+                    markdown.AppendLine($"- {entry.Key}: {entry.Values[0]}") |> ignore
                 else
                     markdown.AppendLine($"- {entry.Key}:") |> ignore
 
@@ -351,10 +350,7 @@ module ReviewCommand =
 
     /// Writes notes summary data through the CLI output contract.
     let private writeNotesSummary (parseResult: ParseResult) (notes: ReviewNotes) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             AnsiConsole.MarkupLine($"[bold]Review Notes[/] {Markup.Escape(notes.ReviewNotesId.ToString())}")
 
             if not (String.IsNullOrWhiteSpace notes.Summary) then
@@ -366,7 +362,9 @@ module ReviewCommand =
     let private openHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let promotionSetIdRaw =
@@ -399,16 +397,13 @@ module ReviewCommand =
                             match returnValue.ReturnValue with
                             | Some notes -> writeNotesSummary parseResult notes
                             | None ->
-                                if
-                                    not (parseResult |> json)
-                                    && not (parseResult |> silent)
-                                then
+                                if not (parseResult |> json) && not (parseResult |> silent) then
                                     AnsiConsole.MarkupLine("[yellow]No review notes found.[/]")
 
                             return Ok returnValue
                         | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the open command by binding ParseResult values to the SDK request and CLI output contract.
@@ -422,11 +417,15 @@ module ReviewCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the checkpoint command from parsed options through validation, the SDK call, and result rendering.
-    let private checkpointHandler (parseResult: ParseResult) =
+    /// Confirms the PromotionSet and Reference only after the server accepts the checkpoint.
+    let internal checkpointHandler (send: Parameters.Review.ReviewCheckpointParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                let showText = not (parseResult |> json) && not (parseResult |> silent)
+
+                if showText && (parseResult |> verbose) then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let promotionSetIdRaw =
@@ -461,9 +460,14 @@ module ReviewCommand =
                                     CorrelationId = graceIds.CorrelationId
                                 )
 
-                            return! Review.Checkpoint(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+                            let! result = send parameters
+
+                            if showText && Result.isOk result then
+                                AnsiConsole.MarkupLine($"[green]Recorded checkpoint for PromotionSet {promotionSetId} through Reference {referenceId}.[/]")
+
+                            return result
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the checkpoint command by binding ParseResult values to the SDK request and CLI output contract.
@@ -473,13 +477,17 @@ module ReviewCommand =
         /// Runs the asynchronous checkpoint action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = checkpointHandler parseResult
+                let! result = checkpointHandler Review.Checkpoint parseResult
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the resolve handler command from parsed options through validation, the SDK call, and result rendering.
-    let private resolveHandlerImpl (parseResult: ParseResult) =
-        if parseResult |> verbose then printParseResult parseResult
+    /// Validates the finding and sends the selected resolution once.
+    let private resolveHandlerImpl (send: Parameters.Review.ResolveFindingParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
+        let showText = not (json parseResult || silent parseResult)
+
+        if showText && verbose parseResult then
+            printParseResult parseResult
+
         let graceIds = parseResult |> getNormalizedIdsAndNames
 
         let promotionSetIdRaw =
@@ -527,15 +535,23 @@ module ReviewCommand =
                             CorrelationId = graceIds.CorrelationId
                         )
 
-                    Review.ResolveFinding(parameters)
+                    task {
+                        let! result = send parameters
+
+                        if showText && Result.isOk result then
+                            let decision = if approve then "approved" else "needs changes"
+                            AnsiConsole.MarkupLine($"[green]Finding {findingId} {decision}.[/]")
+
+                        return result
+                    }
 
     /// Routes the resolve command from parsed options through validation, the SDK call, and result rendering.
-    let private resolveHandler (parseResult: ParseResult) =
+    let internal resolveHandler send (parseResult: ParseResult) =
         task {
             try
-                return! resolveHandlerImpl parseResult
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+                return! resolveHandlerImpl send parseResult
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the resolve command by binding ParseResult values to the SDK request and CLI output contract.
@@ -545,7 +561,7 @@ module ReviewCommand =
         /// Runs the asynchronous resolve action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = resolveHandler parseResult
+                let! result = resolveHandler Review.ResolveFinding parseResult
                 return result |> renderOutput parseResult
             }
 
@@ -553,10 +569,7 @@ module ReviewCommand =
     let internal completeReportShow (parseResult: ParseResult) (result: GraceResult<ReviewReportResult>) =
         match result with
         | Ok returnValue ->
-            if
-                not (parseResult |> json)
-                && not (parseResult |> silent)
-            then
+            if not (parseResult |> json) && not (parseResult |> silent) then
                 let markdown = renderReviewReportMarkdown returnValue.ReturnValue
                 Console.WriteLine(markdown)
 
@@ -567,7 +580,9 @@ module ReviewCommand =
     let private reportShowHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 match resolveCandidateId parseResult with
@@ -576,8 +591,8 @@ module ReviewCommand =
                     let parameters = buildCandidateProjectionParameters graceIds candidateId
                     let! result = Review.GetReviewReport(parameters)
                     return completeReportShow parseResult result
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the report show command by binding ParseResult values to the SDK request and CLI output contract.
@@ -595,7 +610,9 @@ module ReviewCommand =
     let private reportExportHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let outputFile =
@@ -633,15 +650,11 @@ module ReviewCommand =
                                 let outputDirectory = Path.GetDirectoryName(outputFile)
 
                                 if not (String.IsNullOrWhiteSpace outputDirectory) then
-                                    Directory.CreateDirectory(outputDirectory)
-                                    |> ignore
+                                    Directory.CreateDirectory(outputDirectory) |> ignore
 
                                 do! File.WriteAllTextAsync(outputFile, content)
 
-                                if
-                                    not (parseResult |> json)
-                                    && not (parseResult |> silent)
-                                then
+                                if not (parseResult |> json) && not (parseResult |> silent) then
                                     let formatText =
                                         match reportFormat with
                                         | Markdown -> "markdown"
@@ -663,8 +676,8 @@ module ReviewCommand =
                                     }
 
                                 return Ok(GraceReturnValue.Create output (getCorrelationId parseResult))
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the report export command by binding ParseResult values to the SDK request and CLI output contract.
@@ -693,10 +706,7 @@ module ReviewCommand =
 
         let openCommand = new Command("open", Description = "Open review notes for a promotion set.")
 
-        openCommand
-        |> addOption Options.promotionSetId
-        |> addCommonOptions
-        |> ignore
+        openCommand |> addOption Options.promotionSetId |> addCommonOptions |> ignore
 
         openCommand.Action <- new Open()
         reviewCommand.Subcommands.Add(openCommand)
