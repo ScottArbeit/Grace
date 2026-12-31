@@ -744,6 +744,9 @@ module PromotionSet =
                     Error(GraceError.Create "Decisions do not match the current blocked step. Inspect conflicts again." eventMetadata.CorrelationId)
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
+            // InputPromotionsUpdated clears Computing before starting another Recompute.
+            | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing ->
+                Error(GraceError.Create "PromotionSet steps are already computing." eventMetadata.CorrelationId)
             | _ -> Ok promotionSetCommand
 
     let private approvalSubject = "promotion"

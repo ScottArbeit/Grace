@@ -749,6 +749,24 @@ type PromotionSetSerializationTests() =
                             Assert.That(saved.Count, Is.EqualTo lostAt)
                             Assert.That(saved[lostAt - 1].Event, Is.EqualTo state[lostAt - 3].Event)
 
+                            // A new activation sees the committed start even when the first caller lost its reply.
+                            if lostAt = 5 then
+                                let! reloaded = activate ()
+                                let before = document.Document
+                                let writes = document.Writes
+
+                                let! replacement =
+                                    reloaded.Handle
+                                        (PromotionSetCommand.UpdateInputPromotions [ toPointer first ])
+                                        (EventMetadata.New "replace-while-computing" "tester")
+
+                                Assert.That(document.Writes, Is.EqualTo writes, "Replacing inputs must not clear a saved RecomputeStarted.")
+                                Assert.That(document.Document, Is.EqualTo before)
+
+                                match replacement with
+                                | Error error -> Assert.That(error.Error, Does.Contain("already computing"))
+                                | Ok _ -> Assert.Fail("Accepted replacement inputs while computing.")
+
                         for label, command in commands do
                             document.Document <- baseline
                             let! subject = activate ()
