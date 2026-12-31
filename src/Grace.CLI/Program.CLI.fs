@@ -1494,7 +1494,7 @@ module GraceCommand =
             /// Maps a recognized output spelling to the canonical value advertised by CLI help.
             let tryCanonicalOutputFormat value =
                 canonicalOutputFormats
-                |> Array.tryFind (fun canonical -> canonical.Equals(value, StringComparison.InvariantCultureIgnoreCase))
+                |> Array.tryFind (fun canonical -> canonical.Equals(value, StringComparison.OrdinalIgnoreCase))
 
             /// Walks option tokens until the end-of-options marker while preserving unrelated arguments.
             let rec normalize index =
@@ -1506,7 +1506,7 @@ module GraceCommand =
                         let optionName = token.Substring(0, equalsIndex)
 
                         if
-                            optionName.Equals(OptionName.Output, StringComparison.InvariantCultureIgnoreCase)
+                            optionName.Equals(OptionName.Output, StringComparison.OrdinalIgnoreCase)
                             || optionName.Equals("-o", StringComparison.Ordinal)
                         then
                             let suppliedValue = token.Substring(equalsIndex + 1)
@@ -1517,7 +1517,7 @@ module GraceCommand =
 
                         normalize (index + 1)
                     elif
-                        token.Equals(OptionName.Output, StringComparison.InvariantCultureIgnoreCase)
+                        token.Equals(OptionName.Output, StringComparison.OrdinalIgnoreCase)
                         || token.Equals("-o", StringComparison.Ordinal)
                     then
                         if index + 1 < normalizedArgs.Length then

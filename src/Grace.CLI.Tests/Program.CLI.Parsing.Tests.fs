@@ -562,6 +562,8 @@ module OptionNameCaseTests =
         [
             TestCaseData([| "Commit"; "-m"; "Hi" |], [| "branch"; "commit"; "-m"; "Hi" |]).SetName("a leading alias expands")
             TestCaseData([| "--Output"; "json"; "status" |], [| "--output"; "Json"; "branch"; "status" |]).SetName("an alias after a global option expands")
+            TestCaseData([| "--source="; "commit"; "status" |], [| "--source="; "commit"; "branch"; "status" |])
+                .SetName("an alias name after an option ending in an equals sign is text")
             TestCaseData([| "status"; "--"; "Commit" |], [| "branch"; "status"; "--"; "Commit" |]).SetName("only the alias before the separator expands")
             TestCaseData([| "--"; "commit" |], [| "--"; "commit" |]).SetName("an alias name after a leading separator is text")
             TestCaseData([| "--output"; "Json"; "--"; "Status"; "--Force" |], [| "--output"; "Json"; "--"; "Status"; "--Force" |])
@@ -667,6 +669,7 @@ module JsonOutputRequestTests =
     [<TestCase("-OjSoN")>]
     [<TestCase("-O=json")>]
     [<TestCase("-O=normal")>]
+    [<TestCase("--out\u200bput=json")>]
     let ``a split message keeps its case`` (text: string) =
         let root, _ = syntheticRoot ()
         let args = GraceCommand.normalizeOutputArguments [| "-m"; text |] true
