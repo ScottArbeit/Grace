@@ -942,7 +942,15 @@ module LibrarySynchronizationWindowsServerTests =
                     let! _ = run [| "branch"; command; "-m"; "after rebase"; "--reference-id"; string id |]
                     let! reference = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId id
                     Assert.That(reference.ReferenceId, Is.EqualTo(id))
-                    Assert.That(string reference.ReferenceType, Is.EqualTo(command).IgnoreCase)
+
+                    let expectedType =
+                        match command with
+                        | "save" -> ReferenceType.Save
+                        | "checkpoint" -> ReferenceType.Checkpoint
+                        | "commit" -> ReferenceType.Commit
+                        | _ -> invalidArg (nameof command) command
+
+                    Assert.That(reference.ReferenceType, Is.EqualTo(expectedType))
                     do! checkPostRebaseRootAsync repositoryId "local" reference
 
                     match running with
