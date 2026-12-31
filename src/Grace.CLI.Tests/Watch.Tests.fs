@@ -24392,7 +24392,7 @@ module WatchTests =
                             let through = if replaceRegistration && blocked then terminal else "through"
                             Task.FromResult(Ok(replayReturnValue prior events through))
                     ProcessReference =
-                        fun payload _ ->
+                        fun _ payload _ ->
                             if blocked && not replaceRegistration && payload.ReferenceId = save.ReferenceId then
                                 Task.FromResult(
                                     { appliedReplayOutcome payload.ReferenceId with
