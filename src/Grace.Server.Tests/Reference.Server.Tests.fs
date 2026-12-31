@@ -499,28 +499,33 @@ module ReferenceCliTestHelpers =
     /// One Grace CLI process run: its arguments, exit code, and output.
     type CliResult = { Arguments: string array; ExitCode: int; StandardOutput: string; StandardError: string }
 
-    /// Runs the Release grace.dll in a working copy, with the token and server address set for that process only.
-    let runGraceAsync (token: string) (workingDirectory: string) (arguments: string array) =
+    /// Prepares the Release grace.dll in a working copy, with the token and server address set for that process only.
+    let graceStartInfo (token: string) (workingDirectory: string) (arguments: string array) =
+        let cliAssembly =
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
+
+        let startInfo = ProcessStartInfo("dotnet")
+        startInfo.WorkingDirectory <- workingDirectory
+        startInfo.RedirectStandardOutput <- true
+        startInfo.RedirectStandardError <- true
+        startInfo.UseShellExecute <- false
+
+        startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <- token
+
+        startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
+
+        Grace.CLI.Tests.TestUserDirectory.addTo startInfo
+        startInfo.ArgumentList.Add(cliAssembly)
+
+        for argument in arguments do
+            startInfo.ArgumentList.Add(argument)
+
+        startInfo
+
+    /// Runs a CLI command and captures both streams.
+    let runGraceAsync token workingDirectory arguments =
         task {
-            let cliAssembly =
-                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
-
-            let startInfo = ProcessStartInfo("dotnet")
-            startInfo.WorkingDirectory <- workingDirectory
-            startInfo.RedirectStandardOutput <- true
-            startInfo.RedirectStandardError <- true
-            startInfo.UseShellExecute <- false
-
-            startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <- token
-
-            startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
-
-            Grace.CLI.Tests.TestUserDirectory.addTo startInfo
-            startInfo.ArgumentList.Add(cliAssembly)
-
-            for argument in arguments do
-                startInfo.ArgumentList.Add(argument)
-
+            let startInfo = graceStartInfo token workingDirectory arguments
             use cliProcess = new Process(StartInfo = startInfo)
 
             if not (cliProcess.Start()) then
@@ -951,4 +956,101 @@ type ReferenceCliServer() =
             finally
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
                 ReferenceCliTestHelpers.deleteWorkingCopy received
+        }
+
+/// Verifies immediate Linux restart independently of the age of the abandoned status file.
+type LinuxWatchRestartServer() =
+    /// Interrupts only the foreground Watch child started here and verifies a new snapshot from its replacement.
+    [<Test; NonParallelizable; Platform("Linux")>]
+    member _.WatchRestartsImmediatelyAfterOwnedChildExit() =
+        task {
+            Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
+
+            if HostState.IsNone || not (Uri(graceServerBaseAddress).IsLoopback) then
+                invalidOp "Expected the hosted test server."
+
+            let repository = repositoryIds[0]
+            let! parent = ReferenceServerTestHelpers.getBranchAsync repository repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repository parent $"Grace1648-{Guid.NewGuid():N}"
+            let! seed = ReferenceCliTestHelpers.saveEmptyRootAsync repository branch
+            let! created = ReferenceCliTestHelpers.createTokenRecordAsync ()
+            use _cleanup = ReferenceCliTestHelpers.revokeOnDispose created
+            let token = created.Token
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+            let mutable watchActive = false
+
+            try
+                do! ReferenceCliTestHelpers.connectAsync token copy repository branch seed
+
+                /// Only a live foreground child and a usable snapshot from its own copy count as ready.
+                let runWatch previous =
+                    task {
+                        let timer = Stopwatch.StartNew()
+                        use child = Process.Start(ReferenceCliTestHelpers.graceStartInfo token copy [| "watch" |])
+                        watchActive <- true
+
+                        try
+                            child.BeginOutputReadLine()
+                            child.BeginErrorReadLine()
+                            let mutable root = Guid.Empty
+
+                            while root = Guid.Empty do
+                                if child.HasExited then
+                                    failwithf "Watch PID %d exited with %d." child.Id child.ExitCode
+
+                                let! check = ReferenceCliTestHelpers.runGraceAsync token copy [| "watch"; "--check"; "--output"; "Json" |]
+
+                                if timer.Elapsed >= TimeSpan.FromMinutes 1. then
+                                    failwith "Watch did not publish within one minute."
+
+                                if check.ExitCode = 0 then
+                                    let output = check.StandardOutput
+                                    let first = output.IndexOf '{'
+                                    use doc = JsonDocument.Parse(output.Substring(first, output.LastIndexOf '}' - first + 1))
+                                    let state = doc.RootElement.GetProperty("ReturnValue")
+
+                                    if
+                                        state.GetProperty("IsRunning").GetBoolean()
+                                        && state.GetProperty("CanUseIncrementalStatus").GetBoolean()
+                                    then
+                                        let current = state.GetProperty("RootDirectoryId").GetGuid()
+
+                                        match previous with
+                                        | Some before when current = before ->
+                                            let path = Path.Combine(copy, "restart.txt")
+
+                                            if not (File.Exists path) then
+                                                File.WriteAllText(path, "after restart")
+                                        | Some _ when not (File.Exists(Path.Combine(copy, "restart.txt"))) -> failwith "Snapshot changed before the test edit."
+                                        | _ -> root <- current
+
+                                if root = Guid.Empty then
+                                    do! Task.Delay 200
+
+                            if child.HasExited then
+                                failwith "Watch exited before interruption."
+
+                            printfn "Watch PID %d published %O after %O" child.Id root timer.Elapsed
+                            return root
+                        finally
+                            if not child.HasExited then
+                                child.Kill()
+
+                            if not (child.WaitForExit 10000) then
+                                failwithf "Watch PID %d did not exit." child.Id
+
+                            watchActive <- false
+
+
+                    }
+
+                let! initial = runWatch None
+                let! replacement = runWatch (Some initial)
+                Assert.That(replacement, Is.Not.EqualTo(initial))
+            finally
+                if not watchActive then
+                    ReferenceCliTestHelpers.deleteWorkingCopy copy
+
+            if Directory.Exists copy then
+                failwith "Watch working copy remains."
         }
