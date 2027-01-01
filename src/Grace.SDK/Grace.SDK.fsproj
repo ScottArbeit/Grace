@@ -34,7 +34,6 @@
 		<Compile Include="Diff.SDK.fs" />
                 
                 <Compile Include="WorkItem.SDK.fs" />
-                <Compile Include="Policy.SDK.fs" />
                 <Compile Include="PromotionSet.SDK.fs" />
                 <Compile Include="Approval.SDK.fs" />
                 <Compile Include="Webhook.SDK.fs" />

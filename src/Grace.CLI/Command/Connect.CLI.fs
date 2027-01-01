@@ -49,24 +49,6 @@ module Connect =
         with ex ->
             raise (ConfigurationWriteFailure ex)
 
-    /// Executes the common parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type CommonParameters() =
-        inherit ParameterBase()
-        /// Stores a parsed command value for handler execution.
-        member val public RepositoryId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public RepositoryName: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OwnerId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OwnerName: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OrganizationId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OrganizationName: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public RetrieveDefaultBranch: bool = true with get, set
-
     /// Defines the options parsed by the connect command handlers.
     module private Options =
         let repositoryId =

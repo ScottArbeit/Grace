@@ -1975,15 +1975,13 @@ module PromotionSet =
                                 let resolutionMethodByPath = Dictionary<RelativePath, ConflictResolutionMethod>(StringComparer.OrdinalIgnoreCase)
                                 let modelResolvedFilesByPath = Dictionary<RelativePath, FileVersion option>(StringComparer.OrdinalIgnoreCase)
                                 let decisions = manualDecisionsForStep |> Option.defaultValue []
-                                let mutable decisionIndex = 0
+                                let rejectedPaths = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
 
-                                while decisionIndex < decisions.Length do
-                                    let decision = decisions[decisionIndex]
-
+                                for decision in decisions do
                                     if decision.Accepted then
                                         acceptedDecisionsByPath[normalizeFilePath decision.FilePath] <- decision
-
-                                    decisionIndex <- decisionIndex + 1
+                                    elif not (String.IsNullOrWhiteSpace decision.FilePath) then
+                                        rejectedPaths.Add(normalizeFilePath decision.FilePath) |> ignore
 
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
                                 let conflictsNeedingModel = ResizeArray<StepConflictFile>()
@@ -1998,7 +1996,10 @@ module PromotionSet =
                                     let normalizedFilePath = normalizeFilePath conflictFile.FilePath
                                     let mutable acceptedDecision = Unchecked.defaultof<ConflictResolutionDecision>
 
-                                    if acceptedDecisionsByPath.TryGetValue(normalizedFilePath, &acceptedDecision) then
+                                    // Only decisions for this computation can prevent a new model proposal.
+                                    if rejectedPaths.Contains normalizedFilePath then
+                                        blockedReason <- Some(ProposalRejected(step.StepId, conflictFile.FilePath))
+                                    elif acceptedDecisionsByPath.TryGetValue(normalizedFilePath, &acceptedDecision) then
                                         match acceptedDecision.OverrideContentArtifactId with
                                         | Option.Some artifactId ->
                                             let! artifactContentResult = this.GetArtifactContent(artifactId, metadata)
@@ -2894,7 +2895,7 @@ module PromotionSet =
                                 (GraceError.Create
                                     "Approval policy is invalid for apply because RequiredResponder is blank or policy identity is invalid."
                                     metadata.CorrelationId)
-                                    .enhance("ApprovalSummary", summary)
+                                |> withApprovalSummary summary
                             )
                     | Error(MultipleMatchingApprovalPolicies matchingPolicies) ->
                         let summary =
@@ -2912,7 +2913,7 @@ module PromotionSet =
                                     "Multiple enabled approval policies match promotion apply scope; apply requires exactly one."
                                     metadata.CorrelationId)
                                     .enhance("ApprovalPolicyCount", matchingPolicies.Length))
-                                    .enhance("ApprovalSummary", summary)
+                                |> withApprovalSummary summary
                             )
                     | Ok Option.None ->
                         return
@@ -2957,7 +2958,7 @@ module PromotionSet =
                             return
                                 Error(
                                     (GraceError.Create "Approval request is not valid for the current apply attempt." metadata.CorrelationId)
-                                        .enhance("ApprovalSummary", summary)
+                                    |> withApprovalSummary summary
                                 )
                         | Option.Some request when request.Status = ApprovalRequestStatus.Approved && expirationIsValid now request ->
                             return Ok(approvalSummary promotionSetDto policy (Option.Some request) PromotionSetApprovalState.Approved Option.None)
@@ -2973,7 +2974,7 @@ module PromotionSet =
                             return
                                 Error(
                                     (GraceError.Create "Approval is required before apply can continue." metadata.CorrelationId)
-                                        .enhance("ApprovalSummary", summary)
+                                    |> withApprovalSummary summary
                                 )
                         | Option.Some request ->
                             /// Coordinates state logic for the PromotionSet actor.
@@ -2988,7 +2989,11 @@ module PromotionSet =
 
                             let summary = approvalSummary promotionSetDto policy (Option.Some request) state (Option.Some message)
 
-                            return Error((GraceError.Create message metadata.CorrelationId).enhance("ApprovalSummary", summary))
+                            return
+                                Error(
+                                    (GraceError.Create message metadata.CorrelationId)
+                                    |> withApprovalSummary summary
+                                )
                         | Option.None ->
                             match! this.CreatePendingApprovalRequest({ requestTemplate with ApprovalRequestId = approvalRequestId }, metadata) with
                             | Error graceError -> return Error graceError
@@ -3004,7 +3009,7 @@ module PromotionSet =
                                 return
                                     Error(
                                         (GraceError.Create "Approval is required before apply can continue." metadata.CorrelationId)
-                                            .enhance("ApprovalSummary", summary)
+                                        |> withApprovalSummary summary
                                     )
             }
 

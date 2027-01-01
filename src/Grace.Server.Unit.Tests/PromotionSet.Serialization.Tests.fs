@@ -112,6 +112,62 @@ type IFirstBlockedRepositoryActor =
 /// Exercises the PromotionSet Get response from event replay through Orleans and API serialization.
 type PromotionSetSerializationTests() =
 
+    /// A blocked event must identify the reviewed step and file after JSON serialization.
+    [<Test>]
+    member _.RejectedProposalRoundTripsInBlockedEvent() =
+        let stepId = Guid.NewGuid()
+        let path = "src/Grüße.fs"
+        let blocked = PromotionSetEventType.Blocked(ProposalRejected(stepId, path), Option.None)
+        let json = System.Text.Json.JsonSerializer.Serialize(blocked, Constants.JsonSerializerOptions)
+        let restored = System.Text.Json.JsonSerializer.Deserialize<PromotionSetEventType>(json, Constants.JsonSerializerOptions)
+        Assert.That(restored, Is.EqualTo(blocked))
+
+    /// Serialize fabricated command and query responses without dispatching a request or starting a server.
+    [<Test>]
+    member _.RejectedProposalInHttpErrorAndBlockedDto() =
+        task {
+            use activity = new System.Diagnostics.Activity("presentation")
+            activity.Start() |> ignore
+
+            use services =
+                ServiceCollection().AddSingleton<Giraffe.Json.ISerializer>(Giraffe.Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
+
+            let stepId = Guid.NewGuid()
+            let path = "src/[review] 100%25/Grüße.fs"
+            let reason = ProposalRejected(stepId, path)
+            let correlation = "review-response"
+
+            /// Capture the Giraffe result in memory with the same JSON options as Grace.Server.
+            let capture status body =
+                task {
+                    use stream = new System.IO.MemoryStream()
+                    let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
+                    context.RequestServices <- services
+                    context.Items[Constants.CorrelationId] <- correlation
+                    context.Response.Body <- stream
+                    let! _ = Grace.Server.Services.returnResult status body context
+                    Assert.That(context.Response.StatusCode, Is.EqualTo status)
+                    return System.Text.Encoding.UTF8.GetString(stream.ToArray())
+                }
+
+            let! failure = capture 400 (GraceError.Create reason.Message correlation)
+            let error = JsonSerializer.Deserialize<GraceError>(failure, Constants.JsonSerializerOptions)
+            Assert.That(error.CorrelationId, Is.EqualTo correlation)
+            Assert.That(error.Error, Does.Contain(path).And.Contain(string stepId).And.Contain("rejected"))
+
+            let dto =
+                { PromotionSetDto.Default with
+                    Status = PromotionSetStatus.Blocked
+                    StepsComputationStatus = StepsComputationStatus.ComputeFailed
+                    StepsComputationError = Some reason.Message
+                }
+
+            let! success = capture 200 (GraceReturnValue.Create dto correlation)
+            let result = JsonSerializer.Deserialize<GraceReturnValue<PromotionSetDto>>(success, Constants.JsonSerializerOptions)
+            Assert.That(result.ReturnValue.Status, Is.EqualTo PromotionSetStatus.Blocked)
+            Assert.That(result.ReturnValue.StepsComputationError, Is.EqualTo(Some error.Error))
+        }
+
     /// Replacing the inputs clears computed roots from Get while GetEvents keeps the previous computation.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -267,6 +323,7 @@ type PromotionSetSerializationTests() =
                         ModelResolutionFailed step.StepId
                         ModelResolutionReturnedNoContent step.StepId
                         ModelResolutionReturnedNoProposal step.StepId
+                        ProposalRejected(step.StepId, "src/reviewed.fs")
                         ConfidenceBelowThreshold(step.StepId, 0.25, 0.9)
                     ]
 
@@ -1288,7 +1345,7 @@ type PromotionSetQueueRecoveryTests() =
                 let queues =
                     stored
                         [
-                            q "init" (Initialized(branch, PromotionQueue.Default.PolicySnapshotId))
+                            q "init" (Initialized branch)
                             q "enqueue" (PromotionSetEnqueued a)
                             q "apply" (PromotionSetEnqueued b)
                             q "last" (PromotionSetEnqueued c)
