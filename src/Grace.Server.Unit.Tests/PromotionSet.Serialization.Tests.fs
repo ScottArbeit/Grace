@@ -780,6 +780,26 @@ type PromotionSetSerializationTests() =
                             Assert.That(history.Count, Is.EqualTo(offset + 2), label)
                             Assert.That(history[offset].Event, Is.EqualTo(RecomputeStarted Guid.Empty), label)
 
+                            let identity =
+                                history[offset].RecomputeIdentity
+                                |> System.Text.Json.Serialization.Skippable.toOption
+                                |> Option.get
+
+                            Assert.That(identity.ProcessId, Is.Not.EqualTo Guid.Empty)
+                            Assert.That(identity.AttemptId, Is.Not.EqualTo Guid.Empty)
+
+                            Assert.That(
+                                JsonSerializer.Serialize(history[offset].ToEvent(), Constants.JsonSerializerOptions),
+                                Does.Not.Contain(string identity.ProcessId)
+                            )
+
+                            Assert.That(
+                                (history[offset + 1].RecomputeIdentity
+                                 |> System.Text.Json.Serialization.Skippable.toOption)
+                                    .IsNone,
+                                Is.True
+                            )
+
                             match history[offset + 1].Event, answer with
                             | RecomputeFailed(reason, terminalId), Error error ->
                                 Assert.That(terminalId, Is.EqualTo Guid.Empty)
@@ -1382,7 +1402,12 @@ type PromotionSetQueueRecoveryTests() =
                 do! activateQueue ()
 
                 let e id event : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
-                    { Event = event; Metadata = metadata id; BlockedDetails = System.Text.Json.Serialization.Skippable.Skip }
+                    {
+                        Event = event
+                        Metadata = metadata id
+                        RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
+                        BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                    }
 
                 let documents =
                     [

@@ -37,6 +37,97 @@ open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
 
+/// A process instance is never reused. An attempt identifies one coordinator, including direct Handle calls.
+type RecomputeIdentity = { ProcessId: Guid; AttemptId: Guid }
+
+/// Track coordinator lifetimes independently of caller timeouts and Orleans activation lifetimes.
+module internal RecomputeCompletion =
+    /// Release one admission exactly once, after the coordinator's final save attempt.
+    type Reservation(identity: RecomputeIdentity, release: unit -> unit) =
+        let once = lazy (release ())
+        member _.ProcessId = identity.ProcessId
+        member _.AttemptId = identity.AttemptId
+        member _.Identity = identity
+        member _.Dispose() = once.Force()
+
+        interface IDisposable with
+            member this.Dispose() = this.Dispose()
+
+    /// Closing and admitting share a lock so an empty snapshot cannot race a new coordinator.
+    type Registry() =
+        let gate = obj ()
+        let instance = Guid.NewGuid()
+        let drained = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let mutable closed = false
+        let mutable count = 0
+
+        /// Signal only after closing, even if the registry was idle earlier.
+        let signal () =
+            if closed && count = 0 then
+                drained.TrySetResult(()) |> ignore
+
+        /// Reserve before any RecomputeStarted write.
+        member _.TryEnter() =
+            lock gate (fun () ->
+                if closed then
+                    Option.None
+                else
+                    count <- count + 1
+
+                    let release () =
+                        lock gate (fun () ->
+                            count <- count - 1
+                            signal ())
+
+                    Some(new Reservation({ ProcessId = instance; AttemptId = Guid.NewGuid() }, release)))
+
+        /// Reject future coordinators, including requests queued before shutdown.
+        member _.Close() =
+            lock gate (fun () ->
+                closed <- true
+                signal ())
+
+        /// Cancellation stops the wait without certifying unfinished work.
+        member this.Complete(save: Guid -> Task, token: System.Threading.CancellationToken) =
+            task {
+                this.Close()
+                do! drained.Task.WaitAsync(token)
+                token.ThrowIfCancellationRequested()
+                do! save instance
+            }
+
+    /// One registry for the entire Grace Server process, never per activation.
+    let registry = Registry()
+
+    /// Exact format shared by the create-only writer and the bounded reader.
+    type Receipt(scope: string, instance: Guid) =
+        let name = $"recompute-completion/v1/{scope}/{instance:N}.json"
+
+        let body =
+            System.Text.Json.JsonSerializer.Serialize(
+                {| schemaVersion = 1; deploymentScope = scope; processInstanceId = instance; recomputeExecutionEnded = true |}
+            )
+
+        /// Only the expected bytes for this deployment and process are positive evidence.
+        member _.Exists(read: string -> Task<string option>) =
+            task {
+                try
+                    let! actual = read name
+                    return actual = Some body
+                with _ ->
+                    return false
+            }
+
+        /// A duplicate create or lost response needs one exact readback. Never overwrite an existing record.
+        member this.Confirm(create: string -> string -> Task, read) =
+            task {
+                try
+                    do! create name body
+                    return true
+                with _ ->
+                    return! this.Exists read
+            }
+
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
@@ -218,6 +309,7 @@ module PromotionSet =
             Event: PromotionSetEventType
             Metadata: EventMetadata
             BlockedDetails: System.Text.Json.Serialization.Skippable<BlockedDetails>
+            RecomputeIdentity: System.Text.Json.Serialization.Skippable<RecomputeIdentity>
         }
 
         /// Only the original event crosses the actor boundary, including publication and history reads.
@@ -2385,7 +2477,7 @@ module PromotionSet =
         member private this.RetireActivation() = this.DeactivateOnIdle()
 
         /// Persists a PromotionSet event before updating the projection and publishing it.
-        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?details: BlockedDetails) =
+        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?details: BlockedDetails, ?identity: RecomputeIdentity) =
             task {
                 let normalizedMetadata = this.WithActorMetadata promotionSetEvent.Metadata
                 let normalizedEvent = { promotionSetEvent with Metadata = normalizedMetadata }
@@ -2400,6 +2492,7 @@ module PromotionSet =
                             Event = normalizedEvent.Event
                             Metadata = normalizedMetadata
                             BlockedDetails = System.Text.Json.Serialization.Skippable.ofOption details
+                            RecomputeIdentity = System.Text.Json.Serialization.Skippable.ofOption identity
                         }
                     )
 
@@ -2512,10 +2605,26 @@ module PromotionSet =
                                     Ok())
             }
 
-        /// Coordinates recompute steps logic for the PromotionSet actor.
+        /// Keep admission until every coordinator continuation, including failure handling, returns.
         member private this.RecomputeSteps
             (metadata: EventMetadata, reason: string option, manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option)
             =
+            task {
+                match RecomputeCompletion.registry.TryEnter() with
+                | Option.None -> return this.BuildError("Grace Server is stopping.", metadata.CorrelationId)
+                | Some reservation ->
+                    use admission = reservation
+                    return! this.RunRecompute(metadata, reason, manualResolution, admission.Identity)
+            }
+
+        /// Compute under the reservation shared by all four entry points.
+        member private this.RunRecompute
+            (
+                metadata: EventMetadata,
+                reason: string option,
+                manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option,
+                identity: RecomputeIdentity
+            ) =
             task {
                 if promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing then
                     return this.BuildError("PromotionSet steps are already computing.", metadata.CorrelationId)
@@ -2564,7 +2673,10 @@ module PromotionSet =
                                     | Error message -> return this.BuildError(message, metadata.CorrelationId)
                                     | Ok() ->
                                         return!
-                                            this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata }
+                                            this.ApplyEvent(
+                                                { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata },
+                                                identity = identity
+                                            )
                                 }
 
                             match! beginRecompute with

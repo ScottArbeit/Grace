@@ -263,7 +263,12 @@ type ApprovalRequestSiloTests() =
             let promotionSet = grains.GetGrain<IPromotionSetActor> promotionSetId
 
             let setEvent event : StoredPromotionSetEvent =
-                { Event = event; BlockedDetails = Skippable.Skip; Metadata = EventMetadata.New (generateCorrelationId ()) "author" }
+                {
+                    Event = event
+                    RecomputeIdentity = Skippable.Skip
+                    BlockedDetails = Skippable.Skip
+                    Metadata = EventMetadata.New (generateCorrelationId ()) "author"
+                }
 
             storage.Seed(
                 promotionSet.GetGrainId(),

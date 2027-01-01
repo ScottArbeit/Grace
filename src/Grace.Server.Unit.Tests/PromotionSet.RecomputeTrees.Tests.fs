@@ -537,6 +537,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                                     Option.None
                                 )
                             Metadata = EventMetadata.New "create" "alice"
+                            RecomputeIdentity = Skippable.Skip
                             BlockedDetails = Skippable.Skip
                         }
 

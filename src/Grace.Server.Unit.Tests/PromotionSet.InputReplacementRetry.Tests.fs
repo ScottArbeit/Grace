@@ -159,6 +159,7 @@ type PromotionSetInputReplacementRetryTests() =
                                     Option.None
                                 )
                             Metadata = EventMetadata.New "create" "alice"
+                            RecomputeIdentity = Skippable.Skip
                             BlockedDetails = Skippable.Skip
                         }
 

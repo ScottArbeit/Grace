@@ -16,6 +16,70 @@ open System
 open System.Collections.Generic
 open System.Threading.Tasks
 
+/// Exercise shutdown without a host, credentials, or Azure requests.
+type RecomputeCompletionTests() =
+    /// Sealing is permanent even if the shutdown caller stops waiting.
+    [<Test>]
+    member _.DrainsAllAttemptsBeforeRecordingCompletion() =
+        task {
+            let registry = RecomputeCompletion.Registry()
+            let first = registry.TryEnter().Value
+            let second = registry.TryEnter().Value
+            Assert.That(first.AttemptId, Is.Not.EqualTo second.AttemptId)
+            Assert.That(first.ProcessId, Is.EqualTo second.ProcessId)
+            let mutable writes = 0
+
+            let save _ =
+                writes <- writes + 1
+                Task.CompletedTask
+
+            let pending = registry.Complete(save, System.Threading.CancellationToken.None)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+            first.Dispose()
+            first.Dispose()
+            Assert.That(pending.IsCompleted, Is.False)
+            Assert.That(writes, Is.Zero)
+            second.Dispose()
+            do! pending
+            Assert.That(writes, Is.EqualTo 1)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+        }
+
+    /// Missing, conflicting, and inaccessible receipts cannot prove completion.
+    [<Test>]
+    member _.OnlyExactCreateOrReadbackConfirmsCompletion() =
+        task {
+            let id = Guid.NewGuid()
+            let receipt = RecomputeCompletion.Receipt("deployment", id)
+            let mutable reads = 0
+            let mutable stored: string option = Option.None
+
+            let read (name: string) =
+                Assert.That(name, Is.EqualTo $"recompute-completion/v1/deployment/{id:N}.json")
+                reads <- reads + 1
+                Task.FromResult stored
+
+            let create _ body =
+                stored <- Some body
+                Task.CompletedTask
+
+            let lost _ _ = Task.FromException(TimeoutException())
+            let! absent = receipt.Confirm(lost, read)
+            Assert.That(absent, Is.False)
+            let! saved = receipt.Confirm(create, read)
+            Assert.That(saved, Is.True)
+            Assert.That(reads, Is.EqualTo 1)
+            let! replay = receipt.Confirm(lost, read)
+            Assert.That(replay, Is.True)
+            let! wrong = RecomputeCompletion.Receipt("other", id).Exists(fun _ -> Task.FromResult stored)
+            Assert.That(wrong, Is.False)
+            stored <- Some "{}"
+            let! malformed = receipt.Confirm(lost, read)
+            Assert.That(malformed, Is.False)
+            let! unavailable = receipt.Exists(fun _ -> Task.FromException<_>(TimeoutException()))
+            Assert.That(unavailable, Is.False)
+        }
+
 /// Covers private behavior in no-Aspire server unit tests.
 type private FixedApprovalPolicySnapshotResolver(policies: PromotionSetApprovalPolicySnapshot list) =
     interface IApprovalPolicySnapshotResolver with
@@ -202,6 +266,7 @@ type PromotionSetCommandValidationTests() =
                 {
                     Event = PromotionSetEventType.ApplyStarted
                     Metadata = createMetadata duplicateCorrelationId
+                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
                     BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
                 }
             ]

@@ -3843,6 +3843,7 @@ type ManifestContributionAccountingServerTests() =
                                 {
                                     Event = event
                                     Metadata = EventMetadata.New correlationId "unit-test"
+                                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
                                     BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
                                 }
 

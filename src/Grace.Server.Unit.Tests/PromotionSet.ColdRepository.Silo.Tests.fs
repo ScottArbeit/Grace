@@ -229,7 +229,12 @@ type PromotionSetColdRepositoryTests() =
                             let addresses = silos |> Array.map (fun silo -> silo.Address)
 
                             let promotionSetEvent eventType : StoredPromotionSetEvent =
-                                { Event = eventType; Metadata = EventMetadata.New "seed" "contributor"; BlockedDetails = Skippable.Skip }
+                                {
+                                    Event = eventType
+                                    Metadata = EventMetadata.New "seed" "contributor"
+                                    RecomputeIdentity = Skippable.Skip
+                                    BlockedDetails = Skippable.Skip
+                                }
 
                             let repositoryCreated =
                                 RepositoryEventType.Created("cold-repository", repositoryId, ownerId, organizationId, ObjectStorageProvider.Unknown)
