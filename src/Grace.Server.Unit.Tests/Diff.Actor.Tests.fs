@@ -4,6 +4,7 @@ open Grace.Actors.Services
 open Grace.Actors.Extensions
 open Grace.Server
 open Grace.Types.Common
+open NodaTime
 open NUnit.Framework
 open Orleans.Runtime
 open System
@@ -19,6 +20,126 @@ type DiffActorTests() =
 
     let first = Guid.Parse("15b50c95-7306-4ecb-9850-a0a5dc7419cf")
     let second = Guid.Parse("1e7b6f83-4715-42f8-ba0b-9b0262356f08")
+
+    /// Builds one synthetic snapshot with identical file bytes at each supplied spelling.
+    let snapshot id paths =
+        let files = List<FileVersion>()
+
+        for path in paths do
+            files.Add(FileVersion.CreateWithHashes path (String.replicate 64 "a") (String.replicate 64 "b") String.Empty true 3L)
+
+        let root = DirectoryVersion.CreateWithHashes id Guid.Empty Guid.Empty Guid.Empty "." "root" "tree" (List()) files (3L * int64 files.Count)
+        let index = ServerGraceIndex()
+        index.Add(root.RelativePath, root)
+        index
+
+    /// Neither input may contain competing spellings, even when the files have identical content.
+    [<TestCase("Foo.fs", "foo.fs", true)>]
+    [<TestCase("foo.fs", "Foo.fs", false)>]
+    [<TestCase("Src\\É.fs", "src/é.fs", true)>]
+    [<TestCase("same.fs", "same.fs", false)>]
+    member _.DiffRejectsAmbiguousSnapshot(left: string, right: string, newer: bool) =
+        let ambiguous = snapshot first [ left; right ]
+        let valid = snapshot second [ left ]
+        let before, after = if newer then valid, ambiguous else ambiguous, valid
+
+        task {
+            let! error =
+                Assert.ThrowsAsync<InvalidOperationException>(fun () -> DiffActorImplementation.scanForDifferences after before :> System.Threading.Tasks.Task)
+
+            Assert.That(error.Message, Does.Contain("colliding"))
+        }
+
+    /// A directory competes with both file and directory siblings, including an empty directory.
+    [<TestCase(true); TestCase(false)>]
+    member _.DiffRejectsDirectoryCollision(fileSibling: bool) =
+        let after = snapshot second (if fileSibling then [ "src" ] else [])
+
+        for name in (if fileSibling then [ "Src" ] else [ "Src"; "src" ]) do
+            let child = DirectoryVersion.CreateWithHashes (Guid.NewGuid()) Guid.Empty Guid.Empty Guid.Empty name "child" "tree" (List()) (List()) 0L
+            after["."].Directories.Add(child.DirectoryVersionId)
+            after.Add(name, child)
+
+        task {
+            let! error =
+                Assert.ThrowsAsync<InvalidOperationException>(fun () ->
+                    DiffActorImplementation.scanForDifferences after (snapshot first []) :> System.Threading.Tasks.Task)
+
+            Assert.That(error.Message, Does.Contain("colliding"))
+        }
+
+    /// Model a caller applying Diff results. This exercises the plan, without using actor storage or a real filesystem.
+    [<TestCase(true); TestCase(false)>]
+    member _.DiffModelRefusesCollisionBeforeApplyingChanges(caseSensitive: bool) =
+        task {
+            let disk =
+                Dictionary<string, byte array>(
+                    if caseSensitive then
+                        StringComparer.Ordinal
+                    else
+                        StringComparer.OrdinalIgnoreCase
+                )
+
+            disk.Add("Foo.fs", [| 1uy |])
+            let before = snapshot first [ "Foo.fs" ]
+            let after = snapshot second [ "other.fs"; "Foo.fs"; "foo.fs" ]
+            let mutable stored = before
+
+            try
+                let! changes = DiffActorImplementation.scanForDifferences after before
+                stored <- after
+
+                for change in changes do
+                    disk[change.RelativePath] <- [| 2uy |]
+            with :? InvalidOperationException as error ->
+                Assert.That(error.Message, Does.Contain("colliding"))
+
+            Assert.That(stored, Is.SameAs(before))
+            Assert.That(disk.Keys, Is.EquivalentTo([ "Foo.fs" ]))
+            Assert.That(disk["Foo.fs"], Is.EqualTo([| 1uy |]))
+        }
+
+    /// Ordinal comparison does not combine composed and decomposed Unicode or expand sharp s.
+    [<TestCase("é.fs", "e\u0301.fs"); TestCase("straße.fs", "STRASSE.fs")>]
+    member _.DiffKeepsDistinctUnicodePaths(left: string, right: string) =
+        task {
+            let! changes = DiffActorImplementation.scanForDifferences (snapshot second [ left; right ]) (snapshot first [])
+            Assert.That(changes |> Seq.map (fun change -> change.RelativePath), Is.EquivalentTo([ left; right ]))
+        }
+
+    /// Apply Diff's exact removals before additions on two in-memory filesystems. A late delete would erase the new name on Windows.
+    [<TestCase(true); TestCase(false)>]
+    member _.DiffPreservesRenameSpellingAndBytes(caseSensitive: bool) =
+        task {
+            let disk =
+                Dictionary<string, byte array>(
+                    if caseSensitive then
+                        StringComparer.Ordinal
+                    else
+                        StringComparer.OrdinalIgnoreCase
+                )
+
+            disk.Add("Foo.fs", [| 0uy; 255uy; 1uy |])
+            disk.Add("other.fs", [| 42uy |])
+            let before = snapshot first [ "Foo.fs"; "other.fs" ]
+            let after = snapshot second [ "foo.fs"; "other.fs" ]
+            let! changes = DiffActorImplementation.scanForDifferences after before
+
+            let removed =
+                changes
+                |> Seq.find (fun change -> change.DifferenceType = DifferenceType.Delete)
+
+            let added = changes |> Seq.find (fun change -> change.DifferenceType = DifferenceType.Add)
+            Assert.That(changes, Has.Count.EqualTo(2))
+            Assert.That(removed.RelativePath, Is.EqualTo("Foo.fs"))
+            Assert.That(added.RelativePath, Is.EqualTo("foo.fs"))
+            let bytes = disk[removed.RelativePath]
+            disk.Remove(removed.RelativePath) |> ignore
+            disk.Add(added.RelativePath, bytes)
+            Assert.That(disk.Keys, Is.EquivalentTo([ "foo.fs"; "other.fs" ]))
+            Assert.That(disk["foo.fs"], Is.EqualTo([| 0uy; 255uy; 1uy |]))
+            Assert.That(disk["other.fs"], Is.EqualTo([| 42uy |]))
+        }
 
     /// Verifies that get Primary Key Uses Blob Safe Compact Sorted Directory Version Ids.
     [<Test>]
@@ -134,3 +255,49 @@ type DiffActorTests() =
                         && difference.RelativePath = relativePath)
             )
         }
+
+    /// Verifies that each hash keeps its own file's date, older version first, whichever version is passed first.
+    [<TestCase(false); TestCase(true)>]
+    member _.FileDiffPairsEachHashWithItsOwnDateInEitherOrder(newerFirst: bool) =
+        /// Creates one version of the same file with its own hash and date.
+        let createFile (sha256Hash: string) createdAt =
+            let file =
+                FileVersion.CreateWithHashes
+                    (RelativePath "readme.txt")
+                    (Sha256Hash sha256Hash)
+                    (Grace.Shared.ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes sha256Hash))
+                    String.Empty
+                    false
+                    12L
+
+            file.CreatedAt <- createdAt
+            file
+
+        // The files' dates differ from the DirectoryVersions' dates, so using the wrong kind of date fails too.
+        let olderFileDate = Instant.FromUtc(2026, 1, 1, 0, 0)
+        let olderRootDate = Instant.FromUtc(2026, 1, 2, 0, 0)
+        let newerFileDate = Instant.FromUtc(2026, 1, 3, 0, 0)
+        let newerRootDate = Instant.FromUtc(2026, 1, 4, 0, 0)
+        let olderFile = createFile "older-hash" olderFileDate
+        let newerFile = createFile "newer-hash" newerFileDate
+
+        let create root1 file1 root2 file2 = DiffActorImplementation.createFileDiff root1 file1 root2 file2 false (List()) (List()) (List())
+
+        let fileDiff =
+            if newerFirst then
+                create newerRootDate newerFile olderRootDate olderFile
+            else
+                create olderRootDate olderFile newerRootDate newerFile
+
+        Assert.That(
+            [|
+                struct (fileDiff.FileSha1, fileDiff.CreatedAt1)
+                struct (fileDiff.FileSha2, fileDiff.CreatedAt2)
+            |],
+            Is.EqualTo(
+                [|
+                    struct (Sha256Hash "older-hash", olderFileDate)
+                    struct (Sha256Hash "newer-hash", newerFileDate)
+                |]
+            )
+        )

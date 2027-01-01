@@ -73,6 +73,11 @@ class ContentBlockStoragePlacement(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if e_tag (nullable) is None
+        # and model_fields_set contains the field
+        if self.e_tag is None and "e_tag" in self.model_fields_set:
+            _dict['ETag'] = None
+
         return _dict
 
     @classmethod

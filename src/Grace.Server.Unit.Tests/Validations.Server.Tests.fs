@@ -17,108 +17,84 @@ type Validations() =
     /// Verifies that valid Guid returns Ok.
     [<Test>]
     member this.``valid Guid returns Ok``() =
-        let result =
-            (Guid.isValidAndNotEmptyGuid "6fddb3c1-24c2-4e2e-8f57-98d0838c0c3f" TestError.TestFailed)
-                .Result
+        let result = (Guid.isValidAndNotEmptyGuid "6fddb3c1-24c2-4e2e-8f57-98d0838c0c3f" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that empty string for guid returns Ok.
     [<Test>]
     member this.``empty string for guid returns Ok``() =
-        let result =
-            (Guid.isValidAndNotEmptyGuid "" TestError.TestFailed)
-                .Result
+        let result = (Guid.isValidAndNotEmptyGuid "" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that invalid Guid returns Error.
     [<Test>]
     member this.``invalid Guid returns Error``() =
-        let result =
-            (Guid.isValidAndNotEmptyGuid "not a Guid" TestError.TestFailed)
-                .Result
+        let result = (Guid.isValidAndNotEmptyGuid "not a Guid" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that guid Empty returns Error.
     [<Test>]
     member this.``Guid Empty returns Error``() =
-        let result =
-            (Guid.isValidAndNotEmptyGuid (Guid.Empty.ToString()) TestError.TestFailed)
-                .Result
+        let result = (Guid.isValidAndNotEmptyGuid (Guid.Empty.ToString()) TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that guid is not Guid Empty returns Ok.
     [<Test>]
     member this.``Guid is not Guid Empty returns Ok``() =
-        let result =
-            (Guid.isNotEmpty (Guid.NewGuid()) TestError.TestFailed)
-                .Result
+        let result = (Guid.isNotEmpty (Guid.NewGuid()) TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that guid is Guid Empty returns Error.
     [<Test>]
     member this.``Guid is Guid Empty returns Error``() =
-        let result =
-            (Guid.isNotEmpty Guid.Empty TestError.TestFailed)
-                .Result
+        let result = (Guid.isNotEmpty Guid.Empty TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that positive number returns Ok.
     [<Test>]
     member this.``positive number returns Ok``() =
-        let result =
-            (Number.isPositiveOrZero 5.0 TestError.TestFailed)
-                .Result
+        let result = (Number.isPositiveOrZero 5.0 TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that zero returns Ok.
     [<Test>]
     member this.``zero returns Ok``() =
-        let result =
-            (Number.isPositiveOrZero 0.0 TestError.TestFailed)
-                .Result
+        let result = (Number.isPositiveOrZero 0.0 TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that negative number returns Error.
     [<Test>]
     member this.``negative number returns Error``() =
-        let result =
-            (Number.isPositiveOrZero (-5.0) TestError.TestFailed)
-                .Result
+        let result = (Number.isPositiveOrZero (-5.0) TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that number within range returns Ok.
     [<Test>]
     member this.``number within range returns Ok``() =
-        let result =
-            (Number.isWithinRange 4 0 10 TestError.TestFailed)
-                .Result
+        let result = (Number.isWithinRange 4 0 10 TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that number not within range returns Error.
     [<Test>]
     member this.``number not within range returns Error``() =
-        let result =
-            (Number.isWithinRange 20 0 10 TestError.TestFailed)
-                .Result
+        let result = (Number.isWithinRange 20 0 10 TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that not empty string returns Ok.
     [<Test>]
     member this.``not empty string returns Ok``() =
-        let result =
-            (String.isNotEmpty "not empty" TestError.TestFailed)
-                .Result
+        let result = (String.isNotEmpty "not empty" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
@@ -131,9 +107,7 @@ type Validations() =
     /// Verifies that valid SHA-256 hash returns Ok.
     [<Test>]
     member this.``valid SHA-256 hash returns Ok``() =
-        let result =
-            (String.isEmptyOrValidSha256Hash "67A1790DCA55B8803AD024EE28F616A284DF5DD7B8BA5F68B4B252A5E925AF79" TestError.TestFailed)
-                .Result
+        let result = (String.isEmptyOrValidSha256Hash "67A1790DCA55B8803AD024EE28F616A284DF5DD7B8BA5F68B4B252A5E925AF79" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
@@ -148,9 +122,7 @@ type Validations() =
             |]
 
         for caseName, hash in cases do
-            let result =
-                (String.isValidSha256HashPrefix hash TestError.TestFailed)
-                    .Result
+            let result = (String.isValidSha256HashPrefix hash TestError.TestFailed).Result
 
             Assert.That(result, Is.EqualTo(Common.okResult), caseName)
 
@@ -165,9 +137,7 @@ type Validations() =
             (String.isValidSha256VersionHash "67A1790DCA55B8803AD024EE28F616A284DF5DD7B8BA5F68B4B252A5E925AF79" VersionHashError.InvalidSha256VersionHash)
                 .Result
 
-        let short =
-            (String.isValidSha256VersionHash "67" VersionHashError.InvalidSha256VersionHash)
-                .Result
+        let short = (String.isValidSha256VersionHash "67" VersionHashError.InvalidSha256VersionHash).Result
 
         Assert.That(Result.isOk valid, Is.True)
         Assert.That(Result.isError uppercase, Is.True)
@@ -176,35 +146,24 @@ type Validations() =
     /// Verifies that empty string for SHA-256 value returns Ok.
     [<Test>]
     member this.``empty string for SHA-256 value returns Ok``() =
-        let result =
-            (String.isEmptyOrValidSha256Hash "" TestError.TestFailed)
-                .Result
+        let result = (String.isEmptyOrValidSha256Hash "" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that invalid SHA-256 hash returns Error.
     [<Test>]
     member this.``invalid SHA-256 hash returns Error``() =
-        let result =
-            (String.isValidSha256Hash "not a SHA-256 hash" TestError.TestFailed)
-                .Result
+        let result = (String.isValidSha256Hash "not a SHA-256 hash" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that invalid SHA-256 prefix values return Error.
     [<Test>]
     member this.``invalid SHA-256 prefix values return Error``() =
-        let cases =
-            [|
-                "empty", ""
-                "one character", "6"
-                "non-hex", "not-a-sha-256-hash"
-            |]
+        let cases = [| "empty", ""; "one character", "6"; "non-hex", "not-a-sha-256-hash" |]
 
         for caseName, hash in cases do
-            let result =
-                (String.isValidSha256HashPrefix hash TestError.TestFailed)
-                    .Result
+            let result = (String.isValidSha256HashPrefix hash TestError.TestFailed).Result
 
             Assert.That(result, Is.EqualTo(Common.errorResult), caseName)
 
@@ -219,35 +178,24 @@ type Validations() =
             |]
 
         for caseName, hash in cases do
-            let result =
-                (String.isValidBlake3HashPrefix hash VersionHashError.InvalidBlake3Hash)
-                    .Result
+            let result = (String.isValidBlake3HashPrefix hash VersionHashError.InvalidBlake3Hash).Result
 
             Assert.That(Result.isOk result, Is.True, caseName)
 
     /// Verifies that invalid BLAKE3 prefix values return Error.
     [<Test>]
     member this.``invalid BLAKE3 prefix values return Error``() =
-        let cases =
-            [|
-                "empty", ""
-                "one character", "a"
-                "non-hex", "not-a-blake3-hash"
-            |]
+        let cases = [| "empty", ""; "one character", "a"; "non-hex", "not-a-blake3-hash" |]
 
         for caseName, hash in cases do
-            let result =
-                (String.isValidBlake3HashPrefix hash VersionHashError.InvalidBlake3Hash)
-                    .Result
+            let result = (String.isValidBlake3HashPrefix hash VersionHashError.InvalidBlake3Hash).Result
 
             Assert.That(Result.isError result, Is.True, caseName)
 
     /// Verifies that empty string for optional BLAKE3 prefix returns Ok.
     [<Test>]
     member this.``empty string for optional BLAKE3 prefix returns Ok``() =
-        let result =
-            (String.isEmptyOrValidBlake3HashPrefix "" VersionHashError.InvalidBlake3Hash)
-                .Result
+        let result = (String.isEmptyOrValidBlake3HashPrefix "" VersionHashError.InvalidBlake3Hash).Result
 
         Assert.That(Result.isOk result, Is.True)
 
@@ -255,20 +203,14 @@ type Validations() =
     [<Test>]
     member this.``BLAKE3 version hash requires lowercase full value``() =
         let valid =
-            (String.isValidBlake3VersionHash "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adcd1e8c76d9a8885f16a39f" VersionHashError.InvalidBlake3Hash)
-                .Result
+            (String.isValidBlake3VersionHash "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adcd1e8c76d9a8885f16a39f" VersionHashError.InvalidBlake3Hash).Result
 
         let uppercase =
-            (String.isValidBlake3VersionHash "AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADCD1E8C76D9A8885F16A39F" VersionHashError.InvalidBlake3Hash)
-                .Result
+            (String.isValidBlake3VersionHash "AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADCD1E8C76D9A8885F16A39F" VersionHashError.InvalidBlake3Hash).Result
 
-        let empty =
-            (String.isValidBlake3VersionHash "" VersionHashError.Blake3HashIsRequired)
-                .Result
+        let empty = (String.isValidBlake3VersionHash "" VersionHashError.Blake3HashIsRequired).Result
 
-        let short =
-            (String.isValidBlake3VersionHash "af" VersionHashError.InvalidBlake3Hash)
-                .Result
+        let short = (String.isValidBlake3VersionHash "af" VersionHashError.InvalidBlake3Hash).Result
 
         Assert.That(Result.isOk valid, Is.True)
         Assert.That(Result.isError uppercase, Is.True)
@@ -295,50 +237,37 @@ type Validations() =
                 "full BLAKE3", blake3, String.isValidBlake3VersionHash
             ]
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             for caseName, value, validate in cases do
                 Assert.That((validate value TestError.TestFailed).Result, Is.EqualTo(Common.okResult), caseName)
 
-                Assert.That(
-                    (validate (value + "\n") TestError.TestFailed)
-                        .Result,
-                    Is.EqualTo(Common.errorResult),
-                    $"{caseName} and a newline"
-                ))
+                Assert.That((validate (value + "\n") TestError.TestFailed).Result, Is.EqualTo(Common.errorResult), $"{caseName} and a newline"))
 
     /// Verifies that string length less than max length returns Ok.
     [<Test>]
     member this.``string length less than max length returns Ok``() =
-        let result =
-            (String.maxLength "a string" 10 TestError.TestFailed)
-                .Result
+        let result = (String.maxLength "a string" 10 TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that string length equal to max length returns Ok.
     [<Test>]
     member this.``string length equal to max length returns Ok``() =
-        let result =
-            (String.maxLength "a string" 8 TestError.TestFailed)
-                .Result
+        let result = (String.maxLength "a string" 8 TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that string length greater than max length returns Error.
     [<Test>]
     member this.``string length greater than max length returns Error``() =
-        let result =
-            (String.maxLength "a string" 1 TestError.TestFailed)
-                .Result
+        let result = (String.maxLength "a string" 1 TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that a null string returns the supplied error instead of throwing (#1762).
     [<Test>]
     member this.``null string for max length returns Error``() =
-        let result =
-            (String.maxLength null 10 TestError.TestFailed)
-                .Result
+        let result = (String.maxLength null 10 TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
@@ -360,72 +289,56 @@ type Validations() =
     /// Verifies that string is member of discriminated union returns Ok.
     [<Test>]
     member this.``string is member of discriminated union returns Ok``() =
-        let result =
-            (DiscriminatedUnion.isMemberOf<Common.ReferenceType, TestError> "Checkpoint" TestError.TestFailed)
-                .Result
+        let result = (DiscriminatedUnion.isMemberOf<Common.ReferenceType, TestError> "Checkpoint" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that string is not member of discriminated union returns Error.
     [<Test>]
     member this.``string is not member of discriminated union returns Error``() =
-        let result =
-            (DiscriminatedUnion.isMemberOf<Common.ReferenceType, TestError> "Not a member" TestError.TestFailed)
-                .Result
+        let result = (DiscriminatedUnion.isMemberOf<Common.ReferenceType, TestError> "Not a member" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that either id or name is provided returns Ok.
     [<Test>]
     member this.``either id or name is provided returns Ok``() =
-        let result =
-            (Input.eitherIdOrNameMustBeProvided "id" "" TestError.TestFailed)
-                .Result
+        let result = (Input.eitherIdOrNameMustBeProvided "id" "" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that both id and name are provided returns Ok.
     [<Test>]
     member this.``both id and name are provided returns Ok``() =
-        let result =
-            (Input.eitherIdOrNameMustBeProvided "id" "name" TestError.TestFailed)
-                .Result
+        let result = (Input.eitherIdOrNameMustBeProvided "id" "name" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that neither id nor name is provided returns Error.
     [<Test>]
     member this.``neither id nor name is provided returns Error``() =
-        let result =
-            (Input.eitherIdOrNameMustBeProvided "" "" TestError.TestFailed)
-                .Result
+        let result = (Input.eitherIdOrNameMustBeProvided "" "" TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that non-empty list returns Ok.
     [<Test>]
     member this.``non-empty list returns Ok``() =
-        let result =
-            (Input.listIsNonEmpty [ 1; 2; 3 ] TestError.TestFailed)
-                .Result
+        let result = (Input.listIsNonEmpty [ 1; 2; 3 ] TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.okResult))
 
     /// Verifies that empty list returns Error.
     [<Test>]
     member this.``empty list returns Error``() =
-        let result =
-            (Input.listIsNonEmpty [] TestError.TestFailed)
-                .Result
+        let result = (Input.listIsNonEmpty [] TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
     /// Verifies that a null list returns the supplied error instead of throwing (#1762).
     [<Test>]
     member this.``null list returns Error``() =
-        let result =
-            (Input.listIsNonEmpty<Guid, TestError> null TestError.TestFailed)
-                .Result
+        let result = (Input.listIsNonEmpty<Guid, TestError> null TestError.TestFailed).Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
 
@@ -507,12 +420,11 @@ type SaveDirectoryVersionsValidationMessage() =
             try
                 let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
 
-                user
-                |> Option.iter (fun caller -> context.User <- caller)
+                user |> Option.iter (fun caller -> context.User <- caller)
 
                 context.RequestServices <- services
-                context.Items[ nameof GraceIds ] <- scope
-                context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
+                context.Items[nameof GraceIds] <- scope
+                context.Items[Grace.Shared.Constants.CorrelationId] <- correlationId
                 context.Request.Method <- "POST"
                 context.Request.Path <- Microsoft.AspNetCore.Http.PathString(path)
                 context.Request.ContentType <- "application/json"
@@ -538,19 +450,9 @@ type SaveDirectoryVersionsValidationMessage() =
 
             return
                 statusCode,
-                document
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString(),
-                document
-                    .RootElement
-                    .GetProperty("CorrelationId")
-                    .GetString(),
-                document
-                    .RootElement
-                    .GetProperty("Properties")
-                    .GetProperty("Path")
-                    .GetString()
+                document.RootElement.GetProperty("Error").GetString(),
+                document.RootElement.GetProperty("CorrelationId").GetString(),
+                document.RootElement.GetProperty("Properties").GetProperty("Path").GetString()
         }
 
     /// Builds a SaveDirectoryVersions request holding the given entries, in order.
@@ -597,15 +499,7 @@ type SaveDirectoryVersionsValidationMessage() =
 
             let correlationId = generateCorrelationId ()
 
-            let! response =
-                saveDirectoryVersions
-                    scope
-                    correlationId
-                    [
-                        valid
-                        invalidSha256Hash
-                        laterInvalidId
-                    ]
+            let! response = saveDirectoryVersions scope correlationId [ valid; invalidSha256Hash; laterInvalidId ]
 
             assertRejected
                 correlationId
@@ -671,7 +565,7 @@ type SaveDirectoryVersionsValidationMessage() =
             let existsCalls = ref 0
 
             let directoryVersion =
-                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Exists" ->
                         existsCalls.Value <- existsCalls.Value + 1
@@ -679,13 +573,13 @@ type SaveDirectoryVersionsValidationMessage() =
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let repository =
-                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun methodInfo _ ->
+                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = scope.RepositoryId })
                     | name -> failwith $"Unexpected Repository call {name}.")
 
             let library =
-                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryLibraryActor> (fun methodInfo _ ->
+                Grace.Server.Tests.ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryLibraryActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "GetCatalog" ->
                         box (Task.FromResult(Grace.Types.Library.LibraryCatalogDto.CreateInitial(scope.RepositoryId, getCurrentInstant (), "user:test")))
@@ -696,13 +590,7 @@ type SaveDirectoryVersionsValidationMessage() =
             let parameters = saveDirectoryVersionsParameters scope correlationId [ entry ]
             parameters.BranchId <- string branchId
 
-            let identity =
-                System.Security.Claims.ClaimsIdentity(
-                    [
-                        System.Security.Claims.Claim("grace_user_id", "save-writer")
-                    ],
-                    "test"
-                )
+            let identity = System.Security.Claims.ClaimsIdentity([ System.Security.Claims.Claim("grace_user_id", "save-writer") ], "test")
 
             let caller = System.Security.Claims.ClaimsPrincipal(identity)
 
@@ -728,7 +616,7 @@ type SaveDirectoryVersionsValidationMessage() =
                 ActorTestHarness.grainFactory (fun grainInterface key ->
                     if grainInterface = typeof<Grace.Actors.Interfaces.IAccessControlActor> then
                         let actor =
-                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IAccessControlActor> (fun _ _ -> box (Task.FromResult [ assignment ]))
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IAccessControlActor>(fun _ _ -> box (Task.FromResult [ assignment ]))
 
                         box (
                             ActorTestHarness.turnGated<IGatedAccessControlActor>
@@ -738,7 +626,7 @@ type SaveDirectoryVersionsValidationMessage() =
                         )
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryPermissionActor> then
                         let actor =
-                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryPermissionActor> (fun _ _ ->
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryPermissionActor>(fun _ _ ->
                                 box (Task.FromResult List.empty<PathPermission>))
 
                         box (
@@ -749,7 +637,7 @@ type SaveDirectoryVersionsValidationMessage() =
                         )
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
                         let actor =
-                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor>(fun methodInfo _ ->
                                 match methodInfo.Name with
                                 | "Get" -> box (Task.FromResult branch)
                                 | name -> failwith $"Unexpected Branch call {name}.")
@@ -801,11 +689,7 @@ type SaveDirectoryVersionsValidationMessage() =
             Assert.That(statusCode, Is.Not.EqualTo 200, $"The save answered {statusCode}: {body}")
             use document = System.Text.Json.JsonDocument.Parse body
 
-            let error =
-                document
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString()
+            let error = document.RootElement.GetProperty("Error").GetString()
 
             Assert.That(error, Does.Contain $"DirectoryVersion 'src' ({entry.DirectoryVersionId}) wasn't saved; retry the save.")
         }
@@ -871,7 +755,7 @@ type DiffPopulateComposition() =
 
     /// A DirectoryVersion grain stub whose Get reads as recorded under the authorized Repository.
     let directoryVersion (directoryVersionId: DirectoryVersionId) (calls: List<string>) =
-        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor>(fun methodInfo _ ->
             calls.Add $"DirectoryVersion.{methodInfo.Name}"
 
             match methodInfo.Name with
@@ -887,7 +771,7 @@ type DiffPopulateComposition() =
 
     /// A Diff grain stub whose Compute answers with the given result for this call's correlation id.
     let diff (compute: CorrelationId -> Result<string, GraceError> option) (calls: List<string>) =
-        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDiffActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDiffActor>(fun methodInfo arguments ->
             calls.Add $"Diff.{methodInfo.Name}"
 
             match methodInfo.Name with
@@ -910,18 +794,14 @@ type DiffPopulateComposition() =
                         |> visit
                 ConfirmPath =
                     fun row ->
-                        if unavailable
-                           && row.DirectoryId = directoryVersionId2 then
+                        if unavailable && row.DirectoryId = directoryVersionId2 then
                             Grace.Server.Security.AuthorizationMiddleware.failVisibilityCheck
                                 context
                                 Grace.Types.Authorization.Operation.BranchRead
                                 (Grace.Types.Authorization.Resource.Repository(ownerId, organizationId, repositoryId))
                                 (TimeoutException "permission store detail")
 
-                        Task.FromResult(
-                            row.DirectoryId = directoryVersionId1
-                            || row.DirectoryId = directoryVersionId2
-                        )
+                        Task.FromResult(row.DirectoryId = directoryVersionId1 || row.DirectoryId = directoryVersionId2)
                 HasRepositoryAdministration = fun () -> failwith "Unexpected RepositoryAdmin check."
                 BranchScopeCandidates = fun () -> failwith "Unexpected Branch role lookup."
             }
@@ -979,9 +859,9 @@ type DiffPopulateComposition() =
                         context.Request.ContentType <- "application/json"
                         context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(serialize parameters))
                         context.Response.Body <- new MemoryStream()
-                        context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
+                        context.Items[Grace.Shared.Constants.CorrelationId] <- correlationId
 
-                        context.Items[ nameof GraceIds ] <-
+                        context.Items[nameof GraceIds] <-
                             { GraceIds.Default with
                                 OwnerId = ownerId
                                 OwnerIdString = $"{ownerId}"
@@ -1026,7 +906,7 @@ type DiffPopulateComposition() =
             let properties = document.RootElement.GetProperty("Properties")
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(statusCode, Is.EqualTo(StatusCodes.Status200OK), body)
 
                     // Read the body the way Grace.SDK's Diff.Populate does.
@@ -1034,28 +914,14 @@ type DiffPopulateComposition() =
 
                     Assert.That(sdkReturnValue.ReturnValue, Is.EqualTo("DiffActor.Compute: populated."), body)
 
-                    Assert.That(
-                        properties
-                            .GetProperty("DirectoryVersionId1")
-                            .GetString(),
-                        Is.EqualTo($"{directoryVersionId1}")
-                    )
+                    Assert.That(properties.GetProperty("DirectoryVersionId1").GetString(), Is.EqualTo($"{directoryVersionId1}"))
 
-                    Assert.That(
-                        properties
-                            .GetProperty("DirectoryVersionId2")
-                            .GetString(),
-                        Is.EqualTo($"{directoryVersionId2}")
-                    )
+                    Assert.That(properties.GetProperty("DirectoryVersionId2").GetString(), Is.EqualTo($"{directoryVersionId2}"))
 
                     Assert.That(
                         calls |> Seq.sort |> Seq.toArray,
                         Is.EqualTo(
-                            [|
-                                "DirectoryVersion.Get"
-                                "DirectoryVersion.Get"
-                                "Diff.Compute"
-                            |]
+                            [| "DirectoryVersion.Get"; "DirectoryVersion.Get"; "Diff.Compute" |]
                             |> Array.sort
                         )
                     ))
@@ -1072,7 +938,7 @@ type DiffPopulateComposition() =
             let! statusCode, body, _ = runPopulate false failed
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(statusCode, Is.EqualTo(StatusCodes.Status500InternalServerError), body)
 
                     let graceError = Text.Json.JsonSerializer.Deserialize<GraceError>(body, Grace.Shared.Constants.JsonSerializerOptions)
@@ -1112,7 +978,7 @@ type DiffOwnershipTests() =
     let correlationId = "diff-ownership"
 
     /// Run the actor without Blob storage or reminder delivery.
-    let run cached foreignId incompleteId (expectedWrites: int) verify =
+    let runWithRoots configureRoot cached foreignId incompleteId (expectedWrites: int) verify =
         let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
 
         document.Document <-
@@ -1131,8 +997,14 @@ type DiffOwnershipTests() =
         let factory =
             ActorTestHarness.grainFactory (fun grainInterface key ->
                 if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
-                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun _ _ ->
-                        box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = repositoryId }))
+                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor>(fun _ _ ->
+                        let repository =
+                            { Grace.Types.Repository.RepositoryDto.Default with
+                                RepositoryId = repositoryId
+                                ObjectStorageProvider = ObjectStorageProvider.Unknown
+                            }
+
+                        box (Task.FromResult repository))
                     |> box
                 elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
                     let id = unbox<Guid> key
@@ -1140,11 +1012,15 @@ type DiffOwnershipTests() =
                     root.DirectoryVersionId <- id
                     root.RepositoryId <- if id = foreignId then other else repositoryId
                     root.RelativePath <- RelativePath "/"
-                    if id = incompleteId then root.Directories.Add(Guid.NewGuid())
+
+                    if id = incompleteId then
+                        root.Directories.Add(Guid.NewGuid())
+
+                    configureRoot root
                     let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
 
                     let target =
-                        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor>(fun methodInfo _ ->
                             match methodInfo.Name with
                             | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
                             | name -> failwith $"Unexpected directory call {name}")
@@ -1164,6 +1040,39 @@ type DiffOwnershipTests() =
                 Assert.That(attempts, Is.EqualTo(expectedWrites))
             }
             :> Task)
+
+    /// Use empty roots for ownership, completeness and persistence checks.
+    let run cached foreignId incompleteId expectedWrites verify = runWithRoots ignore cached foreignId incompleteId expectedWrites verify
+
+    /// The unknown provider cannot supply a read URI for a changed text file. No storage request leaves the process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FirstFileReadFailureReportsBothDirectoryVersionIds() =
+        /// Give each root a different version of the same text file.
+        let addFile (root: DirectoryVersion) =
+            root.RelativePath <- Grace.Shared.Constants.RootDirectoryPath
+            let hash = String((if root.DirectoryVersionId = first then 'a' else 'b'), 64)
+            root.Files.Add(FileVersion.CreateWithHashes "changed.txt" hash hash String.Empty false 1L)
+
+        runWithRoots addFile None Guid.Empty Guid.Empty 0 (fun actor ->
+            task {
+                let id1, id2 = min first second, max first second
+                use activity = (new Diagnostics.Activity("Diff.Compute")).Start()
+                use output = new StringWriter()
+                let previous = Console.Out
+
+                try
+                    Console.SetOut(output)
+                    let! result = actor.Compute repositoryId correlationId
+                    Assert.That(result |> Option.exists Result.isError, Is.True)
+                finally
+                    Console.SetOut(previous)
+
+                use scope = Assert.EnterMultipleScope()
+                Assert.That(activity.Status, Is.EqualTo(Diagnostics.ActivityStatusCode.Error))
+                Assert.That(output.ToString(), Does.Contain($"directoryVersionId1: {id1}; directoryVersionId2: {id2}"))
+                Assert.That(activity.GetTagItem("directoryVersionId1"), Is.EqualTo(string id1))
+                Assert.That(activity.GetTagItem("directoryVersionId2"), Is.EqualTo(string id2))
+            })
 
     /// Either foreign root must stop the comparison before persistence.
     [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -1209,3 +1118,103 @@ type DiffOwnershipTests() =
                     Is.EqualTo(matches)
                 )
             })
+
+    /// A second ordinary request must reuse the saved Diff without reading either root or scheduling cleanup again.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.NormalRequestsSaveAndScheduleOnceWithoutRereadingRoots() =
+        let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
+        let reminders = ResizeArray<Grace.Types.Reminder.ReminderDto>()
+        let reads = ResizeArray<DirectoryVersionId>()
+        let turns = SimulatedGrainTurns("diff-cache", TimeSpan.FromSeconds 30.)
+
+        let repository =
+            { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = repositoryId; ObjectStorageProvider = ObjectStorageProvider.Unknown }
+
+        /// Only the first root contains the file, so a default or empty Diff cannot satisfy the request.
+        let directory id =
+            let root = DirectoryVersion()
+            root.DirectoryVersionId <- id
+            root.RepositoryId <- repositoryId
+            root.RelativePath <- Grace.Shared.Constants.RootDirectoryPath
+
+            if id = first then
+                let hash = String('a', 64)
+                root.Files.Add(FileVersion.CreateWithHashes "only.txt" hash hash String.Empty false 1L)
+
+            let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
+
+            let proxy =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor>(fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetRecursiveDirectoryVersions" ->
+                        reads.Add id
+                        box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
+                    | name -> failwith $"Unexpected directory call {name}")
+
+            box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns (GrainId.Create("directoryversion", string id)) proxy)
+
+        let factory =
+            ActorTestHarness.grainFactory (fun grainInterface key ->
+                if grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                    directory (unbox<Guid> key)
+                elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
+                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor>(fun _ _ -> box (Task.FromResult repository))
+                    |> box
+                elif grainInterface = typeof<Grace.Actors.Interfaces.IReminderActor> then
+                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReminderActor>(fun methodInfo arguments ->
+                        match methodInfo.Name with
+                        | "Create" ->
+                            reminders.Add(unbox arguments[0])
+                            box Task.CompletedTask
+                        | name -> failwith $"Unexpected Reminder call {name}")
+                    |> box
+                else
+                    failwith $"Unexpected grain {grainInterface.Name}")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let grain = Grace.Actors.Diff.DiffActor(document.Activate())
+                let key = Grace.Actors.Extensions.ActorProxy.Diff.GetPrimaryKey first second
+                let grainId = GrainId.Create("diffactor", key)
+                ActorTestHarness.attachGrain grain grainId factory ignore
+                do! grain.OnActivateAsync System.Threading.CancellationToken.None
+                let actor = grain :> Grace.Actors.Interfaces.IDiffActor
+                let! initial = actor.GetDiff repositoryId correlationId
+                Assert.That(document.Writes, Is.EqualTo(1))
+                Assert.That(reminders.Count, Is.EqualTo(1))
+                Assert.That(reads, Is.EquivalentTo([| first; second |]))
+
+                /// Check the saved and returned values independently of object identity.
+                let checkDiff (diff: Grace.Types.Diff.DiffDto) =
+                    Assert.That(diff.RepositoryId, Is.EqualTo(repositoryId))
+                    Assert.That(diff.DirectoryVersionId1, Is.EqualTo(min first second))
+                    Assert.That(diff.DirectoryVersionId2, Is.EqualTo(max first second))
+                    Assert.That(diff.Differences |> Seq.map (fun change -> change.RelativePath), Does.Contain("only.txt"))
+
+                checkDiff (unbox document.Document.Value)
+
+                initial
+                |> Option.get
+                |> Result.defaultWith (fun error -> failwith error.Error)
+                |> checkDiff
+
+                Assert.That(reminders[0].ActorName, Is.EqualTo(Grace.Actors.Constants.ActorName.Diff))
+                Assert.That(reminders[0].ActorId, Is.EqualTo(string grainId))
+                Assert.That(reminders[0].ReminderType, Is.EqualTo(ReminderTypes.DeleteCachedState))
+
+                match reminders[0].State with
+                | Grace.Types.Reminder.ReminderState.DiffDeleteCachedState _ -> ()
+                | _ -> Assert.Fail("Expected a Diff cleanup reminder.")
+
+                let! repeated = actor.GetDiff repositoryId "diff-cache-hit"
+
+                repeated
+                |> Option.get
+                |> Result.defaultWith (fun error -> failwith error.Error)
+                |> checkDiff
+
+                Assert.That(reads, Is.EquivalentTo([| first; second |]))
+                Assert.That(document.Writes, Is.EqualTo(1))
+                Assert.That(reminders.Count, Is.EqualTo(1))
+            }
+            :> Task)

@@ -4,7 +4,6 @@ open Grace.SDK.Common
 open Grace.Shared.Parameters.Review
 open Grace.Types.Review
 open System
-open System.Threading.Tasks
 
 /// Constants that version the SDK review report payload shape.
 [<RequireQualifiedAccess>]
@@ -87,10 +86,6 @@ type Review() =
     /// Resolves a review finding.
     static member public ResolveFinding(parameters: ResolveFindingParameters) =
         postServer<ResolveFindingParameters, string> (parameters |> ensureCorrelationIdIsSet, "review/resolve")
-
-    /// Requests deeper analysis for a promotion set.
-    static member public Deepen(parameters: DeepenReviewParameters) =
-        postServer<DeepenReviewParameters, string> (parameters |> ensureCorrelationIdIsSet, "review/deepen")
 
     /// Resolves candidate identity to a promotion-set-backed projection identity.
     static member public ResolveCandidateIdentity(parameters: ResolveCandidateIdentityParameters) =

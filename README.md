@@ -21,7 +21,7 @@ Grace assumes that AI belongs in the version control system, reacting to events 
 
 Along with version control, Grace is designed to capture the work items, the prompts, the specifications, the model versions, and so much more - everything that goes into doing agentic coding - so you and your agents have the best possible context to complete the work successfully, and review it with confidence.
 
-All you have to do is tell your agents to run `grace agent bootstrap` at the start of the session. Grace and your agents will take care of the rest, automatically capturing what's going on. The `bootstrap` is customizable, and Grace will even help you customize it.
+All you have to do is tell your agents to run `grace agent bootstrap` at the start of every session. It prints a short guide that names the current Owner, Organization, Repository, and Branch, and shows your agents which Grace commands to use and when.
 
 In the repository, you define which events call your webhooks, and which promotions need approval before they go through, and Grace Server will do the rest.
 
@@ -136,7 +136,7 @@ Grace Server also needs one of these settings before it starts:
     grace connect demo/sandbox/hello
 
     # Initialize the repo with the contents of the current directory
-    grace repository init --directory .
+    grace repository init
     ```
 
     To see your current state:
@@ -324,8 +324,6 @@ Grace is evolving quickly. Strap in....
 ### Improved database backpressure handling
 
 ### AI review of changes, with prompts you write and models you choose, and agent skills to help you create and update the review policies
-
-### `grace agent bootstrap` command to give coding agents context for using Grace
 
 ### Ergonomics
 

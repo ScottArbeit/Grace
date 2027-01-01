@@ -60,9 +60,6 @@ module Constants =
         let OwnerName = "OwnerNameActor"
 
         [<Literal>]
-        let NamedSection = "NamedSectionActor"
-
-        [<Literal>]
         let PersonalAccessToken = "PersonalAccessTokenActor"
 
         [<Literal>]
@@ -70,9 +67,6 @@ module Constants =
 
         [<Literal>]
         let PromotionQueue = "PromotionQueueActor"
-
-        [<Literal>]
-        let Policy = "PolicyActor"
 
         [<Literal>]
         let Review = "ReviewActor"
@@ -152,9 +146,6 @@ module Constants =
         let FileAppearance = "FileApp"
 
         [<Literal>]
-        let NamedSection = "NamedSection"
-
-        [<Literal>]
         let Organization = "Organization"
 
         [<Literal>]
@@ -168,9 +159,6 @@ module Constants =
 
         [<Literal>]
         let PromotionQueue = "PromotionQueue"
-
-        [<Literal>]
-        let Policy = "Policy"
 
         [<Literal>]
         let Review = "Review"

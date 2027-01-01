@@ -34,6 +34,11 @@ param redisSkuName string
 @description('Immutable Grace Server image in this deployment registry, including its sha256 digest.')
 param graceServerImage string
 
+@description('Stable base64 Library token secret containing at least 32 random bytes.')
+@secure()
+@minLength(44)
+param libraryTokenSecret string
+
 @description('Auth0 issuer URL used to validate Grace CLI access tokens.')
 @minLength(1)
 param oidcAuthority string
@@ -96,6 +101,7 @@ module cosmos 'modules/cosmos.bicep' = {
   name: 'cosmos'
   params: {
     containerName: primaryContainerName
+    continuousBackup: true
     databaseName: 'grace-${environmentName}'
     developerPrincipalId: developerPrincipalId
     graceServerPrincipalId: identity.outputs.principalId
@@ -123,6 +129,7 @@ module sql 'modules/sql.bicep' = {
   params: {
     administratorLogin: developerPrincipalName
     administratorObjectId: developerPrincipalId
+    allowAzureServices: true
     location: location
     autoPauseDelayMinutes: 15
     freeLimitExhaustionBehavior: 'BillOverUsage'
@@ -184,6 +191,7 @@ module graceServer 'modules/container-app.bicep' = {
     location: location
     name: containerAppName
     bootstrapSystemAdminUsers: bootstrapSystemAdminUsers
+    libraryTokenSecret: libraryTokenSecret
     oidcAudience: oidcAudience
     oidcAuthority: oidcAuthority
     oidcCliClientId: oidcCliClientId
@@ -193,7 +201,7 @@ module graceServer 'modules/container-app.bicep' = {
     serviceBusEventSubscription: serviceBus.outputs.eventSubscriptionName
     serviceBusEventTopic: serviceBus.outputs.eventTopicName
     serviceBusNamespace: '${serviceBus.outputs.namespaceName}.servicebus.windows.net'
-    sqlConnectionString: sql.outputs.entraConnectionString
+    sqlConnectionString: '${sql.outputs.connectionPrefix}Authentication=Active Directory Managed Identity;User Id=${identity.outputs.clientId};'
     storageAccountName: storage.outputs.accountName
     tags: tags
   }
@@ -207,6 +215,8 @@ output cosmosContainerName string = cosmos.outputs.containerName
 output serviceBusNamespace string = serviceBus.outputs.namespaceName
 output serviceBusEventTopic string = serviceBus.outputs.eventTopicName
 output serviceBusEventSubscription string = serviceBus.outputs.eventSubscriptionName
+output serviceBusRetryTopic string = serviceBus.outputs.retryTopicName
+output serviceBusRetrySubscription string = serviceBus.outputs.retrySubscriptionName
 output sqlConnectionString string = sql.outputs.entraConnectionString
 output redisHostName string = redis.outputs.hostName
 output redisPort int = redis.outputs.port

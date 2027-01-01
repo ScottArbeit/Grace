@@ -243,6 +243,9 @@
               format: int32
               minimum: 1
               example: 50
+            TagName:
+              type: string
+              description: Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
     AnnotateParameters:
       description: Parameters for the /branch/annotate endpoint.
       allOf:
@@ -376,6 +379,16 @@
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/create
+    ReferenceLink:
+      description: A single link kind and the ID it refers to.
+      type: object
+      minProperties: 1
+      maxProperties: 1
+      propertyNames:
+        enum: [basedOn, includedInPromotionSet, promotionSetTerminal]
+      additionalProperties:
+        type: string
+        format: uuid
     ReferenceApiDto:
       description: Public reference DTO returned through branch reference endpoints.
       type: object
@@ -409,15 +422,17 @@
         Links:
           type: array
           items:
-            type: string
+            $ref: '#/ReferenceLink'
         CreatedAt:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
         UpdatedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
       required:
@@ -499,10 +514,35 @@
           maxItems: 0
           items:
             type: string
+        Visibility:
+          type: string
+          enum: [private]
+        Ownership:
+          type: string
+          enum: [repositoryOwned]
+        CreatorUserId:
+          type: [string, 'null']
+          minLength: 1
+          pattern: '^$'
+        LastRevealOperationId:
+          type: [string, 'null']
+          minLength: 1
+          pattern: '^$'
+        RevealedBy:
+          type: [string, 'null']
+          minLength: 1
+          pattern: '^$'
+        RevealedAt:
+          type: [string, 'null']
+          minLength: 1
+          pattern: '^$'
+        RevealReason:
+          type: [string, 'null']
+          minLength: 1
+          pattern: '^$'
         CreatedBy:
           description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-          type: string
-          nullable: true
+          type: [string, 'null']
           minLength: 1
           pattern: '^$'
         CreatedAt:
@@ -510,14 +550,12 @@
           enum: ['2000-01-01T00:00:00Z']
         UpdatedAt:
           description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-          type: string
-          nullable: true
+          type: [string, 'null']
           minLength: 1
           pattern: '^$'
         DeletedAt:
           description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-          type: string
-          nullable: true
+          type: [string, 'null']
           minLength: 1
           pattern: '^$'
         DeleteReason:
@@ -537,6 +575,13 @@
         ReferenceType: save
         ReferenceText: ''
         Links: []
+        Visibility: private
+        Ownership: repositoryOwned
+        CreatorUserId: null
+        LastRevealOperationId: null
+        RevealedBy: null
+        RevealedAt: null
+        RevealReason: null
         CreatedAt: '2000-01-01T00:00:00Z'
         DeleteReason: ''
     TypedReferenceApiDto:
@@ -601,11 +646,13 @@
         CreatedAt:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
         UpdatedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+          anyOf:
+            - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
       required:
@@ -1115,7 +1162,8 @@
         every field of the route's bound parameter type, including fields its request schema does not list, under a
         "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or
         parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId,
-        OrganizationId, RepositoryId, BranchId, and the request Path as strings.
+        OrganizationId, RepositoryId, BranchId, and the request Path as strings. When /branch/getVersion finds a
+        version, it adds the selected ReferenceId as a string. When no version matches, it omits ReferenceId.
       type: object
       additionalProperties:
         type: [string, boolean, 'null']

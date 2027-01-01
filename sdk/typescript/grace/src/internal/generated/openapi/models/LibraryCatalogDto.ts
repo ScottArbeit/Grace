@@ -54,7 +54,7 @@ export interface LibraryCatalogDto {
      * @type {string}
      * @memberof LibraryCatalogDto
      */
-    PreviousVersion: string;
+    PreviousVersion: string | null;
 }
 
 /**

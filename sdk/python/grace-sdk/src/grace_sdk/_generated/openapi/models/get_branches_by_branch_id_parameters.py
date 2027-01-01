@@ -38,10 +38,9 @@ class GetBranchesByBranchIdParameters(BaseModel):
     organization_name: Optional[StrictStr] = Field(default=None, alias="OrganizationName")
     repository_id: Optional[UUID] = Field(default=None, alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
-    branch_ids: Optional[List[UUID]] = Field(default=None, alias="BranchIds")
-    max_count: Optional[Annotated[int, Field(le=1000, strict=True, ge=1)]] = Field(default=None, alias="MaxCount")
+    branch_ids: Annotated[List[UUID], Field(min_length=1, max_length=1000)] = Field(alias="BranchIds")
     include_deleted: Optional[StrictBool] = Field(default=None, alias="IncludeDeleted")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchIds", "MaxCount", "IncludeDeleted"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchIds", "IncludeDeleted"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -103,7 +102,6 @@ class GetBranchesByBranchIdParameters(BaseModel):
             "RepositoryId": obj.get("RepositoryId"),
             "RepositoryName": obj.get("RepositoryName"),
             "BranchIds": obj.get("BranchIds"),
-            "MaxCount": obj.get("MaxCount"),
             "IncludeDeleted": obj.get("IncludeDeleted")
         })
         return _obj

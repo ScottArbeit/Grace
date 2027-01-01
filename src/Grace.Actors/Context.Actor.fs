@@ -37,6 +37,9 @@ module Context =
     /// Cosmos client instance
     let mutable internal cosmosClient: CosmosClient = null
 
+    /// Only the client configured by Grace Server for its local emulator may use ordinary Gateway reads.
+    let mutable internal localEmulatorClient: CosmosClient = null
+
     /// Setter for Cosmos client
     let setCosmosClient (client: CosmosClient) = cosmosClient <- client
 
@@ -73,10 +76,6 @@ module Context =
             invalidArg (nameof batchSize) "The reclaim batch size must be positive."
 
         reclaimBatchSize <- batchSize
-
-    let mutable internal timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
-    /// Replaces the process-wide timing dictionary used to aggregate actor timings.
-    let setTimings (timing: ConcurrentDictionary<CorrelationId, List<Timing>>) = timings <- timing
 
     let private defaultAzureCredential = lazy (DefaultAzureCredential())
 

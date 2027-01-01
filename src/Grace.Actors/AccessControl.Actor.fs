@@ -32,9 +32,9 @@ module AccessControl =
         match scope with
         | Scope.System -> "system"
         | Scope.Owner ownerId -> $"owner:{ownerId}"
-        | Scope.Organization (ownerId, organizationId) -> $"org:{ownerId}:{organizationId}"
-        | Scope.Repository (ownerId, organizationId, repositoryId) -> $"repo:{ownerId}:{organizationId}:{repositoryId}"
-        | Scope.Branch (ownerId, organizationId, repositoryId, branchId) -> $"branch:{ownerId}:{organizationId}:{repositoryId}:{branchId}"
+        | Scope.Organization(ownerId, organizationId) -> $"org:{ownerId}:{organizationId}"
+        | Scope.Repository(ownerId, organizationId, repositoryId) -> $"repo:{ownerId}:{organizationId}:{repositoryId}"
+        | Scope.Branch(ownerId, organizationId, repositoryId, branchId) -> $"branch:{ownerId}:{organizationId}:{repositoryId}:{branchId}"
 
     /// Names the first storage key level for a scope key: the RepositoryId for Repository and Branch scopes, so a
     /// Repository's role assignments share its key prefix and one routed query can read them; any other scope keeps its
@@ -46,35 +46,27 @@ module AccessControl =
         | _ -> scopeKey
 
     /// Implements the Orleans grain for access control actor.
-    type AccessControlActor([<PersistentState(StateName.AccessControl, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<AccessControlState>) =
+    type AccessControlActor([<PersistentState(StateName.AccessControl, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<AccessControlState>)
+        =
         inherit Grain()
 
         let log = loggerFactory.CreateLogger("AccessControl.Actor")
 
         let mutable accessControlState = AccessControlState.Empty
-        let mutable correlationId: CorrelationId = String.Empty
 
         override this.OnActivateAsync(ct) =
             task {
                 accessControlState <- if state.RecordExists then state.State else AccessControlState.Empty
 
-                let isSystemScope =
-                    this
-                        .GetPrimaryKeyString()
-                        .Equals(getScopeKey Scope.System, StringComparison.OrdinalIgnoreCase)
+                let isSystemScope = this.GetPrimaryKeyString().Equals(getScopeKey Scope.System, StringComparison.OrdinalIgnoreCase)
 
-                if isSystemScope
-                   && accessControlState.Assignments.IsEmpty then
+                if isSystemScope && accessControlState.Assignments.IsEmpty then
                     /// Splits a comma-delimited metadata value into normalized role or scope entries.
                     let parseList (value: string) =
                         if String.IsNullOrWhiteSpace value then
                             []
                         else
-                            value.Split(
-                                ';',
-                                StringSplitOptions.RemoveEmptyEntries
-                                ||| StringSplitOptions.TrimEntries
-                            )
+                            value.Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
                             |> Seq.map (fun item -> item.Trim())
                             |> Seq.filter (fun item -> not (String.IsNullOrWhiteSpace item))
                             |> Seq.distinct
@@ -88,8 +80,7 @@ module AccessControl =
                         Environment.GetEnvironmentVariable(EnvironmentVariables.GraceAuthzBootstrapSystemAdminGroups)
                         |> parseList
 
-                    if (not bootstrapUsers.IsEmpty)
-                       || (not bootstrapGroups.IsEmpty) then
+                    if (not bootstrapUsers.IsEmpty) || (not bootstrapGroups.IsEmpty) then
                         let now = getCurrentInstant ()
                         let sourceDetailParts = List<string>()
 
@@ -168,8 +159,6 @@ module AccessControl =
         /// Adds a role assignment event when the principal does not already hold the role.
         member private this.GrantRole (assignment: RoleAssignment) (metadata: EventMetadata) =
             task {
-                correlationId <- metadata.CorrelationId
-
                 match this.ValidateScope assignment.Scope metadata.CorrelationId with
                 | Error error -> return Error error
                 | Ok _ ->
@@ -191,8 +180,6 @@ module AccessControl =
         /// Records a role revocation event when the principal currently holds the role.
         member private this.RevokeRole (principal: Principal) (roleId: RoleId) (metadata: EventMetadata) =
             task {
-                correlationId <- metadata.CorrelationId
-
                 let assignments =
                     accessControlState.Assignments
                     |> List.filter (fun existing ->
@@ -211,8 +198,6 @@ module AccessControl =
         /// Filters role assignments by principal and projects the access-control response.
         member private this.ListAssignments (principal: Principal option) (metadata: EventMetadata) =
             task {
-                correlationId <- metadata.CorrelationId
-
                 let filtered =
                     match principal with
                     | None -> accessControlState.Assignments
@@ -229,7 +214,7 @@ module AccessControl =
             member this.Handle command metadata =
                 match command with
                 | AccessControlCommand.GrantRole assignment -> this.GrantRole assignment metadata
-                | AccessControlCommand.RevokeRole (principal, roleId) -> this.RevokeRole principal roleId metadata
+                | AccessControlCommand.RevokeRole(principal, roleId) -> this.RevokeRole principal roleId metadata
                 | AccessControlCommand.ListAssignments principal -> this.ListAssignments principal metadata
 
             /// Returns access-control assignments visible to the requested principal filter.

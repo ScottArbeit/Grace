@@ -5,6 +5,8 @@ open Microsoft.Extensions.Configuration
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.Net.Http
+open System.Text.Json
 open System.Threading.Tasks
 
 /// Contains tests covering promotion set conflict model types behavior.
@@ -14,6 +16,35 @@ type PromotionSetConflictModelTypesTests() =
 
     let sampleRequest: ConflictResolutionModelRequest =
         { FilePath = "src/app.fs"; BaseContent = Some "let value = 1"; OursContent = Some "let value = 2"; TheirsContent = Some "let value = 3" }
+
+    /// A length-limited choice can contain valid JSON. Only a complete response may supply the replacement file.
+    [<TestCase("length")>]
+    [<TestCase("stop")>]
+    member _.ProviderChecksFinishReasonBeforeAcceptingContent(finishReason: string) : Task =
+        task {
+            let text = String('x', 12000) + "\r\nlast line  \n"
+            let content = JsonSerializer.Serialize({| proposedContent = text; shouldDelete = false; confidence = 0.95 |})
+            let body = JsonSerializer.Serialize({| choices = [| {| finish_reason = finishReason; message = {| content = content |} |} |] |})
+
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(_, _) = Task.FromResult(new HttpResponseMessage(Content = new StringContent(body)))
+                }
+
+            use client = new HttpClient(handler)
+            let settings = { ApiBase = "https://example.invalid"; ApiKeyEnvVar = ""; Model = "fake"; RequestHeaders = None }
+            let provider = OpenRouterConflictResolutionModelProvider(settings, client, fun () -> "synthetic") :> IConflictResolutionModelProvider
+            let! result = provider.SuggestResolution sampleRequest
+
+            match finishReason, result with
+            | "length", Error reason -> Assert.That(reason, Does.Contain("output limit"))
+            | "length", Ok _ -> Assert.Fail("Accepted a length-limited proposal as a whole file.")
+            | _, Error reason -> Assert.Fail(reason)
+            | _, Ok proposal ->
+                Assert.That(proposal.ProposedContent, Is.EqualTo(Some text))
+                Assert.That(proposal.Confidence, Is.EqualTo(0.95))
+                Assert.That(proposal.ShouldDelete, Is.False)
+        }
 
     /// Verifies that create provider defaults to null provider when not configured.
     [<Test>]
@@ -51,10 +82,7 @@ type PromotionSetConflictModelTypesTests() =
                         ]
                     )
 
-                let configuration =
-                    ConfigurationBuilder()
-                        .AddInMemoryCollection(settings)
-                        .Build()
+                let configuration = ConfigurationBuilder().AddInMemoryCollection(settings).Build()
 
                 let provider = createProvider configuration
 
