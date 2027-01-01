@@ -782,10 +782,46 @@ type ReferenceCliServer() =
                             let local = Path.Combine(config.RootDirectory, path)
                             Assert.That(File.Exists(local), Is.False)
 
-                            let code, output =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"; "switch"; selector; sha + blake; "--output"; "Json" |]
+                            // Only the CLI goes through this proxy. Stop it before reading the completed request counts.
+                            let! code, output, requests, matches =
+                                task {
+                                    let proxy = new CountingProxy(Uri(graceServerBaseAddress), id, expected.ReferenceId)
 
-                            Assert.That(code, Is.Zero, output)
+                                    let! result =
+                                        task {
+                                            use listener = proxy
+                                            do! listener.StartAsync()
+                                            config.ServerUri <- listener.Authority
+
+                                            saveConfigFile
+                                                (Path.Combine(config.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName))
+                                                config
+
+                                            return
+                                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout
+                                                    [| "branch"; "switch"; selector; sha + blake; "--output"; "Json" |]
+                                        }
+
+                                    return fst result, snd result, proxy.Requests, proxy.DownloadMatches
+                                }
+
+                            Assert.That(code, Is.Zero)
+
+                            let route name =
+                                requests
+                                |> Array.filter (fun r -> r.Path.Equals(name, StringComparison.OrdinalIgnoreCase))
+
+                            let versions = route "/branch/getVersion"
+                            Assert.That(versions.Length, Is.EqualTo(1))
+                            Assert.That(versions[0].Status, Is.EqualTo(200))
+                            Assert.That(versions[0].ResponseBytes, Is.GreaterThan(0L))
+                            Assert.That(route "/branch/getReferences", Is.Empty)
+                            Assert.That((route "/storage/getDownloadUri").Length, Is.EqualTo(1))
+                            Assert.That(matches, Is.EqualTo([| true |]))
+
+                            logToTestConsole
+                                $"2015 {selector} CLI GetVersion response body {versions[0].ResponseBytes} bytes, one lookup, no history request, one matching download ReferenceId."
+
                             use json = System.Text.Json.JsonDocument.Parse(output)
                             Assert.That(json.RootElement.GetProperty("DirectoryVersionId").GetGuid(), Is.EqualTo(root.DirectoryVersionId))
                             Assert.That(File.ReadAllBytes(local), Is.EqualTo(payload))
