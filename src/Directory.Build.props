@@ -15,14 +15,12 @@
         <VersionSuffix Condition="'$(GraceBuildKind)' != 'release'">$(GraceBuildKind).$(GraceBuildNumber)</VersionSuffix>
         <Version>$(GraceBuildVersion)</Version>
         <PackageVersion>$(GraceBuildVersion)</PackageVersion>
-        <ProductVersion>$(GraceBuildVersion)</ProductVersion>
         <AssemblyVersion>0.2.0.0</AssemblyVersion>
         <GraceFileVersionRevision Condition="'$(GraceFileVersionRevision)' == '' and '$(GraceBuildKind)' == 'ci'">$([MSBuild]::Modulo($(GraceBuildNumber), 65535))</GraceFileVersionRevision>
         <GraceFileVersionRevision Condition="'$(GraceFileVersionRevision)' == ''">0</GraceFileVersionRevision>
         <FileVersion>0.2.0.$(GraceFileVersionRevision)</FileVersion>
         <InformationalVersion Condition="'$(GraceShortSourceRevisionId)' != ''">$(GraceBuildVersion)+$(GraceShortSourceRevisionId)</InformationalVersion>
         <InformationalVersion Condition="'$(InformationalVersion)' == ''">$(GraceBuildVersion)</InformationalVersion>
-        <AssemblyInformationalVersion>$(InformationalVersion)</AssemblyInformationalVersion>
         <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
         <AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
         <ProduceReferenceAssembly>true</ProduceReferenceAssembly>
