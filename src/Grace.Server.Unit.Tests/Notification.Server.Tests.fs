@@ -358,6 +358,13 @@ type NotificationServerTests() =
 
     /// Records the group and callback selected by each server publisher.
     let recordingPublisherContext (observedGroups: ResizeArray<string>) (calls: ResizeArray<string * Guid * Guid>) =
+        /// Watch displays the child name first and the parent name second.
+        let recordBranch (kind: string) (branchName: BranchName) (parentName: BranchName) id referenceId =
+            Assert.That(branchName, Is.EqualTo(BranchName "child"), kind)
+            Assert.That(parentName, Is.EqualTo(BranchName "parent"), kind)
+            calls.Add(kind, id, referenceId)
+            Task.CompletedTask
+
         let record name id referenceId =
             calls.Add(name, id, referenceId)
             Task.CompletedTask
@@ -373,9 +380,9 @@ type NotificationServerTests() =
                 member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
                 member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
-                member _.NotifyOnCommit(_, _, id, referenceId) = record "Commit" id referenceId
-                member _.NotifyOnCheckpoint(_, _, id, referenceId) = record "Checkpoint" id referenceId
-                member _.NotifyOnSave(_, _, id, referenceId) = record "Save" id referenceId
+                member _.NotifyOnCommit(branch, parent, id, referenceId) = recordBranch "Commit" branch parent id referenceId
+                member _.NotifyOnCheckpoint(branch, parent, id, referenceId) = recordBranch "Checkpoint" branch parent id referenceId
+                member _.NotifyOnSave(branch, parent, id, referenceId) = recordBranch "Save" branch parent id referenceId
                 member _.NotifyAutomationEvent envelope = record "Automation" envelope.RepositoryId Guid.Empty
                 member _.ServerToClientMessage _ = Task.CompletedTask
             }
