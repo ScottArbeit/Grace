@@ -31,15 +31,29 @@ module QueueCommandParsingTests =
     let ``queue enqueue accepts numeric work item identifier`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "queue"
-                           "enqueue"
-                           "--branch-id"
-                           branchId.ToString()
-                           "--work"
-                           "42" |]
+                withIds
+                    [|
+                        "queue"
+                        "enqueue"
+                        "--branch-id"
+                        branchId.ToString()
+                        "--promotion-set"
+                        Guid.NewGuid().ToString()
+                        "--work"
+                        "42"
+                    |]
             )
 
         parseResult.Errors.Count |> should equal 0
+
+    /// Verifies that enqueue without a PromotionSet stops at parsing and names the option to add.
+    [<Test>]
+    let ``queue enqueue requires a promotion set`` () =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds [| "queue"; "enqueue"; "--branch-id"; branchId.ToString() |])
+
+        parseResult.Errors
+        |> Seq.exists (fun error -> error.Message.Contains("--promotion-set", StringComparison.Ordinal))
+        |> should equal true
 
     /// Verifies that queue retry command is unavailable.
     [<Test>]

@@ -53,7 +53,7 @@ type TwoServerTests() =
             let ct = deadline.Token
             let! address, peerPort = AspireTestHost.readyPeerAsync state ct
             Assert.That(address.Port, Is.Not.EqualTo(state.Client.BaseAddress.Port))
-            use peer = new HttpClient(BaseAddress = address)
+            use peer = PublishedAnswerCheck.CreateClient address
             peer.DefaultRequestHeaders.Add("x-grace-user-id", user)
 
             /// Read through the primary's HTTP route, which calls IOwnerActor.Get.

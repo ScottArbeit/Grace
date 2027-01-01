@@ -15,7 +15,6 @@ open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.Organization
 open Grace.Types.Owner
 open Grace.Types.PersonalAccessToken
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Review
 open Grace.Types.Queue
@@ -389,6 +388,30 @@ module Interfaces =
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
 
+        /// Read the committed projection for command visibility without queuing behind the operation.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member GetForOperation: unit -> Task<PromotionSetDto>
+
+        /// Inspect committed recovery evidence while a coordinator is running.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member RecomputeStatus: unit -> Task<RecomputeStatusDto>
+
+        /// Serialize explicit recovery with Apply and ordinary Recompute.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
+        abstract member RestartRecompute: Guid -> EventMetadata -> Task<GraceResult<string>>
+
+        /// Admit one Recompute, allowing another caller to receive a conflict while it runs.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
+        abstract member Recompute: reason: string option -> metadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Admit one Apply, including time for a stale PromotionSet to recompute.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:07:00")>]
+        abstract member Apply: callerUserId: UserId option -> metadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Run only the admitted operation under ordinary exclusive grain scheduling.
+        [<Orleans.ResponseTimeout("00:07:00")>]
+        abstract member RunAdmitted: attempt: Guid -> Task<GraceResult<string>>
+
         /// Only the live Apply waiting for this Branch turn may supply the matching callback.
         [<Orleans.Concurrency.AlwaysInterleave>]
         abstract member CommitApplied: attempt: Guid * terminal: ReferenceId -> Task<bool>
@@ -422,23 +445,6 @@ module Interfaces =
             eventMetadata: EventMetadata ->
                 Task<GraceResult<string>>
 
-    /// Defines the operations for the Policy actor.
-    [<Interface>]
-    type IPolicyActor =
-        inherit IGrainWithGuidKey
-
-        /// Returns the current policy snapshot.
-        abstract member GetCurrent: correlationId: CorrelationId -> Task<PolicySnapshot option>
-
-        /// Returns all policy snapshots.
-        abstract member GetSnapshots: correlationId: CorrelationId -> Task<IReadOnlyList<PolicySnapshot>>
-
-        /// Returns policy acknowledgements.
-        abstract member GetAcknowledgements: correlationId: CorrelationId -> Task<IReadOnlyList<PolicyAcknowledgement>>
-
-        /// Validates incoming commands and converts them to events that are stored in the database.
-        abstract member Handle: command: PolicyCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
-
     /// Defines the operations for the Review actor.
     [<Interface>]
     type IReviewActor =
@@ -471,7 +477,7 @@ module Interfaces =
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<PromotionQueueEvent>>
 
         /// Initializes the queue from route-supplied primitive parameters.
-        abstract member InitializeForRoute: targetBranchId: BranchId -> policySnapshotId: string -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
+        abstract member InitializeForRoute: targetBranchId: BranchId -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 
         /// Enqueues a promotion set from route-supplied primitive parameters.
         abstract member EnqueueForRoute: promotionSetId: PromotionSetId -> eventMetadata: EventMetadata -> Task<GraceResult<string>>

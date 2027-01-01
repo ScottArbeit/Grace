@@ -8,6 +8,7 @@ open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Hosting
 open Microsoft.Extensions.Configuration
+open Microsoft.Extensions.Configuration.UserSecrets
 open Microsoft.Extensions.FileProviders
 open Microsoft.Extensions.Primitives
 open NUnit.Framework
@@ -19,6 +20,7 @@ open System.Collections.Generic
 open System.IO
 open System.Net
 open System.Net.Http
+open System.Reflection
 open System.Runtime.CompilerServices
 open System.Text
 open System.Text.Json
@@ -33,7 +35,7 @@ type InMemoryContainerHandler() =
     member val Containers = HashSet<string>()
 
     /// Every stored blob's content, by URL path.
-    member val Blobs = Dictionary<string, byte []>()
+    member val Blobs = Dictionary<string, byte[]>()
 
     /// Answers one Blob request.
     member private this.Answer(request: HttpRequestMessage) =
@@ -50,7 +52,7 @@ type InMemoryContainerHandler() =
             elif not containerExists then
                 HttpStatusCode.NotFound, Some "ContainerNotFound", Array.empty
             elif request.Method = HttpMethod.Put then
-                this.Blobs[ path ] <- request.Content.ReadAsByteArrayAsync().Result
+                this.Blobs[path] <- request.Content.ReadAsByteArrayAsync().Result
                 HttpStatusCode.Created, None, Array.empty
             elif request.Method = HttpMethod.Get then
                 match this.Blobs.TryGetValue path with
@@ -99,9 +101,17 @@ type DiffContainerStartupTests() =
     let containerNameVariable = Constants.EnvironmentVariables.DiffContainerName
 
     /// Builds configuration through the registration Grace Server uses, `Program.addConfigurationSources`. Every value is
-    /// made up. An in-memory file provider stands in for the appsettings files and the user secrets file, and an
-    /// in-memory source stands in for the environment variables. A null value leaves the name out of its source.
-    let buildConfiguration (environmentName: string) (appSettings: string) (environmentAppSettings: string) (userSecrets: string) (environment: string) =
+    /// made up. An in-memory file provider stands in for the appsettings files, and an in-memory source stands in for the
+    /// environment variables. The caller chooses where user secrets come from. `userSecrets` goes in an in-memory
+    /// secrets.json, which only a caller that adds that file reads. A null value leaves the name out of its source.
+    let buildConfigurationWith
+        addUserSecrets
+        (environmentName: string)
+        (appSettings: string)
+        (environmentAppSettings: string)
+        (userSecrets: string)
+        (environment: string)
+        =
         let key = getConfigKey containerNameVariable
 
         let files =
@@ -114,21 +124,21 @@ type DiffContainerStartupTests() =
             |> List.map (fun (name, value) -> name, JsonSerializer.Serialize(dict [ key, value ]))
             |> Map.ofList
 
-        let addUserSecrets (builder: IConfigurationBuilder) = builder.AddJsonFile("secrets.json", true, true)
-
         let addEnvironmentVariables (builder: IConfigurationBuilder) =
             builder.AddInMemoryCollection(
                 [
-                    if not (isNull environment) then KeyValuePair(key, environment)
+                    if not (isNull environment) then
+                        KeyValuePair(key, environment)
                 ]
             )
 
-        let emptyBuilder =
-            ConfigurationBuilder()
-                .SetFileProvider(InMemoryFileProvider(files))
+        let emptyBuilder = ConfigurationBuilder().SetFileProvider(InMemoryFileProvider(files))
 
         let builder = Program.addConfigurationSources addUserSecrets addEnvironmentVariables environmentName emptyBuilder
         builder.Build()
+
+    /// Builds configuration with the user secrets file held in memory.
+    let buildConfiguration = buildConfigurationWith (fun builder -> builder.AddJsonFile("secrets.json", true, true))
 
     /// In local development, the environment overrides user secrets, and user secrets override appsettings. A missing or
     /// blank name means `diffs`.
@@ -142,12 +152,8 @@ type DiffContainerStartupTests() =
     [<TestCase("from-appsettings", "from-environment", "from-secrets", "from-environment")>]
     [<TestCase("from-appsettings", "from-environment", " ", "from-environment")>]
     member _.TheContainerNameFollowsTheEnvironmentThenUserSecretsThenAppSettingsThenTheDefault
-        (
-            appSettings: string,
-            environment: string,
-            userSecrets: string,
-            expected: string
-        ) =
+        (appSettings: string, environment: string, userSecrets: string, expected: string)
+        =
         let configuration = buildConfiguration "Development" appSettings null userSecrets environment
         Assert.That(Program.getDiffContainerName configuration, Is.EqualTo expected)
 
@@ -162,6 +168,34 @@ type DiffContainerStartupTests() =
     member _.UserSecretsLoadOnlyInDevelopment(environmentName: string, expected: string) =
         let configuration = buildConfiguration environmentName "from-appsettings" "from-environment-appsettings" "from-secrets" null
         Assert.That(Program.getDiffContainerName configuration, Is.EqualTo expected)
+
+    /// Grace Server's own registration finds the name in a user secrets file on disk, which overrides appsettings and is
+    /// overridden by the environment. The file holds one made-up name and is in a temporary directory. .NET looks under
+    /// APPDATA first, so the test points APPDATA there, and stops before loading anything if the path is not its own.
+    [<TestCase("Development", null, null, "from-secrets-file")>]
+    [<TestCase("Development", "from-appsettings", null, "from-secrets-file")>]
+    [<TestCase("Development", "from-appsettings", "from-environment", "from-environment")>]
+    [<TestCase("Production", "from-appsettings", null, "from-appsettings")>]
+    [<NonParallelizable>]
+    member _.TheContainerNameLoadsFromAUserSecretsFileOnDisk(environmentName: string, appSettings: string, environment: string, expected: string) =
+        let directory = Directory.CreateTempSubdirectory("grace-user-secrets-").FullName
+        let previousAppData = Environment.GetEnvironmentVariable "APPDATA"
+
+        try
+            let id = typeof<Application.Startup>.Assembly.GetCustomAttribute<UserSecretsIdAttribute>().UserSecretsId
+            let secretsFile = Path.Combine(directory, "Microsoft", "UserSecrets", id, "secrets.json")
+            Environment.SetEnvironmentVariable("APPDATA", directory)
+            Assert.That(PathHelper.GetSecretsPathFromSecretsId id, Is.EqualTo secretsFile, "Only the test's own file may be read.")
+
+            Directory.CreateDirectory(Path.GetDirectoryName secretsFile) |> ignore
+
+            File.WriteAllText(secretsFile, JsonSerializer.Serialize(dict [ getConfigKey containerNameVariable, "from-secrets-file" ]))
+
+            let configuration = buildConfigurationWith Program.addUserSecrets environmentName appSettings null null environment
+            Assert.That(Program.getDiffContainerName configuration, Is.EqualTo expected)
+        finally
+            Environment.SetEnvironmentVariable("APPDATA", previousAppData)
+            Directory.Delete(directory, true)
 
     /// With nothing created at startup, a read finds no saved diff, and the first write creates the one container it needs.
     /// A later write to the existing container also succeeds.

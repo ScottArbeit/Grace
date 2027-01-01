@@ -4,7 +4,6 @@ open Grace.SDK.Common
 open Grace.Shared.Parameters.Review
 open Grace.Types.Review
 open System
-open System.Threading.Tasks
 
 /// Constants that version the SDK review report payload shape.
 [<RequireQualifiedAccess>]

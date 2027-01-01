@@ -17,6 +17,61 @@ open System.Threading.Tasks
 /// Exercises Promote with in-memory status and SDK replies, without dispatching a command.
 [<NonParallelizable>]
 module PromoteOutputTests =
+    /// Missing and blank messages must skip the handler and honor the selected output format.
+    [<Test>]
+    let ``promote refuses missing and blank messages before entering the handler``
+        ([<Values("Normal", "Json", "Silent")>] format: string)
+        ([<Values(null, "", "   ")>] message: string)
+        =
+        task {
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "branch"
+                        "promote"
+                        "--output"
+                        format
+                        "--correlation-id"
+                        "missing-message"
+                        if not (isNull message) then
+                            "-m"
+                            message
+                    |]
+                )
+
+            Assert.That(parsed.Errors, Is.Empty)
+            let mutable calls = 0
+
+            /// Records any attempt to enter the handler without performing its work.
+            let handler _ _ =
+                calls <- calls + 1
+                Task.FromResult(Ok(GraceReturnValue.Create "unexpected" "missing-message"))
+
+            use output = new StringWriter()
+            let originalOut, original = Console.Out, AnsiConsole.Console
+            let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(output))
+            settings.Enrichment <- ProfileEnrichment(UseDefaultEnrichers = false)
+
+            try
+                Console.SetOut(output)
+                AnsiConsole.Console <- AnsiConsole.Create(settings)
+                let! exitCode = Branch.runPromoteWith handler parsed
+                Assert.That(calls, Is.Zero)
+                Assert.That(exitCode, Is.EqualTo(-1))
+                let expected = "A message is required for this reference."
+
+                match format with
+                | "Normal" -> Assert.That(output.ToString().Trim(), Is.EqualTo(expected))
+                | "Json" ->
+                    use json = JsonDocument.Parse(output.ToString())
+                    Assert.That(json.RootElement.GetProperty("Error").GetString(), Is.EqualTo(expected))
+                    Assert.That(json.RootElement.GetProperty("CorrelationId").GetString(), Is.EqualTo("missing-message"))
+                | _ -> Assert.That(output.ToString(), Is.Empty)
+            finally
+                AnsiConsole.Console <- original
+                Console.SetOut(originalOut)
+        }
+
     /// Checks the order of the requests, where they stop and which reply reaches the renderer.
     [<Test>]
     let ``promote performs the same work in each output format``
@@ -96,7 +151,7 @@ module PromoteOutputTests =
                 Console.SetOut(output)
                 AnsiConsole.Console <- AnsiConsole.Create(settings)
 
-                let! result =
+                let promote =
                     Branch.promotionHandlerWith
                         (fun () ->
                             calls.Add("status")
@@ -107,17 +162,25 @@ module PromoteOutputTests =
                         (fun request ->
                             promotion <- Some request
 
-                            write
-                                "promote"
-                                ((GraceReturnValue.Create "promoted" correlationId)
-                                    .enhance ("ReferenceId", returnedId)))
+                            write "promote" ((GraceReturnValue.Create "promoted" correlationId).enhance("ReferenceId", returnedId)))
                         (fun request ->
                             rebase <- Some request
                             write "rebase" (GraceReturnValue.Create "rebased" correlationId))
-                        parsed
-                        (parsed.GetValue<string>("--message"))
 
-                let exitCode = Common.renderOutput parsed result
+                let mutable replyFromHandler = None
+
+                /// Capture the reply before the command renders it, preserving the existing SDK assertions.
+                let handler (request: System.CommandLine.ParseResult) (message: string) =
+                    task {
+                        Assert.That(request, Is.SameAs(parsed))
+                        Assert.That(message, Is.EqualTo("  text  "))
+                        let! result = promote request message
+                        replyFromHandler <- Some result
+                        return result
+                    }
+
+                let! exitCode = Branch.runPromoteWith handler parsed
+                let result = replyFromHandler.Value
 
                 let expectedSteps, expectedError =
                     match scenario with
@@ -127,15 +190,7 @@ module PromoteOutputTests =
                     | "rebase error" -> 6, Some scenario
                     | _ -> 6, None
 
-                let steps =
-                    [|
-                        "status"
-                        "branch"
-                        "parent"
-                        "references"
-                        "promote"
-                        "rebase"
-                    |]
+                let steps = [| "status"; "branch"; "parent"; "references"; "promote"; "rebase" |]
 
                 Assert.That(calls.ToArray(), Is.EqualTo(steps[.. expectedSteps - 1]))
 
@@ -161,13 +216,7 @@ module PromoteOutputTests =
                     if format = "Json" then
                         use json = JsonDocument.Parse(output.ToString())
 
-                        Assert.That(
-                            json
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetString(),
-                            Is.EqualTo("promoted")
-                        )
+                        Assert.That(json.RootElement.GetProperty("ReturnValue").GetString(), Is.EqualTo("promoted"))
                     elif format = "Minimal" then
                         Assert.That(output.ToString(), Is.Empty)
                 | Error error, Some expected ->
@@ -176,7 +225,8 @@ module PromoteOutputTests =
                     Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
                 | _ -> Assert.Fail($"Unexpected Promote result: {result}")
 
-                if format = "Silent" then Assert.That(output.ToString(), Is.Empty)
+                if format = "Silent" then
+                    Assert.That(output.ToString(), Is.Empty)
             finally
                 AnsiConsole.Console <- originalConsole
                 Console.SetOut(originalOut)

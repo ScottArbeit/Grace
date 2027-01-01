@@ -20,8 +20,8 @@ pub struct ContentBlockStoragePlacement {
     pub storage_container_name: String,
     #[serde(rename = "ObjectKey")]
     pub object_key: String,
-    #[serde(rename = "ETag", skip_serializing_if = "Option::is_none")]
-    pub e_tag: Option<String>,
+    #[serde(rename = "ETag", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub e_tag: Option<Option<String>>,
 }
 
 impl ContentBlockStoragePlacement {

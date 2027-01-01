@@ -105,10 +105,7 @@ module private RepositoryReadHelpers =
             Assert.That(error.Properties, Is.Empty)
             let answer = Text.Json.Nodes.JsonNode.Parse(body).AsObject()
 
-            for name in
-                answer
-                |> Seq.map (fun property -> property.Key)
-                |> Seq.toArray do
+            for name in answer |> Seq.map (fun property -> property.Key) |> Seq.toArray do
                 if
                     name.Equals("EventTime", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("CorrelationId", StringComparison.OrdinalIgnoreCase)
@@ -126,7 +123,6 @@ module private RepositoryReadHelpers =
                 OrganizationId = organizationId,
                 RepositoryId = repo,
                 ReferenceIds = ids,
-                MaxCount = ids.Length,
                 CorrelationId = generateCorrelationId ()
             )
 
@@ -188,11 +184,7 @@ type RepositoryReadRoutes() =
             if route = "/diff/populate" then
                 let! file = getFileObjectAzuriteBlockBlobClientAsync repo original
 
-                let container =
-                    file
-                        .GetParentBlobContainerClient()
-                        .GetParentBlobServiceClient()
-                        .GetBlobContainerClient("diffs")
+                let container = file.GetParentBlobContainerClient().GetParentBlobServiceClient().GetBlobContainerClient("diffs")
 
                 let key = ActorProxy.Diff.GetPrimaryKey a b
                 let grain = Orleans.Runtime.GrainId.Parse($"diffactor/{key}")
@@ -204,7 +196,7 @@ type RepositoryReadRoutes() =
                 use! allowed = post reader
                 let! stored = blob.ExistsAsync()
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(denied.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
                     Assert.That(after.Value, Is.False, "Unprivileged Populate stored a Diff")
                     Assert.That(allowed.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -221,13 +213,7 @@ type RepositoryReadRoutes() =
                 let diff = result.ReturnValue
                 Assert.That(diff.RepositoryId, Is.EqualTo(Guid.Parse repo))
 
-                Assert.That(
-                    [|
-                        diff.DirectoryVersionId1
-                        diff.DirectoryVersionId2
-                    |],
-                    Is.EquivalentTo([| a; b |])
-                )
+                Assert.That([| diff.DirectoryVersionId1; diff.DirectoryVersionId2 |], Is.EquivalentTo([| a; b |]))
 
                 Assert.That(
                     diff.Differences.Contains(FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File (RelativePath "added.txt")),
@@ -282,13 +268,7 @@ type RepositoryReadRoutes() =
             use reader = clientFor user
             let missing = Guid.NewGuid()
 
-            let ids =
-                [|
-                    left.ReferenceId
-                    foreign.ReferenceId
-                    missing
-                    right.ReferenceId
-                |]
+            let ids = [| left.ReferenceId; foreign.ReferenceId; missing; right.ReferenceId |]
 
             do! checkBatch reader repo ids [| left; right |]
             do! checkBatch reader other ids [| foreign |]
@@ -371,18 +351,12 @@ type RepositoryReadRoutes() =
                     | "/directory/get" ->
                         let! result = deserializeContent<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto>> response
 
-                        return
-                            [|
-                                result.ReturnValue.DirectoryVersion.DirectoryVersionId
-                            |]
+                        return [| result.ReturnValue.DirectoryVersion.DirectoryVersionId |]
                     | "/directory/getBySha256Hash"
                     | "/directory/getByBlake3Hash" ->
                         let! result = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> response
 
-                        return
-                            [|
-                                result.ReturnValue.DirectoryVersionId
-                            |]
+                        return [| result.ReturnValue.DirectoryVersionId |]
                     | _ ->
                         let! result = deserializeContent<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> response
 
@@ -430,11 +404,7 @@ type RepositoryReadRoutes() =
             use groupMember = clientFor groupMemberId
             groupMember.DefaultRequestHeaders.Add("x-grace-groups", groupId)
 
-            for client, name in
-                [
-                    outsider, "no grant"
-                    otherReader, "RepositoryReader on another Repository"
-                ] do
+            for client, name in [ outsider, "no grant"; otherReader, "RepositoryReader on another Repository" ] do
                 use! hidden = post client repo root
                 use! absent = post client repo missing
                 let! realAnswer = hiddenAnswer hidden
@@ -453,11 +423,7 @@ type RepositoryReadRoutes() =
             let! otherIds = returnedIds otherAllowed
             Assert.That(otherIds, Is.EquivalentTo([| other.DirectoryVersionId |]))
 
-            for client, name in
-                [
-                    reader, "direct RepositoryReader"
-                    groupMember, "group RepositoryReader"
-                ] do
+            for client, name in [ reader, "direct RepositoryReader"; groupMember, "group RepositoryReader" ] do
                 use! allowed = post client repo root
                 let! ids = returnedIds allowed
                 Assert.That(ids, Is.EquivalentTo(expectedIds), name)
@@ -473,10 +439,7 @@ type RepositoryReadRoutes() =
                     let! body = response.Content.ReadAsStringAsync()
                     let error = deserialize<GraceError> body
 
-                    let normalize (value: string) =
-                        value
-                            .Replace(string version.DirectoryVersionId, "ID")
-                            .Replace(string version.Blake3Hash, "HASH")
+                    let normalize (value: string) = value.Replace(string version.DirectoryVersionId, "ID").Replace(string version.Blake3Hash, "HASH")
 
                     return normalize error.Error, normalize (serialize error.Properties)
                 }

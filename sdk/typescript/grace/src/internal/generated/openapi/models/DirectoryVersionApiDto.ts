@@ -44,7 +44,7 @@ export interface DirectoryVersionApiDto {
      * @type {Date}
      * @memberof DirectoryVersionApiDto
      */
-    DeletedAt?: Date;
+    DeletedAt?: Date | null;
     /**
      *
      * @type {string}

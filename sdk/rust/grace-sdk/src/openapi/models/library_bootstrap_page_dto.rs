@@ -23,12 +23,12 @@ pub struct LibraryBootstrapPageDto {
     #[serde(rename = "Items")]
     pub items: Vec<models::LibraryItemDto>,
     /// Opaque token for continuing one immutable bootstrap page sequence.
-    #[serde(rename = "NextPageToken")]
-    pub next_page_token: String,
+    #[serde(rename = "NextPageToken", deserialize_with = "Option::deserialize")]
+    pub next_page_token: Option<String>,
 }
 
 impl LibraryBootstrapPageDto {
-    pub fn new(bootstrap_id: uuid::Uuid, boundary_cursor: String, library_catalog: models::LibraryCatalogDto, items: Vec<models::LibraryItemDto>, next_page_token: String) -> LibraryBootstrapPageDto {
+    pub fn new(bootstrap_id: uuid::Uuid, boundary_cursor: String, library_catalog: models::LibraryCatalogDto, items: Vec<models::LibraryItemDto>, next_page_token: Option<String>) -> LibraryBootstrapPageDto {
         LibraryBootstrapPageDto {
             bootstrap_id,
             boundary_cursor,

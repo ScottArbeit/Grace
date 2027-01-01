@@ -54,33 +54,20 @@ module SignInOnlyRouteList =
         let listedFindings =
             list
             |> List.collect (fun route ->
-                match definitions
-                      |> List.filter (fun definition ->
-                          definition.Method = route.RouteMethod
-                          && definition.Path = route.RoutePath)
-                    with
-                | [] ->
-                    [
-                        ListedRouteMissing(route.RouteMethod, route.RoutePath)
-                    ]
-                | [ definition ] when not (isSignInOnly definition.Security) ->
-                    [
-                        NowGuarded(route.RouteMethod, route.RoutePath, definition.Security)
-                    ]
+                match
+                    definitions
+                    |> List.filter (fun definition -> definition.Method = route.RouteMethod && definition.Path = route.RoutePath)
+                with
+                | [] -> [ ListedRouteMissing(route.RouteMethod, route.RoutePath) ]
+                | [ definition ] when not (isSignInOnly definition.Security) -> [ NowGuarded(route.RouteMethod, route.RoutePath, definition.Security) ]
                 | [ definition ] when definition.Security <> route.ExpectedSecurity ->
                     [
                         SecurityChanged(route.RouteMethod, route.RoutePath, route.ExpectedSecurity, definition.Security)
                     ]
                 | [ _ ] -> []
-                | _ ->
-                    [
-                        ListedRouteDuplicated(route.RouteMethod, route.RoutePath)
-                    ])
+                | _ -> [ ListedRouteDuplicated(route.RouteMethod, route.RoutePath) ])
 
-        let listed =
-            list
-            |> List.map (fun route -> route.RouteMethod, route.RoutePath)
-            |> Set.ofList
+        let listed = list |> List.map (fun route -> route.RouteMethod, route.RoutePath) |> Set.ofList
 
         let unlisted =
             definitions
@@ -139,7 +126,6 @@ type SignInOnlyRouteListTests() =
             route "POST" "/authorize/show" Authenticated ownPermissions
             route "GET" "/authorize/list-roles" Authenticated ownPermissions
             route "POST" "/approval/request/_seedGenerated" Authenticated testSeed
-            route "POST" "/policy/_seedSnapshot" Authenticated testSeed
             route "GET" "/cache/artifact-grant-validation-key" AllowAnonymous publicKey
             route "POST" "/cache/redeemDirectoryVersionZipFill" AllowAnonymous cacheFillRedemption
             route "GET" "/libraries/content/%s" AllowAnonymous libraryContentLink
@@ -152,110 +138,78 @@ type SignInOnlyRouteListTests() =
             names
             |> List.map (fun name -> route "POST" $"{prefix}/{name}" Authenticated knownGap)
 
-        List.concat [
-                      // #1253's table of routes not yet filed.
-                      gaps
-                          "/repository"
-                          [
-                              "exists"
-                              "getBranches"
-                              "getBranchesByBranchId"
-                              "isEmpty"
-                              "setAllowsLargeFiles"
-                              "setDefaultServerApiVersion"
-                              "setConflictResolutionPolicy"
-                              "setName"
-                              "setRecordSaves"
-                          ]
-                      gaps
-                          "/owner"
-                          [
-                              "listOrganizations"
-                              "setDescription"
-                              "setSearchVisibility"
-                              "setType"
-                          ]
-                      gaps
-                          "/organization"
-                          [
-                              "listRepositories"
-                              "setDescription"
-                              "setSearchVisibility"
-                              "setType"
-                          ]
-                      gaps
-                          "/branch"
-                          [
-                              "getEvents"
-                              "getExternals"
-                              "getCheckpoints"
-                              "getCommits"
-                              "getDiffsForReferenceType"
-                              "getParentBranch"
-                              "getPromotions"
-                              "getRecursiveSize"
-                              "getReference"
-                              "getReferences"
-                              "getSaves"
-                              "getTags"
-                              "getVersion"
-                              "listContents"
-                          ]
-                      gaps
-                          "/promotion-set"
-                          [
-                              "get"
-                              "get-events"
-                              "update-input-promotions"
-                              "recompute"
-                              "apply"
-                              "%O/resolve-conflicts"
-                              "delete"
-                          ]
-                      gaps
-                          "/review"
-                          [
-                              "notes"
-                              "candidate/resolve"
-                              "candidate/get"
-                              "candidate/required-actions"
-                              "candidate/attestations"
-                              "report/get"
-                              "candidate/retry"
-                              "candidate/cancel"
-                              "candidate/gate-rerun"
-                              "checkpoint"
-                              "resolve"
-                          ]
-                      gaps
-                          "/queue"
-                          [
-                              "status"
-                              "enqueue"
-                              "pause"
-                              "resume"
-                              "dequeue"
-                          ]
-                      gaps "/validation-set" [ "get"; "update"; "delete" ]
-                      gaps
-                          "/reminder"
-                          [
-                              "list"
-                              "get"
-                              "delete"
-                              "updateTime"
-                              "reschedule"
-                          ]
-                      gaps "/policy" [ "current"; "acknowledge" ] ]
+        List.concat
+            [
+                // #1253's table of routes not yet filed.
+                gaps
+                    "/repository"
+                    [
+                        "exists"
+                        "getBranches"
+                        "getBranchesByBranchId"
+                        "isEmpty"
+                        "setAllowsLargeFiles"
+                        "setDefaultServerApiVersion"
+                        "setConflictResolutionPolicy"
+                        "setName"
+                        "setRecordSaves"
+                    ]
+                gaps
+                    "/branch"
+                    [
+                        "getEvents"
+                        "getExternals"
+                        "getCheckpoints"
+                        "getCommits"
+                        "getDiffsForReferenceType"
+                        "getParentBranch"
+                        "getPromotions"
+                        "getRecursiveSize"
+                        "getReference"
+                        "getReferences"
+                        "getSaves"
+                        "getTags"
+                        "getVersion"
+                        "listContents"
+                    ]
+                gaps
+                    "/promotion-set"
+                    [
+                        "get"
+                        "get-events"
+                        "update-input-promotions"
+                        "recompute"
+                        "recompute-status"
+                        "restart-recompute"
+                        "apply"
+                        "%O/resolve-conflicts"
+                        "delete"
+                    ]
+                gaps
+                    "/review"
+                    [
+                        "notes"
+                        "candidate/resolve"
+                        "candidate/get"
+                        "candidate/required-actions"
+                        "candidate/attestations"
+                        "report/get"
+                        "candidate/retry"
+                        "candidate/cancel"
+                        "candidate/gate-rerun"
+                        "checkpoint"
+                        "resolve"
+                    ]
+                gaps "/queue" [ "status"; "enqueue"; "pause"; "resume"; "dequeue" ]
+                gaps "/validation-set" [ "get"; "update"; "delete" ]
+                gaps "/reminder" [ "list"; "get"; "delete"; "updateTime"; "reschedule" ]
+            ]
 
     /// The complete sign-in-only list.
     let signInOnlyRoutes = approvedRoutes @ knownGapRoutes
 
     let assertNoFindings (findings: SignInOnlyFinding list) =
-        let text =
-            findings
-            |> List.map (sprintf "%A")
-            |> String.concat Environment.NewLine
+        let text = findings |> List.map (sprintf "%A") |> String.concat Environment.NewLine
 
         Assert.That(findings, Is.Empty, $"The sign-in-only list disagrees with the manifest:{Environment.NewLine}{text}")
 
@@ -287,40 +241,18 @@ type SignInOnlyRouteListTests() =
     /// Every route the manifest records as sign-in-only or anonymous is on the list with that security, and every listed
     /// route is in the manifest once with it.
     [<Test>]
-    member _.SignInOnlyListMatchesTheManifest() =
-        SignInOnlyRouteList.compare signInOnlyRoutes definitions
-        |> assertNoFindings
+    member _.SignInOnlyListMatchesTheManifest() = SignInOnlyRouteList.compare signInOnlyRoutes definitions |> assertNoFindings
 
     /// A listed route missing from the manifest, or in it twice, is reported.
     [<Test>]
     member _.SyntheticMissingAndDuplicatedRoutesAreReported() =
-        let missing =
-            syntheticManifest
-            |> List.filter (fun item -> item.Path <> "/synthetic/self")
+        let missing = syntheticManifest |> List.filter (fun item -> item.Path <> "/synthetic/self")
 
-        Assert.That(
-            SignInOnlyRouteList.compare syntheticList missing,
-            Is.EqualTo(
-                [
-                    ListedRouteMissing("POST", "/synthetic/self")
-                ]
-            )
-        )
+        Assert.That(SignInOnlyRouteList.compare syntheticList missing, Is.EqualTo([ ListedRouteMissing("POST", "/synthetic/self") ]))
 
-        let duplicated =
-            syntheticManifest
-            @ [
-                endpoint "POST" "/synthetic/self" Authenticated
-            ]
+        let duplicated = syntheticManifest @ [ endpoint "POST" "/synthetic/self" Authenticated ]
 
-        Assert.That(
-            SignInOnlyRouteList.compare syntheticList duplicated,
-            Is.EqualTo(
-                [
-                    ListedRouteDuplicated("POST", "/synthetic/self")
-                ]
-            )
-        )
+        Assert.That(SignInOnlyRouteList.compare syntheticList duplicated, Is.EqualTo([ ListedRouteDuplicated("POST", "/synthetic/self") ]))
 
     /// A sign-in-only or anonymous route nobody listed is reported, including one dropped from the list while it stays
     /// in the manifest; a new guarded route is not.
@@ -344,33 +276,18 @@ type SignInOnlyRouteListTests() =
             )
         )
 
-        let dropped =
-            syntheticList
-            |> List.filter (fun item -> item.RoutePath <> "/synthetic/gap")
+        let dropped = syntheticList |> List.filter (fun item -> item.RoutePath <> "/synthetic/gap")
 
-        Assert.That(
-            SignInOnlyRouteList.compare dropped syntheticManifest,
-            Is.EqualTo(
-                [
-                    Unlisted("POST", "/synthetic/gap", Authenticated)
-                ]
-            )
-        )
+        Assert.That(SignInOnlyRouteList.compare dropped syntheticManifest, Is.EqualTo([ Unlisted("POST", "/synthetic/gap", Authenticated) ]))
 
     /// Widening a sign-in route to anonymous is reported as a security change.
     [<Test>]
     member _.SyntheticWidenedRouteIsReported() =
-        let widened =
-            syntheticManifest
-            |> replaceSecurity "/synthetic/self" AllowAnonymous
+        let widened = syntheticManifest |> replaceSecurity "/synthetic/self" AllowAnonymous
 
         Assert.That(
             SignInOnlyRouteList.compare syntheticList widened,
-            Is.EqualTo(
-                [
-                    SecurityChanged("POST", "/synthetic/self", Authenticated, AllowAnonymous)
-                ]
-            )
+            Is.EqualTo([ SecurityChanged("POST", "/synthetic/self", Authenticated, AllowAnonymous) ])
         )
 
     /// A listed route that the manifest now guards is reported as stale.
@@ -378,26 +295,15 @@ type SignInOnlyRouteListTests() =
     member _.SyntheticGuardedListedRouteIsReportedAsStale() =
         let guard = Authorized(Operation.RepositoryAdmin, ResourceKind.Repository)
 
-        let guarded =
-            syntheticManifest
-            |> replaceSecurity "/synthetic/gap" guard
+        let guarded = syntheticManifest |> replaceSecurity "/synthetic/gap" guard
 
-        Assert.That(
-            SignInOnlyRouteList.compare syntheticList guarded,
-            Is.EqualTo(
-                [
-                    NowGuarded("POST", "/synthetic/gap", guard)
-                ]
-            )
-        )
+        Assert.That(SignInOnlyRouteList.compare syntheticList guarded, Is.EqualTo([ NowGuarded("POST", "/synthetic/gap", guard) ]))
 
     /// A route named twice on the list, even under different reasons, is reported.
     [<Test>]
     member _.SyntheticRouteNamedTwiceIsReported() =
         let twice =
             syntheticList
-            @ [
-                route "POST" "/synthetic/gap" Authenticated (OpenByDesign "synthetic")
-            ]
+            @ [ route "POST" "/synthetic/gap" Authenticated (OpenByDesign "synthetic") ]
 
         Assert.That(SignInOnlyRouteList.compare twice syntheticManifest, Is.EqualTo([ NamedTwice("POST", "/synthetic/gap") ]))
