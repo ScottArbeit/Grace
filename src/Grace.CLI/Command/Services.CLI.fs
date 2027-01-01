@@ -4574,7 +4574,10 @@ module Services =
                     graceWatchStatusWriteGate.Release() |> ignore
 
                 logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
-            with ex ->
+            with
+            | :? IOException as ex when ex.HResult = 0x80070020 || ex.HResult = 0x80070021 ->
+                logToAnsiConsole Colors.Important "Grace Watch is waiting to update the status file because another program has it open."
+            | ex ->
                 logToAnsiConsole Colors.Error $"Exception in updateGraceWatchInterprocessFile."
                 logToAnsiConsole Colors.Error $"ex.GetType: {ex.GetType().FullName}{Environment.NewLine}{Environment.NewLine}"
                 logToAnsiConsole Colors.Error $"ex.Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"

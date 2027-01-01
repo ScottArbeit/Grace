@@ -4070,7 +4070,7 @@ module Branch =
                     /// Implements validations for the server request pipeline.
                     let validations (parameters: GetReferenceParameters) =
                         [|
-                            Guid.isValidAndNotEmptyGuid parameters.ReferenceId BranchError.InvalidReferenceId
+                            RequiredInputs.validateId parameters.ReferenceId BranchError.InvalidReferenceId
                         |]
 
                     /// Implements query for the server request pipeline.

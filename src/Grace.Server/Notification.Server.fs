@@ -7,7 +7,6 @@ open FSharp.Control
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
-open Grace.Server.DerivedComputation
 open Grace.Server.Security
 open Grace.Shared
 open Grace.Shared.Authorization
@@ -1636,7 +1635,6 @@ module Notification =
                 | OwnerEvent _
                 | ReferenceEvent _
                 | RepositoryEvent _
-                | PolicyEvent _
                 | ApprovalRequestEvent _
                 | LibraryContentAvailableEvent _ -> NotPubliclyProjected
 
@@ -1649,7 +1647,6 @@ module Notification =
             | OwnerEvent event -> Some event.Metadata
             | ReferenceEvent event -> Some event.Metadata
             | RepositoryEvent event -> Some event.Metadata
-            | PolicyEvent event -> Some event.Metadata
             | QueueEvent event -> Some event.Metadata
             | PromotionSetEvent event -> Some event.Metadata
             | ReviewEvent event -> Some event.Metadata
@@ -2398,17 +2395,6 @@ module Notification =
 
                     logToConsole
                         $"Received RepositoryEvent: {getDiscriminatedUnionFullName repositoryEvent.Event} {Environment.NewLine}{repositoryEvent.Metadata}"
-                | PolicyEvent policyEvent ->
-                    let correlationId = policyEvent.Metadata.CorrelationId
-
-                    log.LogInformation(
-                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Received PolicyEvent notification.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        correlationId
-                    )
-
-                    do! DerivedComputation.handlePolicyEvent policyEvent
                 | WorkItemEvent workItemEvent ->
                     let correlationId = workItemEvent.Metadata.CorrelationId
 

@@ -1288,7 +1288,7 @@ type PromotionSetQueueRecoveryTests() =
                 let queues =
                     stored
                         [
-                            q "init" (Initialized(branch, PromotionQueue.Default.PolicySnapshotId))
+                            q "init" (Initialized branch)
                             q "enqueue" (PromotionSetEnqueued a)
                             q "apply" (PromotionSetEnqueued b)
                             q "last" (PromotionSetEnqueued c)

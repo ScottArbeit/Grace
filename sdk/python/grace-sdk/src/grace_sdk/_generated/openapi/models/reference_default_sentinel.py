@@ -41,12 +41,19 @@ class ReferenceDefaultSentinel(BaseModel):
     reference_type: StrictStr = Field(alias="ReferenceType")
     reference_text: StrictStr = Field(alias="ReferenceText")
     links: Annotated[List[StrictStr], Field(max_length=0)] = Field(alias="Links")
+    visibility: Optional[StrictStr] = Field(default=None, alias="Visibility")
+    ownership: Optional[StrictStr] = Field(default=None, alias="Ownership")
+    creator_user_id: Optional[Annotated[str, Field(min_length=1, strict=True)]] = Field(default=None, alias="CreatorUserId")
+    last_reveal_operation_id: Optional[Annotated[str, Field(min_length=1, strict=True)]] = Field(default=None, alias="LastRevealOperationId")
+    revealed_by: Optional[Annotated[str, Field(min_length=1, strict=True)]] = Field(default=None, alias="RevealedBy")
+    revealed_at: Optional[Annotated[str, Field(min_length=1, strict=True)]] = Field(default=None, alias="RevealedAt")
+    reveal_reason: Optional[Annotated[str, Field(min_length=1, strict=True)]] = Field(default=None, alias="RevealReason")
     created_by: Optional[Annotated[str, Field(min_length=1, strict=True)]] = Field(default=None, description="Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.", alias="CreatedBy")
     created_at: StrictStr = Field(alias="CreatedAt")
     updated_at: Optional[Annotated[str, Field(min_length=1, strict=True)]] = Field(default=None, description="Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.", alias="UpdatedAt")
     deleted_at: Optional[Annotated[str, Field(min_length=1, strict=True)]] = Field(default=None, description="Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.", alias="DeletedAt")
     delete_reason: StrictStr = Field(alias="DeleteReason")
-    __properties: ClassVar[List[str]] = ["Class", "ReferenceId", "OwnerId", "OrganizationId", "RepositoryId", "BranchId", "DirectoryId", "Sha256Hash", "Blake3Hash", "ReferenceType", "ReferenceText", "Links", "CreatedBy", "CreatedAt", "UpdatedAt", "DeletedAt", "DeleteReason"]
+    __properties: ClassVar[List[str]] = ["Class", "ReferenceId", "OwnerId", "OrganizationId", "RepositoryId", "BranchId", "DirectoryId", "Sha256Hash", "Blake3Hash", "ReferenceType", "ReferenceText", "Links", "Visibility", "Ownership", "CreatorUserId", "LastRevealOperationId", "RevealedBy", "RevealedAt", "RevealReason", "CreatedBy", "CreatedAt", "UpdatedAt", "DeletedAt", "DeleteReason"]
 
     @field_validator('var_class')
     def var_class_validate_enum(cls, value):
@@ -123,6 +130,91 @@ class ReferenceDefaultSentinel(BaseModel):
         """Validates the enum"""
         if value not in set(['']):
             raise ValueError("must be one of enum values ('')")
+        return value
+
+    @field_validator('visibility')
+    def visibility_validate_enum(cls, value):
+        """Validates the enum"""
+        if value is None:
+            return value
+
+        if value not in set(['private']):
+            raise ValueError("must be one of enum values ('private')")
+        return value
+
+    @field_validator('ownership')
+    def ownership_validate_enum(cls, value):
+        """Validates the enum"""
+        if value is None:
+            return value
+
+        if value not in set(['repositoryOwned']):
+            raise ValueError("must be one of enum values ('repositoryOwned')")
+        return value
+
+    @field_validator('creator_user_id')
+    def creator_user_id_validate_regular_expression(cls, value):
+        """Validates the regular expression"""
+        if value is None:
+            return value
+
+        if not isinstance(value, str):
+            value = str(value)
+
+        if not re.match(r"^$", value):
+            raise ValueError(r"must validate the regular expression /^$/")
+        return value
+
+    @field_validator('last_reveal_operation_id')
+    def last_reveal_operation_id_validate_regular_expression(cls, value):
+        """Validates the regular expression"""
+        if value is None:
+            return value
+
+        if not isinstance(value, str):
+            value = str(value)
+
+        if not re.match(r"^$", value):
+            raise ValueError(r"must validate the regular expression /^$/")
+        return value
+
+    @field_validator('revealed_by')
+    def revealed_by_validate_regular_expression(cls, value):
+        """Validates the regular expression"""
+        if value is None:
+            return value
+
+        if not isinstance(value, str):
+            value = str(value)
+
+        if not re.match(r"^$", value):
+            raise ValueError(r"must validate the regular expression /^$/")
+        return value
+
+    @field_validator('revealed_at')
+    def revealed_at_validate_regular_expression(cls, value):
+        """Validates the regular expression"""
+        if value is None:
+            return value
+
+        if not isinstance(value, str):
+            value = str(value)
+
+        if not re.match(r"^$", value):
+            raise ValueError(r"must validate the regular expression /^$/")
+        return value
+
+    @field_validator('reveal_reason')
+    def reveal_reason_validate_regular_expression(cls, value):
+        """Validates the regular expression"""
+        if value is None:
+            return value
+
+        if not isinstance(value, str):
+            value = str(value)
+
+        if not re.match(r"^$", value):
+            raise ValueError(r"must validate the regular expression /^$/")
         return value
 
     @field_validator('created_by')
@@ -217,6 +309,46 @@ class ReferenceDefaultSentinel(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if creator_user_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.creator_user_id is None and "creator_user_id" in self.model_fields_set:
+            _dict['CreatorUserId'] = None
+
+        # set to None if last_reveal_operation_id (nullable) is None
+        # and model_fields_set contains the field
+        if self.last_reveal_operation_id is None and "last_reveal_operation_id" in self.model_fields_set:
+            _dict['LastRevealOperationId'] = None
+
+        # set to None if revealed_by (nullable) is None
+        # and model_fields_set contains the field
+        if self.revealed_by is None and "revealed_by" in self.model_fields_set:
+            _dict['RevealedBy'] = None
+
+        # set to None if revealed_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.revealed_at is None and "revealed_at" in self.model_fields_set:
+            _dict['RevealedAt'] = None
+
+        # set to None if reveal_reason (nullable) is None
+        # and model_fields_set contains the field
+        if self.reveal_reason is None and "reveal_reason" in self.model_fields_set:
+            _dict['RevealReason'] = None
+
+        # set to None if created_by (nullable) is None
+        # and model_fields_set contains the field
+        if self.created_by is None and "created_by" in self.model_fields_set:
+            _dict['CreatedBy'] = None
+
+        # set to None if updated_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.updated_at is None and "updated_at" in self.model_fields_set:
+            _dict['UpdatedAt'] = None
+
+        # set to None if deleted_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.deleted_at is None and "deleted_at" in self.model_fields_set:
+            _dict['DeletedAt'] = None
+
         return _dict
 
     @classmethod
@@ -241,6 +373,13 @@ class ReferenceDefaultSentinel(BaseModel):
             "ReferenceType": obj.get("ReferenceType"),
             "ReferenceText": obj.get("ReferenceText"),
             "Links": obj.get("Links"),
+            "Visibility": obj.get("Visibility"),
+            "Ownership": obj.get("Ownership"),
+            "CreatorUserId": obj.get("CreatorUserId"),
+            "LastRevealOperationId": obj.get("LastRevealOperationId"),
+            "RevealedBy": obj.get("RevealedBy"),
+            "RevealedAt": obj.get("RevealedAt"),
+            "RevealReason": obj.get("RevealReason"),
             "CreatedBy": obj.get("CreatedBy"),
             "CreatedAt": obj.get("CreatedAt"),
             "UpdatedAt": obj.get("UpdatedAt"),

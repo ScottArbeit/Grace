@@ -531,6 +531,183 @@ module private WatchWalkthroughHelpers =
                 Assert.That(registration.TrustedParentBranchId, Is.EqualTo(parentBranchId), $"{step}: Watch trusts the wrong parent"))
         )
 
+/// Checks where the same Watch saves an edit made after switching between two disposable Branches.
+[<NonParallelizable>]
+type WatchBranchSwitchTests() =
+
+    /// Read the new Save through a separate Connect so the edited working copy cannot satisfy the assertion.
+    [<TestCase(true); TestCase(false)>]
+    member _.WatchSavesOnlyOnTheSelectedBranch(holdStatus: bool) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("This test requires Windows file sharing semantics.")
+
+            let repositoryId = repositoryIds[0]
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = BranchServerTestHelpers.createBranchAsync repositoryId main $"Parent{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId parent
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId parent
+            let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId "switch.txt" $"before {Guid.NewGuid():N}"
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ file ]
+            let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" parent root
+            let! promoted = BranchServerTestHelpers.getBranchAsync repositoryId (string parent.BranchId)
+
+            /// Give both Branches identical contents before the switch records its own Saves.
+            let seed name =
+                task {
+                    let! branch = BranchServerTestHelpers.createBranchAsync repositoryId promoted $"{name}{Guid.NewGuid():N}"
+                    let id = Guid.NewGuid()
+                    do! NotificationHubTestHelpers.saveReferenceAsync Client repositoryId branch id "Initial switch content"
+                    return string branch.BranchId, id
+                }
+
+            let! oldId, oldSeed = seed "Old"
+            let! newId, newSeed = seed "New"
+            let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+
+            /// Use the hosted test's isolated CLI environment for every command.
+            let run directory arguments =
+                task {
+                    let! result = LibrarySynchronizationWindowsServerTests.runGraceWithTokenAsync (Some token) directory graceServerBaseAddress arguments
+                    Assert.That(result.ExitCode, Is.Zero, $"grace {Array.head arguments} failed.")
+                }
+
+            /// Connect to the exact server Reference under test.
+            let connect directory branchId referenceId =
+                run
+                    directory
+                    [|
+                        "connect"
+                        "--owner-id"
+                        ownerId
+                        "--organization-id"
+                        organizationId
+                        "--repository-id"
+                        repositoryId
+                        "--branch-id"
+                        branchId
+                        "--server-address"
+                        graceServerBaseAddress
+                        "--reference-id"
+                        string referenceId
+                    |]
+
+            /// An unexpected Save remains visible even after Watch has moved to the other Branch.
+            let checkOld (expected: Guid) =
+                task {
+                    let! branch = BranchServerTestHelpers.getBranchAsync repositoryId oldId
+                    Assert.That(branch.LatestSave.ReferenceId, Is.EqualTo(expected))
+                }
+
+            let copy = Directory.CreateTempSubdirectory("grace-switch-")
+
+            try
+                do! connect copy.FullName oldId oldSeed
+                let status = Grace.CLI.Services.IpcFileNameForRootDirectory copy.FullName
+                let started, output = LibrarySynchronizationWindowsServerTests.startWatch copy.FullName token
+                use watch = started
+
+                /// Ignore wrapping and console styles when checking redirected output.
+                let waitFor (message: string) =
+                    task {
+                        let elapsed = Diagnostics.Stopwatch.StartNew()
+
+                        /// Match the message even when Spectre splits it across lines.
+                        let observed () = Text.RegularExpressions.Regex.Replace(String.Concat(output.ToArray()), @"\x1B\[[0-9;]*m|\s+", "").Contains(message)
+
+                        while not (observed ()) && elapsed.Elapsed < TimeSpan.FromSeconds 30. do
+                            Assert.That(watch.HasExited, Is.False)
+                            do! Task.Delay 100
+
+                        Assert.That(observed (), Is.True, message)
+                    }
+
+                try
+                    do! waitFor "Startingtimer."
+                    let startup = Diagnostics.Stopwatch.StartNew()
+
+                    while not (File.Exists(status)) && startup.Elapsed < TimeSpan.FromSeconds 30. do
+                        Assert.That(watch.HasExited, Is.False)
+                        do! Task.Delay 100
+
+                    Assert.That(File.Exists(status), Is.True, "Watch did not publish its initial status.")
+                    do! checkOld oldSeed
+                    let content = $"after {Guid.NewGuid():N}"
+                    let mutable switchedSave = newSeed
+                    let mutable previousSave = oldSeed
+
+                    do!
+                        task {
+                            use held =
+                                if holdStatus then
+                                    File.Open(status, FileMode.Open, FileAccess.Read, FileShare.Read)
+                                else
+                                    null
+
+                            do! run copy.FullName [| "branch"; "switch"; "--to-branch-id"; newId |]
+                            // The command saves both Branches. Neither Save can include the edit below.
+                            let! previous = BranchServerTestHelpers.getBranchAsync repositoryId oldId
+                            Assert.That(previous.LatestSave.Sha256Hash, Is.EqualTo(root.Sha256Hash))
+                            previousSave <- previous.LatestSave.ReferenceId
+                            let! selected = BranchServerTestHelpers.getBranchAsync repositoryId newId
+                            switchedSave <- selected.LatestSave.ReferenceId
+                            File.WriteAllText(Path.Combine(copy.FullName, "switch.txt"), content)
+
+                            if holdStatus then
+                                do! waitFor "GraceWatchiswaitingtoupdatethestatusfile"
+                                do! Task.Delay 1500
+                                do! checkOld previousSave
+                        }
+
+                    /// Wait for a distinct Save and verify its contents independently of the watched copy.
+                    let verifySave previous (expected: string) =
+                        task {
+                            let elapsed = Diagnostics.Stopwatch.StartNew()
+                            let mutable saved = previous
+
+                            while saved = previous && elapsed.Elapsed < TimeSpan.FromSeconds 90. do
+                                Assert.That(watch.HasExited, Is.False)
+                                do! Task.Delay 500
+                                let! branch = BranchServerTestHelpers.getBranchAsync repositoryId newId
+                                saved <- branch.LatestSave.ReferenceId
+
+                            Assert.That(saved, Is.Not.EqualTo(previous))
+                            Assert.That(saved, Is.Not.EqualTo(Guid.Empty))
+                            let readback = Directory.CreateTempSubdirectory("grace-switch-readback-")
+
+                            try
+                                do! connect readback.FullName newId saved
+                                Assert.That(File.ReadAllText(Path.Combine(readback.FullName, "switch.txt")), Is.EqualTo(expected))
+                                do! checkOld previousSave
+                                Assert.That(watch.HasExited, Is.False)
+
+                                TestContext.Progress.WriteLine(
+                                    $"Watch {watch.Id}, held {holdStatus}, old {oldId} unchanged at {previousSave}, new {newId} Save {saved}."
+                                )
+
+                                return saved
+                            finally
+                                readback.Delete(true)
+                        }
+
+                    let! first = verifySave switchedSave content
+
+                    if holdStatus then
+                        let next = $"unlocked {Guid.NewGuid():N}"
+                        File.WriteAllText(Path.Combine(copy.FullName, "switch.txt"), next)
+                        let! _ = verifySave first next
+                        ()
+                finally
+                    if not watch.HasExited then
+                        watch.Kill(true)
+
+                    watch.WaitForExit()
+                    File.Delete(status)
+                    File.Delete(Path.Combine(Path.GetDirectoryName(status), Constants.WatchLockFileName))
+            finally
+                copy.Delete(true)
+        }
+
 /// Exercises the public CLI and a single Watch child under the hosted test's disposable profile.
 [<NonParallelizable>]
 type WatchParentChangeTests() =

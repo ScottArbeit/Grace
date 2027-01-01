@@ -11,7 +11,7 @@
         ParentBranchId:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/BranchId
         BasedOn:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId
+          $ref: Branch.Components.OpenAPI.yaml#/ReferenceApiDto
         RepositoryId:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryId
         UserId:
@@ -26,26 +26,26 @@
           type: boolean
         TagEnabled:
           type: boolean
+        LatestReference:
+          $ref: Branch.Components.OpenAPI.yaml#/ReferenceApiDto
         LatestPromotion:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId
+          $ref: Branch.Components.OpenAPI.yaml#/TypedReferenceApiDto
         LatestCommit:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId
+          $ref: Branch.Components.OpenAPI.yaml#/TypedReferenceApiDto
         LatestCheckpoint:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId
+          $ref: Branch.Components.OpenAPI.yaml#/TypedReferenceApiDto
         LatestSave:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId
+          $ref: Branch.Components.OpenAPI.yaml#/TypedReferenceApiDto
         CreatedAt:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
         UpdatedAt:
-          type: object
-          properties:
-            value:
-              $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+          anyOf:
+            - $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+            - type: 'null'
         DeletedAt:
-          type: object
-          properties:
-            value:
-              $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+          anyOf:
+            - $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+            - type: 'null'
 
     OrganizationDto:
       description: (automatically generated)
@@ -68,15 +68,13 @@
         CreatedAt:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
         UpdatedAt:
-          type: object
-          properties:
-            value:
-              $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+          anyOf:
+            - $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+            - type: 'null'
         DeletedAt:
-          type: object
-          properties:
-            value:
-              $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+          anyOf:
+            - $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+            - type: 'null'
         DeleteReason:
           type: string
 
@@ -100,9 +98,20 @@
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceType
         ReferenceText:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceText
+        Links:
+          type: array
+          items:
+            $ref: Branch.Components.OpenAPI.yaml#/ReferenceLink
         CreatedBy:
-          type: string
-          nullable: true
+          type: [string, 'null']
+        UpdatedAt:
+          anyOf:
+            - $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+            - type: 'null'
+        DeletedAt:
+          anyOf:
+            - $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
+            - type: 'null'
         CreatedAt:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/Instant
       required: [Class, ReferenceId, BranchId, DirectoryId, Sha256Hash, Blake3Hash, ReferenceType, ReferenceText, CreatedAt]
