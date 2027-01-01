@@ -54,6 +54,44 @@ type FailedDirectoryVersionReadSiloTests() =
                 | _ -> ()
         ]
 
+    let directoryVersionGrain (silo: InProcessSilo) (id: DirectoryVersionId) = silo.GrainFactory.GetGrain<IDirectoryVersionActor> id
+
+    /// Stores each DirectoryVersion in the silos' shared storage as its Created event.
+    let seed (home: InProcessSilo) (directoryVersions: DirectoryVersion list) =
+        for directoryVersion in directoryVersions do
+            home.Storage.Seed(
+                (directoryVersionGrain home directoryVersion.DirectoryVersionId).GetGrainId(),
+                List<DirectoryVersionEvent>(
+                    [
+                        ({ Event = DirectoryVersionEventType.Created directoryVersion; Metadata = EventMetadata.New "create" "alice" }: DirectoryVersionEvent)
+                    ]
+                )
+            )
+
+    /// Resolves the `hosted` DirectoryVersions and every PromotionSet to grains in the silos, and the rest to the fixture's.
+    let hostedFactory (home: InProcessSilo) (simulated: IGrainFactory) (hosted: HashSet<DirectoryVersionId>) =
+        ActorTestHarness.grainFactory (fun grainInterface key ->
+            if grainInterface = typeof<IDirectoryVersionActor> then
+                let id = unbox<Guid> key
+
+                if hosted.Contains id then
+                    box (directoryVersionGrain home id)
+                else
+                    box (simulated.GetGrain<IDirectoryVersionActor> id)
+            elif grainInterface = typeof<IPromotionSetActor> then
+                box (home.GrainFactory.GetGrain<IPromotionSetActor>(unbox<Guid> key))
+            else
+                // The simulated factory resolves every grain from its interface type and key.
+                typeof<IGrainFactory>.GetMethods()
+                |> Array.find (fun candidate ->
+                    candidate.Name = "GetGrain"
+                    && candidate.IsGenericMethodDefinition
+                    && (candidate.GetParameters()
+                        |> Array.map (fun parameter -> parameter.ParameterType))
+                        =
+                        [| key.GetType(); typeof<string> |])
+                |> fun getGrain -> getGrain.MakeGenericMethod(grainInterface).Invoke(simulated, [| key; null |]))
+
     /// Makes one leaf directory of one side's tree unreadable, and then readable again.
     [<TestCase("submitted", "src/deep")>]
     [<TestCase("receiving", "docs")>]
@@ -102,20 +140,10 @@ type FailedDirectoryVersionReadSiloTests() =
 
                         Assert.That(unreadable.Directories, Is.Empty)
                         let hosted = HashSet(stored |> List.map (fun directoryVersion -> directoryVersion.DirectoryVersionId))
-                        let directoryVersionGrain (silo: InProcessSilo) (id: DirectoryVersionId) = silo.GrainFactory.GetGrain<IDirectoryVersionActor> id
                         let unreadableGrain = (directoryVersionGrain home unreadable.DirectoryVersionId).GetGrainId()
                         let promotionSet = home.GrainFactory.GetGrain<IPromotionSetActor> promotionSetId
 
-                        for directoryVersion in stored do
-                            storage.Seed(
-                                (directoryVersionGrain home directoryVersion.DirectoryVersionId).GetGrainId(),
-                                List<DirectoryVersionEvent>(
-                                    [
-                                        ({ Event = DirectoryVersionEventType.Created directoryVersion; Metadata = EventMetadata.New "create" "alice" }
-                                        : DirectoryVersionEvent)
-                                    ]
-                                )
-                            )
+                        seed home stored
 
                         storage.Seed(
                             promotionSet.GetGrainId(),
@@ -173,29 +201,7 @@ type FailedDirectoryVersionReadSiloTests() =
 
                         try
                             // Trees that existed before the test, and the PromotionSet, are Orleans grains. The rest stay simulated.
-                            Grace.Actors.Context.setOrleansClient (
-                                ActorTestHarness.grainFactory (fun grainInterface key ->
-                                    if grainInterface = typeof<IDirectoryVersionActor> then
-                                        let id = unbox<Guid> key
-
-                                        if hosted.Contains id then
-                                            box (directoryVersionGrain home id)
-                                        else
-                                            box (simulated.GetGrain<IDirectoryVersionActor> id)
-                                    elif grainInterface = typeof<IPromotionSetActor> then
-                                        box (home.GrainFactory.GetGrain<IPromotionSetActor>(unbox<Guid> key))
-                                    else
-                                        // The simulated factory resolves every grain from its interface type and key.
-                                        typeof<IGrainFactory>.GetMethods()
-                                        |> Array.find (fun candidate ->
-                                            candidate.Name = "GetGrain"
-                                            && candidate.IsGenericMethodDefinition
-                                            && (candidate.GetParameters()
-                                                |> Array.map (fun parameter -> parameter.ParameterType))
-                                                =
-                                                [| key.GetType(); typeof<string> |])
-                                        |> fun getGrain -> getGrain.MakeGenericMethod(grainInterface).Invoke(simulated, [| key; null |]))
-                            )
+                            Grace.Actors.Context.setOrleansClient (hostedFactory home simulated hosted)
 
                             InProcessSilo.Incoming <-
                                 Func<_, _>(fun context ->
@@ -303,6 +309,83 @@ type FailedDirectoryVersionReadSiloTests() =
                         finally
                             storage.BeforeRead <- ignore
                             InProcessSilo.Incoming <- Func<_, _>(fun context -> context.Invoke())
+                            Grace.Actors.Context.setOrleansClient simulated
+                    })
+        }
+
+    /// A recursive size is stored for good, so one taken from a short tree would stay wrong. While a grandchild can't be
+    /// read, the size must be an error and nothing may be stored. Afterwards the whole size is answered and stored.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecursiveSizeIsStoredOnlyOnceTheWholeTreeCanBeRead() =
+        task {
+            let fixture = IncompleteTreeFixture()
+            use! home = InProcessSilo.Start(TimeSpan.FromSeconds 30.0)
+            use! other = InProcessSilo.Start(TimeSpan.FromSeconds 30.0, home)
+            do! waitForBothSilos [ home; other ]
+
+            do!
+                fixture.Run(fun () ->
+                    task {
+                        let simulated = Grace.Actors.Context.orleansClient
+                        let storage = home.Storage
+                        let stored = treeUnder fixture fixture.InputRoot
+
+                        let unreadable =
+                            stored
+                            |> List.find (fun directoryVersion -> string directoryVersion.RelativePath = "src/deep")
+
+                        let unreadableGrain = (directoryVersionGrain home unreadable.DirectoryVersionId).GetGrainId()
+                        let failedReads = ConcurrentQueue<GrainId>()
+                        seed home stored
+
+                        /// The sizes saved for any DirectoryVersion in the tree.
+                        let savedSizes () =
+                            [
+                                for directoryVersion in stored do
+                                    let grainId = (directoryVersionGrain home directoryVersion.DirectoryVersionId).GetGrainId()
+
+                                    for saved in storage.Stored<List<DirectoryVersionEvent>>(grainId).Value do
+                                        match saved.Event with
+                                        | DirectoryVersionEventType.RecursiveSizeSet size -> directoryVersion.DirectoryVersionId, size
+                                        | _ -> ()
+                            ]
+
+                        /// Asks the root on `home` from a caller on `other`.
+                        let recursiveSize correlationId =
+                            ColdGrainPlacement.onSilo other.Address (fun () -> (directoryVersionGrain other fixture.InputRoot).GetRecursiveSize correlationId)
+
+                        try
+                            Grace.Actors.Context.setOrleansClient (
+                                hostedFactory home simulated (HashSet(stored |> List.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)))
+                            )
+
+                            let! _ = ColdGrainPlacement.onSilo home.Address (fun () -> (directoryVersionGrain home fixture.InputRoot).Get "warm")
+
+                            storage.BeforeRead <-
+                                fun grainId ->
+                                    if grainId = unreadableGrain then
+                                        failedReads.Enqueue grainId
+                                        raise (TimeoutException "Simulated: this DirectoryVersion's storage read timed out.")
+
+                            let! failure =
+                                task {
+                                    try
+                                        let! size = recursiveSize "size-while-failing"
+                                        return $"Answered {size}."
+                                    with :? InvalidOperationException as ex ->
+                                        return ex.Message
+                                }
+
+                            Assert.That(failure, Is.EqualTo $"DirectoryVersion {fixture.InputRoot} could not be read completely.")
+                            Assert.That(failedReads, Is.Not.Empty)
+                            Assert.That(savedSizes (), Is.Empty, "No size is saved.")
+
+                            storage.BeforeRead <- ignore
+                            let! size = recursiveSize "size-after-recovery"
+                            Assert.That(size, Is.EqualTo(int64 fixture.InputFileCount))
+                            Assert.That(savedSizes (), Is.EqualTo [ fixture.InputRoot, int64 fixture.InputFileCount ])
+                        finally
+                            storage.BeforeRead <- ignore
                             Grace.Actors.Context.setOrleansClient simulated
                     })
         }
