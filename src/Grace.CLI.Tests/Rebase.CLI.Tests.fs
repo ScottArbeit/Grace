@@ -623,6 +623,7 @@ module RebaseTests =
                   "indexed",
                   "untracked",
                   "disjoint",
+                  "vanished-edit",
                   "save-disabled",
                   "save-error",
                   "download-error",
@@ -665,6 +666,10 @@ module RebaseTests =
                   "retry-reparented-refused",
                   "retry-reparented-new-base",
                   "retry-create",
+                  "retry-abandon",
+                  "retry-abandon-marker",
+                  "retry-abandon-switch",
+                  "retry-abandon-race",
                   "saved",
                   "late-edit",
                   "partial-tree")>] scenario: string)
@@ -696,6 +701,9 @@ module RebaseTests =
             let bytes (text: string) = Encoding.UTF8.GetBytes text
             let draft = bytes "my draft"
             let interrupted = scenario.StartsWith("retry", StringComparison.Ordinal)
+            let abandoning = scenario.StartsWith("retry-abandon", StringComparison.Ordinal)
+
+            let leaveMarker = scenario = "retry-marker" || scenario = "retry-abandon-marker"
 
             let saveFailure =
                 scenario = "retry-save"
@@ -710,6 +718,7 @@ module RebaseTests =
 
             let recordFailure =
                 scenario = "retry-record"
+                || abandoning
                 || scenario = "retry-advanced-record"
                 || scenario = "retry-lost-record"
 
@@ -745,6 +754,7 @@ module RebaseTests =
                 | _ when matchingPair -> originalFiles
                 | "first-promotion-identical" -> child.Add("a.txt", bytes "parent")
                 | _ when interrupted -> child.Add("draft.txt", draft)
+                | "vanished-edit" -> child.Add("a.txt", draft).Add("b.txt", bytes "another edit")
                 | "disjoint" -> child.Add("b.txt", draft)
                 | "indexed"
                 | "overlap"
@@ -893,7 +903,12 @@ module RebaseTests =
                     GetGraceWatchStatus = fun () -> failwith "Must scan disk"
                     GetSavedDirectoryVersions = fun status -> read status.RootDirectoryId
                     GetDirectoryVersion = fun _ -> failwith "Unexpected recovery"
-                    UploadFileVersions = fun files -> Task.FromResult(Ok(files |> Seq.map (fun f -> f.ToFileVersion) |> Seq.toArray))
+                    UploadFileVersions =
+                        fun files ->
+                            if scenario = "vanished-edit" then
+                                calls.Add "file upload"
+
+                            Task.FromResult(Ok(files |> Seq.map (fun f -> f.ToFileVersion) |> Seq.toArray))
                     UploadDirectoryVersions =
                         fun directories ->
                             calls.Add "upload"
@@ -1032,10 +1047,7 @@ module RebaseTests =
                     { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
                         ThrowAt =
                             fun point ->
-                                if
-                                    scenario = "retry-marker"
-                                    && point = WorkingDirectoryUpdate.BranchDirectoryVersion.AfterCommit
-                                then
+                                if leaveMarker && point = WorkingDirectoryUpdate.BranchDirectoryVersion.AfterCommit then
                                     raise (IOException "interrupted before marker cleanup")
 
                                 if
@@ -1077,7 +1089,14 @@ module RebaseTests =
 
                             let action =
                                 Grace.CLI.Command.Branch.Create(
-                                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create branch "test"))),
+                                    (fun request ->
+                                        let reply =
+                                            if request.BranchId = string parentBranch.BranchId then
+                                                { parentBranch with PromotionEnabled = true }
+                                            else
+                                                branch
+
+                                        Task.FromResult(Ok(GraceReturnValue.Create reply "test"))),
                                     (fun _ ->
                                         creates <- creates + 1
                                         Task.FromResult(Ok(GraceReturnValue.Create "created" "test")))
@@ -1103,7 +1122,10 @@ module RebaseTests =
                         (timer ()).GetAwaiter().GetResult()
                         Assert.That(processed, Is.True, "Watch should resume after the merged Save")
 
-                    if scenario.StartsWith("retry-advanced", StringComparison.Ordinal) then
+                    if
+                        scenario.StartsWith("retry-advanced", StringComparison.Ordinal)
+                        || (abandoning && automatic)
+                    then
                         let later = createRoot cfg (parent.Add("draft.txt", draft).Add("a.txt", bytes "later work"))
 
                         let laterIndex = GraceIndex()
@@ -1176,6 +1198,20 @@ module RebaseTests =
                 Assert.That(recovery.Accepted.RootDirectoryId, Is.EqualTo saves[0].DirectoryVersionId)
                 Assert.That(recovery.Merged.RootDirectoryId, Is.EqualTo retryRoot)
                 Assert.That(recovery.ReferenceId, Is.EqualTo requestId)
+
+                if scenario = "retry-save" then
+                    let mutable reads = 0
+
+                    let unexpected _ =
+                        reads <- reads + 1
+                        failwith "An unacknowledged Save must refuse before server reads."
+
+                    let refused = Branch.abandonRebaseWith unexpected unexpected
+                    Assert.That(Result.isError refused.Result, Is.True)
+                    Assert.That(reads, Is.Zero)
+
+                    Assert.That((LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsSome, Is.True)
+
                 SqliteConnection.ClearAllPools()
                 restarting <- true
                 calls.Clear()
@@ -1225,7 +1261,7 @@ module RebaseTests =
             let firstMarker = marker ()
 
             if interrupted then
-                Assert.That(firstMarker.IsSome, Is.EqualTo(not afterCommit || scenario = "retry-marker"))
+                Assert.That(firstMarker.IsSome, Is.EqualTo(not afterCommit || leaveMarker))
 
             let mutable tick = Task.FromResult(())
             let mutable ranDuringRebase = false
@@ -1237,11 +1273,184 @@ module RebaseTests =
                         tick <- timer ()
                         ranDuringRebase <- processed || tick.IsCompleted
 
+                    use _listing =
+                        if scenario = "vanished-edit" then
+                            Services.afterCopiedScanListingForTests (fun () -> File.Delete(Path.Combine(root, "a.txt")))
+                        else
+                            null
+
                     let! outcome = Branch.rebaseWith capture read download saveMerged record (Guid.NewGuid()) branch parentBranch status "test"
                     result <- Some outcome
                 }
 
-            if automatic then
+            if abandoning then
+                let pending = LocalStateDb.readRebaseRecovery cfg.GraceStatusFile |> Option.get
+
+                let merged = Services.getRootDirectoryVersion pending.Merged
+
+                let save =
+                    { reference merged with
+                        ReferenceId = pending.SaveId
+                        ReferenceType = ReferenceType.Save
+                        RepositoryId = cfg.RepositoryId
+                        OwnerId = cfg.OwnerId
+                        OrganizationId = cfg.OrganizationId
+                    }
+
+                /// Only an explicit request may retire the saved operation, even after a later edit.
+                let abandon current saved promotion recordedReference =
+                    let readReference id =
+                        if id = pending.SaveId then Task.FromResult(Ok saved)
+                        elif id = pending.PromotionId then Task.FromResult promotion
+                        elif id = pending.ReferenceId then Task.FromResult(Ok recordedReference)
+                        else failwith "Unexpected Reference lookup"
+
+                    (Branch.abandonRebaseWith (fun () -> Task.FromResult(Ok current)) readReference).Result
+
+                let missing = ReferenceDto.Default
+                let unavailable = Ok missing
+                let changed = { branch with BasedOn = parentBranch.LatestPromotion }
+                let markerPath = WorkingDirectoryUpdateCoordination.Scope.markerPath scope
+                let beforeMarker = if leaveMarker then Some(File.ReadAllText markerPath) else None
+
+                for attempt in
+                    [
+                        (fun () -> abandon branch save (Ok parentBranch.LatestPromotion) missing)
+                        (fun () -> abandon branch save (Error(fail "timeout")) missing)
+                        (fun () -> abandon branch missing unavailable missing)
+                        (fun () -> abandon branch { save with Blake3Hash = Blake3Hash String.Empty } unavailable missing)
+                        (fun () -> abandon branch { save with ReferenceType = ReferenceType.Commit } unavailable missing)
+                        (fun () -> abandon changed save unavailable missing)
+                        (fun () -> abandon { branch with BranchId = Guid.NewGuid() } save unavailable missing)
+                        (fun () -> abandon branch save unavailable { save with ReferenceId = pending.ReferenceId })
+                    ] do
+                    Assert.That(Result.isError (attempt ()), Is.True)
+
+                    beforeMarker
+                    |> Option.iter (fun content -> Assert.That(File.ReadAllText markerPath, Is.EqualTo content))
+
+                    Assert.That((LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsSome, Is.True)
+
+                let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly cfg.GraceStatusFile).Result
+
+                let beforeRevision = revision ()
+
+                if leaveMarker then
+                    let originalMarker = File.ReadAllText markerPath
+                    let different = originalMarker.Replace(pending.OperationId, "sha256:" + String.replicate 64 "a")
+                    Assert.That(different, Is.Not.EqualTo originalMarker)
+
+                    for content in [ different; "{" ] do
+                        File.WriteAllText(markerPath, content)
+                        Assert.That(Result.isError (abandon branch save unavailable missing), Is.True)
+                        Assert.That(File.ReadAllText markerPath, Is.EqualTo content)
+
+                    File.WriteAllText(markerPath, originalMarker)
+
+                    do
+                        use locked = File.Open(markerPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                        Assert.That(Result.isError (abandon branch save unavailable missing), Is.True)
+
+                    Assert.That(File.ReadAllText markerPath, Is.EqualTo originalMarker)
+
+                    Assert.That((LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsSome, Is.True)
+
+                if scenario = "retry-abandon-switch" then
+                    // A later Switch can select the same DirectoryVersion after the earlier terminal row was superseded.
+                    let target =
+                        WorkingDirectoryUpdateContracts.Target.create
+                            cfg.RepositoryId
+                            cfg.BranchId
+                            merged.DirectoryVersionId
+                            merged.Sha256Hash
+                            merged.Blake3Hash
+                        |> Result.defaultWith failwith
+
+                    let operation =
+                        WorkingDirectoryUpdateContracts.Operation.branchSwitchWithSelection
+                            cfg.BranchId
+                            WorkingDirectoryUpdateContracts.BranchSelection.DirectoryVersion
+                            target
+                        |> Result.defaultWith failwith
+
+                    let switchMarker =
+                        WorkingDirectoryUpdateCoordination.Marker.create scope (WorkingDirectoryUpdateContracts.AttemptToken.create ()) target operation
+                        |> Result.defaultWith failwith
+
+                    Assert.That(switchMarker.OperationId, Is.EqualTo pending.OperationId)
+                    use db = new SqliteConnection($"Data Source={cfg.GraceStatusFile};Pooling=False")
+                    db.Open()
+                    use completion = db.CreateCommand()
+
+                    completion.CommandText <-
+                        if automatic then
+                            "UPDATE working_directory_update_completions SET finalization_state = 'Pending' WHERE operation_value = $id AND finalization_state = 'Terminal';"
+                        else
+                            "DELETE FROM working_directory_update_completions WHERE operation_value = $id AND finalization_state = 'Terminal';"
+
+                    completion.Parameters.AddWithValue("$id", pending.OperationId) |> ignore
+
+                    Assert.That(completion.ExecuteNonQuery(), Is.EqualTo 1)
+
+                    (WorkingDirectoryUpdateCoordination.Marker.write scope switchMarker).GetAwaiter().GetResult()
+
+                    let bytesBefore = File.ReadAllBytes markerPath
+                    use recovery = db.CreateCommand()
+                    recovery.CommandText <- "SELECT value FROM meta WHERE key = 'RebaseRecovery';"
+                    let rowBefore = recovery.ExecuteScalar()
+                    Assert.That(rowBefore, Is.Not.Null)
+                    let refused = abandon branch save unavailable missing
+                    Assert.That(Result.isError refused, Is.True, "Abandon accepted an unfinished Switch")
+                    Assert.That(File.ReadAllBytes markerPath, Is.EqualTo bytesBefore)
+                    Assert.That(recovery.ExecuteScalar(), Is.EqualTo rowBefore)
+                    result <- Some refused
+                elif scenario = "retry-abandon-race" then
+                    // All reads complete inline until the winner pauses inside its lease.
+                    let operations = { capture with ReadGraceStatusWithRevision = fun () -> Task.FromResult(restart, beforeRevision) }
+                    let gate = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    let mutable submissions = 0
+                    let mutable lookups = 0
+
+                    let retry () =
+                        let submit _ _ =
+                            task {
+                                submissions <- submissions + 1
+                                do! gate.Task
+                                return Ok()
+                            }
+
+                        Branch.rebaseWith operations read download saveMerged submit (Guid.NewGuid()) branch parentBranch restart "test"
+
+                    let cancel () =
+                        let lookup id =
+                            task {
+                                lookups <- lookups + 1
+                                do! gate.Task
+                                return Ok(if id = pending.SaveId then save else missing)
+                            }
+
+                        Branch.abandonRebaseWith (fun () -> Task.FromResult(Ok branch)) lookup
+
+                    let first, second = if automatic then retry (), cancel () else cancel (), retry ()
+                    let blocked = not second.IsCompleted
+                    let counts = submissions, lookups
+                    gate.SetResult()
+                    Assert.That(Task.WaitAll([| first :> Task; second :> Task |], TimeSpan.FromSeconds 10.), Is.True)
+                    Assert.That(blocked, Is.True)
+                    Assert.That(counts, Is.EqualTo(if automatic then (1, 0) else (0, 1)))
+                    Assert.That(Result.isError second.Result, Is.True)
+                    Assert.That(submissions, Is.EqualTo(if automatic then 1 else 0))
+                    Assert.That(lookups, Is.EqualTo(if automatic then 0 else 3))
+                    result <- Some first.Result
+                else
+                    result <- Some(abandon branch save unavailable missing)
+
+                let preserveMarker = scenario = "retry-abandon-switch"
+                Assert.That(File.Exists markerPath, Is.EqualTo preserveMarker)
+                Assert.That(revision (), Is.EqualTo beforeRevision)
+                Assert.That(saveIds.Count, Is.EqualTo 1)
+                Assert.That(Result.isError (abandon branch save unavailable missing), Is.True)
+            elif automatic then
                 let json =
                     System.Text.Json.JsonSerializer.Serialize(
                         {| targetBranchId = string parentBranch.BranchId; terminalPromotionReferenceId = string parentBranch.LatestPromotion.ReferenceId |}
@@ -1331,6 +1540,20 @@ module RebaseTests =
                 Assert.That(recorded |> Seq.map snd, Is.EqualTo [| fixedParent.LatestPromotion.ReferenceId |])
                 Assert.That((readWorkingFiles root = parent.Remove "notes."), Is.True)
                 Assert.That((LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsNone, Is.True)
+            | "retry-abandon-switch" ->
+                Assert.That(Result.isError outcome, Is.True)
+                Assert.That((disk = beforeRetry), Is.True)
+                Assert.That(final.RootDirectoryId, Is.EqualTo restart.RootDirectoryId)
+                Assert.That(calls, Is.Empty)
+                Assert.That(recorded.Count, Is.EqualTo 1)
+            | "retry-abandon"
+            | "retry-abandon-marker"
+            | "retry-abandon-race" ->
+                Assert.That(outcome, Is.EqualTo(Ok(): Result<unit, string>))
+                Assert.That((disk = beforeRetry), Is.True)
+                Assert.That(final.RootDirectoryId, Is.EqualTo restart.RootDirectoryId)
+                Assert.That(calls, Is.Empty)
+                Assert.That(recorded.Count, Is.EqualTo 1)
             | "retry-order"
             | "retry-advanced-watch"
             | "retry-advanced-save"
@@ -1566,6 +1789,13 @@ module RebaseTests =
                     Assert.That(calls.Contains "rebase", Is.False)
 
                 match scenario with
+                | "vanished-edit" ->
+                    Assert.That(error, Does.Contain "a.txt")
+                    // Rebase caches the parent edit before scanning local files. No upload, Save or Rebase may follow.
+                    Assert.That(calls.ToArray(), Is.EqualTo [| "download" |])
+                    Assert.That(saves, Is.Empty)
+                    Assert.That((disk = working.Remove "a.txt"), Is.True)
+                    Assert.That(final.RootDirectoryId, Is.EqualTo initial.RootDirectoryId)
                 | "late-edit" ->
                     Assert.That(File.ReadAllText("a.txt"), Is.EqualTo "late edit")
 

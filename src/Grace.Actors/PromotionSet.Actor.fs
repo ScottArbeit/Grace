@@ -1975,15 +1975,13 @@ module PromotionSet =
                                 let resolutionMethodByPath = Dictionary<RelativePath, ConflictResolutionMethod>(StringComparer.OrdinalIgnoreCase)
                                 let modelResolvedFilesByPath = Dictionary<RelativePath, FileVersion option>(StringComparer.OrdinalIgnoreCase)
                                 let decisions = manualDecisionsForStep |> Option.defaultValue []
-                                let mutable decisionIndex = 0
+                                let rejectedPaths = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
 
-                                while decisionIndex < decisions.Length do
-                                    let decision = decisions[decisionIndex]
-
+                                for decision in decisions do
                                     if decision.Accepted then
                                         acceptedDecisionsByPath[normalizeFilePath decision.FilePath] <- decision
-
-                                    decisionIndex <- decisionIndex + 1
+                                    elif not (String.IsNullOrWhiteSpace decision.FilePath) then
+                                        rejectedPaths.Add(normalizeFilePath decision.FilePath) |> ignore
 
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
                                 let conflictsNeedingModel = ResizeArray<StepConflictFile>()
@@ -1998,7 +1996,10 @@ module PromotionSet =
                                     let normalizedFilePath = normalizeFilePath conflictFile.FilePath
                                     let mutable acceptedDecision = Unchecked.defaultof<ConflictResolutionDecision>
 
-                                    if acceptedDecisionsByPath.TryGetValue(normalizedFilePath, &acceptedDecision) then
+                                    // Only decisions for this computation can prevent a new model proposal.
+                                    if rejectedPaths.Contains normalizedFilePath then
+                                        blockedReason <- Some(ProposalRejected(step.StepId, conflictFile.FilePath))
+                                    elif acceptedDecisionsByPath.TryGetValue(normalizedFilePath, &acceptedDecision) then
                                         match acceptedDecision.OverrideContentArtifactId with
                                         | Option.Some artifactId ->
                                             let! artifactContentResult = this.GetArtifactContent(artifactId, metadata)

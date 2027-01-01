@@ -947,8 +947,9 @@ module Repository =
                     // Test on repositories with multiple branches and references - should fail.
                     | Error error -> return Error error
                 | Error error -> return Error error
-            with ex ->
-                return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            with
+            | :? System.IO.IOException as ex -> return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
+            | ex -> return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
     /// Runs init against the current directory's configuration and Grace Server.

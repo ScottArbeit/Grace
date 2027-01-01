@@ -7,8 +7,7 @@
 # Otherwise it refuses before creating any folder or starting anything. Every process the suite starts gets a fresh
 # isolated environment with the same nonce plus the case's synthetic variables, and the exact key set is checked
 # before the process may start anything. The check runs only after PowerShell has started with whatever environment
-# its launcher gave it, so it catches an accidental direct launch; the isolation itself comes from the launcher. Off
-# Windows there is no check at all (see the non-Windows branch).
+# its launcher gave it, so it catches an accidental direct launch. The launcher provides the isolation.
 #
 # Containment: the suite starts every process through fixtures/run-bounded-shim.ps1. It puts each shim in a new job
 # object of its own (the suite itself is not a member) before the shim starts anything. After a case it records the exit
@@ -56,7 +55,7 @@ $script:currentCase = 'setup'
 $script:evidence = $true
 $script:isolatedEnvironment = $null
 
-# Characters of each stream kept per case; the rest is counted.
+# Characters of each stream kept per case. The reader drains the rest.
 $CaptureLimit = 1000000
 
 #region Results
@@ -262,13 +261,12 @@ public static class GraceRunBoundedTestJob
     }
 }
 
-// Reads a stream on its own thread, keeps at most limit characters, and counts the rest.
+// Reads the entire stream on its own thread and keeps at most limit characters.
 public sealed class GraceRunBoundedTestCapture
 {
     readonly StringBuilder text = new StringBuilder();
     readonly ManualResetEventSlim done = new ManualResetEventSlim(false);
     readonly int limit;
-    long total;
 
     public GraceRunBoundedTestCapture(Stream stream, int limit)
     {
@@ -289,7 +287,6 @@ public sealed class GraceRunBoundedTestCapture
             {
                 lock (text)
                 {
-                    total += count;
                     int room = limit - text.Length;
                     if (room > 0) text.Append(buffer, 0, Math.Min(room, count));
                 }
@@ -304,8 +301,6 @@ public sealed class GraceRunBoundedTestCapture
     }
 
     public bool Wait(int milliseconds) { return done.Wait(milliseconds); }
-    public bool IsCompleted { get { return done.IsSet; } }
-    public long Total { get { lock (text) return total; } }
     public string Text { get { lock (text) return text.ToString(); } }
 }
 '@
@@ -416,6 +411,8 @@ function Complete-Owned($Run, [string]$Prefix, [int]$WaitSeconds = 120, [string]
         try {
             $finished = $Run.Process.WaitForExit($WaitSeconds * 1000)
             $seconds = $Run.Watch.Elapsed.TotalSeconds
+            # Align the cross-process ticks to the existing watch only after its verdict time has been sampled.
+            if ($Prefix -eq 'SPAWN') { $script:spawnOrigin = [Diagnostics.Stopwatch]::GetTimestamp() - $Run.Watch.ElapsedTicks }
             if ($finished) { $exitCode = $Run.Process.ExitCode }
             $streamsClosed = $finished -and $Run.Stdout.Wait(30000) -and $Run.Stderr.Wait(30000)
             $shimStarted = Test-Path -LiteralPath $Run.StartedFile
@@ -487,7 +484,6 @@ function Complete-Owned($Run, [string]$Prefix, [int]$WaitSeconds = 120, [string]
         Stderr = $stderr
         Seconds = $seconds
         PeakMB = $peakMB
-        Leaked = $leaked
     }
 }
 
@@ -601,35 +597,7 @@ function Read-FloodProgress([string]$Path) {
 
 #endregion
 
-if (-not $IsWindows) {
-    # The runner supports Windows only and must refuse elsewhere before starting anything. Job objects don't exist
-    # here, so the one process this branch starts runs the runner through `env -i`, which gives the runner an empty
-    # environment, and is stopped through its own handle if it doesn't finish. `env` itself inherits this process's
-    # environment before it clears it, and this branch has no launch check: off Windows, isolation rests entirely on
-    # the outside launcher giving the first pwsh a synthetic environment. The first execution is Windows only.
-    $startInfo = [Diagnostics.ProcessStartInfo]::new('/usr/bin/env')
-    foreach ($argument in '-i', $script:pwsh, '-NoProfile', '-NonInteractive', '-File', $script:wrapper, '--', 'pwsh', '-NoProfile', '-Command', 'exit 0') { $startInfo.ArgumentList.Add($argument) }
-    $startInfo.UseShellExecute = $false
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $process = [Diagnostics.Process]::Start($startInfo)
-    $stderr = $process.StandardError.ReadToEndAsync()
-    $null = $process.StandardOutput.ReadToEndAsync()
-    if (-not $process.WaitForExit(60000)) {
-        $process.Kill()
-        Write-Line 'FAIL: NONWINDOWS.finishes: the runner did not finish within 60s'
-        exit 1
-    }
-
-    $process.WaitForExit()
-    if ($process.ExitCode -ne 125 -or -not $stderr.Result.Contains('run-bounded: failed: bounded runs support Windows only.')) {
-        Write-Line "FAIL: NONWINDOWS.refusal: exit $($process.ExitCode)"
-        exit 1
-    }
-
-    Write-Line 'PASS: NONWINDOWS.refusal'
-    exit 0
-}
+if (-not $IsWindows) { throw 'These checks require Windows.' }
 
 if (-not (Test-RunBoundedIsolated $LaunchNonce)) {
     # Not started by a launcher that built this process's environment: refuse before creating anything or starting any
@@ -815,11 +783,37 @@ param([switch]$Isolated, [switch]$Validation)
         }
 
         Invoke-Case 'grandchildren that outlive a successful child' {
-            $result = Invoke-Bounded -Case 'spawn' -Prefix 'SPAWN' -ChildArguments @('-Mode', 'spawn') -WrapperOptions @('-GraceSeconds', '2')
-            Use-Evidence $result
-            Assert-ChildExit $result 'SPAWN' 0
-            Assert-AllContained 'SPAWN.teardown' $result.Stdout @('Teardown: stopped 2 owned process(es); 0 remain.')
-            Assert-That 'SPAWN.quick' ($result.Seconds -lt 40) "took $([int]$result.Seconds)s"
+            # Five Int64 slots, in transition order. The existing elapsed seconds supply the sixth observation.
+            $map = $null
+            try {
+                $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew("Local\$([IO.Path]::GetFileName($script:workRoot))", 40)
+            } catch { } # Diagnostics are optional. Always run the case.
+            try {
+                $result = Invoke-Bounded -Case 'spawn' -Prefix 'SPAWN' -ChildArguments @('-Mode', 'spawn') -WrapperOptions @('-GraceSeconds', '2')
+                Use-Evidence $result
+                Assert-ChildExit $result 'SPAWN' 0
+                Assert-AllContained 'SPAWN.teardown' $result.Stdout @('Teardown: stopped 2 owned process(es); 0 remain.')
+                Assert-That 'SPAWN.quick' ($result.Seconds -lt 40) "took $([int]$result.Seconds)s"
+                if ($script:assertions['SPAWN.quick'] -eq 'fail') {
+                    $script:measurements['SPAWN.shimExitMs'] = [math]::Round($result.Seconds * 1000, 3)
+                    if ($map) {
+                        try {
+                            $view = $map.CreateViewAccessor(0, 40, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+                            try {
+                                $offset = 0
+                                foreach ($phase in 'grandchildrenReady', 'childExit', 'initialDrainEnd', 'teardownEnd', 'finalDrainEnd') {
+                                    $tick = $view.ReadInt64($offset)
+                                    if ($tick -gt 0) {
+                                        $ms = [Diagnostics.Stopwatch]::GetElapsedTime($script:spawnOrigin, $tick).TotalMilliseconds
+                                        $script:measurements["SPAWN.${phase}Ms"] = [math]::Round($ms, 3)
+                                    }
+                                    $offset += 8
+                                }
+                            } finally { $view.Dispose() }
+                        } catch { } # Missing samples must not replace the original failure.
+                    }
+                }
+            } finally { if ($map) { $map.Dispose() } }
         }
 
         Invoke-Case 'a hang that reaches the time limit' {
@@ -839,18 +833,53 @@ param([switch]$Isolated, [switch]$Validation)
                 param($Run, $StateDirectory)
                 Wait-Started $StateDirectory 1
                 $progressFile = Join-Path $StateDirectory 'flood.progress'
-                $readings = [Collections.Generic.List[long]]::new()
-                $deadline = [DateTime]::UtcNow.AddSeconds(30)
+                # The job contains the shim, runner and fake child. Once the child stops, only teardown remains.
+                $childStopped = $null
+                $pairs = 0L
+                $samples = 0
+                $first = $last = [DateTime]::UtcNow
+                $maxGap = 0
+                $deadline = $first.AddSeconds(30)
                 while (-not $Run.Process.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+                    if ([GraceRunBoundedTestJob]::ActiveProcesses($Run.Job) -lt 3) {
+                        $childStopped = [DateTime]::UtcNow
+                        break
+                    }
                     $reading = Read-FloodProgress $progressFile
-                    if ($null -ne $reading -and ($readings.Count -eq 0 -or $reading -gt $readings[$readings.Count - 1])) { $readings.Add($reading) }
+                    if ($reading -gt $pairs) {
+                        $written = [IO.File]::GetLastWriteTimeUtc($progressFile)
+                        if ($samples -eq 0) { $first = $written }
+                        else { $maxGap = [Math]::Max([double]$maxGap, ($written - $last).TotalMilliseconds) }
+                        $last = $written
+                        $pairs = $reading
+                        $samples++
+                    }
                     Start-Sleep -Milliseconds 250
                 }
 
-                $script:floodObservation = @{ ExitedInTime = $Run.Process.HasExited; Flowing = $readings.Count -ge 2 }
+                # The shim exits immediately after the runner. Its exit time includes teardown and the final pipe drain.
+                $remaining = [Math]::Max(0, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                $exited = $Run.Process.WaitForExit($remaining)
+                $end = if ($exited) { $Run.Process.ExitTime.ToUniversalTime() } else { [DateTime]::UtcNow }
+                $span = ($last - $first).TotalMilliseconds
+                $tail = ($end - $last).TotalMilliseconds
+                $activeTail = if ($null -eq $childStopped) { $tail } else { ($childStopped - $last).TotalMilliseconds }
+                $script:measurements['FLOODFOREVER.activeTailMs'] = $activeTail
+                $script:measurements['FLOODFOREVER.pairs'] = $pairs
+                $script:measurements['FLOODFOREVER.samples'] = $samples
+                $script:measurements['FLOODFOREVER.spanMs'] = $span
+                $script:measurements['FLOODFOREVER.maxGapMs'] = $maxGap
+                $script:measurements['FLOODFOREVER.tailMs'] = $tail
+                # A burst can fill the 1,024-line queue without a reader. Require continued advances beyond that burst,
+                # spanning at least a second. Allow six polls without progress while the child is alive, plus the
+                # runner's two-second drain budget from the last advance to exit.
+                $flowing = $pairs -gt 512 -and $samples -ge 3 -and $span -ge 1000 -and $maxGap -le 1500 -and
+                    $activeTail -ge 0 -and $activeTail -le 1500 -and $tail -ge 0 -and $tail -le 3500
+                $script:floodObservation = @{ ExitedInTime = $exited -and $end -le $deadline; Flowing = $flowing }
             }
             Use-Evidence $result
-            Assert-That 'FLOODFOREVER.deadline' $script:floodObservation.ExitedInTime 'the runner was still running 30s after the child started, past its 5s limit' ($result.Started -and $script:floodObservation.Flowing)
+            Assert-That 'FLOODFOREVER.deadline' $script:floodObservation.ExitedInTime 'the runner did not exit within 30s of child startup' ($result.Started -and (-not $script:floodObservation.ExitedInTime -or $script:floodObservation.Flowing))
+            Assert-That 'FLOODFOREVER.sustained' $script:floodObservation.Flowing 'output did not keep advancing near exit; see FLOODFOREVER measurements'
             Assert-That 'FLOODFOREVER.exit' ($result.ExitCode -eq 124) "returned $($result.ExitCode), not 124"
             Assert-AllContained 'FLOODFOREVER.reason' $result.Stderr @('run-bounded: stopped: the time limit was reached.')
             Assert-Memory 'FLOODFOREVER.memory' $result

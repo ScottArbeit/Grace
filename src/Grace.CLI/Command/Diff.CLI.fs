@@ -371,7 +371,7 @@ module Diff =
     /// or saved, if one of those reads reported an error. Takes the build step so a test can make a read fail there.
     let internal buildDirectoryVersions (fileErrors: ConcurrentQueue<string>) (build: unit -> Task<'T>) =
         task {
-            let! built = build ()
+            let! built = stopOnFailedRead (fun () -> stopOnFileErrors fileErrors) build
             stopOnFileErrors fileErrors
             return built
         }
@@ -480,10 +480,12 @@ module Diff =
                                                 let! previousGraceStatus = readGraceStatusFile ()
                                                 t0.Value <- 100.0
                                                 t1.StartTask()
-                                                let! differences = scanForStatusUpdate previousGraceStatus
-                                                stopOnFileErrors fileErrors
-                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
-                                                stopOnFileErrors fileErrors
+                                                let stopOnErrors () = stopOnFileErrors fileErrors
+                                                let! differences = stopOnFailedRead stopOnErrors (fun () -> scanForStatusUpdate previousGraceStatus)
+
+                                                let! newFileVersions =
+                                                    stopOnFailedRead stopOnErrors (fun () -> copyUpdatedFilesToObjectCache t1 previousGraceStatus differences)
+
                                                 t1.Value <- 100.0
 
                                                 t2.StartTask()
@@ -751,6 +753,9 @@ module Diff =
                 return
                     (Error(GraceError.CreateWithException cause cause.Message (getCorrelationId parseResult)): GraceResult<DiffDto>)
                     |> renderOutput parseResult
+            | :? IOException as ex ->
+                logToAnsiConsole Colors.Error ex.Message
+                return 1
         }
 
     /// Executes the promotion handler command by binding ParseResult values to the SDK request and CLI output contract.
@@ -936,18 +941,19 @@ module Diff =
                                             let! previousGraceStatus = readGraceStatusFile ()
                                             t0.Value <- 100.0
                                             t1.StartTask()
-                                            let! differences = scanForStatusUpdate previousGraceStatus
-                                            stopOnFileErrors fileErrors
-                                            let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
-                                            stopOnFileErrors fileErrors
+                                            let stopOnErrors () = stopOnFileErrors fileErrors
+                                            let! differences = stopOnFailedRead stopOnErrors (fun () -> scanForStatusUpdate previousGraceStatus)
+
+                                            let! newFileVersions =
+                                                stopOnFailedRead stopOnErrors (fun () -> copyUpdatedFilesToObjectCache t1 previousGraceStatus differences)
+
                                             t1.Value <- 100.0
 
                                             t2.StartTask()
 
                                             let! (updatedGraceStatus, newDirectoryVersions) =
-                                                getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                                stopOnFailedRead stopOnErrors (fun () -> getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
 
-                                            stopOnFileErrors fileErrors
                                             rootDirectoryId <- updatedGraceStatus.RootDirectoryId
                                             rootDirectorySha256Hash <- updatedGraceStatus.RootDirectorySha256Hash
                                             t2.Value <- 100.0
@@ -1094,7 +1100,11 @@ module Diff =
             task {
                 try
                     return! WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
-                with ex when quietComparison parseResult ->
+                with
+                | :? IOException as ex ->
+                    reportComparisonError parseResult ex.Message
+                    return 1
+                | ex when quietComparison parseResult ->
                     reportComparisonError parseResult (ex.GetBaseException().Message)
                     return 1
             }

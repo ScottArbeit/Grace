@@ -1542,10 +1542,7 @@ module Doctor =
 
             let! firstDifferences = Grace.CLI.Services.scanForDifferences exactStatus
 
-            if
-                not (Grace.CLI.Services.wasLastScanForDifferencesSuccessful ())
-                || firstDifferences.Count <> 0
-            then
+            if firstDifferences.Count <> 0 then
                 invalidOp "Working-tree bytes or paths do not match the exact server closure."
 
             cancellationToken.ThrowIfCancellationRequested()
@@ -1553,10 +1550,7 @@ module Doctor =
             requireCurrentConfiguration ()
             let! finalDifferences = Grace.CLI.Services.scanForDifferences exactStatus
 
-            if
-                not (Grace.CLI.Services.wasLastScanForDifferencesSuccessful ())
-                || finalDifferences.Count <> 0
-            then
+            if finalDifferences.Count <> 0 then
                 invalidOp "Working-tree bytes changed before local-state repair could commit."
 
             // Both scans above read every file, because the server's DirectoryVersions carry no local write times. Record the times only now.

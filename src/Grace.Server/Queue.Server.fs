@@ -288,7 +288,7 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: QueueActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
                     |]
 
                 let! parameters = context |> parse<QueueActionParameters>
@@ -328,7 +328,7 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: QueueActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
                     |]
 
                 let! parameters = context |> parse<QueueActionParameters>
@@ -368,8 +368,8 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: EnqueueParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let! parameters = context |> parse<EnqueueParameters>
@@ -423,8 +423,8 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: PromotionSetActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let! parameters = context |> parse<PromotionSetActionParameters>
