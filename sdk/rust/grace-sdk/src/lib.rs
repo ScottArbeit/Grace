@@ -7,6 +7,10 @@ mod openapi;
 mod openapi_branch_wire_tests;
 #[cfg(test)]
 mod openapi_diff_decode_tests;
+#[cfg(test)]
+mod openapi_owner_cache_decode_tests;
+#[cfg(test)]
+mod upload_session_tests;
 
 pub struct GraceClient;
 

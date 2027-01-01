@@ -141,9 +141,6 @@ module Services =
         /// Stores the reminder payload returned from reminder lookup storage.
         member val public Reminder: ReminderDto = ReminderDto.Default with get, set
 
-    /// Dictionary for caching blob container clients
-    let containerClients = new ConcurrentDictionary<string, BlobContainerClient>()
-
     /// Shared key credential for Azure Storage when available.
     let private sharedKeyCredential =
         lazy
@@ -680,16 +677,6 @@ module Services =
                 return Ok blobContainerClient
         }
 
-    /// Returns azure content block client data from Services storage or actor state.
-    let getAzureContentBlockClient (route: StoragePoolRouting.StoragePoolRoute) (contentBlockAddress: ContentBlockAddress) correlationId =
-        task {
-            let objectKey = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey contentBlockAddress)
-
-            match! getCasContainerClient route.Shard correlationId with
-            | Error error -> return Error error
-            | Ok containerClient -> return Ok(containerClient.GetBlockBlobClient objectKey)
-        }
-
     /// Returns azure content block client for placement data from Services storage or actor state.
     let getAzureContentBlockClientForPlacement (placement: Grace.Types.ContentBlockMetadata.ContentBlockStoragePlacement) correlationId =
         task {
@@ -874,13 +861,6 @@ module Services =
                 | Ok route -> return! deleteUploadSessionStagingPayloadsForRoute route session correlationId
         }
 
-    /// Returns azure blob client for file version data from Services storage or actor state.
-    let getAzureBlobClientForFileVersion (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
-        task {
-            let blobName = StorageKeys.wholeFileContentObjectKey fileVersion
-            return! getAzureBlobClient repositoryDto blobName correlationId
-        }
-
     /// Returns readable whole file content object key data from Services storage or actor state.
     let private getReadableWholeFileContentObjectKey (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
         task { return StorageKeys.wholeFileContentObjectKey fileVersion }
@@ -1046,15 +1026,6 @@ module Services =
                     return Ok(UriWithSharedAccessSignature($"{sasUri}"))
         }
 
-    let createAzureContentBlockSasUri
-        (route: StoragePoolRouting.StoragePoolRoute)
-        (contentBlockAddress: ContentBlockAddress)
-        (permission: BlobSasPermissions)
-        (correlationId: CorrelationId)
-        =
-        let objectKey = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey contentBlockAddress)
-        createAzureContentBlockSasUriForObjectKey route objectKey permission correlationId
-
     let azureBlobReadPermissions = BlobSasPermissions.Read
 
     /// Gets a full Uri, including shared access signature, for reading from the object storage provider.
@@ -1092,18 +1063,6 @@ module Services =
             | AWSS3 -> return UriWithSharedAccessSignature(String.Empty)
             | AzureBlobStorage ->
                 let! sas = createAzureBlobSasUri repositoryDto blobName azureBlobWritePermissions correlationId
-                return sas
-            | GoogleCloudStorage -> return UriWithSharedAccessSignature(String.Empty)
-            | ObjectStorageProvider.Unknown -> return UriWithSharedAccessSignature(String.Empty)
-        }
-
-    /// Gets a full Uri, including shared access signature, for creating a new blob without granting overwrite permission.
-    let getUriWithCreateSharedAccessSignature (repositoryDto: RepositoryDto) (blobName: string) (correlationId: CorrelationId) =
-        task {
-            match repositoryDto.ObjectStorageProvider with
-            | AWSS3 -> return UriWithSharedAccessSignature(String.Empty)
-            | AzureBlobStorage ->
-                let! sas = createAzureBlobSasUri repositoryDto blobName azureBlobCreatePermissions correlationId
                 return sas
             | GoogleCloudStorage -> return UriWithSharedAccessSignature(String.Empty)
             | ObjectStorageProvider.Unknown -> return UriWithSharedAccessSignature(String.Empty)
@@ -5377,24 +5336,6 @@ module Services =
         match RequestContext.Get(Constants.CorrelationId) with
         | :? string as s -> s
         | _ -> String.Empty
-
-    /// Gets the ActorName from an Orleans grain's RequestContext.
-    let getActorName () =
-        match RequestContext.Get(Constants.ActorNameProperty) with
-        | :? string as s -> s
-        | _ -> String.Empty
-
-    /// Gets the CurrentCommand from an Orleans grain's RequestContext.
-    let getCurrentCommand () =
-        match RequestContext.Get(Constants.CurrentCommandProperty) with
-        | :? string as s -> s
-        | _ -> String.Empty
-
-    /// Gets the OrganizationId from an Orleans grain's RequestContext.
-    let getOrganizationId () =
-        match RequestContext.Get(nameof OrganizationId) with
-        | :? OrganizationId as organizationId -> organizationId
-        | _ -> Guid.Empty
 
     /// Gets the RepositoryId that the caller's actor proxy set in the Orleans RequestContext. A missing value raises,
     ///   because an empty RepositoryId would silently read and write state in the wrong partition.

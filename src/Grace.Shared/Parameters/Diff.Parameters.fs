@@ -27,12 +27,6 @@ module Diff =
     type GetDiffParameters() =
         inherit DiffParameters()
 
-    /// Represents get diff by reference type parameters.
-    type GetDiffByReferenceTypeParameters() =
-        inherit DiffParameters()
-        member val public BranchId = String.Empty with get, set
-        member val public BranchName = BranchName String.Empty with get, set
-
     /// Parameters used by the /diff/getDiffBySha256Hash endpoint.
     type GetDiffBySha256HashParameters() =
         inherit DiffParameters()

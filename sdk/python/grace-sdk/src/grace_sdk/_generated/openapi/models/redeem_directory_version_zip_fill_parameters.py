@@ -28,11 +28,11 @@ class RedeemDirectoryVersionZipFillParameters(BaseModel):
     """
     RedeemDirectoryVersionZipFillParameters
     """ # noqa: E501
-    correlation_id: Optional[StrictStr] = Field(default=None, description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.", alias="CorrelationId")
-    principal: Optional[StrictStr] = Field(default=None, description="The entity on whose behalf the action is being performed.", alias="Principal")
     permit: StrictStr = Field(alias="Permit")
     signature: StrictStr = Field(alias="Signature")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "Permit", "Signature"]
+    correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
+    principal: Optional[StrictStr] = Field(default=None, alias="Principal")
+    __properties: ClassVar[List[str]] = ["Permit", "Signature", "CorrelationId", "Principal"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -85,9 +85,9 @@ class RedeemDirectoryVersionZipFillParameters(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "CorrelationId": obj.get("CorrelationId"),
-            "Principal": obj.get("Principal"),
             "Permit": obj.get("Permit"),
-            "Signature": obj.get("Signature")
+            "Signature": obj.get("Signature"),
+            "CorrelationId": obj.get("CorrelationId"),
+            "Principal": obj.get("Principal")
         })
         return _obj

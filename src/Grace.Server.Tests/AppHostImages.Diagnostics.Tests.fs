@@ -162,9 +162,8 @@ type AppHostImageTests() =
 /// Exercises Grace.Server's SQL target without starting the other Aspire resources.
 [<TestFixture; NonParallelizable>]
 type AppHostOperationsTests() =
-    /// Resubmitting a committed batch on a fresh writer must leave one copy per repository.
-    [<Test>]
-    member _.RetriedSweepUsesOnlyTheRunsOperationsDatabase() =
+    /// Dispose the AppHost and remove this run's directory before retrying a container start.
+    let runOnceAsync () =
         task {
             // Check before the try, so a refused run never reaches the cleanup in finally.
             Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
@@ -211,9 +210,8 @@ type AppHostOperationsTests() =
                 let! actual =
                     task {
                         if container then
-                            do! app.StartAsync(ct)
                             let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
-                            let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
+                            do! AspireTestHost.startOperationsAsync notifications (fun () -> app.StartAsync(ct)) ct
                             let! expected = app.GetConnectionStringAsync("operations", ct)
 
                             let! value = (variables[key] :?> IValueProvider).GetValueAsync(ct)
@@ -280,6 +278,10 @@ type AppHostOperationsTests() =
 
                 TestRunFolders.remove runId
         }
+
+    /// Resubmitting a committed batch on a fresh writer must leave one copy per repository.
+    [<Test>]
+    member _.RetriedSweepUsesOnlyTheRunsOperationsDatabase() = AspireTestHost.retryOnceAfterSqlServerExitAsync runOnceAsync
 
 /// Starts the AppHost's own `redis` resource through Aspire, alone, under the hosted test profile, so the image Aspire
 /// actually runs is proven without the Service Bus credential the full hosted fixture needs. Every other resource gets

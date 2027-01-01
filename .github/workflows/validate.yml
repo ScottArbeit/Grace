@@ -98,7 +98,7 @@ jobs:
           else
             echo "Skipping PR-scoped Fantomas check on non-PR trigger."
           fi
-      # If this fails, run src/OpenAPI/generate-openapi-projections.ps1 and then
+      # If this fails, build src/Grace.Server in Release, run src/OpenAPI/generate-openapi-projections.ps1 and then
       # sdk/scripts/generate-sdk-clients.ps1 -Mode Generate, and commit what they change.
       - name: Check that the OpenAPI bundle and projection match their source files
         run: |

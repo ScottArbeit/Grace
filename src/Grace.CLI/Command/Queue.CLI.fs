@@ -39,14 +39,6 @@ module QueueCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let policySnapshotId =
-            new Option<string>(
-                "--policy-snapshot-id",
-                Required = false,
-                Description = "Policy snapshot ID to initialize the queue.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let branch = new Option<string>("--branch", [| "-b" |], Required = false, Description = "Target branch ID or name.", Arity = ArgumentArity.ExactlyOne)
 
         let branchId =
@@ -192,37 +184,6 @@ module QueueCommand =
                 return Error(GraceError.Create (QueueError.getErrorMessage QueueError.InvalidTargetBranchId) (getCorrelationId parseResult))
         }
 
-    /// Resolves policy snapshot id from command options, configuration, or local state.
-    let private resolvePolicySnapshotId (parseResult: ParseResult) (graceIds: GraceIds) (targetBranchId: Guid) =
-        task {
-            let rawPolicySnapshotId =
-                parseResult.GetValue(Options.policySnapshotId)
-                |> Option.ofObj
-                |> Option.defaultValue String.Empty
-
-            if not (String.IsNullOrWhiteSpace rawPolicySnapshotId) then
-                return Ok rawPolicySnapshotId
-            else
-                let parameters =
-                    Parameters.Policy.GetPolicyParameters(
-                        TargetBranchId = targetBranchId.ToString(),
-                        OwnerId = graceIds.OwnerIdString,
-                        OwnerName = graceIds.OwnerName,
-                        OrganizationId = graceIds.OrganizationIdString,
-                        OrganizationName = graceIds.OrganizationName,
-                        RepositoryId = graceIds.RepositoryIdString,
-                        RepositoryName = graceIds.RepositoryName,
-                        CorrelationId = graceIds.CorrelationId
-                    )
-
-                match! Policy.GetCurrent(parameters) with
-                | Error error -> return Error error
-                | Ok returnValue ->
-                    match returnValue.ReturnValue with
-                    | Some snapshot when not (String.IsNullOrWhiteSpace snapshot.PolicySnapshotId) -> return Ok snapshot.PolicySnapshotId
-                    | _ -> return Ok String.Empty
-        }
-
     /// Writes queue status data through the CLI output contract.
     let private writeQueueStatus (parseResult: ParseResult) (queue: PromotionQueue) =
         if not (parseResult |> json) && not (parseResult |> silent) then
@@ -297,25 +258,21 @@ module QueueCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Prints a queue action's success line, unless the server rejected the request or the output is JSON or Silent.
-    let private writeActionResult (parseResult: ParseResult) (successMarkup: string) (result: GraceResult<string>) =
+    /// Pause, resume and repeated enqueue can return Ok without changing the queue. Only a saved event confirms the change.
+    let private writeQueueActionResult parseResult successMessage (result: GraceResult<string>) =
         match result with
-        | Ok _ when not (parseResult |> json) && not (parseResult |> silent) -> AnsiConsole.MarkupLine(successMarkup)
+        | Ok reply when not (parseResult |> json) && not (parseResult |> silent) ->
+            if reply.Properties.ContainsKey(nameof PromotionQueueEventType) then
+                AnsiConsole.MarkupLine(successMessage)
+            else
+                AnsiConsole.MarkupLine(Markup.Escape(reply.ReturnValue))
         | _ -> ()
 
-    /// A skipped pause, resume or enqueue succeeds without storing an event. When the event type is absent,
-    /// print the server's message instead of claiming the queue changed.
-    let private writeQueueActivityResult (parseResult: ParseResult) (successMarkup: string) (result: GraceResult<string>) =
-        match result with
-        | Ok returnValue when not (returnValue.Properties.ContainsKey(nameof PromotionQueueEventType)) ->
-            writeActionResult parseResult (Markup.Escape(returnValue.ReturnValue)) result
-        | _ -> writeActionResult parseResult successMarkup result
-
-    /// Routes the pause command from parsed options through validation, the supplied pause request, and result rendering.
+    /// Routes the pause command from parsed options through validation, the supplied request, and result rendering.
     let internal pauseHandler (send: Parameters.Queue.QueueActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then
+                if verbose parseResult && not (json parseResult) then
                     printParseResult parseResult
 
                 let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -339,7 +296,7 @@ module QueueCommand =
 
                     let! result = send parameters
 
-                    writeQueueActivityResult parseResult "[green]Queue paused.[/]" result
+                    writeQueueActionResult parseResult "[green]Queue paused.[/]" result
 
                     return result
             with ex ->
@@ -357,11 +314,11 @@ module QueueCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the resume command from parsed options through validation, the supplied resume request, and result rendering.
+    /// Routes the resume command from parsed options through validation, the supplied request, and result rendering.
     let internal resumeHandler (send: Parameters.Queue.QueueActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then
+                if verbose parseResult && not (json parseResult) then
                     printParseResult parseResult
 
                 let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -385,7 +342,7 @@ module QueueCommand =
 
                     let! result = send parameters
 
-                    writeQueueActivityResult parseResult "[green]Queue resumed.[/]" result
+                    writeQueueActionResult parseResult "[green]Queue resumed.[/]" result
 
                     return result
             with ex ->
@@ -404,12 +361,11 @@ module QueueCommand =
             }
 
     /// Builds command objects or parameters for execution.
-    let private buildEnqueueParameters (graceIds: GraceIds) (targetBranchId: Guid) (promotionSetId: Guid) (workItemId: string) (policySnapshotId: string) =
+    let private buildEnqueueParameters (graceIds: GraceIds) (targetBranchId: Guid) (promotionSetId: Guid) (workItemId: string) =
         Parameters.Queue.EnqueueParameters(
             TargetBranchId = targetBranchId.ToString(),
             PromotionSetId = promotionSetId.ToString(),
             WorkItemId = workItemId,
-            PolicySnapshotId = policySnapshotId,
             OwnerId = graceIds.OwnerIdString,
             OwnerName = graceIds.OwnerName,
             OrganizationId = graceIds.OrganizationIdString,
@@ -419,10 +375,10 @@ module QueueCommand =
             CorrelationId = graceIds.CorrelationId
         )
 
-    /// Routes the enqueue handler command from parsed options through validation, the supplied enqueue request, and result rendering.
+    /// Routes the enqueue handler command from parsed options through validation, the supplied request, and result rendering.
     let private enqueueHandlerImpl (send: Parameters.Queue.EnqueueParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
-            if parseResult |> verbose then
+            if verbose parseResult && not (json parseResult) then
                 printParseResult parseResult
 
             let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
@@ -444,21 +400,16 @@ module QueueCommand =
                     match targetBranchIdResult with
                     | Error error -> return Error error
                     | Ok targetBranchId ->
-                        let! policySnapshotIdResult = resolvePolicySnapshotId parseResult graceIds targetBranchId
+                        let parameters = buildEnqueueParameters graceIds targetBranchId promotionSetId workItemId
 
-                        match policySnapshotIdResult with
-                        | Error error -> return Error error
-                        | Ok policySnapshotId ->
-                            let parameters = buildEnqueueParameters graceIds targetBranchId promotionSetId workItemId policySnapshotId
+                        let! result = send parameters
 
-                            let! result = send parameters
+                        writeQueueActionResult parseResult $"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
 
-                            writeQueueActivityResult parseResult $"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
-
-                            return result
+                        return result
         }
 
-    /// Routes the enqueue command from parsed options through validation, the supplied enqueue request, and result rendering.
+    /// Routes the enqueue command from parsed options through validation, the supplied request, and result rendering.
     let internal enqueueHandler (send: Parameters.Queue.EnqueueParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
@@ -478,11 +429,11 @@ module QueueCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the dequeue command from parsed options through validation, the supplied dequeue request, and result rendering.
+    /// Routes the dequeue command from parsed options through validation, the supplied request, and result rendering.
     let internal dequeueHandler (send: Parameters.Queue.PromotionSetActionParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then
+                if verbose parseResult && not (json parseResult) then
                     printParseResult parseResult
 
                 let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -512,7 +463,8 @@ module QueueCommand =
 
                         let! result = send parameters
 
-                        writeActionResult parseResult $"[green]Dequeued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
+                        if Result.isOk result && not (parseResult |> json) && not (parseResult |> silent) then
+                            AnsiConsole.MarkupLine($"[green]Dequeued promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 
                         return result
             with ex ->
@@ -562,7 +514,6 @@ module QueueCommand =
             new Command("enqueue", Description = "Enqueue a promotion set in a promotion queue.")
             |> addOption Options.promotionSetId
             |> addOption Options.workItemId
-            |> addOption Options.policySnapshotId
             |> addBranchOptions
             |> addCommonOptions
 

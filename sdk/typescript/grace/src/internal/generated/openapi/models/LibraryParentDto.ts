@@ -30,13 +30,13 @@ export interface LibraryParentDto {
      * @type {string}
      * @memberof LibraryParentDto
      */
-    LibraryPath: string;
+    LibraryPath: string | null;
     /**
      *
      * @type {string}
      * @memberof LibraryParentDto
      */
-    ItemId: string;
+    ItemId: string | null;
 }
 
 

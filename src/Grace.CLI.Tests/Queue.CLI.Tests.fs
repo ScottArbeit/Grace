@@ -136,10 +136,6 @@ module QueueCommandTests =
                 if command = "enqueue" || command = "dequeue" then
                     "--promotion-set"
                     promotionSetId.ToString()
-
-                if command = "enqueue" then
-                    "--policy-snapshot-id"
-                    "policy"
             |]
 
         let parseResult =
@@ -213,6 +209,15 @@ module QueueCommandTests =
         let exitCode, stdout = run command [| "--output"; output |] (applied eventType)
         lines stdout |> should equal [| line |]
         exitCode |> should equal 0
+
+    /// A successful string reply has no Status field. Verbose diagnostics must leave the JSON selection error intact.
+    [<Test>]
+    let ``queue Verbose selection emits only JSON after success`` ([<Values("pause", "resume", "enqueue", "dequeue")>] command: string) =
+        let _, eventType = success command
+        let exitCode, stdout = run command [| "--output"; "Verbose"; "--select"; "Status" |] (applied eventType)
+        exitCode |> should equal -1
+        use selected = JsonDocument.Parse(stdout)
+        selected.RootElement.GetProperty("Error").GetString() |> should contain "Status"
 
     /// Verifies that a skipped pause, resume or enqueue prints the server's own message and still exits with 0.
     [<Test>]

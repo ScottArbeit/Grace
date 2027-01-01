@@ -25,14 +25,10 @@ open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
-open System.Runtime.Serialization
 open System.Text
 open System.Threading.Tasks
-open System.Text.Json
-open FSharpPlus.Data.MultiMap
 open System.Threading
 
 /// Groups Orleans actor helpers for branch keys, proxies, state, or workflow transitions.
@@ -896,7 +892,7 @@ module Branch =
         }
 
     /// Builds the public Branch command result without mutating the aggregate a second time for exact Commit retries.
-    let private createBranchCommandReturnValue (branchDto: BranchDto) (branchEvent: BranchEvent) =
+    let internal createBranchCommandReturnValue (branchDto: BranchDto) (branchEvent: BranchEvent) =
         let returnValue = GraceReturnValue.Create "Branch command succeeded." branchEvent.Metadata.CorrelationId
 
         returnValue
@@ -908,11 +904,12 @@ module Branch =
 
         // A command that creates a Reference reports that Reference, not a Branch event type.
         match branchEvent.Event with
+        | BranchEventType.Committed(reference, _, _, _, _)
+        | BranchEventType.Checkpointed(reference, _, _, _, _)
+        | BranchEventType.Saved(reference, _, _, _, _) ->
+            returnValue.Properties.Add("ReferenceEventCursor", Grace.Shared.ReferenceCursor.encode reference.CreatedAt)
         | BranchEventType.Assigned _
         | BranchEventType.Promoted _
-        | BranchEventType.Committed _
-        | BranchEventType.Checkpointed _
-        | BranchEventType.Saved _
         | BranchEventType.Tagged _
         | BranchEventType.ExternalCreated _
         | BranchEventType.Rebased _ -> ()
@@ -971,8 +968,6 @@ module Branch =
                     else
                         RequestContext.Set(forwardingKey, previous)
             }
-
-        let mutable currentCommand = String.Empty
 
         /// Set by MarkForRecompute, which may run while another request is suspended. Refresh consumes it, so a mark
         /// never changes the DTO, command or correlation of a request in flight, and survives any rebuild that started
@@ -2259,7 +2254,6 @@ module Branch =
                 }
 
             task {
-                currentCommand <- getDiscriminatedUnionCaseName command
                 this.correlationId <- metadata.CorrelationId
 
                 match command with

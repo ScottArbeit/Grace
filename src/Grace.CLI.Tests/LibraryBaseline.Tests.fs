@@ -135,6 +135,97 @@ module LibrarySynchronizationParentTests =
         checkParents copy (fun configuration library _ directoryExists attributes ->
             LibrarySynchronization.requirePublicationParentsWith directoryExists attributes configuration (Path.Combine(library, "after.bin")))
 
+/// Checks the pending queue after sync has recorded an older deletion from another copy.
+module LibraryBaselinePendingTests =
+
+    open Grace.CLI
+    open Grace.CLI.LibraryOperation
+
+    /// A waiting revision must not delay its sibling or replace the first create's captured bytes.
+    [<Test>]
+    let ``after a parent deletion sync submits sibling additions unchanged in capture order`` () =
+        task {
+            let root = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }
+            let folder = { Parent = root; Name = "Drafts"; NamespaceVersion = Guid.NewGuid() }
+
+            let prior: LibraryItemDto =
+                {
+                    ItemId = Guid.NewGuid()
+                    ItemKind = ItemKind.Directory
+                    LastChangeCursor = "before"
+                    Namespace = Some folder
+                    Content = None
+                    ContentRevision = None
+                    Tombstone = None
+                }
+
+            let parent = { Kind = "item"; LibraryPath = None; ItemId = Some prior.ItemId }
+            let notes = { Parent = parent; Name = "notes.txt" }
+            // Capture in reverse name order so a name sort would change the submission sequence.
+            let other = { Parent = parent; Name = "appendix.txt" }
+
+            /// Capture distinct synthetic objects without opening a working copy.
+            let save ticks (placement: CreationPlacement) sourceBase (text: string) =
+                let content = LibraryFilesystem.content (Encoding.UTF8.GetBytes(text))
+
+                let saved =
+                    { ObjectPath = $"object-{ticks}"; Content = { Size = content.Size; Sha256Hash = content.Sha256Hash; Blake3Hash = content.Blake3Hash } }
+
+                let intent = { SourcePath = $"Library/Drafts/{placement.Name}"; Object = saved; Base = sourceBase }
+                { OperationId = Guid.NewGuid(); CreatedAtTicks = ticks; Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
+
+            let first = save 1L notes (SavedBase.NewFile notes) "draft"
+            let revised = save 2L notes (SavedBase.PendingCreate(first.OperationId, notes)) "revision"
+            let sibling = save 3L other (SavedBase.NewFile other) "other"
+
+            let tombstone =
+                { DeletedAt = getCurrentInstant (); DeletedBy = "another copy"; DeleteCursor = "after"; LastNamespace = folder; LastContentVersionId = None }
+
+            let deletion: LibraryChangeDto =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = ChangeKind.Delete
+                    AcceptedAt = tombstone.DeletedAt
+                    AcceptedBy = tombstone.DeletedBy
+                    LibraryCatalogVersion = Guid.NewGuid()
+                    Item = { prior with Namespace = None; Tombstone = Some tombstone; LastChangeCursor = tombstone.DeleteCursor }
+                    Conflict = None
+                }
+
+            let checkpoint =
+                {
+                    ExpectedCursor = prior.LastChangeCursor
+                    ExpectedAncestry = [||]
+                    ExpectedTarget = TargetObservation.DirectoryPresent
+                    SourcePath = "Library/Drafts"
+                    TargetPath = "Library/Drafts"
+                    Echo = EchoState.Clear
+                }
+
+            let received =
+                {
+                    OperationId = deletion.OperationId
+                    CreatedAtTicks = 4L
+                    Work = OperationWork.Incoming(deletion, checkpoint.SourcePath, Some prior, ApplicationProgress.Completed checkpoint)
+                }
+
+            let queue = [| first; revised; sibling; received |]
+            let submitted = ResizeArray<Operation>()
+
+            /// Observe selection only. No receipt has arrived for either create.
+            let submit operation =
+                submitted.Add(operation)
+                Task.FromResult(operation)
+
+            let! sent = LibrarySynchronization.submitReady CancellationToken.None submit queue
+            Assert.That(sent, Is.True)
+            // Compare the complete operations, including placement, saved object, base and progress.
+            Assert.That(submitted.ToArray(), Is.EqualTo([| first; sibling |]))
+            Assert.That(LibrarySynchronization.editBase queue revised, Is.EqualTo((Error first.OperationId: Result<LibraryItemDto option, Guid>)))
+            Assert.That(LibraryConflictCopyMove.predecessorAt queue None "Library/Drafts/notes.txt", Is.EqualTo(Some revised))
+            Assert.That(LibraryConflictCopyMove.predecessorAt queue None "Library/Drafts/appendix.txt", Is.EqualTo(Some sibling))
+        }
+
 /// Exercises production baseline orchestration against real SQLite and Windows filesystem effects.
 /// Uses real SQLite and Windows publication plus controlled remote DTO responses. Keep its transaction interruptions
 /// and partial-installation capture controls distinct from the actual hosted CLI scenario in
@@ -520,6 +611,67 @@ module LibraryBaselineTests =
 
             if obstruction = "completed" then
                 Assert.That(File.ReadAllBytes(target fixture), Is.EqualTo(box [| 98uy |]))
+        }
+
+    /// Changes one saved Library row as another process would, after a file is downloaded and before it is published. The
+    /// unprepared case damages the file's row earlier, while its parent folder is being installed, because preparing the
+    /// file rewrites that row. Damage to a row the file doesn't use may be noticed later, but always before the boundary
+    /// is saved.
+    [<TestCase("missingParent", true)>]
+    [<TestCase("missingOperation", true)>]
+    [<TestCase("damagedOperation", true)>]
+    [<TestCase("unpreparedDamagedOperation", true)>]
+    [<TestCase("otherDamagedOperation", false)>]
+    let ``saved rows changed during installation stop the baseline before its boundary`` change beforePublication =
+        task {
+            let! fixture = fixture ()
+            do! LibraryBaseline.startWith ignore fixture.Remote fixture.Configuration
+            let mutable changed = 0
+
+            /// Changes the selected row once, at the point its case describes.
+            let observe point =
+                if
+                    changed = 0
+                    && point = "beforePublish"
+                    && (change = "unpreparedDamagedOperation"
+                        || Directory.Exists(Path.GetDirectoryName(target fixture)))
+                then
+                    let named name =
+                        operations fixture
+                        |> Array.find (fun operation ->
+                            operation.BaselineItem.Value.Namespace
+                            |> Option.exists (fun value -> value.Name = name))
+
+                    let sql, id =
+                        match change with
+                        | "missingParent" -> "DELETE FROM library_items WHERE item_id=$id;", (named "two").BaselineItem.Value.ItemId
+                        | "missingOperation" -> "DELETE FROM library_operations WHERE operation_id=$id;", (named "selected.bin").OperationId
+                        | "damagedOperation"
+                        | "unpreparedDamagedOperation" ->
+                            "UPDATE library_operations SET created_at_ticks=created_at_ticks+1 WHERE operation_id=$id;", (named "selected.bin").OperationId
+                        | _ -> "UPDATE library_operations SET created_at_ticks=created_at_ticks+1 WHERE operation_id=$id;", (named "one").OperationId
+
+                    use connection = openConnection fixture.Configuration.GraceStatusFile
+                    use command = connection.CreateCommand()
+                    command.CommandText <- sql
+
+                    command.Parameters.AddWithValue("$id", id.ToString("D")) |> ignore
+
+                    changed <- command.ExecuteNonQuery()
+
+            let mutable stopped = false
+
+            try
+                do! resume observe fixture
+            with _ ->
+                stopped <- true
+
+            Assert.That(changed, Is.EqualTo(1))
+            Assert.That(stopped, Is.True, "The baseline must stop when its saved rows change.")
+            Assert.That((state fixture).AppliedCursor, Is.Empty)
+
+            if beforePublication then
+                Assert.That(File.Exists(target fixture), Is.False)
         }
 
     /// Keeps coincidentally identical bytes and directories outside unprepared baseline work.
