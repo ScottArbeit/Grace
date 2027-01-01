@@ -1693,7 +1693,6 @@ module Branch =
                                                 | _ -> return! readGraceStatusFile ()
                                             }
 
-                                        let mutable newGraceStatus = previousGraceStatus
                                         t0.Value <- 100.0
 
                                         t1.StartTask() // Scan for differences.
@@ -1709,10 +1708,8 @@ module Branch =
 
                                         t2.StartTask() // Create new directory versions.
 
-                                        let! (updatedGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                        let! (newGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
                                         stopOnFileErrors ()
-
-                                        newGraceStatus <- updatedGraceStatus
 
                                         rootDirectoryVersion.Value <-
                                             (newGraceStatus.RootDirectoryId,
@@ -1890,7 +1887,6 @@ module Branch =
 
     /// Validates Promote, promotes to the parent Branch and rebases the current Branch using the supplied operations.
     let internal promotionHandlerWith
-        (readStatus: unit -> Task<GraceStatus>)
         (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
         (getParent: GetBranchParameters -> Task<GraceResult<BranchDto>>)
         (getReferences: Parameters.Repository.GetReferencesByReferenceIdParameters -> Task<GraceResult<seq<ReferenceDto>>>)
@@ -1901,9 +1897,6 @@ module Branch =
         =
         task {
             try
-                if parseResult |> verbose then
-                    printParseResult parseResult
-
                 let validateIncomingParameters = parseResult |> CommonValidations
                 let sanitizedMessage = message.Trim()
                 let newPromotionReferenceId = getOrCreateReferenceId parseResult
@@ -1917,22 +1910,12 @@ module Branch =
                             .Columns(progressColumns)
                             .StartAsync(fun progressContext ->
                                 task {
-                                    let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading Grace status file.[/]")
-
                                     let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Checking if the promotion is valid.[/]", autoStart = false)
 
                                     let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]", autoStart = false)
 
-                                    // Read Grace status file.
-                                    let! graceStatus = readStatus ()
-                                    let rootDirectoryId = graceStatus.RootDirectoryId
-                                    let rootDirectorySha256Hash = graceStatus.RootDirectorySha256Hash
-                                    t0.Value <- 100.0
-
                                     // Check if the promotion is valid; i.e. it's allowed by the ReferenceTypes enabled in the repository.
                                     t1.StartTask()
-                                    // For single-step promotion, the current branch's latest commit will become the parent branch's next promotion.
-                                    // If our current state is not the latest commit, print a warning message.
 
                                     // Get the Dto for the current branch. That will have its latest commit.
                                     let branchGetParameters =
@@ -1992,14 +1975,6 @@ module Branch =
                                                     let references = returnValue.ReturnValue
 
                                                     let latestPromotableReference = references.OrderByDescending(fun reference -> reference.CreatedAt).First()
-                                                    // If the current branch's latest reference is not the latest commit - i.e. they've done more work in the branch
-                                                    //   after the commit they're expecting to promote - print a warning.
-                                                    //match getReferencesByReferenceIdResult with
-                                                    //| Ok returnValue ->
-                                                    //    let references = returnValue.ReturnValue
-                                                    //    if referenceDto.DirectoryId <> graceStatus.RootDirectoryId then
-                                                    //        logToAnsiConsole Colors.Important $"Note: the branch has been updated since the latest commit."
-                                                    //| Error error -> () // I don't really care if this call fails, it's just a warning message.
                                                     t1.Value <- 100.0
 
                                                     // If the current branch is based on the parent's latest promotion, then we can proceed with the promotion.
@@ -2092,21 +2067,16 @@ module Branch =
                 return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
-    /// Runs Promote with the current status and the Branch and Repository SDK operations.
+    /// Runs Promote using the Branch and Repository SDK operations.
     let private promotionHandler parseResult message =
-        promotionHandlerWith
-            readGraceStatusFile
-            Branch.Get
-            Branch.GetParentBranch
-            Repository.GetReferencesByReferenceId
-            Branch.Promote
-            Branch.Rebase
-            parseResult
-            message
+        promotionHandlerWith Branch.Get Branch.GetParentBranch Repository.GetReferencesByReferenceId Branch.Promote Branch.Rebase parseResult message
 
     /// Validates the message before entering the Promote handler and renders either outcome.
     let internal runPromoteWith (handler: ParseResult -> string -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
+            if parseResult |> verbose then
+                printParseResult parseResult
+
             let message = parseResult.GetValue(Options.message) |> valueOrEmpty
 
             let! result =
@@ -2125,11 +2095,6 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then
-                        printParseResult parseResult
-
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
                     return! runPromoteWith promotionHandler parseResult
                 with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
@@ -2144,11 +2109,6 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then
-                        printParseResult parseResult
-
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
                     let message = parseResult.GetValue(Options.messageRequired) |> valueOrEmpty
 
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
@@ -2695,7 +2655,6 @@ module Branch =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
                     let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableAssign(parameters) }
@@ -3027,8 +2986,8 @@ module Branch =
             | (Error error, _) -> return Error error
         }
 
-    /// Reads reference handler impl from ParseResult, local configuration, or Grace ids.
-    let private getReferenceHandlerImpl (parseResult: ParseResult) (maxCount: int) (query: GetReferenceQuery) =
+    /// Fetches references for the selected Branch and query.
+    let getReferenceHandler (parseResult: ParseResult) (maxCount: int) (query: GetReferenceQuery) =
         if parseResult |> verbose then
             printParseResult parseResult
 
@@ -3081,15 +3040,6 @@ module Branch =
                         })
             else
                 fetch ()
-
-    /// Reads reference handler from ParseResult, local configuration, or Grace ids.
-    let getReferenceHandler (parseResult: ParseResult) (maxCount: int) (query: GetReferenceQuery) =
-        task {
-            try
-                return! getReferenceHandlerImpl parseResult maxCount query
-            with ex ->
-                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
-        }
 
     /// Builds the Spectre table that displays branch references and their metadata.
     let internal createReferenceTable (parseResult: ParseResult) (references: ReferenceDto array) =
@@ -4249,8 +4199,6 @@ module Branch =
                     let mutable newGraceStatus = GraceStatus.Default
                     /// The DirectoryId of the root directory version.
                     let mutable rootDirectoryId = DirectoryVersionId.Empty
-                    /// The SHA-256 hash of the root directory version.
-                    let mutable rootDirectorySha256Hash = Sha256Hash String.Empty
                     /// The set of DirectoryIds in the working directory after the current version is saved.
                     let mutable directoryIdsInNewGraceStatus: HashSet<DirectoryVersionId> = null
                     /// The exact new directory versions included in the server-saved local status.
@@ -4366,7 +4314,6 @@ module Branch =
                                     savedDifferences <- differences
 
                                 rootDirectoryId <- newGraceStatus.RootDirectoryId
-                                rootDirectorySha256Hash <- newGraceStatus.RootDirectorySha256Hash
                                 directoryIdsInNewGraceStatus <- newGraceStatus.Index.Keys.ToHashSet()
                                 t |> setProgressTaskValue showOutput 100.0
                                 return Ok(showOutput, parseResult, parameters, currentBranch, differences, newVersions)
@@ -5115,7 +5062,6 @@ module Branch =
                                                             | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ ->
                                                                 newGraceStatus <- targetStatus
                                                                 rootDirectoryId <- targetStatus.RootDirectoryId
-                                                                rootDirectorySha256Hash <- targetStatus.RootDirectorySha256Hash
                                                                 directoryIdsInNewGraceStatus <- targetStatus.Index.Keys.ToHashSet()
 
                                                                 return
@@ -5286,7 +5232,6 @@ module Branch =
                                         | Ok() ->
                                             newGraceStatus <- selected
                                             rootDirectoryId <- newGraceStatus.RootDirectoryId
-                                            rootDirectorySha256Hash <- newGraceStatus.RootDirectorySha256Hash
                                             directoryIdsInNewGraceStatus <- newGraceStatus.Index.Keys.ToHashSet()
 
                                             if parseResult |> verbose then
@@ -6834,11 +6779,7 @@ module Branch =
         inherit AsynchronousCommandLineAction()
 
         /// Runs the asynchronous status action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
-            task {
-                let graceIds = parseResult |> getNormalizedIdsAndNames
-                return! statusHandler parseResult
-            }
+        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> = task { return! statusHandler parseResult }
 
     /// Routes the delete handler command from parsed options through validation, the SDK call, and result rendering.
     let private deleteHandlerImpl (parseResult: ParseResult) =

@@ -834,9 +834,6 @@ module Repository =
                                                     while not <| errors.IsEmpty do
                                                         errors.TryDequeue(&error) |> ignore
 
-                                                        if error.Error.Contains("TRetval") then
-                                                            logToConsole $"********* {error.Error}"
-
                                                         if showProgress then
                                                             AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
 
