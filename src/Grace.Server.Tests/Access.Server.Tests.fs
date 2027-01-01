@@ -1542,8 +1542,8 @@ type EndpointAuthorizationTests() =
             Assert.That(allowedSet.StatusCode, Is.EqualTo(HttpStatusCode.OK))
         }
 
-    /// A caller who can't see an Organization gets one answer from the six Organization admin routes, whether the request
-    /// names its Owner, another Owner, or an Organization that doesn't exist. An admin of the other Owner gets it too (#1704).
+    /// A caller who can't see an Organization gets the same answer for a missing one on the Repository listing and the six
+    /// Organization admin routes. The admin routes also check requests from an admin of another Owner (#1704).
     [<Test>]
     member _.OrganizationAdminRoutesDontRevealTheOrganizationOrItsOwner() =
         task {
@@ -1565,6 +1565,7 @@ type EndpointAuthorizationTests() =
             let parametersFor (route: string) (requestOwnerId: string) (requestOrganizationId: string) : obj =
                 let parameters: Parameters.Organization.OrganizationParameters =
                     match route with
+                    | "/organization/listRepositories" -> Parameters.Organization.ListRepositoriesParameters()
                     | "/organization/setName" -> Parameters.Organization.SetOrganizationNameParameters(NewName = $"Org{Guid.NewGuid():N}")
                     | "/organization/delete" -> Parameters.Organization.DeleteOrganizationParameters(DeleteReason = "Issue #1704 test")
                     | "/organization/setDescription" -> Parameters.Organization.SetOrganizationDescriptionParameters(Description = "Issue #1924 test")
@@ -1600,6 +1601,12 @@ type EndpointAuthorizationTests() =
             use otherOwnerAdmin = createClientWithUserId otherAdmin
             otherOwnerAdmin.DefaultRequestHeaders.Add("X-Correlation-Id", correlationId)
 
+            let listing = "/organization/listRepositories"
+            let! missing = answerAsync noRole listing ownerId $"{Guid.NewGuid()}"
+            let! hidden = answerAsync noRole listing ownerId organizationId
+            Assert.That(fst missing, Is.EqualTo HttpStatusCode.NotFound, listing)
+            Assert.That(hidden, Is.EqualTo missing, listing)
+
             for route in
                 [
                     "/organization/setName"
@@ -1625,7 +1632,7 @@ type EndpointAuthorizationTests() =
     /// Reading an Owner's or Organization's listing needs read on it, and changing its description, search visibility or
     /// type needs admin (#1924). A refused request changes nothing. A caller who can't see the Organization gets the answer
     /// a missing one gets.
-    [<Test>]
+    [<Test; NonParallelizable>]
     member _.OwnerAndOrganizationSettingsAndListingsRequireAGrant() =
         task {
             let newOwnerId = $"{Guid.NewGuid()}"
@@ -1772,6 +1779,66 @@ type EndpointAuthorizationTests() =
                     (("New Owner description", SearchVisibility.NotVisible, OwnerType.Private),
                      ("New Organization description", SearchVisibility.NotVisible, OrganizationType.Private))
                 )
+            )
+
+            /// Run the three public setters through the SDK as the same single-role administrator used above.
+            let changeSettingsAsync (admin: HttpClient) (command: string) ids description =
+                task {
+                    let request =
+                        Parameters.Auth.CreatePersonalAccessTokenParameters(
+                            TokenName = $"settings-{Guid.NewGuid():N}",
+                            CorrelationId = generateCorrelationId ()
+                        )
+
+                    use! issued = admin.PostAsync("/authenticate/token/create", createJsonContent request)
+                    issued.EnsureSuccessStatusCode() |> ignore
+                    let! credentials = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> issued
+                    let created = credentials.ReturnValue
+
+                    use cleanup =
+                        { new IAsyncDisposable with
+                            member _.DisposeAsync() =
+                                System.Threading.Tasks.ValueTask(
+                                    task {
+                                        let revoke =
+                                            Parameters.Auth.RevokePersonalAccessTokenParameters(
+                                                TokenId = created.Summary.TokenId,
+                                                CorrelationId = generateCorrelationId ()
+                                            )
+
+                                        use! response = admin.PostAsync("/authenticate/token/revoke", createJsonContent revoke)
+                                        response.EnsureSuccessStatusCode() |> ignore
+                                    }
+                                )
+                        }
+
+                    do!
+                        BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                            task {
+                                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, created.Token)
+                                Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some created.Token })
+
+                                for action, option, value in
+                                    [
+                                        "set-description", "--description", description
+                                        "set-search-visibility", "--search-visibility", "Visible"
+                                        "set-type", $"--{command}-type", "Public"
+                                    ] do
+                                    let arguments = Array.concat [ [| command; action |]; ids; [| option; value; "--output"; "Json" |] ]
+                                    let exitCode, _ = BranchServerTestHelpers.runGraceCommandWithCapturedStdout arguments
+                                    Assert.That(exitCode, Is.Zero, $"{command} {action}")
+                            })
+                }
+
+            let ownerIds = [| "--owner-id"; newOwnerId |]
+            let organizationIds = Array.append ownerIds [| "--organization-id"; newOrganizationId |]
+            do! changeSettingsAsync ownerAdmin "owner" ownerIds "CLI Owner"
+            do! changeSettingsAsync organizationAdmin "organization" organizationIds "CLI Organization"
+            let! afterCli = settingsAsync ()
+
+            Assert.That(
+                afterCli,
+                Is.EqualTo((("CLI Owner", SearchVisibility.Visible, OwnerType.Public), ("CLI Organization", SearchVisibility.Visible, OrganizationType.Public)))
             )
         }
 
