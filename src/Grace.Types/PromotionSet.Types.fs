@@ -374,9 +374,8 @@ module PromotionSet =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetCommand>()
 
-    /// Names why conflict resolution blocked a PromotionSet. Each case carries only the step and, for a confidence
-    /// failure, the two numbers compared, so a Blocked reason can't hold a file path or a model provider's error text.
-    /// Those details belong in the step's conflict report.
+    /// Names why conflict resolution blocked a PromotionSet. Model failures carry only the step ID,
+    /// so their messages cannot include a file path, configuration value or provider response.
     [<KnownType("GetKnownTypes")>]
     type PromotionSetBlockedReason =
         | BinaryConflictRequiresOverrideContent
@@ -388,6 +387,7 @@ module PromotionSet =
         | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
         | StoredVersionRequired of stepId: PromotionSetStepId
         | ProposalRejected of stepId: PromotionSetStepId * filePath: RelativePath
+        | ModelApiKeyEnvVarMissing of stepId: PromotionSetStepId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetBlockedReason>()
@@ -401,6 +401,7 @@ module PromotionSet =
             | ConfidenceBelowThreshold(stepId, confidence, threshold) ->
                 sprintf "Conflict confidence %.2f is below threshold %.2f at step %O." confidence threshold stepId
             | ModelResolutionFailed stepId -> $"Model resolution failed at step {stepId}."
+            | ModelApiKeyEnvVarMissing stepId -> $"Model resolution failed at step {stepId}. Configure ApiKeyEnvVar."
             | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
             | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
             | ProposalRejected(stepId, filePath) ->
@@ -727,8 +728,14 @@ module PromotionSetConflictModel =
             with ex ->
                 Error $"Failed to parse model response JSON: {ex.Message}"
 
-    /// Represents null conflict resolution model provider.
-    type NullConflictResolutionModelProvider() =
+    /// An unavailable provider retains only whether the API key setting was missing.
+    type NullConflictResolutionModelProvider internal (missingApiKeyEnvVar: bool) =
+        /// No provider or model was selected.
+        new() = NullConflictResolutionModelProvider(false)
+
+        /// Only a configured model with an absent or blank variable name needs this diagnostic.
+        member _.MissingApiKeyEnvVar = missingApiKeyEnvVar
+
         interface IConflictResolutionModelProvider with
             /// Identifies the conflict-resolution provider in diagnostics and result metadata.
             member _.ProviderName = "none"
@@ -869,10 +876,10 @@ module PromotionSetConflictModel =
         match tryGetSettings configuration with
         | Option.Some settings when not <| String.IsNullOrWhiteSpace settings.Provider ->
             match settings.Provider.Trim() with
-            | "OpenRouter" when
-                not (String.IsNullOrWhiteSpace settings.OpenRouter.Model)
-                && not (String.IsNullOrWhiteSpace settings.OpenRouter.ApiKeyEnvVar)
-                ->
-                OpenRouterConflictResolutionModelProvider(settings.OpenRouter) :> IConflictResolutionModelProvider
+            | "OpenRouter" when not (String.IsNullOrWhiteSpace settings.OpenRouter.Model) ->
+                if String.IsNullOrWhiteSpace settings.OpenRouter.ApiKeyEnvVar then
+                    NullConflictResolutionModelProvider(true) :> IConflictResolutionModelProvider
+                else
+                    OpenRouterConflictResolutionModelProvider(settings.OpenRouter) :> IConflictResolutionModelProvider
             | _ -> NullConflictResolutionModelProvider() :> IConflictResolutionModelProvider
         | _ -> NullConflictResolutionModelProvider() :> IConflictResolutionModelProvider

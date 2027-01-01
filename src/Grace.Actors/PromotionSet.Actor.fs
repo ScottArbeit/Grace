@@ -1653,23 +1653,23 @@ module PromotionSet =
             }
 
         /// Keep file and provider diagnostics out of the Blocked reason returned to the caller.
-        member private this.ResolveConflictWithModel(repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
+        member private this.ResolveConflictWithModel(stepId, repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
             task {
                 let modelProvider = this.GetConflictResolutionModelProvider()
                 let! baseTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.BaseFile, metadata.CorrelationId)
 
                 match baseTextResult with
-                | Error _ -> return Error()
+                | Error _ -> return Error(ModelResolutionFailed stepId)
                 | Ok baseTextOption ->
                     let! oursTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.OursFile, metadata.CorrelationId)
 
                     match oursTextResult with
-                    | Error _ -> return Error()
+                    | Error _ -> return Error(ModelResolutionFailed stepId)
                     | Ok oursTextOption ->
                         let! theirsTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.TheirsFile, metadata.CorrelationId)
 
                         match theirsTextResult with
-                        | Error _ -> return Error()
+                        | Error _ -> return Error(ModelResolutionFailed stepId)
                         | Ok theirsTextOption ->
                             let request: ConflictResolutionModelRequest =
                                 {
@@ -1681,9 +1681,11 @@ module PromotionSet =
 
                             let! modelResponseResult = modelProvider.SuggestResolution request
 
-                            match modelResponseResult with
-                            | Error _ -> return Error()
-                            | Ok modelResponse ->
+                            match modelResponseResult, modelProvider with
+                            | Error _, (:? NullConflictResolutionModelProvider as unavailable) when unavailable.MissingApiKeyEnvVar ->
+                                return Error(ModelApiKeyEnvVarMissing stepId)
+                            | Error _, _ -> return Error(ModelResolutionFailed stepId)
+                            | Ok modelResponse, _ ->
                                 let modelResolutionSummary =
                                     match modelResponse.Explanation with
                                     | Option.Some explanation when not <| String.IsNullOrWhiteSpace explanation -> explanation
@@ -1701,7 +1703,7 @@ module PromotionSet =
                                         )
                                 else
                                     match modelResponse.ProposedContent with
-                                    | Option.None -> return Error()
+                                    | Option.None -> return Error(ModelResolutionFailed stepId)
                                     | Some proposedContent ->
                                         let! overrideFileVersionResult =
                                             this.CreateOverrideFileVersion(
@@ -1712,7 +1714,7 @@ module PromotionSet =
                                             )
 
                                         match overrideFileVersionResult with
-                                        | Error _ -> return Error()
+                                        | Error _ -> return Error(ModelResolutionFailed stepId)
                                         | Ok overrideFileVersion ->
                                             return
                                                 Ok(
@@ -2218,10 +2220,10 @@ module PromotionSet =
                                         while modelIndex < conflictsNeedingModel.Count && blockedReason.IsNone do
                                             let conflictFile = conflictsNeedingModel[modelIndex]
 
-                                            let! modelResolutionResult = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
+                                            let! modelResolutionResult = this.ResolveConflictWithModel(step.StepId, repositoryDto, conflictFile, metadata)
 
                                             match modelResolutionResult with
-                                            | Error() -> blockedReason <- Option.Some(ModelResolutionFailed step.StepId)
+                                            | Error reason -> blockedReason <- Option.Some reason
                                             | Ok(modelOutcome, resolvedFileVersion) ->
                                                 outcomesByPath[conflictFile.FilePath] <- modelOutcome
                                                 modelResolvedFilesByPath[conflictFile.FilePath] <- resolvedFileVersion

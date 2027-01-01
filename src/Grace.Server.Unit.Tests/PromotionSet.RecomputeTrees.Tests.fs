@@ -922,9 +922,24 @@ type PromotionSetRecomputeTreesTests() =
                             }
 
                         let! first, unavailable = run (PromotionSetCommand.UpdateInputPromotions [ pointer ]) "submit"
-                        Assert.That(Result.isError first, Is.True)
+                        Assert.That(unavailable.Status, Is.EqualTo PromotionSetStatus.Blocked)
                         Assert.That(unavailable.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
                         let originalStep = List.exactlyOne unavailable.Steps
+                        let expectedMessage = $"Model resolution failed at step {originalStep.StepId}. Configure ApiKeyEnvVar."
+                        Assert.That(unavailable.StepsComputationError, Is.EqualTo(Some expectedMessage))
+
+                        match first with
+                        | Error error -> Assert.That(error.Error, Is.EqualTo expectedMessage)
+                        | Ok _ -> Assert.Fail("Expected the missing setting to block Recompute.")
+
+                        let saved = repository.PromotionSetDocument.Activate().State |> Seq.last
+
+                        match saved.Event with
+                        | PromotionSetEventType.Blocked(reason, _) ->
+                            Assert.That(reason, Is.EqualTo(ModelApiKeyEnvVarMissing originalStep.StepId))
+                            use serializers = CounterOrleansSerialization.productionServices ()
+                            Assert.That(CounterOrleansSerialization.roundTrip serializers saved.Event, Is.EqualTo saved.Event)
+                        | _ -> Assert.Fail("Expected a saved Blocked event.")
 
                         configuration["Grace:PromotionSetModels:OpenRouter:ApiKeyEnvVar"] <- "SYNTHETIC_KEY_NAME"
                         let! retry, ready = run (PromotionSetCommand.RecomputeStepsIfStale Option.None) "retry"
@@ -932,6 +947,7 @@ type PromotionSetRecomputeTreesTests() =
                         Assert.That(ready.PromotionSetId, Is.EqualTo unavailable.PromotionSetId)
                         Assert.That(ready.Status, Is.EqualTo PromotionSetStatus.Ready)
                         Assert.That(ready.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+                        Assert.That(ready.StepsComputationError.IsNone, Is.True)
                         let step = List.exactlyOne ready.Steps
                         Assert.That(step.StepId, Is.EqualTo originalStep.StepId)
                         Assert.That(step.OriginalPromotion, Is.EqualTo pointer)

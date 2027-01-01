@@ -66,6 +66,7 @@ type PromotionSetConflictModelTypesTests() =
             Assert.That(provider, Is.TypeOf<OpenRouterConflictResolutionModelProvider>())
         else
             Assert.That(provider, Is.TypeOf<NullConflictResolutionModelProvider>())
+            Assert.That((provider :?> NullConflictResolutionModelProvider).MissingApiKeyEnvVar, Is.True)
 
     /// Naming the API key environment variable does not configure OpenRouter without a model.
     [<TestCase(null)>]
@@ -80,7 +81,9 @@ type PromotionSetConflictModelTypesTests() =
             settings["Grace:PromotionSetModels:OpenRouter:Model"] <- model
 
         let configuration = ConfigurationBuilder().AddInMemoryCollection(settings).Build()
-        Assert.That(createProvider configuration, Is.TypeOf<NullConflictResolutionModelProvider>())
+        let provider = createProvider configuration
+        Assert.That(provider, Is.TypeOf<NullConflictResolutionModelProvider>())
+        Assert.That((provider :?> NullConflictResolutionModelProvider).MissingApiKeyEnvVar, Is.False)
 
     /// Verifies that create provider defaults to null provider when not configured.
     [<Test>]
