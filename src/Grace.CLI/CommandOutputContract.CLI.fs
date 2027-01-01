@@ -274,13 +274,27 @@ module CommandOutputContract =
         elif FSharpType.IsRecord(resultType, reflectionFlags) then
             let fields = FSharpType.GetRecordFields(resultType, reflectionFlags)
 
+            // Skippable fields are absent or carry their bare value on the wire.
+            let skippable = isGenericTypeOf typedefof<System.Text.Json.Serialization.Skippable<_>>
+
             let properties =
                 fields
-                |> Array.map (fun field -> KeyValuePair(field.Name, nestedSchema field.PropertyType))
+                |> Array.map (fun field ->
+                    let wireType =
+                        if skippable field.PropertyType then
+                            field.PropertyType.GetGenericArguments()[0]
+                        else
+                            field.PropertyType
+
+                    KeyValuePair(field.Name, nestedSchema wireType))
 
             let required =
                 fields
-                |> Array.filter (fun field -> not (isGenericTypeOf typedefof<option<_>> field.PropertyType))
+                |> Array.filter (fun field ->
+                    not (
+                        skippable field.PropertyType
+                        || isGenericTypeOf typedefof<option<_>> field.PropertyType
+                    ))
                 |> Array.map (fun field -> field.Name)
 
             let schema = Dictionary<string, obj>(StringComparer.Ordinal)

@@ -340,7 +340,7 @@ module PromotionSet =
             }
 
     /// Recovery evidence for the currently committed computation.
-    [<RequireQualifiedAccess; GenerateSerializer>]
+    [<RequireQualifiedAccess>]
     type RecomputeStatus =
         | NotComputing
         | Running
@@ -348,14 +348,7 @@ module PromotionSet =
         | Restartable
 
     /// Only a confirmed interruption supplies a restart token.
-    [<GenerateSerializer>]
-    type RecomputeStatusDto =
-        {
-            [<Id(0u)>]
-            RecomputeStatus: RecomputeStatus
-            [<Id(1u)>]
-            RestartAttemptId: System.Text.Json.Serialization.Skippable<Guid>
-        }
+    type RecomputeStatusDto = { RecomputeStatus: RecomputeStatus; RestartAttemptId: System.Text.Json.Serialization.Skippable<Guid> }
 
     /// Represents promotion set command.
     [<KnownType("GetKnownTypes")>]
