@@ -3,6 +3,7 @@ namespace Grace.Cache
 open System
 open System.Net.Http
 open System.Net.Http.Json
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Grace.Shared
@@ -36,15 +37,13 @@ type CacheArtifactGrantValidator(serverUri: Uri, httpClient: HttpClient, clock: 
                             CancellationToken.None
                         )
 
-                    if
-                        isNull (box envelope)
-                        || isNull (box envelope.ReturnValue)
-                    then
+                    if isNull (box envelope) || isNull (box envelope.ReturnValue) then
                         return Error ValidationKeyUnavailable
                     else
                         return Ok envelope.ReturnValue
             with
             | :? HttpRequestException
+            | :? JsonException
             | :? TaskCanceledException
             | :? NotSupportedException -> return Error ValidationKeyUnavailable
         }
@@ -80,7 +79,7 @@ type CacheArtifactGrantValidator(serverUri: Uri, httpClient: HttpClient, clock: 
             then
                 return Error Unauthorized
             else
-                let token = authorization[ "Bearer ".Length .. ].Trim()
+                let token = authorization["Bearer ".Length ..].Trim()
 
                 if
                     String.IsNullOrWhiteSpace(token)
@@ -97,7 +96,7 @@ type CacheArtifactGrantValidator(serverUri: Uri, httpClient: HttpClient, clock: 
                             | Error error -> return Error error
                             | Ok key ->
                                 match ArtifactGrant.validate (clock.Invoke()) key (CacheArtifactGrantValidationRequest.Create artifact) grant with
-                                | Ok () -> return Ok artifact
+                                | Ok() -> return Ok artifact
                                 | Error CacheArtifactGrantValidationError.WrongMethod
                                 | Error CacheArtifactGrantValidationError.WrongRoute
                                 | Error CacheArtifactGrantValidationError.WrongArtifactKind
@@ -107,8 +106,8 @@ type CacheArtifactGrantValidator(serverUri: Uri, httpClient: HttpClient, clock: 
                                 | Error _ -> return Error Unauthorized
                         | Some _, Some _ -> return Error Forbidden
                         | _ -> return Error Unauthorized
-                    with
-                    | :? ArgumentException -> return Error Unauthorized
+                    with :? ArgumentException ->
+                        return Error Unauthorized
         }
 
     interface IDisposable with

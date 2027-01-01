@@ -9,9 +9,7 @@ module Errors =
 
     // Marker interface + compile-time constraint
     /// Represents i error discriminated union.
-    type IErrorDiscriminatedUnion =
-        interface
-        end
+    type IErrorDiscriminatedUnion = interface end
 
     /// Represents branch error.
     type BranchError =
@@ -529,33 +527,6 @@ module Errors =
             | Some error -> WorkItemError.getErrorMessage error
             | None -> String.Empty
 
-    /// Represents policy error.
-    type PolicyError =
-        | DuplicateCorrelationId
-        | FailedWhileApplyingEvent
-        | PolicySnapshotAlreadyExists
-        | PolicySnapshotDoesNotExist
-        | InvalidTargetBranchId
-        | InvalidPolicySnapshotId
-
-        interface IErrorDiscriminatedUnion
-
-        /// Maps each validation error case to the localized or literal message shown to callers.
-        static member getErrorMessage(policyError: PolicyError) : string =
-            match policyError with
-            | DuplicateCorrelationId -> "A command with this correlation ID has already been processed."
-            | FailedWhileApplyingEvent -> "An error occurred while processing the policy event."
-            | PolicySnapshotAlreadyExists -> "The policy snapshot already exists."
-            | PolicySnapshotDoesNotExist -> "The policy snapshot does not exist."
-            | InvalidTargetBranchId -> "The target branch ID is invalid."
-            | InvalidPolicySnapshotId -> "The policy snapshot ID is invalid."
-
-        /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
-        static member getErrorMessage(policyError: PolicyError option) : string =
-            match policyError with
-            | Some error -> PolicyError.getErrorMessage error
-            | None -> String.Empty
-
     /// Represents review error.
     type ReviewError =
         | DuplicateCorrelationId
@@ -565,7 +536,6 @@ module Errors =
         | InvalidPromotionSetId
         | InvalidFindingId
         | InvalidReferenceId
-        | InvalidPolicySnapshotId
         | InvalidResolutionState
 
         interface IErrorDiscriminatedUnion
@@ -580,7 +550,6 @@ module Errors =
             | InvalidPromotionSetId -> "The promotion set ID is invalid."
             | InvalidFindingId -> "The finding ID is invalid."
             | InvalidReferenceId -> "The reference ID is invalid."
-            | InvalidPolicySnapshotId -> "The policy snapshot ID is invalid."
             | InvalidResolutionState -> "The resolution state is invalid."
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
@@ -598,7 +567,6 @@ module Errors =
         | PromotionSetNotInQueue
         | InvalidTargetBranchId
         | InvalidPromotionSetId
-        | InvalidPolicySnapshotId
 
         interface IErrorDiscriminatedUnion
 
@@ -612,7 +580,6 @@ module Errors =
             | PromotionSetNotInQueue -> "The specified promotion set is not in the queue."
             | InvalidTargetBranchId -> "The target branch ID is invalid."
             | InvalidPromotionSetId -> "The promotion set ID is invalid."
-            | InvalidPolicySnapshotId -> "The policy snapshot ID is invalid."
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
         static member getErrorMessage(queueError: QueueError option) : string =
@@ -734,6 +701,7 @@ module Errors =
 
     /// Represents reminder error.
     type ReminderError =
+        | InvalidReminderDueFilter of filterName: string * value: string
         | InvalidReminderDuration
         | InvalidReminderTime
         | InvalidReminderType
@@ -746,6 +714,7 @@ module Errors =
         /// Maps each validation error case to the localized or literal message shown to callers.
         static member getErrorMessage(reminderError: ReminderError) : string =
             match reminderError with
+            | InvalidReminderDueFilter(filterName, value) -> $"Invalid {filterName} time: '{value}'. Use ISO8601 format, like 2026-12-26T10:15:05Z."
             | InvalidReminderDuration -> "Invalid reminder duration. Use formats like '+15m', '+1h', '+1d'."
             | InvalidReminderTime -> "Invalid reminder time. Use ISO8601 format."
             | InvalidReminderType -> "Invalid reminder type. Valid types: Maintenance, PhysicalDeletion, DeleteCachedState, DeleteZipFile."
@@ -774,7 +743,6 @@ module Errors =
         | :? StorageError as storageError -> StorageError.getErrorMessage storageError
         | :? TestError as testError -> TestError.getErrorMessage testError
         | :? WorkItemError as workItemError -> WorkItemError.getErrorMessage workItemError
-        | :? PolicyError as policyError -> PolicyError.getErrorMessage policyError
         | :? ReviewError as reviewError -> ReviewError.getErrorMessage reviewError
         | :? QueueError as queueError -> QueueError.getErrorMessage queueError
         | :? VersionHashError as versionHashError -> VersionHashError.getErrorMessage versionHashError

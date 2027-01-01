@@ -3,7 +3,6 @@ namespace Grace.SDK
 open Grace.SDK.Common
 open Grace.Shared.Parameters.Queue
 open Grace.Types.Queue
-open System.Threading.Tasks
 
 /// SDK entry point for target-branch promotion queue status and queue actions.
 type Queue() =

@@ -54,15 +54,7 @@ type StoredCosmosItem<'T>(document: 'T, etag: string) =
 type ThreeLevelContainerResponse() =
     inherit ContainerResponse()
 
-    override _.Resource =
-        ContainerProperties(
-            "actors",
-            [|
-                "/PartitionKey"
-                "/PartitionKey2"
-                "/PartitionKey3"
-            |]
-        )
+    override _.Resource = ContainerProperties("actors", [| "/PartitionKey"; "/PartitionKey2"; "/PartitionKey3" |])
 
 /// What the container does with the next write.
 type NextCosmosWrite =
@@ -110,8 +102,7 @@ type StoringCosmosContainer() =
         else
             let etag = $"{Guid.NewGuid()}"
             // Cosmos returns the document with its new ETag, and Orleans keeps that one.
-            (property "ETag" document)
-                .SetValue(document, etag)
+            (property "ETag" document).SetValue(document, etag)
 
             use stream = ActorTestHarness.cosmosSerializer.ToStream document
             use reader = new IO.StreamReader(stream)
@@ -136,13 +127,8 @@ type StoringCosmosContainer() =
         this.Write(document, partitionKey, null)
 
     override this.ReplaceItemAsync<'T>
-        (
-            document: 'T,
-            _id: string,
-            partitionKey: Nullable<PartitionKey>,
-            options: ItemRequestOptions,
-            _token: CancellationToken
-        ) =
+        (document: 'T, _id: string, partitionKey: Nullable<PartitionKey>, options: ItemRequestOptions, _token: CancellationToken)
+        =
         this.Write(document, partitionKey, options.IfMatchEtag)
 
 /// Refuses saves by the real permission, approval, review and validation actors in an in-process Orleans silo (#1674).
@@ -160,8 +146,8 @@ type RetireOnFailedSaveSiloTests() =
                 match! command () with
                 | Ok _ -> return Ok()
                 | Error error -> return Error error.Error
-            with
-            | ex -> return Error ex.Message
+            with ex ->
+                return Error ex.Message
         }
 
     /// Grants the "reader" role on `scope` to the user with this name.
@@ -214,11 +200,7 @@ type RetireOnFailedSaveSiloTests() =
         let saved () =
             silo.Storage.Stored<List<System.Text.Json.JsonElement>> grainId
             |> Option.map (
-                Seq.map (fun event ->
-                    event
-                        .GetProperty("Metadata")
-                        .GetProperty("CorrelationId")
-                        .GetString())
+                Seq.map (fun event -> event.GetProperty("Metadata").GetProperty("CorrelationId").GetString())
                 >> Seq.toList
             )
             |> Option.defaultValue []
@@ -232,7 +214,7 @@ type RetireOnFailedSaveSiloTests() =
     /// Asserts that the command succeeded.
     let assertSucceeded because (answer: Result<unit, string>) =
         match answer with
-        | Ok () -> ()
+        | Ok() -> ()
         | Error message -> Assert.Fail $"{because} It failed with: {message}"
 
     /// The path permission commands a name stands for.
@@ -244,10 +226,7 @@ type RetireOnFailedSaveSiloTests() =
         let grain = silo.GrainFactory.GetGrain<IRepositoryPermissionActor>(string id)
         let grainId = GrainExtensions.GetGrainId grain
 
-        let paths (permissions: PathPermission list) =
-            permissions
-            |> List.map (fun permission -> string permission.Path)
-            |> List.sort
+        let paths (permissions: PathPermission list) = permissions |> List.map (fun permission -> string permission.Path) |> List.sort
 
         {
             GrainId = grainId
@@ -266,8 +245,7 @@ type RetireOnFailedSaveSiloTests() =
         }
 
     /// A new actor of this kind, whose named commands each add one change.
-    let createCase (silo: InProcessSilo) kind =
-        let id = Guid.NewGuid()
+    let caseFor (silo: InProcessSilo) kind (id: Guid) =
 
         match kind with
         | "AccessControl" -> accessControl silo grant
@@ -275,19 +253,12 @@ type RetireOnFailedSaveSiloTests() =
         | "PromotionQueue" ->
             let grain = silo.GrainFactory.GetGrain<IPromotionQueueActor> id
 
-            eventActor
-                silo
-                grain
-                (fun name -> grain.Handle (PromotionQueueCommand.Initialize(id, Sha256Hash String.Empty)) (metadata name))
-                (fun () ->
-                    task {
-                        let! events = grain.GetEvents "read"
+            eventActor silo grain (fun name -> grain.Handle (PromotionQueueCommand.Initialize id) (metadata name)) (fun () ->
+                task {
+                    let! events = grain.GetEvents "read"
 
-                        return
-                            [
-                                for event in events -> event.Metadata.CorrelationId
-                            ]
-                    })
+                    return [ for event in events -> event.Metadata.CorrelationId ]
+                })
         | "ApprovalRequest" ->
             let grain = silo.GrainFactory.GetGrain<IApprovalRequestActor> id
             let policyId = Guid.NewGuid()
@@ -301,19 +272,15 @@ type RetireOnFailedSaveSiloTests() =
                     CreatedBy = UserId name
                 }
 
-            eventActor
-                silo
-                grain
-                (fun name -> grain.Create (request name) (metadata name))
-                (fun () ->
-                    task {
-                        let! history = grain.GetHistoryJson "read"
+            eventActor silo grain (fun name -> grain.Create (request name) (metadata name)) (fun () ->
+                task {
+                    let! history = grain.GetHistoryJson "read"
 
-                        return
-                            [
-                                for request in deserialize<ApprovalRequest array> history -> string request.CreatedBy
-                            ]
-                    })
+                    return
+                        [
+                            for request in deserialize<ApprovalRequest array> history -> string request.CreatedBy
+                        ]
+                })
         | "Review" ->
             let grain = silo.GrainFactory.GetGrain<IReviewActor> id
 
@@ -322,24 +289,16 @@ type RetireOnFailedSaveSiloTests() =
                     ReviewCheckpointId = id
                     PromotionSetId = None
                     ReviewedUpToReferenceId = ReferenceId.Empty
-                    PolicySnapshotId = Sha256Hash String.Empty
                     Reviewer = UserId name
                     Timestamp = Constants.DefaultTimestamp
                 }
 
-            eventActor
-                silo
-                grain
-                (fun name -> grain.Handle (ReviewCommand.AddCheckpoint(checkpoint name)) (metadata name))
-                (fun () ->
-                    task {
-                        let! checkpoints = grain.GetCheckpoints "read"
+            eventActor silo grain (fun name -> grain.Handle (ReviewCommand.AddCheckpoint(checkpoint name)) (metadata name)) (fun () ->
+                task {
+                    let! checkpoints = grain.GetCheckpoints "read"
 
-                        return
-                            [
-                                for checkpoint in checkpoints -> string checkpoint.Reviewer
-                            ]
-                    })
+                    return [ for checkpoint in checkpoints -> string checkpoint.Reviewer ]
+                })
         | "ValidationResult" ->
             let grain = silo.GrainFactory.GetGrain<IValidationResultActor> id
 
@@ -351,10 +310,7 @@ type RetireOnFailedSaveSiloTests() =
                     task {
                         let! events = grain.GetEvents "read"
 
-                        return
-                            [
-                                for event in events -> event.Metadata.CorrelationId
-                            ]
+                        return [ for event in events -> event.Metadata.CorrelationId ]
                     })
         | "ValidationSet" ->
             let grain = silo.GrainFactory.GetGrain<IValidationSetActor> id
@@ -367,12 +323,30 @@ type RetireOnFailedSaveSiloTests() =
                     task {
                         let! events = grain.GetEvents "read"
 
-                        return
-                            [
-                                for event in events -> event.Metadata.CorrelationId
-                            ]
+                        return [ for event in events -> event.Metadata.CorrelationId ]
                     })
         | other -> failwith $"Unknown actor {other}."
+
+    /// Start with an unused actor ID.
+    let createCase silo kind = caseFor silo kind (Guid.NewGuid())
+
+    /// Use Grace Server's storage registration with an in-memory container shared by the silos.
+    let configureStorage (container: StoringCosmosContainer) (silo: ISiloBuilder) =
+        let client =
+            { new CosmosClient() with
+                override _.GetContainer(_, _) = container
+            }
+
+        silo.Services.AddSingleton<IPartitionKeyProvider, Grace.Server.Orleans.GracePartitionKeyProvider>()
+        |> ignore
+
+        silo.AddGraceActorStorage(fun options ->
+            options.PartitionKeyLevelCount <- 3
+            options.ContainerName <- "actors"
+            options.DatabaseName <- "grace"
+            options.IsResourceCreationEnabled <- false
+            options.ConfigureCosmosClient(fun (_: IServiceProvider) -> ValueTask.FromResult client))
+        |> ignore
 
     /// Runs `body` with a silo whose actors also call each other through it.
     let withSilo (body: InProcessSilo -> Task<unit>) : Task =
@@ -385,7 +359,9 @@ type RetireOnFailedSaveSiloTests() =
     let refuseSaves (silo: InProcessSilo) (case: FailedSaveCase) =
         let refusing = ref true
 
-        let refuse grainId = if grainId = case.GrainId && refusing.Value then failwith "Save refused"
+        let refuse grainId =
+            if grainId = case.GrainId && refusing.Value then
+                failwith "Save refused"
 
         silo.Storage.BeforeWrite <- refuse
         silo.Storage.BeforeClear <- refuse
@@ -395,18 +371,112 @@ type RetireOnFailedSaveSiloTests() =
     let assertFailed because (answer: Result<unit, string>) =
         match answer with
         | Error message -> TestContext.Out.WriteLine $"{because}: {message}"
-        | Ok () -> Assert.Fail $"{because}: the command reported success."
+        | Ok() -> Assert.Fail $"{because}: the command reported success."
 
     /// Stores `events` for `grain`, and returns its ID, how to deliver a reminder to it, and how many events are stored.
     let prepareForDelete (silo: InProcessSilo) (grain: IGraceReminderWithGuidKey) (events: 'Event list) =
         let grainId = GrainExtensions.GetGrainId grain
         silo.Storage.Seed(grainId, List<'Event> events)
 
-        grainId,
-        (fun reminder -> grain.ReceiveReminderAsync reminder),
-        (fun () ->
-            silo.Storage.Stored<List<'Event>> grainId
-            |> Option.map Seq.length)
+        grainId, (fun reminder -> grain.ReceiveReminderAsync reminder), (fun () -> silo.Storage.Stored<List<'Event>> grainId |> Option.map Seq.length)
+
+    /// The caller on the second silo has no cached address for this actor. Check where both calls actually ran.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnotherSiloReloadsSavedEventsAfterAnUnacknowledgedWrite() =
+        task {
+            let container = StoringCosmosContainer()
+            let configure = configureStorage container
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            let previousIncoming = InProcessSilo.Incoming
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+            try
+                let timeout = TimeSpan.FromMinutes 2.0
+                use! first = InProcessSilo.Start(timeout, configure = configure)
+
+                do!
+                    ActorTestHarness.withActorContext first.GrainFactory (fun () ->
+                        task {
+                            // Raw grain factories keep the callers on separate silos. Supply the partition that ActorProxy normally sets.
+                            RequestContext.Set(nameof RepositoryId, Guid.NewGuid())
+                            let pending = ResizeArray<string * NextCosmosWrite * Guid * FailedSaveCase>()
+                            let calls = ConcurrentDictionary<GrainId, ConcurrentQueue<SiloAddress>>()
+
+                            InProcessSilo.Incoming <-
+                                Func<_, _>(fun context ->
+                                    match calls.TryGetValue context.TargetId with
+                                    | true, received -> received.Enqueue context.TargetContext.Address.SiloAddress
+                                    | _ -> ()
+
+                                    previousIncoming.Invoke context)
+
+                            for kind in [ "Review"; "ValidationResult"; "ValidationSet"; "ApprovalRequest" ] do
+                                for failure in [ RefuseOnce; LoseReplyOnce ] do
+                                    let id = Guid.NewGuid()
+                                    let writer = caseFor first kind id
+                                    calls[writer.GrainId] <- ConcurrentQueue()
+                                    let label = $"{kind} {failure}"
+                                    container.Next <- failure
+                                    let! failed = writer.Send "first"
+                                    assertFailed label failed
+                                    assertSame Save container.Next $"{label} must reach storage."
+                                    pending.Add((kind, failure, id, writer))
+
+                            // Observe retirement without requesting it. A new caller must not inherit an old routing entry.
+                            let management = first.GrainFactory.GetGrain<IManagementGrain> 0L
+                            let elapsed = Diagnostics.Stopwatch.StartNew()
+                            let mutable active = true
+
+                            while active do
+                                let! rows = management.GetDetailedGrainStatistics(null, [| first.Address |])
+                                active <- rows |> Array.exists (fun row -> calls.ContainsKey row.GrainId)
+
+                                if active then
+                                    if elapsed.Elapsed > TimeSpan.FromSeconds 15. then
+                                        Assert.Fail "The storage wrapper did not retire all failed activations."
+
+                                    do! Task.Delay 50
+
+                            use! second = InProcessSilo.Start(timeout, first, configure = configure)
+                            let addresses = [| first.Address; second.Address |]
+                            use ready = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+
+                            for silo in [ first; second ] do
+                                let cluster = silo.GrainFactory.GetGrain<IManagementGrain> 0L
+                                let mutable joined = false
+
+                                while not joined do
+                                    let! hosts = cluster.GetHosts true
+                                    joined <- HashSet(hosts.Keys).SetEquals addresses && silo.KnownSilos.SetEquals addresses
+
+                                    if not joined then
+                                        do! Task.Delay(50, ready.Token)
+
+                            for kind, failure, id, writer in pending do
+                                let label = $"{kind} {failure}"
+                                let reader = caseFor second kind id
+                                let! recovered = ColdGrainPlacement.onSilo second.Address reader.Read
+                                assertSame (List.ofArray addresses) (List.ofSeq calls[writer.GrainId]) $"{label} must reload on the other silo."
+                                let expected = if failure = RefuseOnce then [] else [ "first" ]
+                                assertSame expected recovered $"{label} must reflect the saved events."
+
+                                if failure = RefuseOnce then
+                                    let before = container.Writes
+                                    let! retry = writer.Send "first"
+                                    assertSucceeded $"{label} must accept the same CorrelationId." retry
+                                    assertSame (before + 1) container.Writes $"{label} must write once on retry."
+                                    let! saved = reader.Read()
+                                    assertSame [ "first" ] saved $"{label} must appear once after retry."
+                                elif kind = "Review" then
+                                    let! next = reader.Send "next"
+                                    assertSucceeded $"{label} must save with the reloaded ETag." next
+                                    let! saved = reader.Read()
+                                    assertSame [ "first"; "next" ] (List.sort saved) $"{label} must preserve both checkpoints."
+                        })
+            finally
+                InProcessSilo.Incoming <- previousIncoming
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+        }
 
     /// A command whose save was refused changes nothing. The same command, with the same CorrelationId, can then be saved.
     [<TestCase("AccessControl");
@@ -475,10 +545,18 @@ type RetireOnFailedSaveSiloTests() =
             task {
                 let case = createCase silo kind
                 let mutable reads = 0
-                silo.Storage.BeforeRead <- fun grainId -> if grainId = case.GrainId then reads <- reads + 1
+
+                silo.Storage.BeforeRead <-
+                    fun grainId ->
+                        if grainId = case.GrainId then
+                            reads <- reads + 1
+
                 let mutable losing = true
 
-                silo.Storage.AfterWrite <- fun grainId -> if grainId = case.GrainId && losing then failwith "Reply lost"
+                silo.Storage.AfterWrite <-
+                    fun grainId ->
+                        if grainId = case.GrainId && losing then
+                            failwith "Reply lost"
 
                 let! lost = case.Send "kept"
                 assertFailed "lost reply" lost
@@ -557,7 +635,12 @@ type RetireOnFailedSaveSiloTests() =
                 assertSame [ "bob" ] afterClear "A refused clear must leave the last permission."
 
                 refusing.Value <- false
-                silo.Storage.AfterClear <- fun grainId -> if grainId = removing.GrainId then failwith "Reply lost"
+
+                silo.Storage.AfterClear <-
+                    fun grainId ->
+                        if grainId = removing.GrainId then
+                            failwith "Reply lost"
+
                 let! lostClear = removing.Send "bob"
                 assertFailed "lost reply" lostClear
                 let! afterLostClear = removing.Read()
@@ -572,7 +655,7 @@ type RetireOnFailedSaveSiloTests() =
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.AReferenceErasedWithALostReplyIsGone() =
         let relationships =
-            ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "EnsureAbsentAsync" -> box (Task.FromResult ManifestContributionAccounting.ExactRelationshipWriteOutcome.Changed)
                 | "VerifyAsync" -> box (Task.FromResult ManifestContributionAccounting.ExactRelationshipPresence.Absent)
@@ -617,7 +700,12 @@ type RetireOnFailedSaveSiloTests() =
                             }
 
                         silo.Storage.Seed(grainId, List [ created ])
-                        silo.Storage.AfterClear <- fun clearing -> if clearing = grainId then failwith "Reply lost"
+
+                        silo.Storage.AfterClear <-
+                            fun clearing ->
+                                if clearing = grainId then
+                                    failwith "Reply lost"
+
                         let! lost = outcome (fun () -> grain.Handle Reference.ReferenceCommand.DeletePhysical (metadata "erase"))
                         assertFailed "lost reply" lost
                         let! exists = grain.Exists "read"
@@ -652,11 +740,7 @@ type RetireOnFailedSaveSiloTests() =
                 // Both calls need to be in the actor's queue before the save fails.
                 do! Task.Delay 1000
 
-                Assert.That(
-                    waitingRead.IsCompleted
-                    || waitingGrant.IsCompleted,
-                    Is.False
-                )
+                Assert.That(waitingRead.IsCompleted || waitingGrant.IsCompleted, Is.False)
 
                 release.Set()
 
@@ -690,10 +774,7 @@ type RetireOnFailedSaveSiloTests() =
                 let first = case.Send "grant-1"
                 Assert.That(saving.Wait(TimeSpan.FromSeconds 30.0), Is.True)
 
-                let waiting =
-                    [
-                        for index in 2..5 -> case.Send $"grant-{index}"
-                    ]
+                let waiting = [ for index in 2..5 -> case.Send $"grant-{index}" ]
 
                 let waitingRead = case.Read()
                 do! Task.Delay 1000
@@ -706,8 +787,8 @@ type RetireOnFailedSaveSiloTests() =
                 try
                     let! read = waitingRead.WaitAsync(TimeSpan.FromSeconds 30.0)
                     assertSame [] read "The waiting read must not see a refused grant."
-                with
-                | :? OrleansMessageRejectionException -> ()
+                with :? OrleansMessageRejectionException ->
+                    ()
 
                 refusing <- false
                 let! answered = case.Read()
@@ -732,7 +813,10 @@ type RetireOnFailedSaveSiloTests() =
                     let grainId = GrainExtensions.GetGrainId grain
                     let mutable refusing = true
 
-                    silo.Storage.BeforeWrite <- fun saving -> if saving = grainId && refusing then failwith "Save refused"
+                    silo.Storage.BeforeWrite <-
+                        fun saving ->
+                            if saving = grainId && refusing then
+                                failwith "Save refused"
 
                     let! refused = outcome (fun () -> grain.Handle (AccessControlCommand.ListAssignments None) (metadata "first"))
                     assertFailed "refused first administrator" refused
@@ -742,11 +826,7 @@ type RetireOnFailedSaveSiloTests() =
 
                     let stored = silo.Storage.Stored<AccessControlState> grainId
 
-                    assertSame
-                        (Some [ "ada" ])
-                        (stored
-                         |> Option.map (fun state -> holders state.Assignments))
-                        "The first administrator must be saved."
+                    assertSame (Some [ "ada" ]) (stored |> Option.map (fun state -> holders state.Assignments)) "The first administrator must be saved."
                 finally
                     Environment.SetEnvironmentVariable(name, previous)
             })
@@ -769,7 +849,10 @@ type RetireOnFailedSaveSiloTests() =
                             refuseNext <- false
                             failwith "Save refused"
 
-                silo.Storage.AfterWrite <- fun saving -> if saving = grainId then saved.TrySetResult() |> ignore
+                silo.Storage.AfterWrite <-
+                    fun saving ->
+                        if saving = grainId then
+                            saved.TrySetResult() |> ignore
 
                 do! grain.IndexBlock (String('a', 64)) [| chunk |] "hint"
 
@@ -787,29 +870,11 @@ type RetireOnFailedSaveSiloTests() =
         task {
             let container = StoringCosmosContainer()
 
-            let client =
-                { new CosmosClient() with
-                    override _.GetContainer(_, _) = container
-                }
-
             let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
             Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
 
-            /// Grace Server's own registration, with the client above.
-            let configure (silo: ISiloBuilder) =
-                silo.Services.AddSingleton<IPartitionKeyProvider, Grace.Server.Orleans.GracePartitionKeyProvider>()
-                |> ignore
-
-                silo.AddGraceActorStorage (fun options ->
-                    options.PartitionKeyLevelCount <- 3
-                    options.ContainerName <- "actors"
-                    options.DatabaseName <- "grace"
-                    options.IsResourceCreationEnabled <- false
-                    options.ConfigureCosmosClient(fun (_: IServiceProvider) -> ValueTask.FromResult client))
-                |> ignore
-
             try
-                use! silo = InProcessSilo.Start(TimeSpan.FromMinutes 2.0, configure = configure)
+                use! silo = InProcessSilo.Start(TimeSpan.FromMinutes 2.0, configure = configureStorage container)
 
                 do!
                     ActorTestHarness.withActorContext silo.GrainFactory (fun () ->
@@ -915,8 +980,15 @@ type RetireOnFailedSaveSiloTests() =
                 let before = stored ()
                 let mutable reminderId = Unchecked.defaultof<GrainId>
 
-                silo.Storage.AfterWrite <- fun saving -> if saving <> grainId then reminderId <- saving
-                silo.Storage.BeforeWrite <- fun saving -> if saving = grainId then failwith "Save refused"
+                silo.Storage.AfterWrite <-
+                    fun saving ->
+                        if saving <> grainId then
+                            reminderId <- saving
+
+                silo.Storage.BeforeWrite <-
+                    fun saving ->
+                        if saving = grainId then
+                            failwith "Save refused"
 
                 // The delete looks for child records in Cosmos. There are none.
                 Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -928,7 +1000,7 @@ type RetireOnFailedSaveSiloTests() =
                 | None -> Assert.Fail "The delete must have stored its reminder first."
                 | Some wrapper ->
                     match! deliver wrapper.Reminder with
-                    | Ok () -> ()
+                    | Ok() -> ()
                     | Error error -> Assert.Fail $"The reminder failed: {error.Error}"
 
                 assertSame before (stored ()) "The reminder of an unsaved delete must erase nothing."

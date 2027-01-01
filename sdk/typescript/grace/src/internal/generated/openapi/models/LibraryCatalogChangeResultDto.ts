@@ -57,7 +57,7 @@ export interface LibraryCatalogChangeResultDto {
      * @type {string}
      * @memberof LibraryCatalogChangeResultDto
      */
-    ReasonCode: string;
+    ReasonCode: string | null;
     /**
      *
      * @type {Date}

@@ -20,6 +20,8 @@ open Grace.Types.Webhooks
 open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Logging.Abstractions
 open System
 open System.Collections.Generic
 open System.Threading.Tasks
@@ -36,10 +38,7 @@ module PromotionSet =
         else
             let mutable parsed = Guid.Empty
 
-            if
-                Guid.TryParse(rawPromotionSetId, &parsed)
-                && parsed <> Guid.Empty
-            then
+            if Guid.TryParse(rawPromotionSetId, &parsed) && parsed <> Guid.Empty then
                 Ok parsed
             else
                 Error QueueError.InvalidPromotionSetId
@@ -70,8 +69,8 @@ module PromotionSet =
             let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
 
             match! evaluator.CheckAsync(principals, claims, operation, resource) with
-            | Decided (Allowed _) -> return true
-            | Decided (Denied _) -> return false
+            | Decided(Allowed _) -> return true
+            | Decided(Denied _) -> return false
             | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context operation resource ex
         }
 
@@ -82,9 +81,7 @@ module PromotionSet =
     /// Converts the authenticated request into caller facts for PromotionSet visibility checks.
     let private getVisibilityCallerAudience (context: HttpContext) (promotionSet: PromotionSetDto) =
         task {
-            let callerUserId =
-                PrincipalMapper.tryGetUserId context.User
-                |> Option.map UserId
+            let callerUserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId
 
             let! hasRepositoryAdministration = hasRepositoryAdministration context promotionSet.OwnerId promotionSet.OrganizationId promotionSet.RepositoryId
 
@@ -135,7 +132,7 @@ module PromotionSet =
             .enhance(nameof OrganizationId, graceIds.OrganizationId)
             .enhance(nameof RepositoryId, graceIds.RepositoryId)
             .enhance(nameof PromotionSetId, promotionSetId)
-            .enhance ("Path", context.Request.Path.Value)
+            .enhance("Path", context.Request.Path.Value)
         |> ignore
 
         graceReturnValue
@@ -149,8 +146,7 @@ module PromotionSet =
             | _, Some ResourceOwnership.ContributorOwned -> true
             | _ -> false
 
-        if asksForContributorOwnedWork
-           && not contributorOwnedWorkEnabled then
+        if asksForContributorOwnedWork && not contributorOwnedWorkEnabled then
             Some(BranchError.getErrorMessage BranchError.ContributorOwnedWorkIsNotEnabled)
         else
             Option.None
@@ -176,14 +172,14 @@ module PromotionSet =
         match visibility, ownership with
         | Error message, _
         | _, Error message -> Error message
-        | Ok (Some ResourceVisibility.Private), Ok (Some ResourceOwnership.RepositoryOwned) ->
+        | Ok(Some ResourceVisibility.Private), Ok(Some ResourceOwnership.RepositoryOwned) ->
             Error "Private PromotionSet visibility requires ContributorOwned ownership."
-        | Ok (Some ResourceVisibility.Public), Ok (Some ResourceOwnership.ContributorOwned) ->
+        | Ok(Some ResourceVisibility.Public), Ok(Some ResourceOwnership.ContributorOwned) ->
             Error "ContributorOwned PromotionSet ownership requires Private visibility."
-        | Ok (Some ResourceVisibility.Private), _ -> Ok(ResourceVisibility.Private, ResourceOwnership.ContributorOwned)
-        | _, Ok (Some ResourceOwnership.ContributorOwned) -> Ok(ResourceVisibility.Private, ResourceOwnership.ContributorOwned)
-        | Ok (Some ResourceVisibility.Public), _
-        | _, Ok (Some ResourceOwnership.RepositoryOwned)
+        | Ok(Some ResourceVisibility.Private), _ -> Ok(ResourceVisibility.Private, ResourceOwnership.ContributorOwned)
+        | _, Ok(Some ResourceOwnership.ContributorOwned) -> Ok(ResourceVisibility.Private, ResourceOwnership.ContributorOwned)
+        | Ok(Some ResourceVisibility.Public), _
+        | _, Ok(Some ResourceOwnership.RepositoryOwned)
         | Ok Option.None, Ok Option.None -> Ok(ResourceVisibility.Public, ResourceOwnership.RepositoryOwned)
 
     /// Implements approval scope from promotion set for the server request pipeline.
@@ -247,18 +243,12 @@ module PromotionSet =
             { baseSummary with
                 State = state
                 ApprovalPolicyId = Some policy.ApprovalPolicyId
-                ApprovalRequestId =
-                    request
-                    |> Option.map (fun approvalRequest -> approvalRequest.ApprovalRequestId)
+                ApprovalRequestId = request |> Option.map (fun approvalRequest -> approvalRequest.ApprovalRequestId)
                 RequiredResponder = Some policy.RequiredResponder
                 LastDecisionAt =
                     request
-                    |> Option.bind (fun approvalRequest ->
-                        approvalRequest.Decision
-                        |> Option.map (fun decision -> decision.DecidedAt))
-                ExpiresAt =
-                    request
-                    |> Option.bind (fun approvalRequest -> approvalRequest.ExpiresAt)
+                    |> Option.bind (fun approvalRequest -> approvalRequest.Decision |> Option.map (fun decision -> decision.DecidedAt))
+                ExpiresAt = request |> Option.bind (fun approvalRequest -> approvalRequest.ExpiresAt)
                 Reason = reason
             }
 
@@ -269,10 +259,7 @@ module PromotionSet =
         | Option.Some approvalRequest ->
             match approvalRequest.Status with
             | ApprovalRequestStatus.Pending
-            | ApprovalRequestStatus.Approved when
-                approvalRequest.ExpiresAt
-                |> Option.exists (fun expiresAt -> expiresAt <= now)
-                ->
+            | ApprovalRequestStatus.Approved when approvalRequest.ExpiresAt |> Option.exists (fun expiresAt -> expiresAt <= now) ->
                 policySummary PromotionSetApprovalState.Stale (Some "Approval request is expired.")
             | ApprovalRequestStatus.Pending -> policySummary PromotionSetApprovalState.Pending (Some "Approval is required before apply can continue.")
             | ApprovalRequestStatus.Approved -> policySummary PromotionSetApprovalState.Approved Option.None
@@ -304,11 +291,11 @@ module PromotionSet =
                 matchingApprovalPolicies promotionSet.OwnerId promotionSet.OrganizationId promotionSet.RepositoryId promotionSet.TargetBranchId
 
             match Grace.Actors.PromotionSet.selectApprovalPolicyOrInvalid promotionSet matchingPolicies with
-            | Error (Grace.Actors.PromotionSet.InvalidMatchingApprovalPolicy policy) -> return invalidPolicyApprovalSummary promotionSet policy
-            | Error (Grace.Actors.PromotionSet.MultipleMatchingApprovalPolicies _) -> return multiplePoliciesApprovalSummary promotionSet
+            | Error(Grace.Actors.PromotionSet.InvalidMatchingApprovalPolicy policy) -> return invalidPolicyApprovalSummary promotionSet policy
+            | Error(Grace.Actors.PromotionSet.MultipleMatchingApprovalPolicies _) -> return multiplePoliciesApprovalSummary promotionSet
             | Ok Option.None ->
                 return PromotionSetApprovalSummary.NotRequired promotionSet.PromotionSetId promotionSet.TargetBranchId promotionSet.StepsComputationAttempt
-            | Ok (Option.Some policy) ->
+            | Ok(Option.Some policy) ->
                 let scope = approvalScopeFromPromotionSet promotionSet policy
 
                 let requestTemplate =
@@ -362,9 +349,11 @@ module PromotionSet =
                 | Ok _ ->
                     let! branch = readBranch pointer.BranchId
 
-                    if branch.BranchId <> pointer.BranchId
-                       || branch.RepositoryId <> repositoryId
-                       || branch.DeletedAt.IsSome then
+                    if
+                        branch.BranchId <> pointer.BranchId
+                        || branch.RepositoryId <> repositoryId
+                        || branch.DeletedAt.IsSome
+                    then
                         accepted <- false
                     else
                         let! visible = BranchAudience.canObserveReferenceInBranch context branch promotion
@@ -396,7 +385,11 @@ module PromotionSet =
                 let! canHandle =
                     if requireObservable then
                         task {
-                            let! promotionSet = actorProxy.Get correlationId
+                            let! promotionSet =
+                                match command with
+                                | PromotionSetCommand.RecomputeStepsIfStale _
+                                | PromotionSetCommand.Apply _ -> actorProxy.GetForOperation()
+                                | _ -> actorProxy.Get correlationId
 
                             if promotionSet.PromotionSetId = PromotionSetId.Empty then
                                 return false
@@ -414,42 +407,42 @@ module PromotionSet =
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
                             .enhance(nameof PromotionSetId, promotionSetId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
                 else
                     match command with
-                    | PromotionSetCommand.CreatePromotionSet (createdPromotionSetId,
-                                                              ownerId,
-                                                              organizationId,
-                                                              repositoryId,
-                                                              targetBranchId,
-                                                              visibility,
-                                                              ownership,
-                                                              creatorUserId) ->
-                        metadata.Properties[ nameof PromotionSetId ] <- $"{createdPromotionSetId}"
-                        metadata.Properties[ nameof OwnerId ] <- $"{ownerId}"
-                        metadata.Properties[ nameof OrganizationId ] <- $"{organizationId}"
-                        metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
-                        metadata.Properties[ nameof BranchId ] <- $"{targetBranchId}"
-                        metadata.Properties[ "TargetBranchId" ] <- $"{targetBranchId}"
-                        metadata.Properties[ "Visibility" ] <- $"{visibility}"
-                        metadata.Properties[ "Ownership" ] <- $"{ownership}"
+                    | PromotionSetCommand.CreatePromotionSet(createdPromotionSetId,
+                                                             ownerId,
+                                                             organizationId,
+                                                             repositoryId,
+                                                             targetBranchId,
+                                                             visibility,
+                                                             ownership,
+                                                             creatorUserId) ->
+                        metadata.Properties[nameof PromotionSetId] <- $"{createdPromotionSetId}"
+                        metadata.Properties[nameof OwnerId] <- $"{ownerId}"
+                        metadata.Properties[nameof OrganizationId] <- $"{organizationId}"
+                        metadata.Properties[nameof RepositoryId] <- $"{repositoryId}"
+                        metadata.Properties[nameof BranchId] <- $"{targetBranchId}"
+                        metadata.Properties["TargetBranchId"] <- $"{targetBranchId}"
+                        metadata.Properties["Visibility"] <- $"{visibility}"
+                        metadata.Properties["Ownership"] <- $"{ownership}"
 
                         creatorUserId
-                        |> Option.iter (fun creator -> metadata.Properties[ "CreatorUserId" ] <- $"{creator}")
+                        |> Option.iter (fun creator -> metadata.Properties["CreatorUserId"] <- $"{creator}")
                     | _ -> ()
 
                     let! commandResult =
                         match command with
-                        | PromotionSetCommand.CreatePromotionSet (createdPromotionSetId,
-                                                                  ownerId,
-                                                                  organizationId,
-                                                                  repositoryId,
-                                                                  targetBranchId,
-                                                                  visibility,
-                                                                  ownership,
-                                                                  creatorUserId) ->
+                        | PromotionSetCommand.CreatePromotionSet(createdPromotionSetId,
+                                                                 ownerId,
+                                                                 organizationId,
+                                                                 repositoryId,
+                                                                 targetBranchId,
+                                                                 visibility,
+                                                                 ownership,
+                                                                 creatorUserId) ->
                             actorProxy.CreatePromotionSet(
                                 createdPromotionSetId,
                                 ownerId,
@@ -464,14 +457,10 @@ module PromotionSet =
                         | PromotionSetCommand.UpdateInputPromotions pointers ->
                             task {
                                 /// Read the stored Promotion in the request's Repository.
-                                let readReference id =
-                                    (Reference.CreateActorProxy id graceIds.RepositoryId correlationId)
-                                        .Get correlationId
+                                let readReference id = (Reference.CreateActorProxy id graceIds.RepositoryId correlationId).Get correlationId
 
                                 /// Read its Branch for the caller's audience check.
-                                let readBranch id =
-                                    (Branch.CreateActorProxy id graceIds.RepositoryId correlationId)
-                                        .Get correlationId
+                                let readBranch id = (Branch.CreateActorProxy id graceIds.RepositoryId correlationId).Get correlationId
 
                                 let! accepted = canSubmitInputPromotions context graceIds.RepositoryId readReference readBranch pointers
 
@@ -480,6 +469,8 @@ module PromotionSet =
                                 else
                                     return Error(GraceError.Create Grace.Actors.PromotionSet.InputPromotionNotFoundMessage correlationId)
                             }
+                        | PromotionSetCommand.RecomputeStepsIfStale reason -> actorProxy.Recompute reason metadata
+                        | PromotionSetCommand.Apply([], caller) -> actorProxy.Apply caller metadata
                         | _ -> actorProxy.Handle command metadata
 
                     match commandResult with
@@ -490,7 +481,7 @@ module PromotionSet =
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
                             .enhance(nameof PromotionSetId, promotionSetId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
                         |> ignore
 
                         return! context |> result200Ok graceReturnValue
@@ -501,14 +492,44 @@ module PromotionSet =
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
                             .enhance(nameof PromotionSetId, promotionSetId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
                         |> ignore
 
-                        return! context |> result400BadRequest graceError
+                        if graceError.Error = Grace.Actors.PromotionSet.OperationInProgress then
+                            return! context |> returnResult StatusCodes.Status409Conflict graceError
+                        else
+                            return! context |> result400BadRequest graceError
             else
                 let! validationError = validationResults |> getFirstError
                 let graceError = GraceError.Create (QueueError.getErrorMessage validationError) correlationId
                 return! context |> result400BadRequest graceError
+        }
+
+    /// Reports whether the receiving Branch has moved since these steps were computed. A failed check gives no answer, so
+    /// the PromotionSet can still be read and nobody is told that its steps are current.
+    let private tryReadStepsOutOfDate (promotionSet: PromotionSetDto) correlationId =
+        task {
+            try
+                return! Grace.Actors.PromotionSet.readStepsOutOfDate promotionSet correlationId
+            with ex ->
+                let loggerFactory =
+                    if isNull ApplicationContext.loggerFactory then
+                        NullLoggerFactory.Instance :> ILoggerFactory
+                    else
+                        ApplicationContext.loggerFactory
+
+                let log = loggerFactory.CreateLogger("PromotionSet.Server")
+
+                log.LogWarning(
+                    ex,
+                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not check whether the steps of PromotionSetId {PromotionSetId} are out of date.",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    correlationId,
+                    promotionSet.PromotionSetId
+                )
+
+                return Option.None
         }
 
     /// Coordinates process get processing for Grace Server.
@@ -520,16 +541,12 @@ module PromotionSet =
             let! promotionSet = actorProxy.Get correlationId
 
             if promotionSet.PromotionSetId = PromotionSetId.Empty then
-                return!
-                    context
-                    |> result200Ok (hiddenPromotionSetReturnValue correlationId)
+                return! context |> result200Ok (hiddenPromotionSetReturnValue correlationId)
             else
                 let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
 
                 if not isObservable then
-                    return!
-                        context
-                        |> result200Ok (hiddenPromotionSetReturnValue correlationId)
+                    return! context |> result200Ok (hiddenPromotionSetReturnValue correlationId)
                 else
                     let! inspection =
                         task {
@@ -551,16 +568,20 @@ module PromotionSet =
 
                                 if not allowed then
                                     return if summary then Ok Option.None else Error Option.None
-                                elif request.Offset < 0
-                                     || request.PageSize < 0
-                                     || request.PageSize > 1000
-                                     || (request.Offset > 0
-                                         && (request.PageSize = 0
-                                             || String.IsNullOrWhiteSpace request.BlockedCorrelationId
-                                             || not (String.IsNullOrEmpty request.Path))) then
+                                elif
+                                    request.Offset < 0
+                                    || request.PageSize < 0
+                                    || request.PageSize > 1000
+                                    || (request.Offset > 0
+                                        && (request.PageSize = 0
+                                            || String.IsNullOrWhiteSpace request.BlockedCorrelationId
+                                            || not (String.IsNullOrEmpty request.Path)))
+                                then
                                     return Error(Some "Invalid conflict page. Continuations require the blocked correlation ID and a page size from 1 to 1000.")
-                                elif promotionSet.Status <> PromotionSetStatus.Blocked
-                                     && String.IsNullOrEmpty request.BlockedCorrelationId then
+                                elif
+                                    promotionSet.Status <> PromotionSetStatus.Blocked
+                                    && String.IsNullOrEmpty request.BlockedCorrelationId
+                                then
                                     return Ok Option.None
                                 else
                                     let! page = actorProxy.InspectConflicts request correlationId
@@ -572,16 +593,11 @@ module PromotionSet =
                         }
 
                     match inspection with
-                    | Error Option.None ->
-                        return!
-                            context
-                            |> result200Ok (hiddenPromotionSetReturnValue correlationId)
-                    | Error (Some message) ->
-                        return!
-                            context
-                            |> result400BadRequest (GraceError.Create message correlationId)
+                    | Error Option.None -> return! context |> result200Ok (hiddenPromotionSetReturnValue correlationId)
+                    | Error(Some message) -> return! context |> result400BadRequest (GraceError.Create message correlationId)
                     | Ok page ->
                         let! approvalSummary = deriveApprovalSummary promotionSet correlationId
+                        let! stepsOutOfDate = tryReadStepsOutOfDate promotionSet correlationId
 
                         let graceReturnValue =
                             (GraceReturnValue.Create promotionSet correlationId)
@@ -591,15 +607,15 @@ module PromotionSet =
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                 .enhance(nameof PromotionSetId, promotionSetId)
                                 .enhance("ApprovalSummary", approvalSummary)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
 
-                        graceReturnValue.Properties.Remove "parameter:ConflictInspection"
-                        |> ignore
+                        graceReturnValue.Properties.Remove "parameter:ConflictInspection" |> ignore
 
                         page
-                        |> Option.iter (fun value ->
-                            graceReturnValue.enhance ("ConflictInspection", value)
-                            |> ignore)
+                        |> Option.iter (fun value -> graceReturnValue.enhance ("ConflictInspection", value) |> ignore)
+
+                        stepsOutOfDate
+                        |> Option.iter (fun value -> graceReturnValue.enhance ("StepsOutOfDate", value) |> ignore)
 
                         return! context |> result200Ok graceReturnValue
         }
@@ -631,19 +647,16 @@ module PromotionSet =
                     .enhance(nameof OrganizationId, graceIds.OrganizationId)
                     .enhance(nameof RepositoryId, graceIds.RepositoryId)
                     .enhance(nameof PromotionSetId, promotionSetId)
-                    .enhance ("Path", context.Request.Path.Value)
+                    .enhance("Path", context.Request.Path.Value)
 
             return! context |> result200Ok graceReturnValue
         }
 
     /// Returns the first conflict-resolution route error without exposing hidden PromotionSet state.
     let internal tryGetConflictResolutionPrecheckError (isObservable: bool) (currentPromotionSet: PromotionSetDto) (correlationId: CorrelationId) =
-        if currentPromotionSet.PromotionSetId = PromotionSetId.Empty
-           || not isObservable then
-            GraceError.Create "PromotionSet does not exist." correlationId
-            |> Option.Some
-        elif currentPromotionSet.Status
-             <> PromotionSetStatus.Blocked then
+        if currentPromotionSet.PromotionSetId = PromotionSetId.Empty || not isObservable then
+            GraceError.Create "PromotionSet does not exist." correlationId |> Option.Some
+        elif currentPromotionSet.Status <> PromotionSetStatus.Blocked then
             GraceError.Create "PromotionSet is not blocked for conflict resolution." correlationId
             |> Option.Some
         else
@@ -682,10 +695,8 @@ module PromotionSet =
                             return!
                                 context
                                 |> result400BadRequest (GraceError.Create errorMessage (getCorrelationId context))
-                        | Ok (visibility, ownership) ->
-                            let creatorUserId =
-                                PrincipalMapper.tryGetUserId context.User
-                                |> Option.map UserId
+                        | Ok(visibility, ownership) ->
+                            let creatorUserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId
 
                             let command =
                                 PromotionSetCommand.CreatePromotionSet(
@@ -730,7 +741,7 @@ module PromotionSet =
                 /// Implements validations for the server request pipeline.
                 let validations (_: GetPromotionSetParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let validationResults = validations parameters
@@ -761,7 +772,7 @@ module PromotionSet =
                 /// Implements validations for the server request pipeline.
                 let validations (_: GetPromotionSetEventsParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let validationResults = validations parameters
@@ -785,9 +796,7 @@ module PromotionSet =
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
-                let! parameters =
-                    context
-                    |> parse<UpdatePromotionSetInputPromotionsParameters>
+                let! parameters = context |> parse<UpdatePromotionSetInputPromotionsParameters>
 
                 parameters.OwnerId <- graceIds.OwnerIdString
                 parameters.OrganizationId <- graceIds.OrganizationIdString
@@ -800,10 +809,7 @@ module PromotionSet =
                     |]
 
                 match validatePromotionPointers parameters.PromotionPointers with
-                | Option.Some errorMessage ->
-                    return!
-                        context
-                        |> result400BadRequest (GraceError.Create errorMessage correlationId)
+                | Option.Some errorMessage -> return! context |> result400BadRequest (GraceError.Create errorMessage correlationId)
                 | Option.None ->
                     let promotionSetId = Guid.Parse(parameters.PromotionSetId)
                     let command = PromotionSetCommand.UpdateInputPromotions parameters.PromotionPointers
@@ -870,8 +876,8 @@ module PromotionSet =
                         else
                             return Error(GraceError.Create "Queue processor is not authorized for this Repository." correlationId)
                 | _ -> return Error(GraceError.Create "Queue processor is not bound." correlationId)
-            with
-            | _ -> return Error(GraceError.Create "Queue processor authorization is unavailable." correlationId)
+            with _ ->
+                return Error(GraceError.Create "Queue processor authorization is unavailable." correlationId)
         }
 
     /// Dispatch one selected head using ordinary Apply. A snapshot cannot exclude concurrent queue changes.
@@ -883,29 +889,30 @@ module PromotionSet =
             let! queueJson = queue.GetForRoute correlationId
             let snapshot = deserialize<Grace.Types.Queue.PromotionQueue> queueJson
 
-            if snapshot.TargetBranchId <> branchId
-               || snapshot.State
-                  <> Grace.Types.Queue.QueueState.Idle
-               || snapshot.RunningPromotionSetId.IsSome
-               || List.tryHead snapshot.PromotionSetIds
-                  <> Some promotionSetId then
+            if
+                snapshot.TargetBranchId <> branchId
+                || snapshot.State <> Grace.Types.Queue.QueueState.Idle
+                || snapshot.RunningPromotionSetId.IsSome
+                || List.tryHead snapshot.PromotionSetIds <> Some promotionSetId
+            then
                 return Error(GraceError.Create "PromotionSet is not the idle queue head." correlationId)
             else
                 let actor = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
                 let! dto = actor.Get correlationId
 
-                if dto.PromotionSetId <> promotionSetId
-                   || dto.RepositoryId <> repositoryId
-                   || dto.TargetBranchId <> branchId
-                   || dto.DeletedAt.IsSome
-                   || dto.Status <> PromotionSetStatus.Ready
-                   || dto.StepsComputationStatus
-                      <> StepsComputationStatus.Computed then
+                if
+                    dto.PromotionSetId <> promotionSetId
+                    || dto.RepositoryId <> repositoryId
+                    || dto.TargetBranchId <> branchId
+                    || dto.DeletedAt.IsSome
+                    || dto.Status <> PromotionSetStatus.Ready
+                    || dto.StepsComputationStatus <> StepsComputationStatus.Computed
+                then
                     return Error(GraceError.Create "Queued PromotionSet is not ready." correlationId)
                 else
                     match! queuePublisher (Scope.Repository(dto.OwnerId, dto.OrganizationId, dto.RepositoryId)) correlationId with
                     | Error error -> return Error error
-                    | Ok publisher -> return! actor.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New correlationId publisher)
+                    | Ok publisher -> return! actor.Apply Option.None (EventMetadata.New correlationId publisher)
         }
 
     /// Applies a promotion set.
@@ -927,9 +934,7 @@ module PromotionSet =
                 let promotionSetId = Guid.Parse(parameters.PromotionSetId)
 
                 // Event metadata names an identity without a name claim, such as a personal access token, "http".
-                let callerUserId =
-                    PrincipalMapper.tryGetUserId context.User
-                    |> Option.map UserId
+                let callerUserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId
 
                 let command = PromotionSetCommand.Apply([], callerUserId)
                 return! processCommand context parameters validations promotionSetId true command
@@ -942,9 +947,7 @@ module PromotionSet =
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
-                let! parameters =
-                    context
-                    |> parse<ResolvePromotionSetConflictsParameters>
+                let! parameters = context |> parse<ResolvePromotionSetConflictsParameters>
 
                 parameters.OwnerId <- graceIds.OwnerIdString
                 parameters.OrganizationId <- graceIds.OrganizationIdString
@@ -968,13 +971,7 @@ module PromotionSet =
                 else
                     let mutable stepId = Guid.Empty
 
-                    if
-                        not
-                            (
-                                Guid.TryParse(parameters.StepId, &stepId)
-                                && stepId <> Guid.Empty
-                            )
-                    then
+                    if not (Guid.TryParse(parameters.StepId, &stepId) && stepId <> Guid.Empty) then
                         return!
                             context
                             |> result400BadRequest (

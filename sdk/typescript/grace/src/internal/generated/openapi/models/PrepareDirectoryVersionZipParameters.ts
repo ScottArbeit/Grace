@@ -28,18 +28,6 @@ import {
  */
 export interface PrepareDirectoryVersionZipParameters {
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
-     * @memberof PrepareDirectoryVersionZipParameters
-     */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof PrepareDirectoryVersionZipParameters
-     */
-    Principal?: string;
-    /**
      *
      * @type {string}
      * @memberof PrepareDirectoryVersionZipParameters
@@ -57,6 +45,18 @@ export interface PrepareDirectoryVersionZipParameters {
      * @memberof PrepareDirectoryVersionZipParameters
      */
     CachePublicKey: P256PublicJwk;
+    /**
+     *
+     * @type {string}
+     * @memberof PrepareDirectoryVersionZipParameters
+     */
+    CorrelationId?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof PrepareDirectoryVersionZipParameters
+     */
+    Principal?: string;
 }
 
 /**
@@ -79,11 +79,11 @@ export function PrepareDirectoryVersionZipParametersFromJSONTyped(json: any, ign
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
         'RepositoryId': json['RepositoryId'],
         'DirectoryVersionId': json['DirectoryVersionId'],
         'CachePublicKey': P256PublicJwkFromJSON(json['CachePublicKey']),
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -98,10 +98,10 @@ export function PrepareDirectoryVersionZipParametersToJSONTyped(value?: PrepareD
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
         'RepositoryId': value['RepositoryId'],
         'DirectoryVersionId': value['DirectoryVersionId'],
         'CachePublicKey': P256PublicJwkToJSON(value['CachePublicKey']),
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }

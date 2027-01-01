@@ -10,6 +10,48 @@ open NUnit.Framework
 open System
 open System.Threading.Tasks
 
+/// Checks the two Repository ID lookups without starting a server or reading stored data.
+type RepositoryLookupTests() =
+
+    /// The caller supplies IDs. Only the separate Branch listing takes a result limit.
+    [<Test>]
+    member _.``lookup requests omit MaxCount and the Branch listing keeps it``() =
+        let ids = [| Guid.NewGuid() |]
+        let branches = Grace.Shared.Parameters.Repository.GetBranchesByBranchIdParameters(BranchIds = ids, IncludeDeleted = true)
+        let references = Grace.Shared.Parameters.Repository.GetReferencesByReferenceIdParameters(ReferenceIds = ids)
+        let listing = Grace.Shared.Parameters.Repository.GetBranchesParameters(MaxCount = 12)
+
+        Assert.That(serialize branches, Does.Not.Contain "MaxCount")
+        Assert.That(serialize references, Does.Not.Contain "MaxCount")
+        Assert.That(serialize listing, Does.Contain "MaxCount")
+
+    /// Repeated IDs count toward the limit and keep their positions in the query input.
+    [<TestCase(1)>]
+    [<TestCase(1000)>]
+    member _.``lookup keeps every listed ID in order``(count: int) =
+        let first, second = Guid.NewGuid(), Guid.NewGuid()
+        let ids = Array.init count (fun index -> if index = 1 then second else first)
+
+        match Repository.validateLookupIds ids Grace.Shared.Validation.Errors.RepositoryError.ReferenceIdsAreRequired with
+        | Ok accepted -> Assert.That(accepted, Is.EqualTo<Guid array>(ids))
+        | Error message -> Assert.Fail message
+
+    /// Repeated IDs count toward the limit, and the error tells the caller how many IDs to send.
+    [<Test>]
+    member _.``lookup rejects 1001 entries even when every ID is the same``() =
+        let ids = Array.create 1001 (Guid.NewGuid())
+
+        match Repository.validateLookupIds ids Grace.Shared.Validation.Errors.RepositoryError.BranchIdsAreRequired with
+        | Error message -> Assert.That(message, Is.EqualTo("Provide at most 1000 IDs per lookup."))
+        | Ok _ -> Assert.Fail "The lookup accepted 1001 repeated IDs."
+
+    /// A missing or empty list cannot reach a lookup.
+    [<Test>]
+    member _.``lookup requires a nonempty list``() =
+        for ids in [ null; Seq.empty<Guid> ] do
+            let result = Repository.validateLookupIds ids Grace.Shared.Validation.Errors.RepositoryError.BranchIdsAreRequired
+            Assert.That(Result.isError result, Is.True)
+
 /// Proves #1155 without hosting Grace: `POST /repository/get` answers from its one read of the Repository record, and
 /// a record that is gone, or recorded under another owner or organization, gets no answer from the record, so the route
 /// gives the not-found answer ValidateIds gives a missing repository (#1117), whatever the server's caches still say.
@@ -138,8 +180,7 @@ type RepositoryGetRecordCheck() =
             Assert.That(resolved, Is.EqualTo(Some scope.RepositoryId))
         }
 
-/// Proves that a request by name is answered only by a record created with that name, ignoring case: the test a cold
-/// by-name lookup applies to a repository's first event (#1155). A renamed repository keeps its created name's access.
+/// Checks the record selected by the name resolver against its current and created names.
 [<Parallelizable(ParallelScope.All)>]
 type RepositoryCreatedNameCheck() =
 
@@ -147,7 +188,14 @@ type RepositoryCreatedNameCheck() =
     let created (name: string) = Created(RepositoryName name, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
 
     /// Runs the check the Repository grain applies before answering a request by name.
-    let matches (events: RepositoryEventType list) (name: string) = Grace.Actors.Repository.createdWithName events name
+    let matches (events: RepositoryEventType list) (name: string) =
+        let metadata = EventMetadata.New "repository-name" "test"
+
+        let current =
+            events
+            |> List.fold (fun dto event -> RepositoryDto.UpdateDto { Event = event; Metadata = metadata } dto) RepositoryDto.Default
+
+        Grace.Actors.Repository.matchesName events current.RepositoryName name
 
     /// The created name answers.
     [<Test>]
@@ -160,28 +208,17 @@ type RepositoryCreatedNameCheck() =
     /// After a rename, the created (old) name still answers, as it does today through the cold lookup.
     [<Test>]
     member _.``a renamed repository still matches its created name``() =
-        Assert.That(
-            matches
-                [
-                    created "alpha-repo"
-                    NameSet(RepositoryName "beta-repo")
-                ]
-                "alpha-repo",
-            Is.True
-        )
+        Assert.That(matches [ created "alpha-repo"; NameSet(RepositoryName "beta-repo") ] "alpha-repo", Is.True)
 
-    /// After a rename, the current name doesn't answer by name, as it doesn't today through the cold lookup.
+    /// The current name also answers, including when the caller uses a different case.
     [<Test>]
-    member _.``a renamed repository does not match its current name``() =
-        Assert.That(
-            matches
-                [
-                    created "alpha-repo"
-                    NameSet(RepositoryName "beta-repo")
-                ]
-                "beta-repo",
-            Is.False
-        )
+    member _.``a renamed repository matches its current name``() =
+        Assert.That(matches [ created "alpha-repo"; NameSet(RepositoryName "beta-repo") ] "BETA-repo", Is.True)
+
+    /// Only the created and current names can answer after successive renames.
+    [<Test>]
+    member _.``a renamed repository does not match an intermediate name``() =
+        Assert.That(matches [ created "alpha-repo"; NameSet "beta-repo"; NameSet "gamma-repo" ] "beta-repo", Is.False)
 
     /// A repository that reuses an erased repository's ID under another name doesn't answer for the erased name.
     [<Test>]
@@ -191,15 +228,7 @@ type RepositoryCreatedNameCheck() =
     [<Test>]
     member _.``a record with no events does not match``() = Assert.That(matches [] "old-repo", Is.False)
 
-    /// Only the first event counts, as the cold lookup reads only `State[0]`.
+    /// A current name alone cannot establish that this record was created.
     [<Test>]
     member _.``a history that does not start with Created does not match``() =
-        Assert.That(
-            matches
-                [
-                    NameSet(RepositoryName "old-repo")
-                    created "old-repo"
-                ]
-                "old-repo",
-            Is.False
-        )
+        Assert.That(matches [ NameSet(RepositoryName "old-repo"); created "old-repo" ] "old-repo", Is.False)

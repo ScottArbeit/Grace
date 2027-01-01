@@ -207,6 +207,8 @@ module graceServer 'modules/container-app.bicep' = {
   }
 }
 
+output serviceBusRetryTopic string = serviceBus.outputs.retryTopicName
+output serviceBusRetrySubscription string = serviceBus.outputs.retrySubscriptionName
 output sqlConnectionString string = sql.outputs.entraConnectionString
 output containerRegistryLoginServer string = registry.outputs.loginServer
 output graceServerFqdn string = graceServer.outputs.fqdn

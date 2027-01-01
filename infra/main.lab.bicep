@@ -122,4 +122,6 @@ output cosmosContainerName string = cosmos.outputs.containerName
 output serviceBusNamespace string = serviceBus.outputs.namespaceName
 output serviceBusEventTopic string = serviceBus.outputs.eventTopicName
 output serviceBusEventSubscription string = serviceBus.outputs.eventSubscriptionName
+output serviceBusRetryTopic string = serviceBus.outputs.retryTopicName
+output serviceBusRetrySubscription string = serviceBus.outputs.retrySubscriptionName
 output sqlConnectionString string = sql.outputs.entraConnectionString
