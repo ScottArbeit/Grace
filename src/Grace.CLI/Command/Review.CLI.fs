@@ -350,11 +350,13 @@ module ReviewCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the checkpoint command from parsed options through validation, the SDK call, and result rendering.
-    let private checkpointHandler (parseResult: ParseResult) =
+    /// Confirms the PromotionSet and Reference only after the server accepts the checkpoint.
+    let internal checkpointHandler (send: Parameters.Review.ReviewCheckpointParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then
+                let showText = not (parseResult |> json) && not (parseResult |> silent)
+
+                if showText && (parseResult |> verbose) then
                     printParseResult parseResult
 
                 let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -385,7 +387,12 @@ module ReviewCommand =
                                 CorrelationId = graceIds.CorrelationId
                             )
 
-                        return! Review.Checkpoint(parameters)
+                        let! result = send parameters
+
+                        if showText && Result.isOk result then
+                            AnsiConsole.MarkupLine($"[green]Recorded checkpoint for PromotionSet {promotionSetId} through Reference {referenceId}.[/]")
+
+                        return result
             with ex ->
                 return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
@@ -397,13 +404,15 @@ module ReviewCommand =
         /// Runs the asynchronous checkpoint action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = checkpointHandler parseResult
+                let! result = checkpointHandler Review.Checkpoint parseResult
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the resolve handler command from parsed options through validation, the SDK call, and result rendering.
-    let private resolveHandlerImpl (parseResult: ParseResult) =
-        if parseResult |> verbose then
+    /// Validates the finding and sends the selected resolution once.
+    let private resolveHandlerImpl (send: Parameters.Review.ResolveFindingParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
+        let showText = not (json parseResult || silent parseResult)
+
+        if showText && verbose parseResult then
             printParseResult parseResult
 
         let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -453,13 +462,21 @@ module ReviewCommand =
                             CorrelationId = graceIds.CorrelationId
                         )
 
-                    Review.ResolveFinding(parameters)
+                    task {
+                        let! result = send parameters
+
+                        if showText && Result.isOk result then
+                            let decision = if approve then "approved" else "needs changes"
+                            AnsiConsole.MarkupLine($"[green]Finding {findingId} {decision}.[/]")
+
+                        return result
+                    }
 
     /// Routes the resolve command from parsed options through validation, the SDK call, and result rendering.
-    let private resolveHandler (parseResult: ParseResult) =
+    let internal resolveHandler send (parseResult: ParseResult) =
         task {
             try
-                return! resolveHandlerImpl parseResult
+                return! resolveHandlerImpl send parseResult
             with ex ->
                 return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
@@ -471,7 +488,7 @@ module ReviewCommand =
         /// Runs the asynchronous resolve action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = resolveHandler parseResult
+                let! result = resolveHandler Review.ResolveFinding parseResult
                 return result |> renderOutput parseResult
             }
 
