@@ -13,6 +13,22 @@ open System
 
 /// Exercises the same proposal selection before and after a report round trip without a silo.
 type SavedConflictProposalTests() =
+    /// The saved proposal is independent of both input blobs and of the disposable diff cache.
+    [<Test>]
+    member _.CompressedProposalRoundTrip() =
+        for text in [ ""; "λ\r\n  \n\u0000\uFEFF"; String.replicate 2000 "repeated text " ] do
+            let packed = Grace.Actors.PromotionSet.packProposal (ConflictProposal.Text text)
+            let json = Grace.Shared.Utilities.serialize packed
+
+            if text.Length > 1000 then
+                Assert.That(json.Length, Is.LessThan text.Length)
+
+            let read = Grace.Shared.Utilities.deserialize<Grace.Actors.PromotionSet.PackedProposal> json
+            Assert.That(Grace.Actors.PromotionSet.unpackProposal read, Is.EqualTo(ConflictProposal.Text text))
+
+        let deleted = Grace.Actors.PromotionSet.packProposal ConflictProposal.Delete
+        Assert.That(Grace.Actors.PromotionSet.unpackProposal deleted, Is.EqualTo ConflictProposal.Delete)
+
     /// Reports without a proposal still carry the original analysis and explanation.
     [<Test>]
     member _.MissingProposalDoesNotHideExplanation() =
@@ -631,8 +647,6 @@ type PromotionSetSerializationTests() =
       Category(ActorTestHarness.InProcessGrains);
       Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.FirstBlockedCalculation(scenario: string) =
-        let unreadableText = scenario = "mixed"
-
         let paths =
             match scenario with
             | "three"
@@ -880,16 +894,11 @@ type PromotionSetSerializationTests() =
                     let state = document.Activate().State
                     Assert.That(state.Count, Is.EqualTo(4))
                     Assert.That(state[3].Event, Is.EqualTo(PromotionSetEventType.Blocked(BinaryConflictRequiresManualOverride, Option.None)))
-                    Assert.That(reports, Is.EqualTo(if unreadableText then 0 else 1))
+                    // Saving a report no longer needs to download the input files.
+                    Assert.That(reports, Is.EqualTo 1)
 
-                    if unreadableText then
-                        let failures =
-                            warnings
-                            |> Seq.filter (fun warning -> warning.Contains("conflict report") && warning.Contains(string id))
-                            |> Seq.toArray
-
-                        Assert.That(failures.Length, Is.EqualTo(1), "Missing report preparation warning")
-                        Assert.That(failures[0], Does.Not.Contain("private."))
+                    for warning in warnings do
+                        Assert.That(warning, Does.Not.Contain("private."))
 
                     let details =
                         state[3].BlockedDetails
@@ -1075,7 +1084,7 @@ type PromotionSetSerializationTests() =
                                             stepId = details.StepId
                                             blockedCorrelationId = Some reportBlock
                                             inventory = Some nested.Value.Entries
-                                            conflicts = [ analysis ]
+                                            conflicts = [ Grace.Actors.PromotionSet.storeAnalysis analysis Option.None Option.None ]
                                         |}
                                 )
 
@@ -1089,7 +1098,7 @@ type PromotionSetSerializationTests() =
                         Assert.That(inventory.Head.Proposed, Is.EqualTo(Some true))
                         Assert.That({ inventory.Head with Proposed = Option.None; Accepted = Option.None }, Is.EqualTo nested.Value.Entries.Head)
                         let! selected, _, _ = read @"NESTED\PRIVATE.BIN" CancellationToken.None
-                        Assert.That(selected.Head.Analysis.Value.OriginalHunks.Head.OursContent, Is.EqualTo "ours")
+                        Assert.That(selected.Head.Analysis.Value.OriginalHunks, Is.Empty)
                         Assert.That(selected.Head.Analysis.Value.ProposedResolution.Value.ModelResolution, Is.EqualTo "proposal")
 
                         Assert.That(
