@@ -18,69 +18,83 @@ type RecursiveSizeSelectionTests() =
         dv.Directories.AddRange children
         dv
 
-    /// Check both roots of a shared subtree, overlapping prefixes and a miss.
-    [<TestCase("ABC", "", 2)>]
-    [<TestCase("", "DEF", 1)>]
-    [<TestCase("abc", "def", 1)>]
-    [<TestCase("abc", "999", 0)>]
-    [<TestCase("000", "", 0)>]
-    [<TestCase("3456", "", 1)>]
-    member _.SelectMatchingPaths(sha: string, blake: string, hits: int) =
+    /// A visible owner ends the Reference read immediately. A full locator also ends the hash scan.
+    [<TestCase("sha", 0, 1, 1)>]
+    [<TestCase("blake", 1, 1, 2)>]
+    [<TestCase("prefix", 0, 2, 2)>]
+    [<TestCase("hidden", 2, 0, 4)>]
+    [<TestCase("pairMiss", 0, 0, 0)>]
+    [<TestCase("miss", 0, 0, 0)>]
+    member _.FindsFirstEligibleOwner(mode: string, hidden: int, expected: int, checks: int) =
         task {
-            let first = node "abc1" "def1" []
-            let second = node "abc2" "bbb2" []
-            let shared = node "1234" "2345" [ first.DirectoryVersionId; second.DirectoryVersionId ]
-            let left = node "3456" "4567" [ shared.DirectoryVersionId ]
-            let right = node "5678" "6789" [ shared.DirectoryVersionId ]
-            let unrelated = node "7777" "8888" []
-            let tree = [| first; second; shared; left; right; unrelated |]
-            let visited = List<Guid>()
-            let work = DirectoryVersionReachabilityWork()
+            let sha = String.replicate 64 "a"
+            let blake = String.replicate 64 "b"
+            let first = node sha blake []
+            let second = node (sha.Substring(0, 63) + "c") (blake.Substring(0, 63) + "d") []
+            let full = mode = "sha" || mode = "blake"
+            let mutable pages = 0
+            let mutable inspected = 0
+            let mutable expansions = 0
+            let mutable queries = 0
 
-            /// Supply two pages with a repeated candidate.
-            let scan field (prefix: string) (visit: DirectoryVersion array -> Task<bool>) =
+            /// Simulate a repeated row and a continuation page.
+            let scan _ _ (visit: DirectoryVersion array -> Task<bool>) =
                 task {
-                    for page in [| [| first |]; tree |] do
-                        let rows =
-                            page
-                            |> Array.filter (fun dv ->
-                                let hash = if field = "Sha256Hash" then dv.Sha256Hash else dv.Blake3Hash
-                                hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    pages <- pages + 1
+                    let! stop = visit [| first; first |]
 
-                        let! stop = visit rows
-                        Assert.That(stop, Is.False)
+                    if not stop then
+                        pages <- pages + 1
+                        let! _ = visit [| second |]
+                        ()
                 }
 
-            /// Return every parent that contains a requested child.
-            let parents (ids: Guid array) =
-                visited.AddRange ids
+            /// A candidate with no eligible owner must exhaust its ancestors.
+            let parents _ =
+                expansions <- expansions + 1
+                Task.FromResult [||]
 
-                tree
-                |> Array.filter (fun dv -> dv.Directories |> Seq.exists (fun id -> Array.contains id ids))
-                |> Array.map _.DirectoryVersionId
-                |> Task.FromResult
+            /// Each candidate has two possible owners on the selected Branch.
+            let references (ids: Guid array) (visit: ReferenceDto array -> Task<bool>) =
+                task {
+                    queries <- queries + 1
 
-            /// Only the two roots and the unrelated tree have References.
-            let references ids =
-                [| left; right; unrelated |]
-                |> Array.filter (fun dv -> Array.contains dv.DirectoryVersionId ids)
-                |> Array.map (fun dv -> { ReferenceDto.Default with DirectoryId = dv.DirectoryVersionId })
-                |> Task.FromResult
+                    let rows =
+                        ids
+                        |> Array.collect (fun id -> Array.init 2 (fun _ -> { ReferenceDto.Default with DirectoryId = id; ReferenceId = Guid.NewGuid() }))
 
-            let! result = nestedHashReferences sha blake scan parents references work CancellationToken.None
+                    return! visit rows
+                }
 
-            let expected =
-                if hits = 0 then [||]
-                elif sha = "3456" then [| left.DirectoryVersionId |]
-                else [| left.DirectoryVersionId; right.DirectoryVersionId |]
+            /// Reject the requested number of owners before accepting one.
+            let accept _ _ =
+                inspected <- inspected + 1
+                Task.FromResult(hidden < 2 && inspected > hidden)
 
-            Assert.That(result |> Array.map _.DirectoryId, Is.EquivalentTo(expected))
-            Assert.That(visited.Count, Is.EqualTo(if hits = 0 || sha = "3456" then hits else hits + 3))
-            Assert.That(visited, Is.Unique)
-            Assert.That(work.DirectoryVersionsVisited, Is.EqualTo(visited.Count))
+            let s =
+                match mode with
+                | "sha" -> sha
+                | "blake" -> ""
+                | "miss" -> "fff"
+                | _ -> "aaa"
+
+            let b =
+                match mode with
+                | "blake" -> blake
+                | "pairMiss" -> "fff"
+                | "sha" -> "bbb"
+                | _ -> ""
+
+            let! result = nestedHashReferences s b scan parents references accept (DirectoryVersionReachabilityWork()) CancellationToken.None
+            Assert.That(result.Length, Is.EqualTo(expected))
+            Assert.That(result |> Array.map _.DirectoryId, Is.Unique)
+            Assert.That(inspected, Is.EqualTo(checks))
+            Assert.That(queries, Is.EqualTo(if checks = 0 then 0 else 1))
+            Assert.That(expansions, Is.EqualTo(if hidden = 2 then 2 else 0))
+            Assert.That(pages, Is.EqualTo(if full then 1 else 2))
         }
 
-    /// Every Save on one Branch contains the same nested match, including the last partial batch.
+    /// Only the last owning root qualifies, even when it falls in a partial batch.
     [<TestCase(32, 2)>]
     [<TestCase(33, 3)>]
     [<TestCase(65, 4)>]
@@ -123,22 +137,31 @@ type RecursiveSizeSelectionTests() =
                 |> Array.map _.DirectoryVersionId
                 |> Task.FromResult
 
-            /// Return the selected Branch's Saves for the requested roots.
-            let references ids =
+            /// Return the selected Branch's References for the requested roots.
+            let references ids visit =
                 referenceReads.Add ids
 
                 owners
                 |> Array.filter (fun row -> row.BranchId = branchId && Array.contains row.DirectoryId ids)
-                |> Task.FromResult
+                |> visit
 
-            let! result = nestedHashReferences "abc" "" scan parents references work CancellationToken.None
-            Assert.That(result |> Array.map _.ReferenceId, Is.EquivalentTo(owners |> Array.map _.ReferenceId))
+            let accept _ (row: ReferenceDto) = Task.FromResult(row.ReferenceId = owners[rootCount - 1].ReferenceId)
+            let! result = nestedHashReferences "abc" "" scan parents references accept work CancellationToken.None
+            Assert.That(result |> Array.map _.ReferenceId, Is.EqualTo([| owners[rootCount - 1].ReferenceId |]))
             Assert.That(hashReads, Is.EqualTo(1))
             Assert.That(work.DirectoryVersionsVisited, Is.EqualTo(rootCount + 1))
             let expectedIds = Array.append [| child.DirectoryVersionId |] (roots |> Array.map _.DirectoryVersionId)
 
+            Assert.That(parentReads.Count, Is.EqualTo(expectedQueries - 1))
+            Assert.That(referenceReads.Count, Is.EqualTo(expectedQueries))
+
             for reads in [ parentReads; referenceReads ] do
-                Assert.That(reads.Count, Is.EqualTo(expectedQueries))
+                let expectedIds =
+                    if obj.ReferenceEquals(reads, parentReads) then
+                        expectedIds[0 .. (expectedQueries - 2) * 32]
+                    else
+                        expectedIds
+
                 Assert.That(reads |> Seq.collect id |> Seq.toArray, Is.EquivalentTo(expectedIds))
 
                 for batch in reads do
@@ -168,11 +191,13 @@ type RecursiveSizeSelectionTests() =
                 Task.FromException<Guid array>(InvalidOperationException("read failed"))
 
         /// Return a Reference for the matching root.
-        let references _ = Task.FromResult [| { ReferenceDto.Default with DirectoryId = root.DirectoryVersionId } |]
+        let references _ visit = visit [| { ReferenceDto.Default with DirectoryId = root.DirectoryVersionId } |]
 
         task {
             try
-                let! _ = nestedHashReferences "abc1" "" scan parents references (DirectoryVersionReachabilityWork()) source.Token
+                let! _ =
+                    nestedHashReferences "abc1" "" scan parents references (fun _ _ -> Task.FromResult false) (DirectoryVersionReachabilityWork()) source.Token
+
                 Assert.Fail("The walk returned a partial result.")
             with
             | :? OperationCanceledException when cancel && source.IsCancellationRequested -> ()

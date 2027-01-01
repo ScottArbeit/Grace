@@ -1429,6 +1429,19 @@ type BranchReferenceListHandlerTests() =
         Assert.That(missingStatus, Is.EqualTo expectedStatus, missingBody)
         Assert.That(hiddenBody, Is.EqualTo missingBody)
 
+    /// A hidden match cannot contribute a size or make the only visible match ambiguous.
+    [<Test>]
+    member _.RecursiveSizeUsesVisibleMatches() =
+        let lookup = hashLookup "/branch/getRecursiveSize" BranchReferenceListHandlerChild.DecidedChecks
+        let status, body = lookup BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+        Assert.That(status, Is.EqualTo 200, body)
+        Assert.That(body, Does.Contain "4096")
+        let hiddenStatus, hidden = lookup BranchReferenceListHandlerChild.HiddenPrefix
+        let missingStatus, missing = lookup BranchReferenceListHandlerChild.MissingPrefix
+        Assert.That(hiddenStatus, Is.EqualTo 200, hidden)
+        Assert.That(missingStatus, Is.EqualTo 200, missing)
+        Assert.That(hidden, Is.EqualTo missing)
+
     /// A hidden Reference on the Branch whose root shares the prefix neither answers nor makes the prefix ambiguous.
     [<TestCase("/branch/getVersion")>]
     [<TestCase("/branch/listContents")>]

@@ -2283,34 +2283,124 @@ module Branch =
         directoryVersion.RelativePath = Constants.RootDirectoryPath
         || directoryVersion.RelativePath = "/"
 
-    /// Collect candidate References for every matching node and ancestor. A Reference can name a matching
-    /// root directly. Shared ancestors need only one read even when several prefixes or paths reach them.
+    /// Find one confirmed owner per distinct matching ID. Prefixes must still consider later candidates.
     let internal nestedHashReferences
-        sha256Hash
-        blake3Hash
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
         (scan: string -> string -> (Grace.Types.Common.DirectoryVersion array -> Task<bool>) -> Task<unit>)
         (parents: DirectoryVersionId array -> Task<DirectoryVersionId array>)
-        (references: DirectoryVersionId array -> Task<Reference.ReferenceDto array>)
+        (references: DirectoryVersionId array -> (Reference.ReferenceDto array -> Task<bool>) -> Task<bool>)
+        (accept: Grace.Types.Common.DirectoryVersion -> Reference.ReferenceDto -> Task<bool>)
         (work: DirectoryVersionReachabilityWork)
         (token: System.Threading.CancellationToken)
         =
         task {
-            let seen = HashSet<DirectoryVersionId>()
-            let pending = Queue<DirectoryVersionId>()
-            let candidates = List<Reference.ReferenceDto>()
+            let candidates = HashSet<DirectoryVersionId>()
+            let owners = List<Reference.ReferenceDto>()
+            let exact = (string sha256Hash).Length = 64 || (string blake3Hash).Length = 64
 
-            /// Queue each node once across hash pages and parent batches.
-            let enqueue id =
-                if seen.Add id then
-                    pending.Enqueue id
+            // Group direct root probes for prefixes, but never defer an exact candidate to a later page.
+            let waiting = ResizeArray<Grace.Types.Common.DirectoryVersion>()
 
-            /// Use the longer prefix for the query and check both on each returned node.
+            /// Match direct owners by ID. Above a single nested candidate, any ancestor in the batch can own it.
+            let probe
+                (batch: DirectoryVersionId array)
+                (unresolved: Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>)
+                (ancestorOf: DirectoryVersionId option)
+                =
+                task {
+                    token.ThrowIfCancellationRequested()
+                    work.DirectoryVersionsVisited <- work.DirectoryVersionsVisited + batch.Length
+
+                    /// Stop paging once every candidate in this query has an owner.
+                    let finished () =
+                        match ancestorOf with
+                        | None -> unresolved.Count = 0
+                        | Some id -> not (unresolved.ContainsKey id)
+
+                    /// Check each returned Reference at most once.
+                    let visitRows (rows: Reference.ReferenceDto array) =
+                        task {
+                            let mutable index = 0
+
+                            while not (finished ()) && index < rows.Length do
+                                token.ThrowIfCancellationRequested()
+                                let row = rows[index]
+                                let key = defaultArg ancestorOf row.DirectoryId
+
+                                match unresolved.TryGetValue key with
+                                | true, dv ->
+                                    let! eligible = accept dv row
+
+                                    if eligible then
+                                        owners.Add row
+                                        unresolved.Remove key |> ignore
+                                | _ -> ()
+
+                                index <- index + 1
+
+                            return finished ()
+                        }
+
+                    let! _ = references batch visitRows
+                    token.ThrowIfCancellationRequested()
+                }
+
+            /// Only expand candidates for which the direct query found no eligible Reference.
+            let flush () =
+                task {
+                    let unresolved = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
+
+                    for dv in waiting do
+                        unresolved.Add(dv.DirectoryVersionId, dv)
+
+                    waiting.Clear()
+                    do! probe (Array.ofSeq unresolved.Keys) unresolved None
+
+                    for dv in Array.ofSeq unresolved.Values do
+                        let seen = HashSet<DirectoryVersionId>()
+                        let pending = Queue<DirectoryVersionId>()
+                        seen.Add dv.DirectoryVersionId |> ignore
+                        let mutable batch = [| dv.DirectoryVersionId |]
+
+                        while unresolved.ContainsKey dv.DirectoryVersionId && batch.Length > 0 do
+                            token.ThrowIfCancellationRequested()
+                            let! next = parents batch
+
+                            for id in next do
+                                if seen.Add id then
+                                    pending.Enqueue id
+
+                            batch <- Array.init (min 32 pending.Count) (fun _ -> pending.Dequeue())
+
+                            if batch.Length > 0 then
+                                do! probe batch unresolved (Some dv.DirectoryVersionId)
+                }
+
+            /// A full hash can stop after the first confirmed owner. Prefixes still need every distinct candidate.
             let visit (page: Grace.Types.Common.DirectoryVersion array) =
-                for dv in page do
-                    if directoryVersionMatchesHashQuery sha256Hash blake3Hash dv then
-                        enqueue dv.DirectoryVersionId
+                task {
+                    let mutable index = 0
+                    let mutable stop = false
 
-                Task.FromResult false
+                    while not stop && index < page.Length do
+                        token.ThrowIfCancellationRequested()
+                        let dv = page[index]
+
+                        if
+                            directoryVersionMatchesHashQuery sha256Hash blake3Hash dv
+                            && candidates.Add dv.DirectoryVersionId
+                        then
+                            waiting.Add dv
+
+                            if exact || waiting.Count = 32 then
+                                do! flush ()
+                                stop <- exact && owners.Count > 0
+
+                        index <- index + 1
+
+                    return stop
+                }
 
             token.ThrowIfCancellationRequested()
 
@@ -2319,53 +2409,33 @@ module Branch =
             else
                 do! scan "Blake3Hash" blake3Hash visit
 
-            while pending.Count > 0 do
-                token.ThrowIfCancellationRequested()
-                let batch = Array.init (min 32 pending.Count) (fun _ -> pending.Dequeue())
-                work.DirectoryVersionsVisited <- work.DirectoryVersionsVisited + batch.Length
-                let! rows = references batch
-                candidates.AddRange rows
-                token.ThrowIfCancellationRequested()
-                let! next = parents batch
-                Array.iter enqueue next
+            token.ThrowIfCancellationRequested()
+
+            if waiting.Count > 0 then
+                do! flush ()
 
             token.ThrowIfCancellationRequested()
-            return candidates.ToArray()
+            return owners.ToArray()
         }
 
+
     /// Narrow the Branch's References before the usual visibility, recursive tree and owner checks.
-    let private getNestedHashReferences (context: HttpContext) (branch: BranchDto) sha blake =
+    let private getNestedHashReferences (context: HttpContext) (branch: BranchDto) sha blake accept =
         task {
             let work = DirectoryVersionReachabilityWork()
             let correlationId = getCorrelationId context
             let token = context.RequestAborted
 
-            /// Read all hash pages before walking the common ancestors.
+            /// Let the visitor end a full hash scan after confirming an owner.
             let scan field prefix visit = scanDirectoryVersionsByHashPrefix branch.RepositoryId field prefix visit work correlationId token
             /// Follow child IDs recorded in DirectoryVersion creation events.
             let parents ids = readParentDirectoryVersionIds branch.RepositoryId ids work correlationId token
 
-            /// Include deleted rows for the existing live Reference filter.
-            let references ids =
-                task {
-                    let rows = List<Reference.ReferenceDto>()
+            /// The caller applies the live Reference and audience checks before stopping the scan.
+            let references ids visit =
+                scanReferencesOnDirectoryVersions branch.RepositoryId ids (OnBranches [| branch.BranchId |]) visit work correlationId token
 
-                    let! _ =
-                        scanReferencesOnDirectoryVersions
-                            branch.RepositoryId
-                            ids
-                            (OnBranches [| branch.BranchId |])
-                            (fun page ->
-                                rows.AddRange page
-                                Task.FromResult false)
-                            work
-                            correlationId
-                            token
-
-                    return rows.ToArray()
-                }
-
-            let! rows = nestedHashReferences sha blake scan parents references work token
+            let! rows = nestedHashReferences sha blake scan parents references accept work token
 
             log.LogInformation(
                 "Recursive size candidates. CorrelationId: {CorrelationId}; Visited: {Visited}; HashPages: {HashPages}; HashRows: {HashRows}; ParentPages: {ParentPages}; ParentRows: {ParentRows}; ReferencePages: {ReferencePages}; ReferenceRows: {ReferenceRows}",
@@ -2385,7 +2455,7 @@ module Branch =
     /// Resolve the audience before narrowing either lookup. If a check is unavailable, inspect all References
     /// so the visibility filter encounters the same failure whenever it needs that check.
 
-    let private getReferencesForHashLookup (context: HttpContext) (branchDto: BranchDto) includeOnlyReferenceRoots sha256Hash blake3Hash =
+    let private getReferencesForHashLookup (context: HttpContext) (branchDto: BranchDto) includeOnlyReferenceRoots sha256Hash blake3Hash accept =
         task {
             let correlationId = getCorrelationId context
 
@@ -2405,12 +2475,15 @@ module Branch =
             elif includeOnlyReferenceRoots then
                 return! getReferencesByRootHashPrefix branchDto.RepositoryId branchDto.BranchId sha256Hash blake3Hash correlationId
             else
-                return! getNestedHashReferences context branchDto sha256Hash blake3Hash
+                let! _ = getNestedHashReferences context branchDto sha256Hash blake3Hash accept
+                // Confirmed nested matches were recorded while visiting each Reference.
+                return [||]
         }
 
     /// Resolves caller-supplied hash evidence only across directories owned by observable references in the requested branch.
     /// Also returns, for each match, the observable roots that contain it.
     let private resolveObservableDirectoryVersionByHash
+        (expired: HashSet<DirectoryVersionId>)
         (context: HttpContext)
         (branchDto: BranchDto)
         includeOnlyReferenceRoots
@@ -2419,13 +2492,6 @@ module Branch =
         =
         task {
             let correlationId = getCorrelationId context
-            let! branchReferences = getReferencesForHashLookup context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
-            let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
-
-            let rootDirectoryVersionIds =
-                visibleReferences
-                |> Array.map (fun referenceDto -> referenceDto.DirectoryId)
-                |> Array.distinct
 
             let matchesByDirectoryVersionId = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
 
@@ -2440,6 +2506,45 @@ module Branch =
                         owningRootIds[directoryVersionId] <- List()
 
                     owningRootIds[directoryVersionId].Add rootDirectoryVersionId
+
+            // A prefix can find several candidates in the same tree.
+            let listings = Dictionary<DirectoryVersionId, Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>>()
+
+            /// Confirm the candidate in the actual recursive listing before relying on the parent index.
+            let accept (candidate: Grace.Types.Common.DirectoryVersion) (row: Reference.ReferenceDto) =
+                task {
+                    let id = row.DirectoryId
+
+                    if row.BranchId <> branchDto.BranchId || expired.Contains id then
+                        return false
+                    else
+                        let! visible = filterVisibleReferenceWindowForBranch context branchDto 1 [| row |]
+
+                        if visible.Length = 0 then
+                            return false
+                        else
+                            if not (listings.ContainsKey id) then
+                                let actor = DirectoryVersion.CreateActorProxy id branchDto.RepositoryId correlationId
+                                let! listing = actor.GetRecursiveDirectoryVersions false correlationId
+                                let matches = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
+
+                                for dto in listing.Value do
+                                    if directoryVersionMatchesHashQuery sha256Hash blake3Hash dto.DirectoryVersion then
+                                        matches.TryAdd(dto.DirectoryVersion.DirectoryVersionId, dto.DirectoryVersion)
+                                        |> ignore
+
+                                listings.Add(id, matches)
+
+                            match listings[id].TryGetValue candidate.DirectoryVersionId with
+                            | true, dv ->
+                                addMatch id dv
+                                return true
+                            | _ -> return false
+                }
+
+            let! branchReferences = getReferencesForHashLookup context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash accept
+            let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
+            let rootDirectoryVersionIds = visibleReferences |> Array.map _.DirectoryId |> Array.distinct
 
             for rootDirectoryVersionId in rootDirectoryVersionIds do
                 let directoryActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryVersionId branchDto.RepositoryId correlationId
@@ -2505,17 +2610,32 @@ module Branch =
         task {
             let correlationId = getCorrelationId context
             let! branchDto = actorProxy.Get correlationId
-            let! resolution, owningRootIds = resolveObservableDirectoryVersionByHash context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
+            let expired = HashSet<DirectoryVersionId>()
 
-            match! restrict resolution with
-            | Services.UniqueMatch directoryVersion ->
-                let! owner = tryGetObservableOwner context branchDto owningRootIds[directoryVersion.DirectoryVersionId]
+            let mutable retry = true
+            let mutable result = None
 
-                return owner |> Option.map (fun referenceId -> directoryVersion, referenceId)
-            | Services.NoMatches -> return None
-            | Services.AmbiguousMatches _ ->
-                setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId
-                return None
+            while retry do
+                retry <- false
+                context.RequestAborted.ThrowIfCancellationRequested()
+
+                let! resolution, owningRootIds =
+                    resolveObservableDirectoryVersionByHash expired context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
+
+                match! restrict resolution with
+                | Services.UniqueMatch directoryVersion ->
+                    let roots = owningRootIds[directoryVersion.DirectoryVersionId]
+                    let! owner = tryGetObservableOwner context branchDto roots
+
+                    match owner with
+                    | Some id -> result <- Some(directoryVersion, id)
+                    | None ->
+                        // Only the first nested owner was selected. Retry without it if it expired during path checks.
+                        retry <- not includeOnlyReferenceRoots && roots.Count = 1 && expired.Add roots[0]
+                | Services.NoMatches -> ()
+                | Services.AmbiguousMatches _ -> setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId
+
+            return result
         }
 
     /// Checks that the parent Branch exists and that the caller can observe it. A parent outside the caller's audience
