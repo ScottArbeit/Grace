@@ -6525,6 +6525,86 @@ module WatchTests =
             |> Seq.toArray
             |> should equal [| first; second |])
 
+    /// A synchronous copy must not prevent the next file from reaching its copy step.
+    [<Test>]
+    let ``watch starts another copy while a synchronous copy waits`` () =
+        withTempRepo (fun root ->
+            let first = Path.Combine(root, "a.txt")
+            let second = Path.Combine(root, "b.txt")
+            use otherCopy = new ManualResetEventSlim(false)
+            let mutable overlapped = false
+
+            for path in [ first; second ] do
+                File.WriteAllText(path, "pending")
+                Watch.OnChanged(changedEvent path)
+
+            /// Model synchronous copy work before the first await, without locking any file.
+            let copy (path: FilePath) =
+                if $"{path}" = first then
+                    overlapped <- otherCopy.Wait(TimeSpan.FromSeconds(5.0))
+                else
+                    otherCopy.Set()
+
+                task {
+                    let! version = Services.createLocalFileVersion (FileInfo($"{path}"))
+                    return version |> Option.map (fun local -> local.ToFileVersion)
+                }
+
+            let accept (parameters: GetUploadMetadataForFilesParameters) = Task.FromResult(Ok(GraceReturnValue.Create parameters.FileVersions "copy-overlap"))
+
+            processPendingWatchWorkWithUploadForTest (
+                Watch.copyFileToObjectDirectoryAndUploadToStorageWithClients copy (fun _ -> Task.FromResult(None)) accept
+            )
+
+            overlapped |> should equal true
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal Array.empty<string>)
+
+    /// Resync must retire successful siblings before a copy failure can invalidate the attempt.
+    [<Test>]
+    let ``watch resync keeps successful siblings when a copy exhausts retries`` () =
+        withTempRepo (fun root ->
+            let first = Path.Combine(root, "a.txt")
+            let blocked = Path.Combine(root, "b.txt")
+            let last = Path.Combine(root, "c.txt")
+            let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let finished = ConcurrentQueue<string>()
+            let unreadable () = Task.FromException<unit>(IOException("synthetic copy unavailable"))
+            File.WriteAllText(blocked, "pending")
+            Watch.OnChanged(changedEvent blocked)
+
+            for _ in 1..2 do
+                processPendingWatchWorkWithUploadForTest (fun _ _ -> unreadable ())
+
+            for path in [ first; last ] do
+                File.WriteAllText(path, "pending")
+                Watch.OnChanged(changedEvent path)
+
+            Watch.requestGraceWatchExplicitResyncForWatchTests "retry retained files"
+
+            /// Release the earlier copy as the middle file reaches its retry limit.
+            let upload _ (path: FilePath) =
+                if $"{path}" = blocked then
+                    release.TrySetResult(()) |> ignore
+                    unreadable ()
+                else
+                    task {
+                        if $"{path}" = first then
+                            do! release.Task
+
+                        recordUploadedFileVersion $"{path}"
+                        finished.Enqueue($"{path}")
+                    }
+
+            processPendingWatchWorkWithUploadForTest upload
+            finished.ToArray() |> Array.sort |> should equal [| first; last |]
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal [| blocked |]
+
+            Watch.isGraceWatchResyncPendingForWatchTests () |> should equal true)
+
     /// Hold the first eight writes and check that the ninth waits for a free slot.
     [<Test>]
     let ``watch bounds concurrent pending uploads`` () =

@@ -8883,7 +8883,10 @@ module Watch =
             //logToConsole $"*In fileChanged for {fullPath}."
             let! copiedOrCachedFileVersion =
                 task {
-                    match! copyFileToObjectCache fullPath with
+                    // File.Copy and its retry policy can block before the first await. Keep them off the Watch loop.
+                    let copy = Task.Run<FileVersion option>(Func<Task<FileVersion option>>(fun () -> copyFileToObjectCache fullPath))
+
+                    match! copy with
                     | Some fileVersion -> return Some fileVersion
                     | None -> return! getCachedFileVersion fullPath
                 }
@@ -9071,6 +9074,15 @@ module Watch =
             let active = ResizeArray<string * Task<unit> * (Task<unit> -> unit)>()
             let deferred = HashSet<int64>()
             let slots = 8
+            let resyncFailures = ResizeArray<PendingFileWorkSnapshot * DateTime * string>()
+
+            /// Exhaustion can replace the resync attempt. Finish its other uploads before applying that transition.
+            let deferStabilization (pendingFile: PendingFileWorkSnapshot) now reason =
+                deferred.Add(pendingFile.Generation) |> ignore
+
+                match resyncAttempt with
+                | Some _ -> resyncFailures.Add((pendingFile, now, reason))
+                | None -> retryPendingFileStabilization pendingFile now reason
 
             /// Start eligible work and serialize completion handling in the timer loop.
             let startUpload (pendingFile: PendingFileWorkSnapshot) =
@@ -9107,8 +9119,7 @@ module Watch =
                         Path.IsPathRooted(pendingFile.FullPath)
                         && not (File.Exists(pendingFile.FullPath))
                     then
-                        deferred.Add(pendingFile.Generation) |> ignore
-                        retryPendingFileStabilization pendingFile now "the final path was absent"
+                        deferStabilization pendingFile now "the final path was absent"
                     else
                         // A newer generation can replace this file during the copy or between SDK writes.
                         let pendingUploadStillAllowed () =
@@ -9173,13 +9184,7 @@ module Watch =
                             | :? StableFileUploadFailureException as ex ->
                                 deferred.Add(pendingFile.Generation) |> ignore
                                 retryPendingFileUpload pendingFile now ex.Message
-                            | ex ->
-                                deferred.Add(pendingFile.Generation) |> ignore
-                                retryPendingFileStabilization pendingFile now ex.Message
-
-                                match resyncAttempt with
-                                | Some _ -> raise ex
-                                | None -> ()
+                            | ex -> deferStabilization pendingFile now ex.Message
 
                         logToAnsiConsole Colors.Verbose $"Stabilizing {pendingFile.FullPath}. filesToProcess.Count: {filesToProcess.Count}."
 
@@ -9269,6 +9274,14 @@ module Watch =
                         ()
 
                 raise ex
+
+            // Remaining queued files keep the caller from applying the resync scan.
+            if pendingFileBatchStatusApplicationStillTrusted resyncAttempt then
+                for pendingFile, now, reason in resyncFailures do
+                    let pair = KeyValuePair(pendingFile.FullPath, pendingFile)
+
+                    if (filesToProcess :> ICollection<KeyValuePair<string, PendingFileWorkSnapshot>>).Contains(pair) then
+                        retryPendingFileStabilization pendingFile now reason
 
             if
                 recordProcessedPaths
