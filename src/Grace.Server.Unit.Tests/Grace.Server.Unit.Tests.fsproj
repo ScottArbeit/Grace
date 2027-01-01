@@ -118,7 +118,7 @@
     <Compile Include="Services.LiveChildren.Tests.fs" />
     <Compile Include="NameCache.Server.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
-    <Compile Include="Policy.Validation.Derived.Tests.fs" />
+    <Compile Include="ValidationResult.Recording.Tests.fs" />
     <Compile Include="Evidence.Determinism.Tests.fs" />
     <Compile Include="ReviewNotes.Determinism.Tests.fs" />
     <Compile Include="AnnotationLineCore.Tests.fs" />
@@ -129,6 +129,7 @@
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Relationship.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="StoppedReferenceReplay.Tests.fs" />
     <Compile Include="ReferenceBinding.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
@@ -167,6 +168,7 @@
     <Compile Include="WebhookRules.Actor.Tests.fs" />
     <Compile Include="ValidationSet.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
+    <Compile Include="RequiredInputs.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />
     <Compile Include="ServerContract.Unit.Tests.fs" />
     <Compile Include="RepositoryGet.Server.Tests.fs" />

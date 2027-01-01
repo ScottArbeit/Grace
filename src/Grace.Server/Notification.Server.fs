@@ -7,7 +7,6 @@ open FSharp.Control
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
-open Grace.Server.DerivedComputation
 open Grace.Server.Security
 open Grace.Shared
 open Grace.Shared.Authorization
@@ -1110,7 +1109,10 @@ module Notification =
                 | _ -> ()
             | _ -> ()
 
-        /// Processes one Service Bus delivery through exactly one truthful settlement intent.
+        /// The receiving silo has closed Recompute admission. Allow the broker lock to expire without consuming retries immediately.
+        exception private RecomputeStopping
+
+        /// Process one delivery. A shutdown refusal leaves it unsettled for redelivery.
         let internal processGraceEventWith
             (dependencies: GraceEventSettlementDependencies)
             (metadata: GraceEventMessageMetadata)
@@ -1157,6 +1159,7 @@ module Notification =
                         }
 
                     match handlerError with
+                    | Some(:? RecomputeStopping) -> ()
                     | None ->
                         cancellationToken.ThrowIfCancellationRequested()
 
@@ -1277,6 +1280,7 @@ module Notification =
 
                         match! promotionSetActorProxy.Recompute (Some reason) metadata with
                         | Ok _ -> ()
+                        | Error error when error.Error = Grace.Actors.RecomputeCompletion.Stopping -> return raise RecomputeStopping
                         | Error graceError ->
                             log.LogWarning(
                                 "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to recompute PromotionSetId {PromotionSetId}: {GraceError}",
@@ -1286,7 +1290,7 @@ module Notification =
                                 promotionSetId,
                                 graceError
                             )
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while triggering recompute for PromotionSetId {PromotionSetId}.",
@@ -1319,7 +1323,7 @@ module Notification =
                         do! triggerPromotionSetRecompute repositoryId promotionSetId reason correlationId
 
                     return isPresent && outcome.IsSome && not isApplied
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while reading queued PromotionSetId {PromotionSetId}.",
@@ -1355,7 +1359,7 @@ module Notification =
                             let! isWaiting = recomputeQueuedPromotionSet repositoryId queuedPromotionSetIds[index] reason correlationId
                             foundWaiting <- isWaiting
                             index <- index + 1
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while scheduling queue recompute for target branch {BranchId}.",
@@ -1636,7 +1640,6 @@ module Notification =
                 | OwnerEvent _
                 | ReferenceEvent _
                 | RepositoryEvent _
-                | PolicyEvent _
                 | ApprovalRequestEvent _
                 | LibraryContentAvailableEvent _ -> NotPubliclyProjected
 
@@ -1649,7 +1652,6 @@ module Notification =
             | OwnerEvent event -> Some event.Metadata
             | ReferenceEvent event -> Some event.Metadata
             | RepositoryEvent event -> Some event.Metadata
-            | PolicyEvent event -> Some event.Metadata
             | QueueEvent event -> Some event.Metadata
             | PromotionSetEvent event -> Some event.Metadata
             | ReviewEvent event -> Some event.Metadata
@@ -1772,7 +1774,57 @@ module Notification =
                 | _ -> return None
             }
 
-        /// Implements emit validation requested events for the server request pipeline.
+        /// Request work for matching rules. Only a caller reporting the outcome can satisfy a required validation.
+        let internal requestValidations
+            (read: RepositoryId -> (ValidationSetDto -> bool) -> CorrelationId -> Task<ValidationSetDto list>)
+            (emit: AutomationEventEnvelope -> Task<unit>)
+            (sourceEnvelope: AutomationEventEnvelope)
+            (repositoryId, branchId: BranchId, branchName, promotionSetId: PromotionSetId option, stepsComputationAttempt: int option)
+            =
+            task {
+                let correlationId = sourceEnvelope.CorrelationId
+
+                /// Select rules matching both the event and the Branch before retaining a set.
+                let eligible (validationSet: ValidationSetDto) =
+                    validationSet.Rules
+                    |> List.exists (fun rule ->
+                        rule.EventTypes |> List.contains sourceEnvelope.EventType
+                        && matchesBranchGlob branchName rule.BranchNameGlob)
+
+                let! matchingValidationSets = read repositoryId eligible correlationId
+
+                for validationSet in matchingValidationSets do
+                    for validation in validationSet.Validations do
+                        match validation.ExecutionMode with
+                        | ValidationExecutionMode.AsyncCallback ->
+                            let payload =
+                                {|
+                                    validationSetId = validationSet.ValidationSetId
+                                    promotionSetId = promotionSetId
+                                    stepsComputationAttempt = stepsComputationAttempt
+                                    targetBranchId = branchId
+                                    targetBranchName = branchName
+                                    validationName = validation.Name
+                                    validationVersion = validation.Version
+                                    sourceEventType = sourceEnvelope.EventType
+                                |}
+
+                            let validationRequestedEnvelope =
+                                AutomationEventEnvelope.Create
+                                    AutomationEventType.ValidationRequested
+                                    (getCurrentInstant ())
+                                    correlationId
+                                    validationSet.OwnerId
+                                    validationSet.OrganizationId
+                                    validationSet.RepositoryId
+                                    $"{validationSet.ValidationSetId}"
+                                    (serialize payload)
+
+                            do! emit validationRequestedEnvelope
+
+            }
+
+        /// Resolve the Branch before requesting its validations.
         let private emitValidationRequestedEvents
             (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
             (sourceEnvelope: AutomationEventEnvelope)
@@ -1785,84 +1837,7 @@ module Notification =
 
                 match context with
                 | None -> ()
-                | Some(repositoryId, branchId, branchName, promotionSetId, stepsComputationAttempt) ->
-                    /// Select rules matching both the event and the Branch before retaining a set.
-                    let eligible (validationSet: ValidationSetDto) =
-                        validationSet.Rules
-                        |> List.exists (fun rule ->
-                            rule.EventTypes |> List.contains sourceEnvelope.EventType
-                            && matchesBranchGlob branchName rule.BranchNameGlob)
-
-                    let! matchingValidationSets = getValidationSets repositoryId eligible correlationId
-
-                    for validationSet in matchingValidationSets do
-                        for validation in validationSet.Validations do
-                            match validation.ExecutionMode with
-                            | ValidationExecutionMode.AsyncCallback ->
-                                let payload =
-                                    {|
-                                        validationSetId = validationSet.ValidationSetId
-                                        promotionSetId = promotionSetId
-                                        stepsComputationAttempt = stepsComputationAttempt
-                                        targetBranchId = branchId
-                                        targetBranchName = branchName
-                                        validationName = validation.Name
-                                        validationVersion = validation.Version
-                                        sourceEventType = sourceEnvelope.EventType
-                                    |}
-
-                                let validationRequestedEnvelope =
-                                    AutomationEventEnvelope.Create
-                                        AutomationEventType.ValidationRequested
-                                        (getCurrentInstant ())
-                                        correlationId
-                                        validationSet.OwnerId
-                                        validationSet.OrganizationId
-                                        validationSet.RepositoryId
-                                        $"{validationSet.ValidationSetId}"
-                                        (serialize payload)
-
-                                do! emitAutomationEvent hubContext validationRequestedEnvelope
-                            | ValidationExecutionMode.Synchronous ->
-                                let validationResultId = Guid.NewGuid()
-                                let validationResultActorProxy = ValidationResult.CreateActorProxy validationResultId repositoryId correlationId
-                                let metadata = EventMetadata.New correlationId GraceSystemUser
-                                metadata.Properties[nameof RepositoryId] <- $"{repositoryId}"
-                                metadata.Properties["ActorId"] <- $"{validationResultId}"
-
-                                let validationResultDto =
-                                    { ValidationResultDto.Default with
-                                        ValidationResultId = validationResultId
-                                        OwnerId = validationSet.OwnerId
-                                        OrganizationId = validationSet.OrganizationId
-                                        RepositoryId = repositoryId
-                                        ValidationSetId = Some validationSet.ValidationSetId
-                                        PromotionSetId = promotionSetId
-                                        StepsComputationAttempt = stepsComputationAttempt
-                                        ValidationName = validation.Name
-                                        ValidationVersion = validation.Version
-                                        Output =
-                                            {
-                                                Status = ValidationStatus.Pass
-                                                Summary = $"Synchronous validation '{validation.Name}' recorded automatically from {sourceEnvelope.EventType}."
-                                                ArtifactIds = []
-                                            }
-                                        OnBehalfOf = [ UserId GraceSystemUser ]
-                                        CreatedAt = getCurrentInstant ()
-                                    }
-
-                                match! validationResultActorProxy.Handle (ValidationResultCommand.Record validationResultDto) metadata with
-                                | Ok _ -> ()
-                                | Error graceError ->
-                                    log.LogWarning(
-                                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed recording synchronous validation result for ValidationSetId {ValidationSetId}. Error: {GraceError}",
-                                        getCurrentInstantExtended (),
-                                        getMachineName,
-                                        correlationId,
-                                        validationSet.ValidationSetId,
-                                        graceError
-                                    )
-
+                | Some branch -> do! requestValidations getValidationSets (emitAutomationEvent hubContext) sourceEnvelope branch
             }
 
         /// Reads a property the Branch recorded on one of its events.
@@ -2425,17 +2400,6 @@ module Notification =
 
                     logToConsole
                         $"Received RepositoryEvent: {getDiscriminatedUnionFullName repositoryEvent.Event} {Environment.NewLine}{repositoryEvent.Metadata}"
-                | PolicyEvent policyEvent ->
-                    let correlationId = policyEvent.Metadata.CorrelationId
-
-                    log.LogInformation(
-                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Received PolicyEvent notification.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        correlationId
-                    )
-
-                    do! DerivedComputation.handlePolicyEvent policyEvent
                 | WorkItemEvent workItemEvent ->
                     let correlationId = workItemEvent.Metadata.CorrelationId
 
@@ -2619,6 +2583,7 @@ module Notification =
                                             do! handleEventWithPublication publication graceEvent
                                         with
                                         | :? OperationCanceledException as ex -> return raise ex
+                                        | :? RecomputeStopping as ex -> return raise ex
                                         | ex ->
                                             subscriptionLog.LogError(
                                                 ex,

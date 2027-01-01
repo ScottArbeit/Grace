@@ -51,7 +51,7 @@ module BranchServerTestHelpers =
             Console.SetOut(originalOut)
             AnsiConsole.Console <- originalConsole
 
-    /// Runs one public Grace CLI command while capturing its machine-readable stdout contract.
+    /// Runs one public Grace CLI command while capturing its standard output.
     let runGraceCommandWithCapturedStdout args =
         use writer = new StringWriter()
         runGraceCommandWithWriter writer args
@@ -370,7 +370,6 @@ module BranchServerTestHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.BranchIds <- branchIds
-            parameters.MaxCount <- 100
             parameters.CorrelationId <- generateCorrelationId ()
 
             let! response = client.PostAsync("/repository/getBranchesByBranchId", createJsonContent parameters)
@@ -403,7 +402,6 @@ module BranchServerTestHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.BranchIds <- branchIds
-            parameters.MaxCount <- branchIds.Length
             parameters.CorrelationId <- generateCorrelationId ()
 
             let! response = Client.PostAsync("/repository/getBranchesByBranchId", createJsonContent parameters)
@@ -4490,6 +4488,67 @@ type BranchServer() =
                         Assert.That(invalidBody, Does.Not.Contain("System."))
                     })
         }
+
+    /// Start on the hosted Repository's main Branch, then create siblings from a Branch that cannot accept Promotions.
+    [<Test; NonParallelizable>]
+    member _.BranchCreateChoosesAndReportsTheStoredParent() =
+        BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+            task {
+                let repositoryId = repositoryIds[0]
+                let! main = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+                Assert.That(main.PromotionEnabled, Is.True)
+
+                let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+                let configuration = Current()
+                configuration.OwnerId <- main.OwnerId
+                configuration.OrganizationId <- main.OrganizationId
+                configuration.RepositoryId <- main.RepositoryId
+                configuration.BranchId <- main.BranchId
+                configuration.BranchName <- main.BranchName
+                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+
+                /// Read back the exact new Branch by ID so a successful exit and a message alone cannot pass.
+                let create options label =
+                    task {
+                        let id = Guid.NewGuid()
+                        let name = "Topic" + id.ToString("N").Substring(0, 12)
+
+                        let args =
+                            [|
+                                "branch"
+                                "create"
+                                "-b"
+                                name
+                                "--branch-id"
+                                string id
+                                "--output"
+                                "Normal"
+                            |]
+
+                        let code, output = BranchServerTestHelpers.runGraceCommandWithCapturedStdout (Array.append args options)
+                        Assert.That(code, Is.Zero, output)
+                        Assert.That(output, Does.Contain(label: string), output)
+                        let! created = BranchServerTestHelpers.waitForBranchAsync repositoryId (string id)
+                        Assert.That(created.BranchName, Is.EqualTo name)
+                        Assert.That(created.ParentBranchId, Is.EqualTo main.BranchId)
+                        resetConfiguration ()
+                        return created
+                    }
+
+                let! topic = create [||] main.BranchName
+                Assert.That(topic.PromotionEnabled, Is.False)
+                Assert.That(Current().BranchId, Is.EqualTo topic.BranchId)
+
+                for options, label in
+                    [
+                        [||], main.BranchName
+                        [| "--parent-branch-name"; main.BranchName |], main.BranchName
+                        [| "--parent-branch-id"; string main.BranchId |], string main.BranchId
+                    ] do
+                    let! _ = create (Array.append [| "--do-not-switch" |] options) label
+                    Assert.That(Current().BranchId, Is.EqualTo topic.BranchId)
+            })
 
     /// Init with or without the configured Repository name saves the working file and records status only after publication.
     [<Test; NonParallelizable>]

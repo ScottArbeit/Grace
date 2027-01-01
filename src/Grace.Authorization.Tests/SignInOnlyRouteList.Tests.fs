@@ -126,7 +126,6 @@ type SignInOnlyRouteListTests() =
             route "POST" "/authorize/show" Authenticated ownPermissions
             route "GET" "/authorize/list-roles" Authenticated ownPermissions
             route "POST" "/approval/request/_seedGenerated" Authenticated testSeed
-            route "POST" "/policy/_seedSnapshot" Authenticated testSeed
             route "GET" "/cache/artifact-grant-validation-key" AllowAnonymous publicKey
             route "POST" "/cache/redeemDirectoryVersionZipFill" AllowAnonymous cacheFillRedemption
             route "GET" "/libraries/content/%s" AllowAnonymous libraryContentLink
@@ -142,19 +141,7 @@ type SignInOnlyRouteListTests() =
         List.concat
             [
                 // #1253's table of routes not yet filed.
-                gaps
-                    "/repository"
-                    [
-                        "exists"
-                        "getBranches"
-                        "getBranchesByBranchId"
-                        "isEmpty"
-                        "setAllowsLargeFiles"
-                        "setDefaultServerApiVersion"
-                        "setConflictResolutionPolicy"
-                        "setName"
-                        "setRecordSaves"
-                    ]
+                gaps "/repository" [ "setDefaultServerApiVersion"; "setRecordSaves" ]
                 gaps
                     "/promotion-set"
                     [
@@ -162,6 +149,8 @@ type SignInOnlyRouteListTests() =
                         "get-events"
                         "update-input-promotions"
                         "recompute"
+                        "recompute-status"
+                        "restart-recompute"
                         "apply"
                         "%O/resolve-conflicts"
                         "delete"
@@ -184,7 +173,6 @@ type SignInOnlyRouteListTests() =
                 gaps "/queue" [ "status"; "enqueue"; "pause"; "resume"; "dequeue" ]
                 gaps "/validation-set" [ "get"; "update"; "delete" ]
                 gaps "/reminder" [ "list"; "get"; "delete"; "updateTime"; "reschedule" ]
-                gaps "/policy" [ "current"; "acknowledge" ]
             ]
 
     /// The complete sign-in-only list.

@@ -1826,7 +1826,7 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
     foreach ($auditField in @('CreatedBy', 'UpdatedAt', 'DeletedAt')) {
         Assert-OperationTextMatches `
             ([pscustomobject]@{ OperationText = $branchComponentsText }) `
-            "(?s)ReferenceDefaultSentinel:\s*.*?${auditField}:\s*.*?nullable:\s*true\s*.*?minLength:\s*1\s*.*?pattern:\s*'\^\$'" `
+            "(?s)ReferenceDefaultSentinel:\s*.*?${auditField}:\s*.*?type:\s*\[string, 'null'\]\s*minLength:\s*1\s*.*?pattern:\s*'\^\$'" `
             "ReferenceDefaultSentinel.${auditField} must admit only the null audit value from ReferenceDto.Default."
     }
 
@@ -1977,18 +1977,26 @@ function Test-OpenApiSharedContractDetails {
         Add-Pass 'SHA-256 directory lookup results leave the raw DirectoryVersion RecursiveSize field optional.'
     }
 
-    foreach ($requiredSchemaProof in @(
-            [pscustomobject]@{ Text = $sharedText; Schema = 'FileVersion'; Properties = @('RelativePath', 'Sha256Hash', 'Blake3Hash', 'ContentReference') },
-            [pscustomobject]@{ Text = $sharedText; Schema = 'DirectoryVersion'; Properties = @('DirectoryVersionId', 'Sha256Hash', 'Blake3Hash', 'HashesValidated') },
-            [pscustomobject]@{ Text = $directoryComponentsText; Schema = 'DirectoryVersionHashLookupResult'; Properties = @('DirectoryVersionId', 'Sha256Hash', 'Blake3Hash', 'HashesValidated') },
-            [pscustomobject]@{ Text = $branchComponentsText; Schema = 'ReferenceApiDto'; Properties = @('ReferenceId', 'DirectoryId', 'Sha256Hash', 'Blake3Hash') },
-            [pscustomobject]@{ Text = $dtoComponentsText; Schema = 'ReferenceDto'; Properties = @('ReferenceId', 'DirectoryId', 'Sha256Hash', 'Blake3Hash') }
+    # Read each model's own required list. A zero DirectoryVersion.Size is always sent, unlike a zero FileVersion.Size.
+    foreach ($model in @(
+            @{ Text = $sharedText; Schema = 'FileVersion'; Required = @('RelativePath', 'Sha256Hash', 'Blake3Hash', 'ContentReference'); Defaults = @{ IsBinary = 'false'; Size = '0' } },
+            @{ Text = $sharedText; Schema = 'DirectoryVersion'; Required = @('DirectoryVersionId', 'Sha256Hash', 'Blake3Hash', 'Size'); Defaults = @{ HashesValidated = 'false' } },
+            @{ Text = $directoryComponentsText; Schema = 'DirectoryVersionHashLookupResult'; Required = @('DirectoryVersionId', 'Sha256Hash', 'Blake3Hash', 'Size'); Defaults = @{ HashesValidated = 'false' } },
+            @{ Text = $branchComponentsText; Schema = 'ReferenceApiDto'; Required = @('ReferenceId', 'DirectoryId', 'Sha256Hash', 'Blake3Hash'); Defaults = @{} },
+            @{ Text = $dtoComponentsText; Schema = 'ReferenceDto'; Required = @('ReferenceId', 'DirectoryId', 'Sha256Hash', 'Blake3Hash'); Defaults = @{} }
         )) {
-        foreach ($property in $requiredSchemaProof.Properties) {
-            Assert-OperationTextMatches `
-                ([pscustomobject]@{ OperationText = $requiredSchemaProof.Text }) `
-                "(?s)$($requiredSchemaProof.Schema):\s*.*?required:\s*(?:\[[^\]]*\b$property\b[^\]]*\]|(?:\s*-\s+\w+)*\s*-\s+$property\b)" `
-                "$($requiredSchemaProof.Schema).$property must be required in the public OpenAPI schema."
+        $block = (Get-OpenApiNamedBlock $model.Text $model.Schema).Text
+        $required = [regex]::Match($block, '(?m)^ +required: *(?:\[[^\]]*\]|(?:\r?\n +- \w+)+)').Value
+        foreach ($field in $model.Required) {
+            if ($required -cnotmatch "\b$field\b") {
+                Add-Failure "$($model.Schema).$field must be required in the public OpenAPI schema."
+            }
+        }
+        foreach ($field in $model.Defaults.Keys) {
+            $property = (Get-OpenApiSchemaPropertyBlock $model.Text $model.Schema $field).Lines -join "`n"
+            if ($required -cmatch "\b$field\b" -or $property -cnotmatch "(?m)^ +default: $($model.Defaults[$field])\s*$") {
+                Add-Failure "$($model.Schema).$field must allow omission and describe its default."
+            }
         }
     }
 

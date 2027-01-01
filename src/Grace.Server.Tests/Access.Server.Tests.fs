@@ -1775,6 +1775,293 @@ type EndpointAuthorizationTests() =
             )
         }
 
+    /// Exercises the CLI and SDK as users who have only the Repository role needed for each operation.
+    [<Test; NonParallelizable>]
+    member _.RepositoryReaderAndAdminCanUseCliAndSdk() =
+        task {
+            let id = string (Guid.NewGuid())
+
+            let create =
+                Parameters.Repository.CreateRepositoryParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = id,
+                    RepositoryName = $"Repo{Guid.NewGuid():N}"
+                )
+
+            use! created = Client.PostAsync("/repository/create", createJsonContent create)
+            created.EnsureSuccessStatusCode() |> ignore
+            let! result = deserializeContent<GraceReturnValue<string>> created
+            let branchId = Common.requireGuidProperty (nameof BranchId) result.Properties[nameof BranchId]
+            let! branch = BranchServerTestHelpers.waitForBranchAsync id (string branchId)
+
+            /// Give each role its own user and temporary CLI configuration.
+            let asRole role action =
+                task {
+                    let user = string (Guid.NewGuid())
+                    use! granted = grantRoleAsync Client "repo" ownerId organizationId id "" user role
+                    granted.EnsureSuccessStatusCode() |> ignore
+                    use caller = createClientWithUserId user
+                    let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"repo-{user}", CorrelationId = generateCorrelationId ())
+                    use! issued = caller.PostAsync("/authenticate/token/create", createJsonContent request)
+                    issued.EnsureSuccessStatusCode() |> ignore
+                    let! credentials = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> issued
+
+                    return!
+                        BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                            let token = credentials.ReturnValue.Token
+                            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+                            Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some token })
+                            let config = Current()
+                            config.OwnerId <- Guid.Parse ownerId
+                            config.OrganizationId <- Guid.Parse organizationId
+                            config.RepositoryId <- Guid.Parse id
+                            config.BranchId <- branch.BranchId
+                            config.BranchName <- string branch.BranchName
+                            saveConfigFile (Path.Combine(config.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) config
+                            action ())
+                }
+
+            /// Run the public command, which calls the corresponding F# SDK method.
+            let run arguments =
+                let code, output = BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "repository"; yield! arguments; "--output"; "Json" |]
+                Assert.That(code, Is.Zero, output)
+                output
+
+            /// Require a successful SDK response before inspecting its value.
+            let value (response: GraceResult<'T>) =
+                match response with
+                | Ok success -> success.ReturnValue
+                | Error error -> failwith error.Error
+
+            let! original =
+                asRole "RepositoryReader" (fun () ->
+                    task {
+                        // The F# SDK has no Repository.Exists method.
+                        let! exists =
+                            Grace.SDK.Common.postServer<Parameters.Repository.RepositoryParameters, bool>(
+                                createRepositoryGetParameters id,
+                                "repository/exists"
+                            )
+
+                        Assert.That(value exists, Is.True)
+
+                        let! empty =
+                            Grace.SDK.Repository.IsEmpty(
+                                Parameters.Repository.IsEmptyParameters(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = id)
+                            )
+
+                        Assert.That(value empty, Is.True)
+                        use listed = Text.Json.JsonDocument.Parse(run [ "get-branches" ])
+                        let branches = deserialize<BranchDto array>(listed.RootElement.GetProperty("ReturnValue").GetRawText())
+                        Assert.That(branches |> Array.map _.BranchId, Is.EqualTo [| branch.BranchId |])
+
+                        let! selected =
+                            Grace.SDK.Repository.GetBranchesByBranchId(
+                                Parameters.Repository.GetBranchesByBranchIdParameters(
+                                    OwnerId = ownerId,
+                                    OrganizationId = organizationId,
+                                    RepositoryId = id,
+                                    BranchIds = [| branch.BranchId |]
+                                )
+                            )
+
+                        Assert.That(value selected |> Seq.map _.BranchId |> Seq.toArray, Is.EqualTo [| branch.BranchId |])
+                        let! before = Grace.SDK.Repository.Get(createRepositoryGetParameters id)
+                        return value before
+                    })
+
+            let newName = $"Renamed{Guid.NewGuid():N}"
+
+            do!
+                asRole "RepositoryAdmin" (fun () ->
+                    task {
+                        run
+                            [
+                                "set-allows-large-files"
+                                "--allows-large-files"
+                                if original.AllowsLargeFiles then "false" else "true"
+                            ]
+                        |> ignore
+
+                        run
+                            [
+                                "set-conflict-resolution-policy"
+                                "--conflict-resolution-policy"
+                                "ConflictsAllowed"
+                                "--confidence-threshold"
+                                "0.25"
+                            ]
+                        |> ignore
+
+                        run [ "set-name"; "--new-name"; newName ] |> ignore
+                        let! after = Grace.SDK.Repository.Get(createRepositoryGetParameters id)
+                        let changed = value after
+                        Assert.That(string changed.RepositoryName, Is.EqualTo newName)
+                        Assert.That(changed.AllowsLargeFiles, Is.EqualTo(not original.AllowsLargeFiles))
+                        Assert.That(changed.ConflictResolutionPolicy, Is.EqualTo(ConflictResolutionPolicy.ConflictsAllowed 0.25f))
+                    })
+        }
+
+    /// Reading a Repository's details or Branches needs read on it, and changing its name, large file setting or conflict
+    /// resolution policy needs admin (#1925). A refused request changes nothing. A caller who can't see the Repository
+    /// gets the answer a missing one gets.
+    [<Test>]
+    member _.RepositorySettingsAndReadsRequireAGrant() =
+        task {
+            let newRepositoryId = $"{Guid.NewGuid()}"
+
+            /// Sends one request, and returns its status and body.
+            let postAsync (client: HttpClient) (route: string) (parameters: obj) =
+                task {
+                    use! response = client.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    return response.StatusCode, body
+                }
+
+            /// Creates a client for a new user who holds only this role on the Repository.
+            let clientWithRoleAsync (role: string) =
+                task {
+                    let user = $"{Guid.NewGuid()}"
+                    use! granted = grantRoleAsync Client "repo" ownerId organizationId newRepositoryId "" user role
+                    Assert.That(granted.StatusCode, Is.EqualTo HttpStatusCode.OK, role)
+                    return createClientWithUserId user
+                }
+
+            let! createdStatus, createdBody =
+                postAsync
+                    Client
+                    "/repository/create"
+                    (Parameters.Repository.CreateRepositoryParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = newRepositoryId,
+                        RepositoryName = $"Repo{Guid.NewGuid():N}"
+                    ))
+
+            Assert.That(createdStatus, Is.EqualTo HttpStatusCode.OK, createdBody)
+
+            use noRole = createClientWithUserId $"{Guid.NewGuid()}"
+            use! reader = clientWithRoleAsync "RepositoryReader"
+            use! contributor = clientWithRoleAsync "RepositoryContributor"
+            use! admin = clientWithRoleAsync "RepositoryAdmin"
+
+            /// Reads the Repository as the test administrator.
+            let repositoryAsync () =
+                task {
+                    let! status, body = postAsync Client "/repository/get" (createRepositoryGetParameters newRepositoryId)
+                    Assert.That(status, Is.EqualTo HttpStatusCode.OK, body)
+                    return (deserialize<GraceReturnValue<Grace.Types.Repository.RepositoryDto>> body).ReturnValue
+                }
+
+            let! original = repositoryAsync ()
+            let newName = $"Renamed{Guid.NewGuid():N}"
+
+            let getBranches = Parameters.Repository.GetBranchesParameters(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = newRepositoryId)
+
+            let! branchesStatus, branchesBody = postAsync Client "/repository/getBranches" getBranches
+            Assert.That(branchesStatus, Is.EqualTo HttpStatusCode.OK, branchesBody)
+
+            let branchIds =
+                (deserialize<GraceReturnValue<Grace.Types.Branch.BranchDto array>> branchesBody).ReturnValue
+                |> Array.map (fun branch -> branch.BranchId)
+
+            Assert.That(branchIds, Is.Not.Empty)
+
+            /// The four routes that read, for one Repository.
+            let readsOf (repositoryId: string) : (string * obj) list =
+                [
+                    "/repository/exists", createRepositoryGetParameters repositoryId
+                    "/repository/isEmpty", createRepositoryGetParameters repositoryId
+                    "/repository/getBranches",
+                    Parameters.Repository.GetBranchesParameters(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId)
+                    "/repository/getBranchesByBranchId",
+                    Parameters.Repository.GetBranchesByBranchIdParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchIds = branchIds
+                    )
+                ]
+
+            /// The three routes that change a setting, for one Repository.
+            let settingsOf (repositoryId: string) : (string * obj) list =
+                [
+                    "/repository/setName",
+                    Parameters.Repository.SetRepositoryNameParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        NewName = newName
+                    )
+                    "/repository/setAllowsLargeFiles",
+                    Parameters.Repository.SetAllowsLargeFilesParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        AllowsLargeFiles = not original.AllowsLargeFiles
+                    )
+                    "/repository/setConflictResolutionPolicy",
+                    Parameters.Repository.SetConflictResolutionPolicyParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        ConflictResolutionPolicy = nameof ConflictResolutionPolicy.ConflictsAllowed,
+                        ConfidenceThreshold = 0.25f
+                    )
+                ]
+
+            let reads = readsOf newRepositoryId
+            let settings = settingsOf newRepositoryId
+            let missingRepositoryId = $"{Guid.NewGuid()}"
+
+            for (route, parameters), (_, missingParameters) in List.zip (reads @ settings) (readsOf missingRepositoryId @ settingsOf missingRepositoryId) do
+                let! hiddenStatus, hiddenBody = postAsync noRole route parameters
+                let! missingStatus, missingBody = postAsync noRole route missingParameters
+                Assert.That(hiddenStatus, Is.EqualTo HttpStatusCode.NotFound, $"{route} with no role: {hiddenBody}")
+                Assert.That(missingStatus, Is.EqualTo hiddenStatus, $"{route} for a missing Repository: {missingBody}")
+
+                Assert.That(
+                    (deserialize<GraceError> hiddenBody).Error,
+                    Is.EqualTo((deserialize<GraceError> missingBody).Error),
+                    $"{route}: a hidden and a missing Repository must get the same answer."
+                )
+
+            let refused =
+                [
+                    for request in settings do
+                        "RepositoryReader", reader, request
+                        "RepositoryContributor", contributor, request
+                ]
+
+            for caller, client, (route, parameters) in refused do
+                let! status, body = postAsync client route parameters
+                Assert.That(status, Is.EqualTo HttpStatusCode.Forbidden, $"{route} with {caller}: {body}")
+
+            let! afterRefusals = repositoryAsync ()
+            Assert.That(afterRefusals, Is.EqualTo original, "A refused request changed the Repository.")
+
+            let allowed =
+                [
+                    for request in reads do
+                        "RepositoryReader", reader, request
+                        "RepositoryContributor", contributor, request
+                    for request in settings do
+                        "RepositoryAdmin", admin, request
+                ]
+
+            for caller, client, (route, parameters) in allowed do
+                let! status, body = postAsync client route parameters
+                Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{route} with {caller}: {body}")
+
+            let! changed = repositoryAsync ()
+
+            Assert.That(
+                (string changed.RepositoryName, changed.AllowsLargeFiles, changed.ConflictResolutionPolicy),
+                Is.EqualTo((newName, not original.AllowsLargeFiles, ConflictResolutionPolicy.ConflictsAllowed 0.25f))
+            )
+        }
+
     /// Verifies the repository endpoints require authorization scenario.
     [<Test>]
     member _.RepositoryEndpointsRequireAuthorization() =

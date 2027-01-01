@@ -3654,7 +3654,7 @@ paths:
       tags:
         - Repositories
       summary: List references by reference id.
-      description: Gets references in the repository by reference ids.
+      description: Supply 1 to 1000 ReferenceIds. Repeated IDs count toward the limit.
       operationId: ListRepositoryReferencesByReferenceId
       requestBody:
         required: true
@@ -3675,7 +3675,6 @@ paths:
                   ObjectStorageProvider: azureBlobStorage
                   ReferenceIds:
                     - c8f9bac8-d489-46c7-917f-b36b7d9efa9a
-                  MaxCount: 50
       responses:
         '200':
           $ref: '#/components/responses/RepositoryReferencesResponse'
@@ -3692,7 +3691,7 @@ paths:
       tags:
         - Repositories
       summary: List branches by branch id.
-      description: Gets branches in the repository by branch ids.
+      description: Supply 1 to 1000 BranchIds. Repeated IDs count toward the limit.
       operationId: ListRepositoryBranchesByBranchId
       requestBody:
         required: true
@@ -3712,7 +3711,6 @@ paths:
                   RepositoryName: sample-repository
                   ObjectStorageProvider: azureBlobStorage
                   IncludeDeleted: false
-                  MaxCount: 50
                   BranchIds:
                     - de7bf47d-23ae-4599-af68-68a317ea390d
       responses:
@@ -5290,7 +5288,7 @@ components:
         ParentBranchId:
           $ref: '#/components/schemas/BranchId'
         BasedOn:
-          $ref: '#/components/schemas/ReferenceId'
+          $ref: '#/components/schemas/ReferenceApiDto'
         RepositoryId:
           $ref: '#/components/schemas/RepositoryId'
         UserId:
@@ -5305,26 +5303,26 @@ components:
           type: boolean
         TagEnabled:
           type: boolean
+        LatestReference:
+          $ref: '#/components/schemas/ReferenceApiDto'
         LatestPromotion:
-          $ref: '#/components/schemas/ReferenceId'
+          $ref: '#/components/schemas/TypedReferenceApiDto'
         LatestCommit:
-          $ref: '#/components/schemas/ReferenceId'
+          $ref: '#/components/schemas/TypedReferenceApiDto'
         LatestCheckpoint:
-          $ref: '#/components/schemas/ReferenceId'
+          $ref: '#/components/schemas/TypedReferenceApiDto'
         LatestSave:
-          $ref: '#/components/schemas/ReferenceId'
+          $ref: '#/components/schemas/TypedReferenceApiDto'
         CreatedAt:
           $ref: '#/components/schemas/Instant'
         UpdatedAt:
-          type: object
-          properties:
-            value:
-              $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          type: object
-          properties:
-            value:
-              $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
     OrganizationDto:
       description: (automatically generated)
       type: object
@@ -5346,15 +5344,13 @@ components:
         CreatedAt:
           $ref: '#/components/schemas/Instant'
         UpdatedAt:
-          type: object
-          properties:
-            value:
-              $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         DeletedAt:
-          type: object
-          properties:
-            value:
-              $ref: '#/components/schemas/Instant'
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         DeleteReason:
           type: string
     ReferenceDto:
@@ -5377,9 +5373,22 @@ components:
           $ref: '#/components/schemas/ReferenceType'
         ReferenceText:
           $ref: '#/components/schemas/ReferenceText'
+        Links:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReferenceLink'
         CreatedBy:
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
+        UpdatedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
+        DeletedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Instant'
+            - type: 'null'
         CreatedAt:
           $ref: '#/components/schemas/Instant'
       required:
@@ -5687,17 +5696,15 @@ components:
       allOf:
         - $ref: '#/components/schemas/RepositoryParameters'
         - type: object
+          required:
+            - ReferenceIds
           properties:
             ReferenceIds:
               type: array
+              minItems: 1
+              maxItems: 1000
               items:
                 $ref: '#/components/schemas/ReferenceId'
-            MaxCount:
-              type: integer
-              format: int32
-              minimum: 1
-              maximum: 1000
-              example: 50
     GetBranchesParameters:
       description: Parameters for the /repository/getBranches endpoint.
       allOf:
@@ -5718,17 +5725,15 @@ components:
       allOf:
         - $ref: '#/components/schemas/RepositoryParameters'
         - type: object
+          required:
+            - BranchIds
           properties:
             BranchIds:
               type: array
+              minItems: 1
+              maxItems: 1000
               items:
                 $ref: '#/components/schemas/BranchId'
-            MaxCount:
-              type: integer
-              format: int32
-              minimum: 1
-              maximum: 1000
-              example: 50
             IncludeDeleted:
               type: boolean
               example: false
@@ -6883,9 +6888,11 @@ components:
           $ref: '#/components/schemas/Blake3Hash'
         IsBinary:
           type: boolean
+          default: false
         Size:
           type: integer
           format: int64
+          default: 0
         CreatedAt:
           type: string
           format: date-time
@@ -6898,8 +6905,6 @@ components:
         - RelativePath
         - Sha256Hash
         - Blake3Hash
-        - IsBinary
-        - Size
         - CreatedAt
         - BlobUri
         - ContentReference
@@ -6908,7 +6913,6 @@ components:
         RelativePath: src/App.fs
         Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
         Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-        IsBinary: false
         Size: 128
         CreatedAt: '2026-06-04T18:15:00Z'
         BlobUri: ''
@@ -6954,6 +6958,7 @@ components:
           format: date-time
         HashesValidated:
           type: boolean
+          default: false
       required:
         - Class
         - DirectoryVersionId
@@ -6967,7 +6972,6 @@ components:
         - Files
         - Size
         - CreatedAt
-        - HashesValidated
       example:
         Class: DirectoryVersion
         DirectoryVersionId: 33a4e36b-828f-4fae-9343-50b6560dc842
@@ -7666,6 +7670,19 @@ components:
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/annotate
+    ReferenceLink:
+      description: A single link kind and the ID it refers to.
+      type: object
+      minProperties: 1
+      maxProperties: 1
+      propertyNames:
+        enum:
+          - basedOn
+          - includedInPromotionSet
+          - promotionSetTerminal
+      additionalProperties:
+        type: string
+        format: uuid
     ReferenceApiDto:
       description: Public reference DTO returned through branch reference endpoints.
       type: object
@@ -7699,7 +7716,7 @@ components:
         Links:
           type: array
           items:
-            type: string
+            $ref: '#/components/schemas/ReferenceLink'
         CreatedAt:
           $ref: '#/components/schemas/Instant'
         UpdatedAt:
@@ -7802,10 +7819,49 @@ components:
           maxItems: 0
           items:
             type: string
+        Visibility:
+          type: string
+          enum:
+            - private
+        Ownership:
+          type: string
+          enum:
+            - repositoryOwned
+        CreatorUserId:
+          type:
+            - string
+            - 'null'
+          minLength: 1
+          pattern: ^$
+        LastRevealOperationId:
+          type:
+            - string
+            - 'null'
+          minLength: 1
+          pattern: ^$
+        RevealedBy:
+          type:
+            - string
+            - 'null'
+          minLength: 1
+          pattern: ^$
+        RevealedAt:
+          type:
+            - string
+            - 'null'
+          minLength: 1
+          pattern: ^$
+        RevealReason:
+          type:
+            - string
+            - 'null'
+          minLength: 1
+          pattern: ^$
         CreatedBy:
           description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
           minLength: 1
           pattern: ^$
         CreatedAt:
@@ -7814,14 +7870,16 @@ components:
             - '2000-01-01T00:00:00Z'
         UpdatedAt:
           description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
           minLength: 1
           pattern: ^$
         DeletedAt:
           description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-          type: string
-          nullable: true
+          type:
+            - string
+            - 'null'
           minLength: 1
           pattern: ^$
         DeleteReason:
@@ -7856,6 +7914,13 @@ components:
         ReferenceType: save
         ReferenceText: ''
         Links: []
+        Visibility: private
+        Ownership: repositoryOwned
+        CreatorUserId: null
+        LastRevealOperationId: null
+        RevealedBy: null
+        RevealedAt: null
+        RevealReason: null
         CreatedAt: '2000-01-01T00:00:00Z'
         DeleteReason: ''
     TypedReferenceApiDto:
@@ -8037,6 +8102,13 @@ components:
             ReferenceType: save
             ReferenceText: ''
             Links: []
+            Visibility: private
+            Ownership: repositoryOwned
+            CreatorUserId: null
+            LastRevealOperationId: null
+            RevealedBy: null
+            RevealedAt: null
+            RevealReason: null
             CreatedAt: '2000-01-01T00:00:00Z'
             DeleteReason: ''
           LatestCommit:
@@ -8052,6 +8124,13 @@ components:
             ReferenceType: save
             ReferenceText: ''
             Links: []
+            Visibility: private
+            Ownership: repositoryOwned
+            CreatorUserId: null
+            LastRevealOperationId: null
+            RevealedBy: null
+            RevealedAt: null
+            RevealReason: null
             CreatedAt: '2000-01-01T00:00:00Z'
             DeleteReason: ''
           LatestCheckpoint:
@@ -8067,6 +8146,13 @@ components:
             ReferenceType: save
             ReferenceText: ''
             Links: []
+            Visibility: private
+            Ownership: repositoryOwned
+            CreatorUserId: null
+            LastRevealOperationId: null
+            RevealedBy: null
+            RevealedAt: null
+            RevealReason: null
             CreatedAt: '2000-01-01T00:00:00Z'
             DeleteReason: ''
           LatestSave:
@@ -8082,6 +8168,13 @@ components:
             ReferenceType: save
             ReferenceText: ''
             Links: []
+            Visibility: private
+            Ownership: repositoryOwned
+            CreatorUserId: null
+            LastRevealOperationId: null
+            RevealedBy: null
+            RevealedAt: null
+            RevealReason: null
             CreatedAt: '2000-01-01T00:00:00Z'
             DeleteReason: ''
           ShouldRecomputeLatestReferences: false
@@ -8996,6 +9089,7 @@ components:
           format: date-time
         HashesValidated:
           type: boolean
+          default: false
       required:
         - Class
         - DirectoryVersionId
@@ -9009,7 +9103,6 @@ components:
         - Files
         - Size
         - CreatedAt
-        - HashesValidated
     DirectoryVersionSha256HashLookupReturnValue:
       description: Grace response envelope whose ReturnValue contains a SHA-256 lookup result or no-match sentinel.
       type: object
@@ -10733,6 +10826,13 @@ components:
                     ReferenceType: save
                     ReferenceText: ''
                     Links: []
+                    Visibility: private
+                    Ownership: repositoryOwned
+                    CreatorUserId: null
+                    LastRevealOperationId: null
+                    RevealedBy: null
+                    RevealedAt: null
+                    RevealReason: null
                     CreatedAt: '2000-01-01T00:00:00Z'
                     DeleteReason: ''
                   LatestCommit:
@@ -10748,6 +10848,13 @@ components:
                     ReferenceType: save
                     ReferenceText: ''
                     Links: []
+                    Visibility: private
+                    Ownership: repositoryOwned
+                    CreatorUserId: null
+                    LastRevealOperationId: null
+                    RevealedBy: null
+                    RevealedAt: null
+                    RevealReason: null
                     CreatedAt: '2000-01-01T00:00:00Z'
                     DeleteReason: ''
                   LatestCheckpoint:
@@ -10763,6 +10870,13 @@ components:
                     ReferenceType: save
                     ReferenceText: ''
                     Links: []
+                    Visibility: private
+                    Ownership: repositoryOwned
+                    CreatorUserId: null
+                    LastRevealOperationId: null
+                    RevealedBy: null
+                    RevealedAt: null
+                    RevealReason: null
                     CreatedAt: '2000-01-01T00:00:00Z'
                     DeleteReason: ''
                   LatestSave:
@@ -10778,6 +10892,13 @@ components:
                     ReferenceType: save
                     ReferenceText: ''
                     Links: []
+                    Visibility: private
+                    Ownership: repositoryOwned
+                    CreatorUserId: null
+                    LastRevealOperationId: null
+                    RevealedBy: null
+                    RevealedAt: null
+                    RevealReason: null
                     CreatedAt: '2000-01-01T00:00:00Z'
                     DeleteReason: ''
                   ShouldRecomputeLatestReferences: false

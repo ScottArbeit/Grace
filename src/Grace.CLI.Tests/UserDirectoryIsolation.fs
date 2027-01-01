@@ -583,7 +583,24 @@ open System.IO
 /// requires this exact type name outside any namespace. See DOTNET_STARTUP_HOOKS.
 type internal StartupHook =
     /// Applies the user directory chosen by the test process. If that is refused it fails, so Main never runs.
-    static member Initialize() : unit = TestUserDirectory.redirectChild ()
+    static member Initialize() : unit =
+        TestUserDirectory.redirectChild ()
+
+        match Environment.GetEnvironmentVariable "GRACE_1648_CHILD" with
+        | "watch" when Console.IsInputRedirected ->
+            // Only the parent holds the write end. EOF also requests normal shutdown if it goes away.
+            let cancellation = new System.Threading.CancellationTokenSource()
+            Grace.CLI.WatchSession.cancellationForTests <- cancellation.Token
+
+            let listener =
+                System.Threading.Thread(fun () ->
+                    Console.In.ReadLine() |> ignore
+                    cancellation.Cancel())
+
+            listener.IsBackground <- true
+            listener.Start()
+        | "save" -> Grace.CLI.WatchSession.referenceFromWatchForTests <- fun reference root -> Console.Error.WriteLine($"WatchReference {reference:D} {root:D}")
+        | _ -> ()
 
 /// Gives the whole test run the throwaway user directory its launcher selected. NUnit applies a fixture outside any namespace
 /// to every test, and runs it before the fixtures inside a namespace, so the hosted tests' Aspire host starts after the

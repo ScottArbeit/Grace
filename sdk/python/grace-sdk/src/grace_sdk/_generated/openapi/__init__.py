@@ -76,7 +76,6 @@ __all__ = [
     "BranchContentsReturnValue",
     "BranchContentsReturnValueReturnValueInner",
     "BranchDto",
-    "BranchDtoUpdatedAt",
     "BranchHashQueryParameters",
     "BranchLookupResponsePropertiesValue",
     "BranchParameters",
@@ -425,7 +424,6 @@ from grace_sdk._generated.openapi.models.branch_contents_missing_directory_versi
 from grace_sdk._generated.openapi.models.branch_contents_return_value import BranchContentsReturnValue as BranchContentsReturnValue
 from grace_sdk._generated.openapi.models.branch_contents_return_value_return_value_inner import BranchContentsReturnValueReturnValueInner as BranchContentsReturnValueReturnValueInner
 from grace_sdk._generated.openapi.models.branch_dto import BranchDto as BranchDto
-from grace_sdk._generated.openapi.models.branch_dto_updated_at import BranchDtoUpdatedAt as BranchDtoUpdatedAt
 from grace_sdk._generated.openapi.models.branch_hash_query_parameters import BranchHashQueryParameters as BranchHashQueryParameters
 from grace_sdk._generated.openapi.models.branch_lookup_response_properties_value import BranchLookupResponsePropertiesValue as BranchLookupResponsePropertiesValue
 from grace_sdk._generated.openapi.models.branch_parameters import BranchParameters as BranchParameters
