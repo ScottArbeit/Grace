@@ -188,7 +188,7 @@ module Repository =
                     return! context |> result400BadRequest graceError
             with
             | :? QueryUnavailableException as ex ->
-                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message correlationId) context
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message (getCorrelationId context)) context
             | ex ->
                 log.LogError(
                     ex,
