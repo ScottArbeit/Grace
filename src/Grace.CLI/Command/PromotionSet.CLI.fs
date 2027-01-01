@@ -493,6 +493,17 @@ module PromotionSetCommand =
                 | Error error -> return { baseDisplay with DownloadUriError = Option.Some error.Error }
         }
 
+    /// Use the reversible JSON representation when a terminal would replace characters or interpret control codes.
+    let internal proposalPreview (encoding: Text.Encoding) (content: string) =
+        let controls =
+            content.Replace("\r\n", "\n")
+            |> Seq.exists (fun c -> Char.IsControl c && c <> '\n' && c <> '\t')
+
+        if controls || encoding.GetString(encoding.GetBytes content) <> content then
+            "Proposed text (JSON escaped):", serialize content
+        else
+            "Proposed text:", content
+
     /// Renders conflict summary results only when the selected output mode includes human-readable console text.
     let private renderConflictSummary (parseResult: ParseResult) (promotionSet: PromotionSetDto) (stepsOutOfDate: bool option) (result: ConflictShowResult) =
         if not (parseResult |> json) && not (parseResult |> silent) then
@@ -542,17 +553,9 @@ module PromotionSetCommand =
                         with
                         | Some(ConflictProposal.Text "") -> AnsiConsole.WriteLine("Proposal: keep an empty file.")
                         | Some(ConflictProposal.Text content) when not (isNull content) ->
-                            AnsiConsole.WriteLine("Proposed text:")
-
-                            AnsiConsole.WriteLine(
-                                if
-                                    content.Replace("\r\n", "\n")
-                                    |> Seq.exists (fun c -> Char.IsControl c && c <> '\n' && c <> '\t')
-                                then
-                                    serialize content
-                                else
-                                    content
-                            )
+                            let label, preview = proposalPreview Console.OutputEncoding content
+                            AnsiConsole.WriteLine label
+                            AnsiConsole.WriteLine preview
                         | Some ConflictProposal.Delete -> AnsiConsole.WriteLine("Proposal: delete this file.")
                         | _ when entry.IsBinary = Some false -> AnsiConsole.WriteLine("No saved proposal is available.")
                         | _ -> ()

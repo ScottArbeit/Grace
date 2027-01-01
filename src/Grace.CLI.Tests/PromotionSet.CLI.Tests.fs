@@ -578,6 +578,17 @@ module PromotionSetCommandTests =
             Console.SetOut original
             setAnsiConsoleOutput original
 
+    /// A reviewer must be able to distinguish an unrepresentable character from a literal question mark.
+    [<Test>]
+    let ``proposal preview escapes only text the console cannot display safely`` () =
+        let text = "λ\r\n?"
+        let label, preview = PromotionSetCommand.proposalPreview Text.Encoding.ASCII text
+        Assert.That(label, Does.Contain "JSON")
+        Assert.That(JsonSerializer.Deserialize<string>(preview), Is.EqualTo text)
+        Assert.That(preview |> Seq.forall Char.IsAscii, Is.True)
+        Assert.That(PromotionSetCommand.proposalPreview Text.Encoding.UTF8 text, Is.EqualTo(("Proposed text:", text)))
+        Assert.That(PromotionSetCommand.proposalPreview Text.Encoding.ASCII "?", Is.EqualTo(("Proposed text:", "?")))
+
     /// Single-path inspection shows the saved proposal without interpreting file text as markup.
     [<Test>]
     let ``conflicts show distinguishes text empty file deletion and missing proposal`` () =
