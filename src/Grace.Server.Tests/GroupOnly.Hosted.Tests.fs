@@ -12,11 +12,8 @@ open System.Net
 open System.Net.Http
 open System.Threading.Tasks
 
-/// Explicit tests for a disposable hosted Repository. The Apply case requires its own authorization.
-[<NonParallelizable>]
-type GroupOnlyHostedTests() =
-    let message = "This Branch accepts Promotions only through a PromotionSet."
-
+/// Prepare the receiving Branch independently of the identity used for each command.
+module private GroupOnlySetup =
     /// Change the receiving Branch through the public route.
     let mode repositoryId branchId value =
         task {
@@ -52,6 +49,21 @@ type GroupOnlyHostedTests() =
             Assert.That(seeded.LatestPromotion.ReferenceId, Is.EqualTo(initial))
             return seeded
         }
+
+    /// Connect reads the Owner and Organization. Revoke the setup PAT before using the Repository role.
+    let connectAsSetupUser copy repositoryId source commit =
+        task {
+            let! setup = ReferenceCliTestHelpers.createTokenRecordAsync ()
+            use _cleanup = ReferenceCliTestHelpers.revokeOnDispose setup
+            do! ReferenceCliTestHelpers.connectAsync setup.Token copy repositoryId source commit
+        }
+
+open GroupOnlySetup
+
+/// Direct commands run as a fresh Repository principal on a new disposable Repository per case.
+[<NonParallelizable>]
+type GroupOnlyDirectTests() =
+    let message = "This Branch accepts Promotions only through a PromotionSet."
 
     /// Remove the test principal's only grant, including when an assertion fails.
     let revokeRole repositoryId user role =
@@ -98,7 +110,7 @@ type GroupOnlyHostedTests() =
       Explicit("Requires disposable test roles, PAT and direct Branch commands")>]
     member _.DirectCommandsFollowGroupOnly(role: string, command: string) =
         task {
-            let repositoryId = repositoryIds[0]
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "GroupOnly"
             let! parent = receiving repositoryId
             let branchId = string parent.BranchId
 
@@ -111,20 +123,23 @@ type GroupOnlyHostedTests() =
             let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId "change.txt" (string (Guid.NewGuid()))
             let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ file ]
             let! commit = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" source root
-            let user = string (Guid.NewGuid())
-            use caller = BranchServerTestHelpers.createClientWithUserId user
-            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId user role
-            use _grant = revokeRole repositoryId user role
-            let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"mode-{user}", CorrelationId = generateCorrelationId ())
-            use! issued = caller.PostAsync("/authenticate/token/create", createJsonContent request)
-            issued.EnsureSuccessStatusCode() |> ignore
-            let! credentials = deserializeContent<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> issued
-            use _token = revokeToken caller credentials.ReturnValue.Summary.TokenId
-            let token = credentials.ReturnValue.Token
             let copy = ReferenceCliTestHelpers.createWorkingCopy ()
 
             try
-                do! ReferenceCliTestHelpers.connectAsync token copy repositoryId source commit
+                do! connectAsSetupUser copy repositoryId source commit
+                let user = string (Guid.NewGuid())
+                use issuer = BranchServerTestHelpers.createClientWithUserId user
+                do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId user role
+                use _grant = revokeRole repositoryId user role
+                let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"mode-{user}", CorrelationId = generateCorrelationId ())
+                use! issued = issuer.PostAsync("/authenticate/token/create", createJsonContent request)
+                issued.EnsureSuccessStatusCode() |> ignore
+                let! credentials = deserializeContent<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> issued
+                use _token = revokeToken issuer credentials.ReturnValue.Summary.TokenId
+                let token = credentials.ReturnValue.Token
+                // Use the same PAT as the CLI, without the test identity header.
+                use caller = new HttpClient(BaseAddress = Client.BaseAddress, Timeout = Client.Timeout)
+                caller.DefaultRequestHeaders.Authorization <- Headers.AuthenticationHeaderValue("Bearer", token)
                 let id = Guid.NewGuid()
                 let cliId = Guid.NewGuid()
 
@@ -175,6 +190,13 @@ type GroupOnlyHostedTests() =
                     |]
 
                 let! result = ReferenceCliTestHelpers.runGraceAsync token copy args
+
+                if
+                    result.ExitCode = 0
+                    || not ((result.StandardOutput + result.StandardError).Contains(message))
+                then
+                    ReferenceCliTestHelpers.report token $"{role} {command}" result
+
                 Assert.That(result.ExitCode, Is.Not.Zero)
                 Assert.That((result.StandardOutput + result.StandardError).Contains(message), Is.True)
                 let! afterCli = BranchServerTestHelpers.getBranchAsync repositoryId branchId
@@ -195,6 +217,9 @@ type GroupOnlyHostedTests() =
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
         }
 
+/// Keep CLI Apply outside the direct-command selector while Issue #1350 is held.
+[<NonParallelizable>]
+type GroupOnlyApplyTests() =
     /// Only an explicitly invoked CLI Apply may publish this computed set.
     [<Test; Explicit("Requires separate explicit Apply authorization under Issue #1350")>]
     member _.ExplicitCliApplyPublishesToGroupOnly() =
@@ -225,6 +250,9 @@ type GroupOnlyHostedTests() =
 
                 let! result =
                     ReferenceCliTestHelpers.runGraceAsync created.Token copy [| "promotion-set"; "apply"; "--promotion-set-id"; setId; "--output"; "Json" |]
+
+                if result.ExitCode <> 0 then
+                    ReferenceCliTestHelpers.report created.Token "explicit Apply" result
 
                 Assert.That(result.ExitCode, Is.Zero)
                 let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
