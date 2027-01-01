@@ -1,13 +1,11 @@
 namespace Grace.Actors
 
 open Grace.Actors.Constants
-open Grace.Actors.Context
 open Grace.Actors.Interfaces
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
 open Grace.Types.Authorization
 open Grace.Types.Common
-open Microsoft.Extensions.Logging
 open Orleans
 open Orleans.Runtime
 open System
@@ -28,12 +26,8 @@ module RepositoryPermission =
 
     /// Implements the Orleans grain for repository permission actor.
     type RepositoryPermissionActor
-        (
-            [<PersistentState(StateName.RepositoryPermission, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryPermissionState>
-        ) =
+        ([<PersistentState(StateName.RepositoryPermission, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryPermissionState>) =
         inherit Grain()
-
-        let log = loggerFactory.CreateLogger("RepositoryPermission.Actor")
 
         let mutable permissionState = RepositoryPermissionState.Empty
 

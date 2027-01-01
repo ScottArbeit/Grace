@@ -13,7 +13,6 @@ open Grace.Shared.Parameters.Queue
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Utilities
-open Grace.Types.Policy
 open Grace.Types.Queue
 open Grace.Types.Common
 open Grace.Shared.Utilities
@@ -170,10 +169,6 @@ module Queue =
         |> Option.iter (fun creatorUserId -> metadata.Properties["InheritedCreatorUserId"] <- $"{creatorUserId}")
 
         metadata
-
-    /// Implements requires policy snapshot for initialization for the server request pipeline.
-    let internal requiresPolicySnapshotForInitialization (queueExists: bool) (policySnapshotId: string) =
-        not queueExists && String.IsNullOrEmpty(policySnapshotId)
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> QueueParameters>
@@ -375,10 +370,6 @@ module Queue =
                     [|
                         Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
                         Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
-                        (if String.IsNullOrEmpty(parameters.PolicySnapshotId) then
-                             Ok() |> returnValueTask
-                         else
-                             String.isNotEmpty parameters.PolicySnapshotId QueueError.InvalidPolicySnapshotId)
                     |]
 
                 let! parameters = context |> parse<EnqueueParameters>
@@ -393,61 +384,7 @@ module Queue =
                     let targetBranchId = Guid.Parse(parameters.TargetBranchId)
                     let promotionSetId = Guid.Parse(parameters.PromotionSetId)
                     let actorProxy = PromotionQueue.CreateActorProxy targetBranchId graceIds.RepositoryId correlationId
-                    let policyActorProxy = Policy.CreateActorProxy targetBranchId graceIds.RepositoryId correlationId
                     let metadata = createMetadata context
-
-                    /// Implements run enqueue for the server request pipeline.
-                    let runEnqueue () =
-                        task {
-                            match! actorProxy.EnqueueForRoute promotionSetId metadata with
-                            | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
-                            | Error graceError -> return! context |> result400BadRequest graceError
-                        }
-
-                    /// Implements continue enqueue for the server request pipeline.
-                    let continueEnqueue () =
-                        task {
-                            let! exists = actorProxy.Exists correlationId
-
-                            if not exists then
-                                if requiresPolicySnapshotForInitialization exists parameters.PolicySnapshotId then
-                                    let graceError = GraceError.Create "PolicySnapshotId is required to initialize the queue." correlationId
-
-                                    return! context |> result400BadRequest graceError
-                                else
-                                    let! actorCurrentPolicy = policyActorProxy.GetCurrent correlationId
-
-                                    let currentPolicy =
-                                        match actorCurrentPolicy with
-                                        | Some snapshot when Grace.Server.Policy.isUsableSnapshot snapshot -> actorCurrentPolicy
-                                        | _ -> Grace.Server.Policy.tryGetSeededSnapshot targetBranchId
-
-                                    match currentPolicy with
-                                    | None ->
-                                        let graceError = GraceError.Create "Queue initialization requires a current policy snapshot." correlationId
-                                        return! context |> result400BadRequest graceError
-                                    | Some snapshot when snapshot.PolicySnapshotId <> PolicySnapshotId parameters.PolicySnapshotId ->
-                                        let graceError = GraceError.Create "PolicySnapshotId does not match the current policy snapshot." correlationId
-
-                                        graceError.enhance ("RequestedPolicySnapshotId", parameters.PolicySnapshotId)
-                                        |> ignore
-
-                                        graceError.enhance ("CurrentPolicySnapshotId", snapshot.PolicySnapshotId)
-                                        |> ignore
-
-                                        graceError.enhance ("CurrentPolicySnapshotIdText", $"{snapshot.PolicySnapshotId}")
-                                        |> ignore
-
-                                        return! context |> result400BadRequest graceError
-                                    | Some _ ->
-                                        let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
-
-                                        match! actorProxy.InitializeForRoute targetBranchId parameters.PolicySnapshotId initializeMetadata with
-                                        | Error error -> return! context |> result400BadRequest error
-                                        | Ok _ -> return! runEnqueue ()
-                            else
-                                return! runEnqueue ()
-                        }
 
                     let! promotionSet = tryGetObservablePromotionSet context graceIds.RepositoryId correlationId promotionSetId
 
@@ -455,10 +392,20 @@ module Queue =
                     | None ->
                         let graceError = GraceError.Create "The specified promotion set does not exist." correlationId
                         return! context |> result400BadRequest graceError
+                    | Some observablePromotionSet when observablePromotionSet.TargetBranchId <> targetBranchId ->
+                        let graceError = GraceError.Create "The PromotionSet belongs to a different Branch." correlationId
+                        return! context |> result400BadRequest graceError
                     | Some observablePromotionSet ->
                         inheritPromotionSetVisibilityMetadata metadata observablePromotionSet |> ignore
 
-                        return! continueEnqueue ()
+                        let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
+
+                        match! actorProxy.InitializeForRoute targetBranchId initializeMetadata with
+                        | Error error -> return! context |> result400BadRequest error
+                        | Ok _ ->
+                            match! actorProxy.EnqueueForRoute promotionSetId metadata with
+                            | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                            | Error graceError -> return! context |> result400BadRequest graceError
                 else
                     let! error = validationResults |> getFirstError
                     let errorMessage = QueueError.getErrorMessage error

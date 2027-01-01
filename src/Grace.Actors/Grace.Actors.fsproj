@@ -54,7 +54,6 @@
         <Compile Include="WorkItemNumber.Actor.fs" />
         <Compile Include="WorkItemNumberCounter.Actor.fs" />
         <Compile Include="WorkItem.Actor.fs" />
-        <Compile Include="Policy.Actor.fs" />
         <Compile Include="Review.Actor.fs" />
         <Compile Include="ValidationSet.Actor.fs" />
         <Compile Include="ValidationResult.Actor.fs" />
@@ -80,9 +79,7 @@
     <ItemGroup>
         <PackageReference Include="Azure.Messaging.ServiceBus" Version="7.21.0" />
         <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
-        <PackageReference Include="Azure.Storage.Blobs.Batch" Version="12.27.2" />
         <PackageReference Include="Azure.Storage.Common" Version="12.29.1" />
-        <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
         <PackageReference Include="FSharpPlus" Version="1.9.1" />
         <PackageReference Include="Microsoft.Azure.Cosmos" Version="3.64.0" />
         <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="11.0.1" />
@@ -92,7 +89,6 @@
         <PackageReference Include="Microsoft.Orleans.Serialization.SystemTextJson" Version="10.4.2" />
         <PackageReference Include="Microsoft.Orleans.Streaming.AzureStorage" Version="10.4.2" />
         <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-        <PackageReference Include="Nito.AsyncEx" Version="5.1.2" />
         <PackageReference Include="NodaTime" Version="3.3.7" />
         <PackageReference Include="NodaTime.Serialization.SystemTextJson" Version="1.4.0" />
     </ItemGroup>
