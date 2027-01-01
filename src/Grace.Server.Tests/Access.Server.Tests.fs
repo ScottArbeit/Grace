@@ -1542,8 +1542,8 @@ type EndpointAuthorizationTests() =
             Assert.That(allowedSet.StatusCode, Is.EqualTo(HttpStatusCode.OK))
         }
 
-    /// A caller who can't see an Organization gets one answer from the six Organization admin routes, whether the request
-    /// names its Owner, another Owner, or an Organization that doesn't exist. An admin of the other Owner gets it too (#1704).
+    /// A caller who can't see an Organization gets the same answer for a missing one on the Repository listing and the six
+    /// Organization admin routes. The admin routes also check requests from an admin of another Owner (#1704).
     [<Test>]
     member _.OrganizationAdminRoutesDontRevealTheOrganizationOrItsOwner() =
         task {
@@ -1565,6 +1565,7 @@ type EndpointAuthorizationTests() =
             let parametersFor (route: string) (requestOwnerId: string) (requestOrganizationId: string) : obj =
                 let parameters: Parameters.Organization.OrganizationParameters =
                     match route with
+                    | "/organization/listRepositories" -> Parameters.Organization.ListRepositoriesParameters()
                     | "/organization/setName" -> Parameters.Organization.SetOrganizationNameParameters(NewName = $"Org{Guid.NewGuid():N}")
                     | "/organization/delete" -> Parameters.Organization.DeleteOrganizationParameters(DeleteReason = "Issue #1704 test")
                     | "/organization/setDescription" -> Parameters.Organization.SetOrganizationDescriptionParameters(Description = "Issue #1924 test")
@@ -1599,6 +1600,12 @@ type EndpointAuthorizationTests() =
             noRole.DefaultRequestHeaders.Add("X-Correlation-Id", correlationId)
             use otherOwnerAdmin = createClientWithUserId otherAdmin
             otherOwnerAdmin.DefaultRequestHeaders.Add("X-Correlation-Id", correlationId)
+
+            let listing = "/organization/listRepositories"
+            let! missing = answerAsync noRole listing ownerId $"{Guid.NewGuid()}"
+            let! hidden = answerAsync noRole listing ownerId organizationId
+            Assert.That(fst missing, Is.EqualTo HttpStatusCode.NotFound, listing)
+            Assert.That(hidden, Is.EqualTo missing, listing)
 
             for route in
                 [
