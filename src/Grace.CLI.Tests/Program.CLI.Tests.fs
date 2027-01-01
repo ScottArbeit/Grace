@@ -3861,6 +3861,78 @@ module HelpDoesNotReadConfigTests =
 
         calls |> should equal 1
 
+    /// Renders a fabricated SDK error without invoking the command or sending a request.
+    [<TestCase("Normal")>]
+    [<TestCase("Json")>]
+    let ``pending approval response renders a table or structured JSON`` (format: string) =
+        task {
+            let requestId = Guid.NewGuid()
+
+            let summary =
+                { Grace.Types.Webhooks.PromotionSetApprovalSummary.NotRequired (Guid.NewGuid()) (Guid.NewGuid()) 1 with
+                    State = Grace.Types.Webhooks.PromotionSetApprovalState.Pending
+                    ApprovalRequestId = Some requestId
+                    RequiredResponder = Some "maintainer"
+                }
+
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "promotion-set"
+                        "apply"
+                        "--promotion-set"
+                        string summary.PromotionSetId
+                        "--output"
+                        format
+                    |]
+                )
+
+            parseResult.Errors.Count |> should equal 0
+            let error = GraceError.Create "Approval is required." "server-correlation"
+            error.Properties["ApprovalSummary"] <- summary
+            use response = new HttpResponseMessage(HttpStatusCode.BadRequest, Content = new StringContent(serialize error))
+            let! result = Grace.SDK.Common.readPostResponse<string> "client-correlation" "promotion-set/apply" NodaTime.Duration.Zero response
+
+            let pending =
+                match result with
+                | Ok _ -> failwith "Expected the pending approval error."
+                | Error received ->
+                    PromotionSetCommand.tryApprovalSummaryFromProperties received.Properties
+                    |> Option.defaultWith (fun () -> failwith "Missing approval summary.")
+
+            let stdout, stderr =
+                captureStdoutAndStderr (fun () ->
+                    AnsiConsole.Profile.Width <- 140
+                    ApprovalCommand.renderPendingApproval parseResult pending
+                    Common.renderOutput parseResult result |> should equal -1)
+
+            stderr |> should equal String.Empty
+
+            if format = "Json" then
+                use document = JsonDocument.Parse(stdout)
+                let value = document.RootElement.GetProperty("Properties").GetProperty("ApprovalSummary")
+                value.ValueKind |> should equal JsonValueKind.Object
+                let rendered = deserialize<Grace.Types.Webhooks.PromotionSetApprovalSummary>(value.GetRawText())
+
+                rendered.State
+                |> should equal Grace.Types.Webhooks.PromotionSetApprovalState.Pending
+
+                value.GetProperty("ApprovalRequestId").GetGuid() |> should equal requestId
+                value.GetProperty("RequiredResponder").GetString() |> should equal "maintainer"
+            else
+                /// Checks each value on its own row so the command cannot supply a missing request ID.
+                let assertRow (label: string) (value: string) =
+                    let row = stdout.Split('\n') |> Array.find (fun line -> line.Contains(label))
+
+                    row.Split([| '│'; '|' |], StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries)
+                    |> should equal [| label; value |]
+
+                assertRow "ApprovalState" "Pending"
+                assertRow "ApprovalRequestId" (string requestId)
+                assertRow "RequiredResponder" "maintainer"
+                assertRow "NextCommand" $"grace approval request approve --request {requestId}"
+        }
+
     /// Reads a synthetic refusal without invoking authentication.
     let private readTokenError response =
         Grace.SDK.PersonalAccessToken.readPostError<string> "client-correlation" "authenticate/token/create" NodaTime.Duration.Zero response
