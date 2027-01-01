@@ -563,11 +563,11 @@ module Branch =
             Ok()
 
     /// A Commit protects the exact root indefinitely. An expiring Reference needs more evidence than its creation date.
-    let private switchRootProtected (configuration: GraceConfiguration) (branch: BranchDto) (status: GraceStatus) =
+    let private switchRootProtected (configuration: GraceConfiguration) expectedBranchId (branch: BranchDto) (status: GraceStatus) =
         let latest = branch.LatestReference
 
         branch.BranchId <> BranchId.Empty
-        && branch.BranchId = configuration.BranchId
+        && branch.BranchId = expectedBranchId
         && branch.RepositoryId = configuration.RepositoryId
         && branch.OrganizationId = configuration.OrganizationId
         && branch.OwnerId = configuration.OwnerId
@@ -586,6 +586,60 @@ module Branch =
         && not (String.IsNullOrWhiteSpace(string latest.Blake3Hash))
         && latest.Blake3Hash = status.RootDirectoryBlake3Hash
         && latest.ReferenceType = ReferenceType.Commit
+
+    /// Resolve before replacing files. Persist only after Switch installs the selected root, without rewinding replay.
+    let private prepareSwitchBoundary (configuration: GraceConfiguration) (branch: BranchDto) (status: GraceStatus) correlationId cancellationToken =
+        task {
+            let db = configuration.GraceStatusFile
+            let! previous = Grace.CLI.LocalStateDb.readRemoteReferenceBoundary db branch.RepositoryId branch.BranchId
+
+            let matches (boundary: ReferenceMaterializationBoundaryDto) =
+                boundary.RepositoryId = branch.RepositoryId
+                && boundary.BranchId = branch.BranchId
+                && boundary.DirectoryId = status.RootDirectoryId
+                && boundary.Sha256Hash = status.RootDirectorySha256Hash
+                && boundary.Blake3Hash = status.RootDirectoryBlake3Hash
+
+            let created = branch.LatestReference.CreatedAt
+
+            let position =
+                previous
+                |> Option.bind (fun value -> ReferenceCursor.parse value.EventCursor |> Result.toOption)
+
+            match previous, position with
+            | Some current, Some cursor when cursor >= created && matches current -> return fun () -> Task.FromResult(())
+            | Some _, _ when position |> Option.forall (fun cursor -> cursor >= created) ->
+                return raise (ReferenceSwitchValidationFailure "Switch cannot safely advance the existing Watch cursor for the selected Branch.")
+            | _ ->
+                let parameters =
+                    ResolveReferenceEventBoundaryParameters(
+                        OwnerId = string branch.OwnerId,
+                        OrganizationId = string branch.OrganizationId,
+                        RepositoryId = string branch.RepositoryId,
+                        BranchId = string branch.BranchId,
+                        DirectoryVersionId = status.RootDirectoryId,
+                        Sha256Hash = status.RootDirectorySha256Hash,
+                        Blake3Hash = status.RootDirectoryBlake3Hash,
+                        CorrelationId = correlationId
+                    )
+
+                match! Branch.ResolveReferenceEventBoundary parameters with
+                | Ok response when
+                    matches response.ReturnValue
+                    && ReferenceCursor.parse response.ReturnValue.EventCursor = Ok created
+                    ->
+                    return
+                        fun () ->
+                            task {
+                                let! _ =
+                                    match previous with
+                                    | None -> Grace.CLI.LocalStateDb.establishRemoteReferenceBoundaryIfAbsent db status response.ReturnValue cancellationToken
+                                    | Some prior -> Grace.CLI.LocalStateDb.advanceSwitchedBranchBoundary db prior response.ReturnValue cancellationToken
+
+                                return ()
+                            }
+                | _ -> return raise (ReferenceSwitchValidationFailure "Switch could not verify the Watch cursor for the exact selected Reference.")
+        }
 
     /// Holds the stable machine-readable result emitted by initial and resumed exact-Reference switching.
     type internal ReferenceSwitchOutput = { Outcome: string; Message: string; BranchId: BranchId; DirectoryVersionId: DirectoryVersionId }
@@ -4509,34 +4563,17 @@ module Branch =
                         }
 
                     /// Keep explicit Reference selection and the Save of any edits independent of Branch reuse.
-                    let canSkipSave arriving (branch: BranchDto) =
-                        task {
-                            match resolvedReferenceTarget with
-                            | Some { SelectedBranchId = Some selected; ReferenceId = referenceId } when
-                                switchRootProtected (Current()) branch newGraceStatus
-                                && (if arriving then
-                                        selected = branch.BranchId && referenceId = branch.LatestReference.ReferenceId
-                                    else
-                                        savedDifferences.Count = 0
-                                        && savedDirectoryVersions.Count = 0
-                                        && selected <> branch.BranchId)
-                                ->
-                                if not arriving then
-                                    return true
-                                else
-                                    // Never infer a Watch cursor from a Reference or move an existing cursor forward.
-                                    let! boundary =
-                                        Grace.CLI.LocalStateDb.readRemoteReferenceBoundary (Current().GraceStatusFile) branch.RepositoryId branch.BranchId
-
-                                    return
-                                        boundary
-                                        |> Option.exists (fun value ->
-                                            value.DirectoryId = rootDirectoryId
-                                            && value.Sha256Hash = newGraceStatus.RootDirectorySha256Hash
-                                            && value.Blake3Hash = newGraceStatus.RootDirectoryBlake3Hash
-                                            && not (String.IsNullOrWhiteSpace value.EventCursor))
-                            | _ -> return false
-                        }
+                    let canSkipSave arriving (branch: BranchDto) status =
+                        match resolvedReferenceTarget with
+                        | Some { SelectedBranchId = Some selected; ReferenceId = referenceId } ->
+                            if arriving then
+                                referenceId = branch.LatestReference.ReferenceId
+                                && switchRootProtected (Current()) selected branch status
+                            else
+                                savedDifferences.Count = 0
+                                && savedDirectoryVersions.Count = 0
+                                && switchRootProtected (Current()) (Current().BranchId) branch status
+                        | _ -> false
 
                     /// Record the current root unless the Branch already protects it.
                     let createSaveReference
@@ -4552,13 +4589,7 @@ module Branch =
                                     Colors.Verbose
                                     $"In createSaveReference: BranchName: {branchDto.BranchName}; message: {message}; SaveEnabled = {branchDto.SaveEnabled}."
 
-                            let! skip =
-                                if branchDto.SaveEnabled then
-                                    canSkipSave arriving branchDto
-                                else
-                                    returnTask false
-
-                            if branchDto.SaveEnabled && not skip then
+                            if branchDto.SaveEnabled && not (canSkipSave arriving branchDto newGraceStatus) then
                                 match! createSaveReference newGraceStatus.Index[rootDirectoryId] message (getCorrelationId parseResult) with
                                 | Ok returnValue ->
                                     if parseResult |> verbose then
@@ -5164,6 +5195,17 @@ module Branch =
 
                                                             use _libraryPolicy = beginLibraryPolicy libraries
 
+                                                            let! recordBoundary =
+                                                                if newBranch.SaveEnabled && canSkipSave true newBranch targetStatus then
+                                                                    prepareSwitchBoundary
+                                                                        configuration
+                                                                        newBranch
+                                                                        targetStatus
+                                                                        (getCorrelationId parseResult)
+                                                                        cancellationToken
+                                                                else
+                                                                    Task.FromResult(fun () -> Task.FromResult(()))
+
                                                             let! runOutcome =
                                                                 WorkingDirectoryUpdate.run
                                                                     acceptedPhase
@@ -5178,6 +5220,7 @@ module Branch =
                                                             match outcome with
                                                             | WorkingDirectoryUpdateContracts.Outcome.Updated _
                                                             | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ ->
+                                                                do! recordBoundary ()
                                                                 newGraceStatus <- targetStatus
                                                                 rootDirectoryId <- targetStatus.RootDirectoryId
                                                                 rootDirectorySha256Hash <- targetStatus.RootDirectorySha256Hash
