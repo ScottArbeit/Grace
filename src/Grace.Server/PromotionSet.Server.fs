@@ -698,33 +698,39 @@ module PromotionSet =
                         | Ok(visibility, ownership) ->
                             let creatorUserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId
 
-                            let command =
-                                PromotionSetCommand.CreatePromotionSet(
-                                    promotionSetId,
-                                    graceIds.OwnerId,
-                                    graceIds.OrganizationId,
-                                    graceIds.RepositoryId,
-                                    Guid.Parse(parameters.TargetBranchId),
-                                    visibility,
-                                    ownership,
-                                    creatorUserId
-                                )
+                            match RequiredInputs.parseId parameters.TargetBranchId QueueError.InvalidTargetBranchId with
+                            | Error error ->
+                                return!
+                                    context
+                                    |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
+                            | Ok targetBranchId ->
+                                let command =
+                                    PromotionSetCommand.CreatePromotionSet(
+                                        promotionSetId,
+                                        graceIds.OwnerId,
+                                        graceIds.OrganizationId,
+                                        graceIds.RepositoryId,
+                                        targetBranchId,
+                                        visibility,
+                                        ownership,
+                                        creatorUserId
+                                    )
 
-                            let correlationId = getCorrelationId context
-                            let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
-                            let! existingPromotionSet = actorProxy.Get correlationId
+                                let correlationId = getCorrelationId context
+                                let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
+                                let! existingPromotionSet = actorProxy.Get correlationId
 
-                            if existingPromotionSet.PromotionSetId = PromotionSetId.Empty then
-                                return! processCommand context parameters validations promotionSetId false command
-                            else
-                                let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId existingPromotionSet
-
-                                if isObservable then
+                                if existingPromotionSet.PromotionSetId = PromotionSetId.Empty then
                                     return! processCommand context parameters validations promotionSetId false command
                                 else
-                                    return!
-                                        context
-                                        |> result200Ok (hiddenPromotionSetCreateReturnValue context parameters promotionSetId)
+                                    let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId existingPromotionSet
+
+                                    if isObservable then
+                                        return! processCommand context parameters validations promotionSetId false command
+                                    else
+                                        return!
+                                            context
+                                            |> result200Ok (hiddenPromotionSetCreateReturnValue context parameters promotionSetId)
             }
 
     /// Gets a promotion set.
@@ -811,9 +817,14 @@ module PromotionSet =
                 match validatePromotionPointers parameters.PromotionPointers with
                 | Option.Some errorMessage -> return! context |> result400BadRequest (GraceError.Create errorMessage correlationId)
                 | Option.None ->
-                    let promotionSetId = Guid.Parse(parameters.PromotionSetId)
-                    let command = PromotionSetCommand.UpdateInputPromotions parameters.PromotionPointers
-                    return! processCommand context parameters validations promotionSetId true command
+                    match RequiredInputs.parseId parameters.PromotionSetId QueueError.InvalidPromotionSetId with
+                    | Error error ->
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
+                    | Ok promotionSetId ->
+                        let command = PromotionSetCommand.UpdateInputPromotions parameters.PromotionPointers
+                        return! processCommand context parameters validations promotionSetId true command
             }
 
     /// Requests server-side recomputation for a promotion set.
@@ -832,16 +843,20 @@ module PromotionSet =
                         Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
-                let promotionSetId = Guid.Parse(parameters.PromotionSetId)
+                match RequiredInputs.parseId parameters.PromotionSetId QueueError.InvalidPromotionSetId with
+                | Error error ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
+                | Ok promotionSetId ->
+                    let reason =
+                        if String.IsNullOrWhiteSpace(parameters.Reason) then
+                            Option.None
+                        else
+                            Option.Some parameters.Reason
 
-                let reason =
-                    if String.IsNullOrWhiteSpace(parameters.Reason) then
-                        Option.None
-                    else
-                        Option.Some parameters.Reason
-
-                let command = PromotionSetCommand.RecomputeStepsIfStale reason
-                return! processCommand context parameters validations promotionSetId true command
+                    let command = PromotionSetCommand.RecomputeStepsIfStale reason
+                    return! processCommand context parameters validations promotionSetId true command
             }
 
     /// The server host alone binds this Service. No binding is installed until a processor is hosted.

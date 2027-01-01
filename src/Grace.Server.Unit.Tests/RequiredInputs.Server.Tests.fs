@@ -2,11 +2,63 @@ namespace Grace.Server.Tests
 
 open System
 open Grace.Server
+open Grace.Shared.Parameters.Validation
+open Grace.Shared.Parameters.WorkItem
 open Grace.Shared.Validation.Errors
+open Grace.Shared.Validation.Utilities
 open NUnit.Framework
 
 /// Exercises caller decisions using only in-memory parameters.
 type RequiredInputTests() =
+    /// A valid WorkItem cannot make an omitted link destination valid.
+    [<TestCase("")>]
+    [<TestCase(null: string)>]
+    member _.MissingLinkDestinationsNameTheirOwnField(value: string) =
+        let item = Guid.NewGuid().ToString()
+        let reference = LinkReferenceParameters(WorkItemId = item, ReferenceId = value)
+        let promotion = LinkPromotionSetParameters(WorkItemId = item, PromotionSetId = value)
+        let artifact = LinkArtifactParameters(WorkItemId = item, ArtifactId = value)
+
+        let errors =
+            [
+                WorkItem.validateLinkReferenceParameters reference
+                WorkItem.validateLinkPromotionSetParameters promotion
+                WorkItem.validateLinkArtifactParameters artifact
+            ]
+            |> List.map (fun checks -> (getFirstError checks).Result)
+
+        Assert.That(
+            errors,
+            Is.EqualTo(
+                [
+                    Some WorkItemError.InvalidReferenceId
+                    Some WorkItemError.InvalidPromotionSetId
+                    Some WorkItemError.InvalidArtifactId
+                ]
+            )
+        )
+
+    /// Validate both IDs before looking up the existing ValidationSet.
+    [<Test>]
+    member _.UpdateChecksTheSetBeforeTheTargetBranch() =
+        let parameters = UpdateValidationSetParameters()
+        let setId, branchId = Guid.NewGuid(), Guid.NewGuid()
+
+        Assert.That(
+            RequiredInputs.validationSetUpdateIds parameters,
+            Is.EqualTo(Error ValidationSetError.InvalidValidationSetId: Result<Guid * Guid, ValidationSetError>)
+        )
+
+        parameters.ValidationSetId <- string setId
+
+        Assert.That(
+            RequiredInputs.validationSetUpdateIds parameters,
+            Is.EqualTo(Error ValidationSetError.InvalidTargetBranchId: Result<Guid * Guid, ValidationSetError>)
+        )
+
+        parameters.TargetBranchId <- string branchId
+        Assert.That(RequiredInputs.validationSetUpdateIds parameters, Is.EqualTo(Ok(setId, branchId): Result<Guid * Guid, ValidationSetError>))
+
     /// Optional selectors may be absent elsewhere, but a required read must report its own error.
     [<Test>]
     member _.RequiredReadIdRejectsMissingAndEmptyValues() =

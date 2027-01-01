@@ -1008,26 +1008,31 @@ module DirectoryVersion =
                 let validations (parameters: GetParameters) =
                     [|
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                        Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                        Repository.repositoryIdExists
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            $"{parameters.RepositoryId}"
-                            parameters.CorrelationId
-                            DirectoryVersionError.RepositoryDoesNotExist
-                        DirectoryVersion.directoryIdExists
-                            (Guid.Parse(parameters.DirectoryVersionId))
-                            repositoryId
-                            parameters.CorrelationId
-                            DirectoryVersionError.DirectoryDoesNotExist
-                        directoryIdIsObservable
-                            context
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            $"{parameters.RepositoryId}"
-                            $"{parameters.DirectoryVersionId}"
-                            parameters.CorrelationId
-                        visible canRead [ Guid.Parse parameters.DirectoryVersionId ]
+                        match RequiredInputs.parseId parameters.DirectoryVersionId DirectoryVersionError.InvalidDirectoryVersionId with
+                        | Error error -> Error error |> returnValueTask
+                        | Ok directoryVersionId ->
+                            Repository.repositoryIdExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{parameters.RepositoryId}"
+                                parameters.CorrelationId
+                                DirectoryVersionError.RepositoryDoesNotExist
+
+                            DirectoryVersion.directoryIdExists
+                                directoryVersionId
+                                repositoryId
+                                parameters.CorrelationId
+                                DirectoryVersionError.DirectoryDoesNotExist
+
+                            directoryIdIsObservable
+                                context
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{parameters.RepositoryId}"
+                                $"{parameters.DirectoryVersionId}"
+                                parameters.CorrelationId
+
+                            visible canRead [ directoryVersionId ]
                     |]
 
                 /// Implements query for the server request pipeline.

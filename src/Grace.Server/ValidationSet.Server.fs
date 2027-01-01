@@ -151,21 +151,27 @@ module ValidationSet =
                             |> returnValueTask
                         |]
 
-                    let validationSetDto =
-                        { ValidationSetDto.Default with
-                            ValidationSetId = validationSetId
-                            OwnerId = graceIds.OwnerId
-                            OrganizationId = graceIds.OrganizationId
-                            RepositoryId = graceIds.RepositoryId
-                            TargetBranchId = Guid.Parse(parameters.TargetBranchId)
-                            Rules = parameters.Rules
-                            Validations = parameters.Validations
-                            CreatedBy = UserId(getPrincipal context)
-                            CreatedAt = getCurrentInstant ()
-                        }
+                    match RequiredInputs.parseId parameters.TargetBranchId ValidationSetError.InvalidTargetBranchId with
+                    | Error error ->
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create (ValidationSetError.getErrorMessage error) (getCorrelationId context))
+                    | Ok targetBranchId ->
+                        let validationSetDto =
+                            { ValidationSetDto.Default with
+                                ValidationSetId = validationSetId
+                                OwnerId = graceIds.OwnerId
+                                OrganizationId = graceIds.OrganizationId
+                                RepositoryId = graceIds.RepositoryId
+                                TargetBranchId = targetBranchId
+                                Rules = parameters.Rules
+                                Validations = parameters.Validations
+                                CreatedBy = UserId(getPrincipal context)
+                                CreatedAt = getCurrentInstant ()
+                            }
 
-                    let command = ValidationSetCommand.Create validationSetDto
-                    return! processCommand context parameters validations validationSetId command
+                        let command = ValidationSetCommand.Create validationSetDto
+                        return! processCommand context parameters validations validationSetId command
             }
 
     /// Gets a validation set.
@@ -270,27 +276,28 @@ module ValidationSet =
                         |> returnValueTask
                     |]
 
-                let validationSetId = Guid.Parse(parameters.ValidationSetId)
-                let actorProxy = ValidationSet.CreateActorProxy validationSetId graceIds.RepositoryId correlationId
-                let! currentValidationSet = actorProxy.Get correlationId
-
-                match currentValidationSet with
-                | None ->
+                match RequiredInputs.validationSetUpdateIds parameters with
+                | Error error ->
                     return!
                         context
-                        |> result400BadRequest (
-                            GraceError.Create (ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist) correlationId
-                        )
-                | Some currentValidationSet ->
-                    let updatedValidationSet =
-                        { currentValidationSet with
-                            TargetBranchId = Guid.Parse(parameters.TargetBranchId)
-                            Rules = parameters.Rules
-                            Validations = parameters.Validations
-                        }
+                        |> result400BadRequest (GraceError.Create (ValidationSetError.getErrorMessage error) (getCorrelationId context))
+                | Ok(validationSetId, targetBranchId) ->
+                    let actorProxy = ValidationSet.CreateActorProxy validationSetId graceIds.RepositoryId correlationId
+                    let! currentValidationSet = actorProxy.Get correlationId
 
-                    let command = ValidationSetCommand.Update updatedValidationSet
-                    return! processCommand context parameters validations validationSetId command
+                    match currentValidationSet with
+                    | None ->
+                        return!
+                            context
+                            |> result400BadRequest (
+                                GraceError.Create (ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist) correlationId
+                            )
+                    | Some currentValidationSet ->
+                        let updatedValidationSet =
+                            { currentValidationSet with TargetBranchId = targetBranchId; Rules = parameters.Rules; Validations = parameters.Validations }
+
+                        let command = ValidationSetCommand.Update updatedValidationSet
+                        return! processCommand context parameters validations validationSetId command
             }
 
     /// Logically deletes a validation set.
