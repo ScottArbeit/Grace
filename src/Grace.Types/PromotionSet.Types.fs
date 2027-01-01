@@ -375,6 +375,7 @@ module PromotionSet =
         | ModelResolutionReturnedNoContent of stepId: PromotionSetStepId
         | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
         | StoredVersionRequired of stepId: PromotionSetStepId
+        | ProposalRejected of stepId: PromotionSetStepId * filePath: RelativePath
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetBlockedReason>()
@@ -390,6 +391,8 @@ module PromotionSet =
             | ModelResolutionFailed stepId -> $"Model resolution failed at step {stepId}."
             | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
             | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
+            | ProposalRejected(stepId, filePath) ->
+                $"The reviewer rejected the proposal for {filePath} at step {stepId}. Supply override content to resolve the conflict."
             | StoredVersionRequired stepId -> $"Choose an existing Accumulated or Incoming version for each conflicting path at step {stepId}."
 
     /// Represents promotion set event type.
