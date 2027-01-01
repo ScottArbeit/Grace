@@ -2921,6 +2921,8 @@ module BranchCommandTests =
                             EventCursor = ReferenceCursor.encode created
                         }
 
+                    let expectedRoot = if wrongReply then root else selected
+
                     withSwitchResponses
                         Array.empty
                         scenario
@@ -2950,6 +2952,8 @@ module BranchCommandTests =
 
                             let code, output =
                                 captureOutput (fun () ->
+                                    use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
+
                                     (new Branch.Switch())
                                         .InvokeAsync(parse [| "branch"; "switch"; selector; value |], CancellationToken.None)
                                         .GetAwaiter()
@@ -3017,75 +3021,72 @@ module BranchCommandTests =
                                 requests
                                 |> Seq.filter ((<>) oidcDiscoveryRequest)
                                 |> Seq.length
-                                |> should equal ((if explicitSelection then 7 else 8) + expected.Length + resolutions))
+                                |> should equal ((if explicitSelection then 7 else 8) + expected.Length + resolutions)
 
-                    Current().BranchId
-                    |> should equal (if wrongReply then source.BranchId else destination.BranchId)
+                            Current().BranchId
+                            |> should equal (if wrongReply then source.BranchId else destination.BranchId)
 
-                    let expectedRoot = if wrongReply then root else selected
+                            let installed =
+                                LocalStateDb.readStatusSnapshot config.GraceStatusFile
+                                |> fun work -> work.GetAwaiter().GetResult()
 
-                    let installed =
-                        LocalStateDb.readStatusSnapshot config.GraceStatusFile
-                        |> fun work -> work.GetAwaiter().GetResult()
+                            installed.RootDirectoryId |> should equal expectedRoot.DirectoryVersionId
 
-                    installed.RootDirectoryId |> should equal expectedRoot.DirectoryVersionId
+                            File.ReadAllBytes(Path.Combine(config.RootDirectory, "tracked.bin"))
+                            |> should
+                                equal
+                                (if expectedRoot.DirectoryVersionId = root.DirectoryVersionId then
+                                     bytes
+                                 else
+                                     otherBytes)
 
-                    File.ReadAllBytes(Path.Combine(config.RootDirectory, "tracked.bin"))
-                    |> should
-                        equal
-                        (if expectedRoot.DirectoryVersionId = root.DirectoryVersionId then
-                             bytes
-                         else
-                             otherBytes)
+                            let actual =
+                                LocalStateDb.readRemoteReferenceBoundary config.GraceStatusFile repositoryId destination.BranchId
+                                |> fun work -> work.GetAwaiter().GetResult()
 
-                    let actual =
-                        LocalStateDb.readRemoteReferenceBoundary config.GraceStatusFile repositoryId destination.BranchId
-                        |> fun work -> work.GetAwaiter().GetResult()
+                            if rejectedCursor then
+                                // The files have switched, but the server has not supplied a safe position for replay.
+                                actual.Value.DirectoryId |> should equal root.DirectoryVersionId
+                                actual.Value.Sha256Hash |> should equal root.Sha256Hash
+                                actual.Value.Blake3Hash |> should equal root.Blake3Hash
 
-                    if rejectedCursor then
-                        // The files have switched, but the server has not supplied a safe position for replay.
-                        actual.Value.DirectoryId |> should equal root.DirectoryVersionId
-                        actual.Value.Sha256Hash |> should equal root.Sha256Hash
-                        actual.Value.Blake3Hash |> should equal root.Blake3Hash
-
-                        actual.Value.EventCursor
-                        |> should equal (ReferenceCursor.encode (created + Duration.FromDays(1)))
-                    elif wrongReply then
-                        Assert.That(actual.IsNone, Is.True)
-                    else
-                        let expectedCursor =
-                            if expired then
-                                created + Duration.FromDays(2)
-                            elif scenario = "newer cursor" && destination.BranchId = second.BranchId then
-                                created + Duration.FromDays(1)
+                                actual.Value.EventCursor
+                                |> should equal (ReferenceCursor.encode (created + Duration.FromDays(1)))
+                            elif wrongReply then
+                                Assert.That(actual.IsNone, Is.True)
                             else
-                                created
+                                let expectedCursor =
+                                    if expired then
+                                        created + Duration.FromDays(2)
+                                    elif scenario = "newer cursor" && destination.BranchId = second.BranchId then
+                                        created + Duration.FromDays(1)
+                                    else
+                                        created
 
-                        actual.Value.EventCursor |> should equal (ReferenceCursor.encode expectedCursor)
-                        actual.Value.DirectoryId |> should equal expectedRoot.DirectoryVersionId
+                                actual.Value.EventCursor |> should equal (ReferenceCursor.encode expectedCursor)
+                                actual.Value.DirectoryId |> should equal expectedRoot.DirectoryVersionId
 
-                    File.Delete(Services.IpcFileName())
+                            File.Delete(Services.IpcFileName())
 
-                    let doctorCode, report =
-                        captureOutput (fun () ->
-                            TestUserDirectory.runMain
-                                [|
-                                    "--output"
-                                    "Json"
-                                    "doctor"
-                                    "--offline"
-                                    "--check"
-                                    "state.db.integrity-check,working-tree.scan"
-                                    "--select"
-                                    "Checks"
-                                |])
+                            let doctorCode, report =
+                                captureOutput (fun () ->
+                                    TestUserDirectory.runMain
+                                        [|
+                                            "--output"
+                                            "Json"
+                                            "doctor"
+                                            "--check"
+                                            "state.db.integrity-check,working-tree.scan"
+                                            "--select"
+                                            "Checks"
+                                        |])
 
-                    Assert.That(doctorCode, Is.Zero, report)
-                    use checks = JsonDocument.Parse(report)
-                    checks.RootElement.GetArrayLength() |> should equal 2
+                            Assert.That(doctorCode, Is.Zero, report)
+                            use checks = JsonDocument.Parse(report)
+                            checks.RootElement.GetArrayLength() |> should equal 2
 
-                    for check in checks.RootElement.EnumerateArray() do
-                        Assert.That(check.GetProperty("Status").GetString(), Is.EqualTo("Ok"), report)
+                            for check in checks.RootElement.EnumerateArray() do
+                                Assert.That(check.GetProperty("Status").GetString(), Is.EqualTo("Ok"), report))
 
                     try
                         let start () =
