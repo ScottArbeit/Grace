@@ -1733,12 +1733,12 @@ module Watch =
             | Ok(DeferredUntilReconnect _)
             | Ok(InvalidatedByBranchChange _) -> false
             | Error error ->
-                logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(error.ToString())}"
+                logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {error.ToString()}"
                 false
         with ex ->
             logToAnsiConsole
                 Colors.Error
-                $"Failed to refresh SignalR parent branch subscription; parent-triggered auto-rebase is disabled until the next successful registration: {Markup.Escape(ex.Message)}."
+                $"Failed to refresh SignalR parent branch subscription; parent-triggered auto-rebase is disabled until the next successful registration: {ex.Message}."
 
             false
 
@@ -2374,7 +2374,7 @@ module Watch =
             with ex ->
                 logToAnsiConsole
                     Colors.Error
-                    $"Unable to enumerate directory subtree {directoryPath}; status update will retry after directory adds can be queued. {Markup.Escape(ex.Message)}"
+                    $"Unable to enumerate directory subtree {directoryPath}; status update will retry after directory adds can be queued. {ex.Message}"
 
                 differences, false
         else
@@ -3169,9 +3169,7 @@ module Watch =
                 graceStatus <- refreshedStatus
                 Some refreshedStatus
             with ex ->
-                logToAnsiConsole
-                    Colors.Important
-                    $"Grace Watch deferred directory inspection because current Grace Status could not be read: {Markup.Escape(ex.Message)}"
+                logToAnsiConsole Colors.Important $"Grace Watch deferred directory inspection because current Grace Status could not be read: {ex.Message}"
 
                 None
 
@@ -3339,7 +3337,7 @@ module Watch =
                 with ex ->
                     logToAnsiConsole
                         Colors.Error
-                        $"Grace Watch could not durably quarantine startup replay journal rows after confidence loss; Watch will remain suspended so the old startup replay sequence cannot block later applied-boundary advancement silently: {Markup.Escape(ex.Message)}."
+                        $"Grace Watch could not durably quarantine startup replay journal rows after confidence loss; Watch will remain suspended so the old startup replay sequence cannot block later applied-boundary advancement silently: {ex.Message}."
 
                     false
             else
@@ -4639,7 +4637,7 @@ module Watch =
                 logToAnsiConsole Colors.Important $"Grace Watch will retry resync-required status publication on the next transition check."
         with ex ->
             lock watchStatusPublishLock (fun () -> lastPublishedHasPendingWatchWork <- None)
-            logToAnsiConsole Colors.Error $"Grace Watch could not publish resync-required status: {Markup.Escape(ex.Message)}."
+            logToAnsiConsole Colors.Error $"Grace Watch could not publish resync-required status: {ex.Message}."
 
     /// Suspends only the resync attempt that observed the failure, preserving newer overflow requests.
     let private suspendGraceWatchAttemptAfterFailedRecovery attempt reason =
@@ -4808,7 +4806,7 @@ module Watch =
 
                 logToAnsiConsole
                     Colors.Important
-                    $"Grace Watch retained degraded recovery because target branch configuration reload is still unavailable: {Markup.Escape(ex.Message)}. {Markup.Escape(reason)}"
+                    $"Grace Watch retained degraded recovery because target branch configuration reload is still unavailable: {ex.Message}. {reason}"
 
                 false
 
@@ -4962,7 +4960,7 @@ module Watch =
             with ex ->
                 logToAnsiConsole
                     Colors.Important
-                    $"Grace Watch retry {attempt} could not retire previous branch IPC before transition completion: {Markup.Escape(ex.Message)}."
+                    $"Grace Watch retry {attempt} could not retire previous branch IPC before transition completion: {ex.Message}."
 
             if File.Exists(previousIpcFileName) then
                 publishGraceWatchResyncRequired ()
@@ -4983,7 +4981,7 @@ module Watch =
 
         logToAnsiConsole
             Colors.Error
-            $"Grace Watch could not retire previous branch IPC after transition marker deletion at {completedUtc:O}; verifying old IPC downgrade before target publication: {Markup.Escape(failure)}."
+            $"Grace Watch could not retire previous branch IPC after transition marker deletion at {completedUtc:O}; verifying old IPC downgrade before target publication: {failure}."
 
         let retired = retryOrDowngradePreviousBranchWatchIpc previousIpcFileName failure
 
@@ -4994,7 +4992,7 @@ module Watch =
                 publishNonIncrementalTransitionCompletionStatus $"previous branch IPC retirement failed: {failure}")
 
         deferredReason
-        |> Option.iter (fun reason -> logToAnsiConsole Colors.Important $"{Markup.Escape(reason)} Grace Watch will try again on the next timer tick.")
+        |> Option.iter (fun reason -> logToAnsiConsole Colors.Important $"{reason} Grace Watch will try again on the next timer tick.")
 
         deferredReason
 
@@ -5041,7 +5039,7 @@ module Watch =
 
                             logToAnsiConsole
                                 Colors.Error
-                                $"Grace Watch could not reload configuration or rebind marker watcher after transition marker deletion at {completedUtc:O}; old branch IPC will not be republished: {Markup.Escape(ex.Message)}."
+                                $"Grace Watch could not reload configuration or rebind marker watcher after transition marker deletion at {completedUtc:O}; old branch IPC will not be republished: {ex.Message}."
 
                             false
 
@@ -5081,7 +5079,7 @@ module Watch =
 
                                         logToAnsiConsole
                                             Colors.Error
-                                            $"Grace Watch completed branch transition but could not refresh SignalR subscriptions and request current-branch cursor replay before healthy target IPC publication: {Markup.Escape(ex.Message)}."
+                                            $"Grace Watch completed branch transition but could not refresh SignalR subscriptions and request current-branch cursor replay before healthy target IPC publication: {ex.Message}."
                                 else
                                     publishNonIncrementalTransitionCompletionStatus
                                         $"runtime mode is {currentGraceWatchRuntimeMode ()} and resync pending is {isGraceWatchResyncPending ()}"
@@ -5710,7 +5708,7 @@ module Watch =
                     do! withRebaseExclusion (fun () -> rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription)
                 | None -> ()
             with ex ->
-                logToAnsiConsole Colors.Error $"Failed to process automation event payload for {envelope.EventType}: {Markup.Escape(ex.Message)}."
+                logToAnsiConsole Colors.Error $"Failed to process automation event payload for {envelope.EventType}: {ex.Message}."
         }
 
     /// Exposes the SignalR automation-event path to Watch tests without opening a HubConnection.
@@ -6549,7 +6547,7 @@ module Watch =
     let internal reportReplayFailure (token: CancellationToken) report (ex: exn) =
         match ex with
         | :? OperationCanceledException when token.IsCancellationRequested -> ()
-        | _ -> report $"Watch replay stopped without acknowledging the failing event: {Markup.Escape(ex.Message)}."
+        | _ -> report $"Watch replay stopped without acknowledging the failing event: {ex.Message}."
 
     /// Resolves and applies one exact cursor-backed current-Reference through the shared WDU transaction.
     let internal applyCurrentBranchReferenceWithClients
@@ -8340,10 +8338,10 @@ module Watch =
                             if connectionId () = originalConnection then
                                 trySetSignalRBranchSubscription registration parentId |> ignore
                         | Error error when error.Error <> BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist ->
-                            logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(error.ToString())}"
+                            logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {error.ToString()}"
                         | _ -> ()
                     with ex ->
-                        logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(ex.Message)}"
+                        logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {ex.Message}"
                 | _ -> ()
             finally
                 signalRBranchSubscriptionRefreshSemaphore.Release() |> ignore
@@ -8762,7 +8760,7 @@ module Watch =
                 match saveResult with
                 | Error error ->
                     failLocalReferenceIntent ()
-                    logToAnsiConsole Colors.Error $"{Markup.Escape(error.Error)}"
+                    logToAnsiConsole Colors.Error error.Error
                     return None
                 | Ok None -> return None
                 | Ok(Some(_, None)) ->
@@ -9204,7 +9202,7 @@ module Watch =
                 with ex ->
                     logToAnsiConsole
                         Colors.Verbose
-                        $"Grace Watch could not prune applied journal rows after a trusted boundary advance; retention will retry after later status work: {Markup.Escape(ex.Message)}."
+                        $"Grace Watch could not prune applied journal rows after a trusted boundary advance; retention will retry after later status work: {ex.Message}."
         }
 
     /// Requests resync before fallible journal repair so non-incremental IPC is published even when repair fails.
@@ -9215,7 +9213,7 @@ module Watch =
             try
                 do! recoverWatchJournalBoundaryGapForWatch advancedThrough requiredAppliedThrough
             with ex ->
-                logToAnsiConsole Colors.Error $"{repairFailureContext}; resync was already requested before repair failed: {Markup.Escape(ex.Message)}."
+                logToAnsiConsole Colors.Error $"{repairFailureContext}; resync was already requested before repair failed: {ex.Message}."
         }
 
     /// Clears appended journal rows after status returns no durable result so the pending retry can reappend them.
@@ -9234,7 +9232,7 @@ module Watch =
 
                     logToAnsiConsole
                         Colors.Error
-                        $"Grace Watch appended normalized observations and status application returned no durable status, but journal repair failed; resync is required before incremental work can resume: {Markup.Escape(ex.Message)}."
+                        $"Grace Watch appended normalized observations and status application returned no durable status, but journal repair failed; resync is required before incremental work can resume: {ex.Message}."
 
                     return true
         }
@@ -9286,7 +9284,7 @@ module Watch =
 
                     logToAnsiConsole
                         Colors.Error
-                        $"Grace Watch applied status but could not advance the durable journal boundary; resync was requested before journal repair so incremental shortcuts cannot replay already-applied work: {Markup.Escape(ex.Message)}."
+                        $"Grace Watch applied status but could not advance the durable journal boundary; resync was requested before journal repair so incremental shortcuts cannot replay already-applied work: {ex.Message}."
 
                     return false
         }
@@ -9435,7 +9433,7 @@ module Watch =
                                                     with ex ->
                                                         logToAnsiConsole
                                                             Colors.Error
-                                                            $"Grace Watch resync recovered local status but could not refresh SignalR parent subscription; parent-triggered auto-rebase is disabled until the next successful registration: {Markup.Escape(ex.Message)}."
+                                                            $"Grace Watch resync recovered local status but could not refresh SignalR parent subscription; parent-triggered auto-rebase is disabled until the next successful registration: {ex.Message}."
 
                                                 logToAnsiConsole
                                                     Colors.Important
@@ -9500,7 +9498,7 @@ module Watch =
                                                 with ex ->
                                                     logToAnsiConsole
                                                         Colors.Error
-                                                        $"Grace Watch resync recovered local status but could not refresh SignalR parent subscription; parent-triggered auto-rebase is disabled until the next successful registration: {Markup.Escape(ex.Message)}."
+                                                        $"Grace Watch resync recovered local status but could not refresh SignalR parent subscription; parent-triggered auto-rebase is disabled until the next successful registration: {ex.Message}."
 
                                             logToAnsiConsole
                                                 Colors.Important
@@ -9703,7 +9701,7 @@ module Watch =
 
                                             logToAnsiConsole
                                                 Colors.Error
-                                                $"Grace Watch appended normalized observations but status application failed; resync was requested before journal repair so pending rows cannot replay as still-unapplied work: {Markup.Escape(ex.Message)}."
+                                                $"Grace Watch appended normalized observations but status application failed; resync was requested before journal repair so pending rows cannot replay as still-unapplied work: {ex.Message}."
 
                                             return None
                                     | Error ex ->
@@ -9711,7 +9709,7 @@ module Watch =
 
                                         logToAnsiConsole
                                             Colors.Error
-                                            $"Grace Watch could not append normalized observations to the durable journal; unjournaled status application was skipped and resync is required: {Markup.Escape(ex.Message)}."
+                                            $"Grace Watch could not append normalized observations to the durable journal; unjournaled status application was skipped and resync is required: {ex.Message}."
 
                                         return None
                                 }
@@ -10677,7 +10675,7 @@ module Watch =
                     | Error error ->
                         logToAnsiConsole Colors.Error $"Failed to retrieve branch metadata. Cannot connect to SignalR Hub."
 
-                        logToAnsiConsole Colors.Error $"{Markup.Escape(error.ToString())}"
+                        logToAnsiConsole Colors.Error (error.ToString())
 
                     let! startupRecovery = recoverStartupWatchJournalAfterReconciliation graceStatus
 
