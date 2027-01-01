@@ -200,6 +200,22 @@ module Services =
         let libraries = librariesForOperation.Value
         if isNull libraries then Array.empty else libraries
 
+    /// Looks up a parsed symbol by name, returning `ValueNone` when no symbol in the built command tree has that name.
+    ///
+    /// Startup builds only the requested top-level command's subtree, so shared helpers can ask for an option name that
+    /// only other commands declare. System.CommandLine throws `ArgumentException` for such names.
+    let private tryFindSymbolResultByName (parseResult: ParseResult) (name: string) =
+        try
+            ValueSome(parseResult.GetResult(name))
+        with :? ArgumentException ->
+            ValueNone
+
+    /// Gets the parse result for a symbol by name, or null when it wasn't supplied or isn't declared in the built tree.
+    let getResultByName (parseResult: ParseResult) (name: string) : SymbolResult =
+        match tryFindSymbolResultByName parseResult name with
+        | ValueSome result -> result
+        | ValueNone -> null
+
     // This section is "borrowed" from Common.CLI.fs, because Services.CLI.fs comes before Common.CLI.fs in the build order.
 
     /// Checks if the output format from the command line is a specific format.
@@ -1891,7 +1907,11 @@ module Services =
                 //do! File.WriteAllTextAsync(@$"C:\Intel\ProcessedThings{sb.Length}.txt", sb.ToString())
                 let rootDirectoryVersion = getRootDirectoryVersion newGraceStatus
 
-                if not (isNull parseResult) && parseResult |> isOutputFormat "Verbose" then
+                if
+                    not (isNull parseResult)
+                    && parseResult |> isOutputFormat "Verbose"
+                    && isNull (getResultByName parseResult OptionName.Select)
+                then
                     logToAnsiConsole Colors.Verbose $"Finished createNewGraceStatusFile. newGraceStatus.Index.Count: {newGraceStatus.Index.Count}."
 
                 let newGraceStatus =
@@ -5590,22 +5610,6 @@ module Services =
         || option.Name = normalizedName
         || hasAlias optionName
         || hasAlias normalizedName
-
-    /// Looks up a parsed symbol by name, returning `ValueNone` when no symbol in the built command tree has that name.
-    ///
-    /// Startup builds only the requested top-level command's subtree, so shared helpers can ask for an option name that
-    /// only other commands declare. System.CommandLine throws `ArgumentException` for such names.
-    let private tryFindSymbolResultByName (parseResult: ParseResult) (name: string) =
-        try
-            ValueSome(parseResult.GetResult(name))
-        with :? ArgumentException ->
-            ValueNone
-
-    /// Gets the parse result for a symbol by name, or null when it wasn't supplied or isn't declared in the built tree.
-    let getResultByName (parseResult: ParseResult) (name: string) : SymbolResult =
-        match tryFindSymbolResultByName parseResult name with
-        | ValueSome result -> result
-        | ValueNone -> null
 
     /// Gets a symbol's value by name, or the type's default when no command in the built tree declares that name.
     let getValueByName<'T> (parseResult: ParseResult) (name: string) : 'T =

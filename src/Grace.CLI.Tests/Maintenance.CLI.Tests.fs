@@ -944,6 +944,38 @@ module MaintenanceCliTests =
             Assert.That(error.Message, Does.Contain "edited.txt")
             Assert.That(File.Exists(Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion), Is.False))
 
+    /// The selected count must stand alone on stdout and match the index that update-index saved.
+    [<Test>]
+    let ``maintenance update-index with Verbose and select prints only the saved file count`` () =
+        withLoopbackServer ignore (fun _ -> None) (fun _ run ->
+            let exitCode, output, error =
+                run
+                    [
+                        "maintenance"
+                        "update-index"
+                        "--output"
+                        "Verbose"
+                        "--select"
+                        "FileCount"
+                    ]
+
+            Assert.That(exitCode, Is.Zero, error)
+            Assert.That(output.Trim(), Is.EqualTo("3"))
+
+            let statsExitCode, stats, statsError = run [ "maintenance"; "stats"; "--output"; "Json" ]
+
+            Assert.That(statsExitCode, Is.Zero, statsError)
+            use document = assertCleanJsonStdout stats
+            let saved = document.RootElement.GetProperty("ReturnValue")
+            Assert.That(saved.GetProperty("FileCount").GetInt32(), Is.EqualTo(3)))
+
+    /// Without a selection, Verbose still explains how the CLI parsed the command.
+    [<Test>]
+    let ``maintenance update-index with Verbose shows the parsed options`` () =
+        let exitCode, output = runUpdateIndexAgainstLoopback "Verbose" (fun _ -> None)
+        Assert.That(exitCode, Is.Zero, output)
+        Assert.That(output, Does.Contain("--output: Verbose"))
+
     /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
     /// one JSON document that names the problem, or nothing for Silent.
     [<TestCase("Json", true)>]
