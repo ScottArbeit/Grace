@@ -1455,12 +1455,13 @@ module GetCommandOutputTests =
             JsonElement.DeepEquals(values, expected) |> should equal true
             let directory = values[0].GetProperty("DirectoryVersion")
             directory.GetProperty("RelativePath").GetString() |> should equal "src"
-            let actualFile = directory.GetProperty("Files").[0]
+            let files = directory.GetProperty("Files")
+            let actualFile = files[0]
 
             actualFile.GetProperty("RelativePath").GetString()
             |> should equal "src/[sample].fs"
 
             actualFile.GetProperty("Size").GetInt64() |> should equal 123L
 
-            values[1].GetProperty("DirectoryVersion").GetProperty("Directories").[0].GetGuid()
-            |> should equal child.DirectoryVersionId
+            let children = values[1].GetProperty("DirectoryVersion").GetProperty("Directories")
+            children[0].GetGuid() |> should equal child.DirectoryVersionId
