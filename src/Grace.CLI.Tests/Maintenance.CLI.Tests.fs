@@ -920,7 +920,13 @@ module MaintenanceCliTests =
                 Assert.That(stdout + stderr, Does.Contain("Error reading"))
 
             if not (command.EndsWith("Silent", StringComparison.Ordinal)) then
-                Assert.That(stdout + stderr, Does.Contain("edited.txt"))
+                // Spectre can wrap a long path inside the file name. Keep spaces and check each stream separately.
+                Assert.That(
+                    stdout.ReplaceLineEndings(String.Empty)
+                    + "\n"
+                    + stderr.ReplaceLineEndings(String.Empty),
+                    Does.Contain("edited.txt")
+                )
 
             if command.EndsWith("Json", StringComparison.Ordinal) then
                 use document = JsonDocument.Parse(stdout)

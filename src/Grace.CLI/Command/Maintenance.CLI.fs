@@ -664,8 +664,7 @@ module Maintenance =
                 return! runUpdateIndex (updateIndexOperations parseResult graceIds) parseResult
             with
             | :? IOException as ex -> return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ex.Message}"
-            | ex ->
-                return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
+            | ex -> return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
         }
 
     /// Executes the update index command by binding ParseResult values to the SDK request and CLI output contract.
