@@ -649,19 +649,22 @@ module Storage =
     /// Use the Grace Server storage limit across all concurrent finalize requests in this process.
     let private claimedMetadataReadLimit = Constants.ServerStorageParallelOptions.MaxDegreeOfParallelism
 
-    /// Leave room for a third required read while two submissions are stalled.
-    let private earlyReadLimit = claimedMetadataReadLimit - 3
+    /// One submission can use half the slots, including its required read.
+    let private earlyReadLimit = claimedMetadataReadLimit / 2 - 1
 
-    /// Limit early reads across submissions, even when several start at once.
-    let private earlyReadSlots = new System.Threading.SemaphoreSlim(earlyReadLimit, earlyReadLimit)
+    /// Leave four slots available to submissions with only one claimed block, even if larger submissions stall.
+    let private multiBlockReadSlots = new System.Threading.SemaphoreSlim(claimedMetadataReadLimit - 4, claimedMetadataReadLimit - 4)
 
     /// Count every claimed metadata read, including reads that must run in sequence.
     let private claimedMetadataReadSlots = new System.Threading.SemaphoreSlim(claimedMetadataReadLimit, claimedMetadataReadLimit)
 
-    /// Release both reservations even if creating the proxy or reloading the actor fails.
-    let private readClaimedMetadata early (read: ClaimedReuseRange -> Task<ContentBlockMetadata option>) claimedRange =
+    /// Acquire the narrower limit first so queued multi-block reads cannot occupy the reserved capacity.
+    let private readClaimedMetadata multiBlock early (read: ClaimedReuseRange -> Task<ContentBlockMetadata option>) claimedRange =
         task {
             if not early then
+                if multiBlock then
+                    do! multiBlockReadSlots.WaitAsync()
+
                 do! claimedMetadataReadSlots.WaitAsync()
 
             try
@@ -669,18 +672,18 @@ module Storage =
             finally
                 claimedMetadataReadSlots.Release() |> ignore
 
-                if early then
-                    earlyReadSlots.Release() |> ignore
+                if multiBlock then
+                    multiBlockReadSlots.Release() |> ignore
         }
 
     /// Never queue an early read ahead of another submission's required read.
     let private tryReserveEarlyRead () =
-        if not (earlyReadSlots.Wait 0) then
+        if not (multiBlockReadSlots.Wait 0) then
             false
         elif claimedMetadataReadSlots.Wait 0 then
             true
         else
-            earlyReadSlots.Release() |> ignore
+            multiBlockReadSlots.Release() |> ignore
             false
 
     /// While the current Get is pending, use free slots for the next distinct, single-candidate blocks.
@@ -710,7 +713,7 @@ module Storage =
             else
                 match claimedRangesForManifestBlockNewestFirst session block.Address with
                 | [| claimedRange |] as candidates when claimedRange.StoragePoolId = session.StoragePoolId && tryReserveEarlyRead () ->
-                    let read = readClaimedMetadata true getMetadata claimedRange
+                    let read = readClaimedMetadata true true getMetadata claimedRange
                     pending.Enqueue(candidates, read)
                     reading <- not read.IsCompleted
                     next <- next + 1
@@ -754,7 +757,7 @@ module Storage =
                         let read =
                             match prefetched with
                             | Some read -> read
-                            | None -> readClaimedMetadata false getMetadata claimedRange
+                            | None -> readClaimedMetadata (manifestBlocks.Length > 1) false getMetadata claimedRange
 
                         if
                             prefetched.IsNone

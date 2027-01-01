@@ -614,7 +614,7 @@ type StorageContentBlockSdkContract() =
             Assert.That(error.Error, Does.Contain("stable replay manifest address"))
             Assert.That(error.CorrelationId, Is.EqualTo("corr-tampered-replay"))
 
-    /// A stalled pair must leave room for a third submission. Only distinct addresses can start early.
+    /// Stalled multi-block submissions must leave room for a burst of single-block reads.
     [<Test; NonParallelizable>]
     member _.ClaimedMetadataReadsDrainInOrderAndLeaveRoomForAnotherUpload() =
         task {
@@ -623,12 +623,11 @@ type StorageContentBlockSdkContract() =
             let later = TaskCompletionSource<ContentBlockMetadata option>(TaskCreationOptions.RunContinuationsAsynchronously)
             let calls = System.Collections.Concurrent.ConcurrentQueue<string>()
 
-            /// Keep every read pending except the unrelated singleton.
+            /// Hold every admitted read until the test records which submissions got through.
             let read (claim: ClaimedReuseRange) =
                 calls.Enqueue claim.ContentBlockAddress
 
                 match claim.ContentBlockAddress with
-                | "single" -> Task.FromResult None
                 | "later" -> later.Task
                 | _ -> pending.Task
 
@@ -660,14 +659,19 @@ type StorageContentBlockSdkContract() =
             let first = submit [ "first"; "later"; "first"; "unreachable" ]
             let beforeDuplicate = calls.ToArray()
             let second = submit [ for i in 1..20 -> string i ]
-            let single = submit [ "single" ]
+            let third = submit [ "a"; "b" ]
+            let singles = [| for i in 1..4 -> submit [ $"single{i}" ] |]
             let admitted = calls.ToArray()
             pending.SetResult None
             let returnedBeforeDrain = first.IsCompleted
             later.SetException(IOException "dropped connection")
-            let! results = Task.WhenAll(first, second, single)
+            let! results = Task.WhenAll(Array.append [| first; second; third |] singles)
             Assert.That(beforeDuplicate, Is.EqualTo(box [| "first"; "later" |]))
-            Assert.That(admitted, Does.Contain "single")
+
+            for i in 1..4 do
+                Assert.That(admitted, Does.Contain $"single{i}")
+
+            Assert.That(admitted, Does.Contain "4", "The large upload should still start several independent reads.")
             Assert.That(admitted.Length, Is.LessThanOrEqualTo 16)
             Assert.That(returnedBeforeDrain, Is.False)
 
