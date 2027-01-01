@@ -123,6 +123,8 @@
         { "method": "POST", "path": "/promotion-set/get" },
         { "method": "POST", "path": "/promotion-set/get-events" },
         { "method": "POST", "path": "/promotion-set/recompute" },
+        { "method": "POST", "path": "/promotion-set/recompute-status" },
+        { "method": "POST", "path": "/promotion-set/restart-recompute" },
         { "method": "POST", "path": "/promotion-set/update-input-promotions" },
         { "method": "POST", "path": "/reminder/create" },
         { "method": "POST", "path": "/reminder/delete" },

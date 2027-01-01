@@ -392,6 +392,14 @@ module Interfaces =
         [<Orleans.Concurrency.AlwaysInterleave>]
         abstract member GetForOperation: unit -> Task<PromotionSetDto>
 
+        /// Inspect committed recovery evidence while a coordinator is running.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member RecomputeStatus: unit -> Task<RecomputeStatusDto>
+
+        /// Serialize explicit recovery with Apply and ordinary Recompute.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
+        abstract member RestartRecompute: Guid -> EventMetadata -> Task<GraceResult<string>>
+
         /// Admit one Recompute, allowing another caller to receive a conflict while it runs.
         [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
         abstract member Recompute: reason: string option -> metadata: EventMetadata -> Task<GraceResult<string>>

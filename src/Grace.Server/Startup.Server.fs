@@ -1778,6 +1778,12 @@ module Application =
                                 route "/update-input-promotions" PromotionSet.UpdateInputPromotions
                                 |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters>
 
+                                route "/recompute-status" PromotionSet.RecomputeStatus
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RecomputeStatusParameters>
+
+                                route "/restart-recompute" PromotionSet.RestartRecompute
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RestartRecomputeParameters>
+
                                 route "/recompute" PromotionSet.Recompute
                                 |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RecomputePromotionSetParameters>
 

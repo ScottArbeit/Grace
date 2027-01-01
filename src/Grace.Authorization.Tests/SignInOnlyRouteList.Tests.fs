@@ -179,6 +179,8 @@ type SignInOnlyRouteListTests() =
                         "get-events"
                         "update-input-promotions"
                         "recompute"
+                        "recompute-status"
+                        "restart-recompute"
                         "apply"
                         "%O/resolve-conflicts"
                         "delete"
