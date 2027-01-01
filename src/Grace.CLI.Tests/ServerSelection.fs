@@ -75,6 +75,8 @@ module ServerSelection =
             Grace.Types.PersonalAccessToken.formatToken "server-selection" (Guid.NewGuid()) (Array.zeroCreate 32)
 
         startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- environmentUri
+        // A proxy on the developer's computer must not receive requests for the stand-in servers.
+        startInfo.Environment["NO_PROXY"] <- "127.0.0.1"
         TestUserDirectory.addTo startInfo
         startInfo
 
