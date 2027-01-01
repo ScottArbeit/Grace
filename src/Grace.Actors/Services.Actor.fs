@@ -1669,7 +1669,6 @@ module Services =
     let private organizationOrRepositoryClause includeDeletedEntities = childVisibilityClause "e.Event = 'undeleted'" includeDeletedEntities
 
     /// The actor and HTTP handler use the same retry message when a required query cannot finish.
-    [<Literal>]
     let internal QueryUnavailableMessage = "Grace couldn't finish reading the requested data. Please try again."
 
     /// Discard every page when a query cannot establish a complete answer.
