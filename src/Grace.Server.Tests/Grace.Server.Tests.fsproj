@@ -84,6 +84,7 @@
     <Compile Include="RepositoryCounterRecentResult.Integration.Server.Tests.fs" />
     <Compile Include="Queue.Integration.Server.Tests.fs" />
     <Compile Include="PromotionSet.Integration.Server.Tests.fs" />
+    <Compile Include="GroupOnly.Hosted.Tests.fs" Condition="'$(IncludeGroupOnlyAcceptance)' == 'true'" />
     <Compile Include="Review.Integration.Server.Tests.fs" />
     <Compile Include="ValidationSet.Integration.Server.Tests.fs" />
     <Compile Include="ValidationResult.Integration.Server.Tests.fs" />

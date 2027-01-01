@@ -142,6 +142,7 @@
     <Compile Include="Branch.AnnotateHistory.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="GroupOnly.Queue.Tests.fs" Condition="'$(IncludeGroupOnlyAcceptance)' == 'true'" />
     <Compile Include="PromotionSet.Serialization.Tests.fs" />
     <Compile Include="PromotionSet.InputReplacementRetry.Tests.fs" />
     <Compile Include="Branch.Relationship.Silo.Tests.fs" />
