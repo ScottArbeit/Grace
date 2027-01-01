@@ -380,6 +380,23 @@ type RetireOnFailedSaveSiloTests() =
 
         grainId, (fun reminder -> grain.ReceiveReminderAsync reminder), (fun () -> silo.Storage.Stored<List<'Event>> grainId |> Option.map Seq.length)
 
+    /// Wait for membership and placement to agree before callers on both silos share actors.
+    let waitForSilos (first: InProcessSilo) (second: InProcessSilo) (addresses: SiloAddress array) =
+        task {
+            use ready = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+
+            for silo in [ first; second ] do
+                let cluster = silo.GrainFactory.GetGrain<IManagementGrain> 0L
+                let mutable joined = false
+
+                while not joined do
+                    let! hosts = cluster.GetHosts true
+                    joined <- HashSet(hosts.Keys).SetEquals addresses && silo.KnownSilos.SetEquals addresses
+
+                    if not joined then
+                        do! Task.Delay(50, ready.Token)
+        }
+
     /// The caller on the second silo has no cached address for this actor. Check where both calls actually ran.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.AnotherSiloReloadsSavedEventsAfterAnUnacknowledgedWrite() =
@@ -439,18 +456,7 @@ type RetireOnFailedSaveSiloTests() =
 
                             use! second = InProcessSilo.Start(timeout, first, configure = configure)
                             let addresses = [| first.Address; second.Address |]
-                            use ready = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-
-                            for silo in [ first; second ] do
-                                let cluster = silo.GrainFactory.GetGrain<IManagementGrain> 0L
-                                let mutable joined = false
-
-                                while not joined do
-                                    let! hosts = cluster.GetHosts true
-                                    joined <- HashSet(hosts.Keys).SetEquals addresses && silo.KnownSilos.SetEquals addresses
-
-                                    if not joined then
-                                        do! Task.Delay(50, ready.Token)
+                            do! waitForSilos first second addresses
 
                             for kind, failure, id, writer in pending do
                                 let label = $"{kind} {failure}"
@@ -600,12 +606,13 @@ type RetireOnFailedSaveSiloTests() =
                 assertSame [ "first" ] (case.Saved()) "The change must be saved."
             })
 
-    /// The server checks a fabricated reader on one silo while the other submits changes to the shared in-memory store.
+    /// Callers on two silos check a fabricated reader and submit changes against shared in-memory storage.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.PathReadFollowsSavedRolesAndRulesAfterFailedChanges() =
         withSilo (fun reader ->
             task {
                 use! writer = InProcessSilo.Start(TimeSpan.FromSeconds 30., reader)
+                do! waitForSilos reader writer [| reader.Address; writer.Address |]
                 let organizationId, repositoryId = Guid.NewGuid(), Guid.NewGuid()
                 let resource = Resource.Path(ownerId, organizationId, repositoryId, "/images")
                 let repository = Scope.Repository(ownerId, organizationId, repositoryId)
@@ -640,7 +647,7 @@ type RetireOnFailedSaveSiloTests() =
                     }
 
                 /// Exhaust the storage retries, check the old answer, then repeat the identical command and check the new answer.
-                let change (grain: IAddressable) label allowed send =
+                let change (grain: IAddressable) label allowed (send: unit -> Task<Result<unit, string>>) =
                     task {
                         let id = GrainExtensions.GetGrainId grain
                         let mutable attempts = 0
