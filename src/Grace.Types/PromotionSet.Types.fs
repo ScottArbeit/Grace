@@ -63,16 +63,23 @@ module PromotionSet =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ConflictResolutionMethod>()
 
-    /// Represents the conflict resolution outcome contract.
-    [<GenerateSerializer>]
+    /// The complete proposed file. Empty text keeps the file. Deletion removes it.
+    [<RequireQualifiedAccess; KnownType("GetKnownTypes")>]
+    type ConflictProposal =
+        | Text of content: string
+        | Delete
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<ConflictProposal>()
+
+    /// Use Grace's Orleans JSON fallback to preserve the optional proposal in the report.
     type ConflictResolutionOutcome =
         {
-            [<Id(0u)>]
             ModelResolution: string
-            [<Id(1u)>]
             Confidence: float
-            [<Id(2u)>]
             Accepted: bool option
+            /// A missing proposal is unavailable and cannot be accepted.
+            Proposal: System.Text.Json.Serialization.Skippable<ConflictProposal>
         }
 
     /// Represents the conflict hunk contract.
@@ -145,35 +152,22 @@ module PromotionSet =
             IncomingPath: RelativePath option
         }
 
+    /// Use Grace's Orleans JSON fallback for the full reply, including the nested proposal.
     /// AvailableCount describes the source inventory. ReturnedCount describes this page.
-    [<GenerateSerializer>]
     type ConflictInspection =
         {
-            [<Id(0u)>]
             PromotionSetId: PromotionSetId
-            [<Id(1u)>]
             StepId: PromotionSetStepId
-            [<Id(2u)>]
             Order: int
-            [<Id(3u)>]
             BlockedCorrelationId: string
-            [<Id(4u)>]
             Reason: string
-            [<Id(5u)>]
             ReportStatus: string
-            [<Id(6u)>]
             TotalCount: int
-            [<Id(7u)>]
             AvailableCount: int
-            [<Id(8u)>]
             ReturnedCount: int
-            [<Id(9u)>]
             Complete: bool
-            [<Id(10u)>]
             NextOffset: int option
-            [<Id(11u)>]
             Recovery: string option
-            [<Id(12u)>]
             Entries: ConflictEntry list
         }
 
@@ -387,6 +381,8 @@ module PromotionSet =
         | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
         | StoredVersionRequired of stepId: PromotionSetStepId
         | ProposalRejected of stepId: PromotionSetStepId * filePath: RelativePath
+        | SavedProposalWriteFailed of stepId: PromotionSetStepId
+        | SavedProposalUnavailable of stepId: PromotionSetStepId
         | ModelApiKeyEnvVarMissing of stepId: PromotionSetStepId
 
         /// Returns known nested union types for serializers.
@@ -404,6 +400,8 @@ module PromotionSet =
             | ModelApiKeyEnvVarMissing stepId -> $"Model resolution failed at step {stepId}. Configure ApiKeyEnvVar."
             | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
             | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
+            | SavedProposalUnavailable stepId -> $"The saved conflict proposal is unavailable at step {stepId}. Supply override content."
+            | SavedProposalWriteFailed stepId -> $"Grace could not save the reviewed file at step {stepId}. Inspect the conflict and retry."
             | ProposalRejected(stepId, filePath) ->
                 $"The reviewer rejected the proposal for {filePath} at step {stepId}. Supply override content to resolve the conflict."
             | StoredVersionRequired stepId -> $"Choose an existing Accumulated or Incoming version for each conflicting path at step {stepId}."
