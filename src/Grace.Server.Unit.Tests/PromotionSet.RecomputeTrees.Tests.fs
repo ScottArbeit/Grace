@@ -133,6 +133,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
             ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
         }
 
+    let mutable confidence = 0.9
     let gate = obj ()
     let documents = Dictionary<DirectoryVersionId, StoredGrainDocument<List<DirectoryVersionEvent>>>()
     let grains = Dictionary<DirectoryVersionId, IDirectoryVersionActor>()
@@ -212,6 +213,11 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
 
     /// Whether every DirectoryVersion call starts a new activation, so each answer comes from the saved JSON.
     member val ActivateForEveryCall = false with get, set
+
+    /// Sets the Repository's threshold and the confidence the model reports for its proposal.
+    member _.ConfigureModelResolution(threshold, proposedConfidence) =
+        repository <- { repository with ConflictResolutionPolicy = ConflictResolutionPolicy.ConflictsAllowed threshold }
+        confidence <- proposedConfidence
 
     /// Sets whether the model may resolve conflicts.
     member _.AllowConflicts allow =
@@ -472,7 +478,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                         | Some ours, Some theirs -> Some $"resolved {ours} {theirs}"
                         | _ -> Option.None
 
-                    Task.FromResult(Ok { ProposedContent = resolution; ShouldDelete = resolution.IsNone; Confidence = 0.9; Explanation = Option.None })
+                    Task.FromResult(Ok { ProposedContent = resolution; ShouldDelete = resolution.IsNone; Confidence = confidence; Explanation = Option.None })
             }
 
         /// Answers the newest DirectoryVersion for a path, and no Promotions, so the Branch's BasedOn supplies main.
@@ -852,4 +858,60 @@ type PromotionSetRecomputeTreesTests() =
 
             for outcome in [ "blocked"; "save rejected"; "NoConflicts"; "AutoResolved" ] do
                 Assert.That(outcomes.GetValueOrDefault outcome, Is.GreaterThan 5, $"Too few cases reached '{outcome}'.")
+        }
+
+    /// The same conflicting edits must block below the Repository's threshold and save the proposed text above it.
+    [<TestCase(0.5, false)>]
+    [<TestCase(0.95, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ModelResolutionHonorsRepositoryThreshold(confidence: float, shouldResolve: bool) =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.ConfigureModelResolution(0.9f, confidence)
+
+            /// Save one version of the conflicting file and promote it from the given base.
+            let promote basedOn text =
+                let root = repository.SaveTree(Map.ofList [ "file.txt", text ], true)
+                repository.Promote(root, basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) "incoming"
+
+            let command =
+                PromotionSetCommand.UpdateInputPromotions [ {
+                                                                BranchId = incoming.BranchId
+                                                                ReferenceId = incoming.ReferenceId
+                                                                DirectoryVersionId = incoming.DirectoryId
+                                                            } ]
+
+            do!
+                repository.Run (fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! answer = actor.Handle command (EventMetadata.New "threshold" "alice")
+                        let! promotionSet = actor.Get "read"
+                        let step = List.exactlyOne promotionSet.Steps
+
+                        if shouldResolve then
+                            Assert.That(Result.isOk answer, Is.True, $"%A{answer}")
+                            Assert.That(step.ConflictStatus, Is.EqualTo StepConflictStatus.AutoResolved)
+                            let expected = repository.ExpectedFiles(Map.ofList [ "file.txt", "resolved main incoming" ])
+                            Assert.That(repository.SavedFiles step.AppliedDirectoryVersionId, Is.EqualTo expected)
+                        else
+                            Assert.That(Result.isError answer, Is.True)
+                            Assert.That(promotionSet.Status, Is.EqualTo PromotionSetStatus.Blocked)
+
+                            let last =
+                                repository.PromotionSetDocument.Activate().State
+                                |> Seq.last
+
+                            match last.Event with
+                            | PromotionSetEventType.Blocked (reason, _) ->
+                                let expected = ConfidenceBelowThreshold(step.StepId, 0.5, float 0.9f)
+                                Assert.That(reason, Is.EqualTo expected)
+                            | other -> Assert.Fail $"Expected a Blocked event, got %A{other}."
+                    }
+                    :> Task)
         }
