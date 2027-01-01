@@ -204,6 +204,15 @@ module Branch =
             (new Option<String>(OptionName.ReferenceType, Required = false, Description = "The type of reference.", Arity = ArgumentArity.ExactlyOne))
                 .AcceptOnlyFromAmong(ReferenceType.Names)
 
+        /// Explicit confirmation that the original Promotion is permanently unavailable.
+        let abandon =
+            new Option<bool>(
+                "--abandon",
+                Description =
+                    "Confirm that the original Promotion is permanently unreadable. Forget the unfinished Rebase after verifying its Save. Keep all files, Saves and BasedOn unchanged.",
+                Arity = ArgumentArity.Zero
+            )
+
         let doNotSwitch =
             new Option<bool>(
                 OptionName.DoNotSwitch,
@@ -6066,7 +6075,143 @@ module Branch =
         |> rebaseTargetOperation branch.BranchId
         |> Wdu.Operation.value
 
-    /// Retire only this committed Branch marker. Keep the SQLite receipt if cleanup needs another attempt.
+    /// Only remove the completed operation's own marker while holding the working copy lease.
+    let private cleanRebaseMarker dbPath scope branch (applied: Grace.CLI.LocalStateDb.RebaseRecovery) abandoning =
+        task {
+            let target = rebaseTarget branch applied.Merged
+            let operation = rebaseTargetOperation applied.BranchId target
+
+            match! Coordination.Marker.inspect scope target operation with
+            | Coordination.Unreadable -> invalidOp "Could not read the completed Rebase marker. Retry Rebase."
+            | Coordination.ExactMatch ->
+                // A later Switch to the same DirectoryVersion can reuse this operation ID.
+                if abandoning then
+                    match! Grace.CLI.LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation with
+                    | Some Grace.CLI.LocalStateDb.WorkingDirectoryUpdateCompletion.Terminal -> ()
+                    | _ -> invalidOp "The working copy update has no matching terminal completion. The marker and Rebase recovery were retained."
+
+                match! Coordination.Marker.tryRemoveTerminalEvidenceWithDelete scope applied.OperationId (Wdu.Target.canonical target) File.Delete with
+                | Coordination.ExactMatchCleaned -> ()
+                | Coordination.NoMarker when not abandoning -> ()
+                | _ -> invalidOp "Could not remove the completed Rebase marker. Retry Rebase."
+            | Coordination.Missing when abandoning ->
+                // File.Exists can also return false for an inaccessible path. Require a confirmed absence.
+                if (Coordination.Marker.readForCapture scope).IsSome then
+                    invalidOp "The working copy marker changed. Recovery was retained."
+            | _ when abandoning -> invalidOp "The working copy marker does not match this completed Rebase. Recovery was retained."
+            | _ -> ()
+        }
+
+    /// Only the user can confirm permanent loss. A failed request is never evidence of an unreadable Promotion.
+    let internal abandonRebaseWith
+        (readBranch: unit -> Task<Result<BranchDto, GraceError>>)
+        (readReference: ReferenceId -> Task<Result<ReferenceDto, GraceError>>)
+        =
+        task {
+            try
+                let config = Current()
+                let dbPath = config.GraceStatusFile
+                use! _lease = Coordination.Lease.acquireWorkingTree ()
+
+                let scope =
+                    Coordination.Scope.create config.RepositoryId config.RootDirectory
+                    |> Result.defaultWith invalidOp
+
+                if not (File.Exists dbPath) then
+                    invalidOp "Cannot abandon Rebase without a local database and a completed working copy update."
+
+                let pending =
+                    Grace.CLI.LocalStateDb.readRebaseRecovery dbPath
+                    |> Option.defaultWith (fun () -> invalidOp "No unfinished Rebase was found.")
+
+                if
+                    not pending.Applied
+                    || not pending.Saved
+                    || pending.BranchId <> config.BranchId
+                    || pending.RepositoryId <> config.RepositoryId
+                    || pending.Scope <> Coordination.Scope.value scope
+                    || pending.ParentBranchId = Guid.Empty
+                    || pending.SaveId = Guid.Empty
+                    || pending.ReferenceId = Guid.Empty
+                    || pending.PromotionId = Guid.Empty
+                then
+                    invalidOp "Abandon requires the applied Rebase and acknowledged merged Save for this working copy."
+
+                Grace.CLI.LocalStateDb.validateCompleteStatusTree pending.Merged
+                |> Result.defaultWith invalidOp
+
+                let! revision = Grace.CLI.LocalStateDb.readLocalStatusRevisionReadOnly dbPath
+                let! snapshot = Grace.CLI.LocalStateDb.readCompleteStatusSnapshotReadOnly dbPath config.OwnerId config.OrganizationId config.RepositoryId
+                let status = snapshot |> Result.defaultWith invalidOp
+
+                if
+                    not (Grace.CLI.LocalStateDb.rebaseRevisionMatches pending revision)
+                    || (revision = pending.Revision
+                        && not (WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches pending.Merged status))
+                then
+                    invalidOp "Local status no longer matches the saved Rebase."
+
+                let root = getRootDirectoryVersion pending.Merged
+                let! saved = readReference pending.SaveId
+                let save = rebaseValue saved
+
+                if
+                    save.ReferenceId <> pending.SaveId
+                    || save.ReferenceType <> ReferenceType.Save
+                    || save.DeletedAt.IsSome
+                    || save.OwnerId <> config.OwnerId
+                    || save.OrganizationId <> config.OrganizationId
+                    || save.RepositoryId <> pending.RepositoryId
+                    || save.BranchId <> pending.BranchId
+                    || save.DirectoryId <> root.DirectoryVersionId
+                    || save.Sha256Hash <> root.Sha256Hash
+                    || save.Blake3Hash <> root.Blake3Hash
+                then
+                    invalidOp "The server could not verify the exact merged Save. Recovery was retained."
+
+                let! promotion = readReference pending.PromotionId
+
+                if (rebaseValue promotion).ReferenceId <> Guid.Empty then
+                    invalidOp "The original Promotion is readable. Retry Rebase without --abandon."
+
+                let! recorded = readReference pending.ReferenceId
+
+                if (rebaseValue recorded).ReferenceId <> Guid.Empty then
+                    invalidOp "A Reference already exists for this Rebase. Retry Rebase without --abandon."
+
+                let! current = readBranch ()
+                let branch = rebaseValue current
+
+                if
+                    branch.BranchId <> pending.BranchId
+                    || branch.RepositoryId <> pending.RepositoryId
+                    || branch.OwnerId <> config.OwnerId
+                    || branch.OrganizationId <> config.OrganizationId
+                    || branch.DeletedAt.IsSome
+                    || branch.BasedOn.ReferenceId <> pending.BasedOnId
+                    || branch.BasedOn.ReferenceId = pending.PromotionId
+                    || pending.OperationId <> rebaseOperation branch pending.Merged
+                then
+                    invalidOp "The Branch or BasedOn no longer matches the unfinished Rebase."
+
+                match tryInspectCurrentDirectoryConfiguration () with
+                | Ok saved when
+                    saved.Configuration.GraceStatusFile = dbPath
+                    && saved.Configuration.OwnerId = branch.OwnerId
+                    && saved.Configuration.OrganizationId = branch.OrganizationId
+                    && saved.Configuration.RepositoryId = branch.RepositoryId
+                    && saved.Configuration.BranchId = branch.BranchId
+                    ->
+                    do! cleanRebaseMarker dbPath scope branch pending true
+                    Grace.CLI.LocalStateDb.advanceRebase dbPath pending
+                | _ -> invalidOp "The working copy configuration changed during recovery."
+
+                return Ok()
+            with ex ->
+                return Error ex.Message
+        }
+
+    /// Retire only this committed Branch marker under the same lease as the recording request.
     let private completeLocalRebase dbPath branch (applied: Grace.CLI.LocalStateDb.RebaseRecovery) =
         task {
             let config = Current()
@@ -6081,19 +6226,7 @@ module Branch =
             then
                 invalidOp "The working directory changed while finishing Rebase."
 
-            use! _lease = Coordination.Lease.acquire scope CancellationToken.None
-            let target = rebaseTarget branch applied.Merged
-            let operation = rebaseTargetOperation applied.BranchId target
-
-            match! Coordination.Marker.inspect scope target operation with
-            | Coordination.Unreadable -> invalidOp "Could not read the completed Rebase marker. Retry Rebase."
-            | Coordination.ExactMatch ->
-                match! Coordination.Marker.tryRemoveTerminalEvidenceWithDelete scope applied.OperationId (Wdu.Target.canonical target) File.Delete with
-                | Coordination.ExactMatchCleaned
-                | Coordination.NoMarker -> ()
-                | _ -> invalidOp "Could not remove the completed Rebase marker. Retry Rebase."
-            | _ -> ()
-
+            do! cleanRebaseMarker dbPath scope branch applied false
             Grace.CLI.LocalStateDb.advanceRebase dbPath applied
         }
 
@@ -6156,11 +6289,28 @@ module Branch =
 
                 Grace.CLI.LocalStateDb.advanceRebase dbPath applied
 
+            // A retry waiting behind an explicit abandonment must not submit the old Rebase.
+            use! _lease = Coordination.Lease.acquireWorkingTree ()
+
+            match Grace.CLI.LocalStateDb.readRebaseRecovery dbPath with
+            | Some saved when
+                saved.Applied
+                && saved.Saved
+                && saved.ReferenceId = applied.ReferenceId
+                && saved.PromotionId = applied.PromotionId
+                && saved.SaveId = applied.SaveId
+                && saved.OperationId = applied.OperationId
+                ->
+                ()
+            | _ -> invalidOp "The unfinished Rebase changed before recording."
+
             if branch.BasedOn.ReferenceId <> applied.PromotionId then
                 let! recorded = record applied.ReferenceId applied.PromotionId
 
                 match recorded with
-                | Error error -> invalidOp $"The updated files were saved, but recording the Rebase failed. {error.Error}"
+                | Error error ->
+                    invalidOp
+                        $"The updated files were saved, but recording the Rebase failed. {error.Error} Retry Rebase. Only if the original Promotion is permanently unreadable, use 'grace branch rebase --abandon' to keep the files and Save without advancing BasedOn."
                 | Ok() -> ()
 
             do! completeLocalRebase dbPath branch { applied with Saved = true }
@@ -6520,6 +6670,53 @@ module Branch =
     let rebaseHandler graceIds graceStatus referenceId =
         rebaseHandlerWithCompletion (fun _ -> AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")) graceIds graceStatus referenceId
 
+    /// Read the exact References through the configured Branch without scanning or writing working files.
+    let private abandonRebase (ids: GraceIds) parseResult =
+        task {
+            let readBranch () =
+                task {
+                    let! result =
+                        Branch.Get(
+                            GetBranchParameters(
+                                OwnerId = ids.OwnerIdString,
+                                OrganizationId = ids.OrganizationIdString,
+                                RepositoryId = ids.RepositoryIdString,
+                                BranchId = ids.BranchIdString,
+                                CorrelationId = ids.CorrelationId
+                            )
+                        )
+
+                    return Result.map (fun value -> value.ReturnValue) result
+                }
+
+            let readReference id =
+                task {
+                    let! result =
+                        Branch.GetReference(
+                            GetReferenceParameters(
+                                OwnerId = ids.OwnerIdString,
+                                OrganizationId = ids.OrganizationIdString,
+                                RepositoryId = ids.RepositoryIdString,
+                                BranchId = ids.BranchIdString,
+                                ReferenceId = string id,
+                                CorrelationId = ids.CorrelationId
+                            )
+                        )
+
+                    return Result.map (fun value -> value.ReturnValue) result
+                }
+
+            match! abandonRebaseWith readBranch readReference with
+            | Error message -> return renderOutput parseResult (Error(GraceError.Create message ids.CorrelationId))
+            | Ok() ->
+                let message = "Abandoned the unfinished Rebase. Working files and Saves were preserved. BasedOn was not advanced."
+
+                if hasOutput parseResult then
+                    AnsiConsole.WriteLine message
+
+                return renderOutput parseResult (Ok(GraceReturnValue.Create message ids.CorrelationId))
+        }
+
     /// Runs Rebase with the working directory's status and the caller's ReferenceId.
     type Rebase internal (run: GraceIds -> ParseResult -> Task<int>) =
         inherit AsynchronousCommandLineAction()
@@ -6557,6 +6754,24 @@ module Branch =
                             ids.CorrelationId
 
                     return renderOutput parseResult (GraceResult.Error error)
+                elif
+                    parseResult.GetValue(Options.abandon)
+                    && not (isNull (parseResult.GetResult(Options.referenceId)))
+                then
+                    return
+                        renderOutput
+                            parseResult
+                            (Error(GraceError.Create "Use --abandon without --reference-id. Recovery uses the saved request IDs." ids.CorrelationId))
+                elif parseResult.GetValue(Options.abandon) then
+                    return!
+                        abandonRebase
+                            { ids with
+                                OwnerIdString = string current.OwnerId
+                                OrganizationIdString = string current.OrganizationId
+                                RepositoryIdString = string current.RepositoryId
+                                BranchIdString = string current.BranchId
+                            }
+                            parseResult
                 else
                     // A name alone leaves the normalized ID empty. Save and Rebase both need the configured ID.
                     let graceIds = { ids with BranchId = current.BranchId; BranchIdString = string current.BranchId }
@@ -7147,6 +7362,7 @@ module Branch =
 
         let rebaseCommand =
             new Command("rebase", Description = "Rebase this branch on a promotion from the parent branch.")
+            |> addOption Options.abandon
             |> addOption Options.referenceId
             |> addCommonOptions
 
