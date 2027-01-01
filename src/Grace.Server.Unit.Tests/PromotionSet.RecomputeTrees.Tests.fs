@@ -19,6 +19,7 @@ open Grace.Types.Visibility
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NUnit.Framework
@@ -871,6 +872,85 @@ type PromotionSetRecomputeBudgetTests() =
 /// Computes PromotionSets whose steps start from many different Promotions, through real PromotionSet and
 /// DirectoryVersion grains.
 type PromotionSetRecomputeTreesTests() =
+
+    /// A corrected model configuration must let the same PromotionSet finish without submitting its inputs again.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecomputeUsesSavedInputsAfterModelConfigurationIsCorrected() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts true
+            let path = "notes.txt"
+
+            /// Produce a short text conflict that requires a model proposal.
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ path, text ], true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) "incoming"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+            let configuration = ConfigurationBuilder().AddInMemoryCollection().Build()
+            configuration["Grace:PromotionSetModels:Provider"] <- "OpenRouter"
+            configuration["Grace:PromotionSetModels:OpenRouter:Model"] <- "fake"
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let previous = Grace.Actors.Context.hostServiceProvider
+                        let model = previous.GetRequiredService<IConflictResolutionModelProvider>()
+
+                        /// Rebuild the singleton from configuration. Only the test model may supply a proposal.
+                        let run command correlation =
+                            task {
+                                let selected =
+                                    match createProvider configuration with
+                                    | :? OpenRouterConflictResolutionModelProvider -> model
+                                    | :? NullConflictResolutionModelProvider as unavailable -> unavailable :> IConflictResolutionModelProvider
+                                    | _ -> failwith "Unexpected conflict resolution model provider."
+
+                                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(selected).BuildServiceProvider()
+
+                                try
+                                    Grace.Actors.Context.setHostServiceProvider services
+                                    let! actor = repository.ActivatePromotionSet factory
+                                    let! result = actor.Handle command (EventMetadata.New correlation "alice")
+                                    let! current = actor.Get "read"
+                                    return result, current
+                                finally
+                                    Grace.Actors.Context.setHostServiceProvider previous
+                            }
+
+                        let! first, unavailable = run (PromotionSetCommand.UpdateInputPromotions [ pointer ]) "submit"
+                        Assert.That(Result.isError first, Is.True)
+                        Assert.That(unavailable.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+                        let originalStep = List.exactlyOne unavailable.Steps
+
+                        configuration["Grace:PromotionSetModels:OpenRouter:ApiKeyEnvVar"] <- "SYNTHETIC_KEY_NAME"
+                        let! retry, ready = run (PromotionSetCommand.RecomputeStepsIfStale Option.None) "retry"
+                        Assert.That(Result.isOk retry, Is.True, $"%A{retry}")
+                        Assert.That(ready.PromotionSetId, Is.EqualTo unavailable.PromotionSetId)
+                        Assert.That(ready.Status, Is.EqualTo PromotionSetStatus.Ready)
+                        Assert.That(ready.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+                        let step = List.exactlyOne ready.Steps
+                        Assert.That(step.StepId, Is.EqualTo originalStep.StepId)
+                        Assert.That(step.OriginalPromotion, Is.EqualTo pointer)
+                        Assert.That(step.ConflictStatus, Is.EqualTo StepConflictStatus.AutoResolved)
+                        let expected = repository.ExpectedFiles(Map.ofList [ path, "resolved main incoming" ])
+                        Assert.That(repository.SavedFiles step.AppliedDirectoryVersionId, Is.EqualTo expected)
+
+                        let submissions =
+                            repository.PromotionSetDocument.Activate().State
+                            |> Seq.choose (fun stored ->
+                                match stored.Event with
+                                | PromotionSetEventType.InputPromotionsUpdated inputs -> Some inputs
+                                | _ -> Option.None)
+                            |> Seq.toList
+
+                        Assert.That(submissions, Is.EqualTo [ [ pointer ] ])
+                    }
+                    :> Task)
+        }
 
     /// Recompute must pass all three versions intact and block before the provider reads a key or sends a request.
     [<TestCase("base")>]

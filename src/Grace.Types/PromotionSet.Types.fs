@@ -864,12 +864,15 @@ module PromotionSetConflictModel =
                             }
                     }
 
-    /// Builds provider from the validated inputs used by this contract.
+    /// Select OpenRouter only when both the model and the API key environment variable are named.
     let createProvider (configuration: IConfiguration) =
         match tryGetSettings configuration with
         | Option.Some settings when not <| String.IsNullOrWhiteSpace settings.Provider ->
             match settings.Provider.Trim() with
-            | "OpenRouter" when not <| String.IsNullOrWhiteSpace settings.OpenRouter.Model ->
+            | "OpenRouter" when
+                not (String.IsNullOrWhiteSpace settings.OpenRouter.Model)
+                && not (String.IsNullOrWhiteSpace settings.OpenRouter.ApiKeyEnvVar)
+                ->
                 OpenRouterConflictResolutionModelProvider(settings.OpenRouter) :> IConflictResolutionModelProvider
             | _ -> NullConflictResolutionModelProvider() :> IConflictResolutionModelProvider
         | _ -> NullConflictResolutionModelProvider() :> IConflictResolutionModelProvider
