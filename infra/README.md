@@ -29,6 +29,29 @@ Azure includes backups at no extra charge in this tier. [Microsoft's pricing exa
 uses USD 0.15 per GB restored. Reapply role assignments and network settings on the restored account before
 connecting Grace. A Cosmos restore cannot recover deleted blobs, so check that the files it references still exist.
 
+## Deployment hold for existing storage accounts
+
+**Before any deployment to an existing account, export its current lifecycle policy.** Keep the export with the deployment
+records. If the account has no policy, record that result. If you can't read the policy, stop.
+
+Azure replaces the entire account policy when you deploy [storage.bicep](modules/storage.bicep). The template contains
+only the webhook retry rule. Preserve every existing rule in the proposed policy before deployment.
+
+1. Review the complete `what-if` result against the export. Stop if any unrelated rule would change or disappear.
+1. Verify that `expireWebhookRetries` deletes only block Blobs under `zipfiles/webhook-retries/` after seven days.
+   Regular ZIPs use `Grace-ZipFiles/`.
+1. After an authorized deployment, read back the account policy. Compare it with the export and the reviewed change.
+   Confirm that every unrelated rule is unchanged before enabling Service Bus retries.
+
+The templates can provision the retry Topic and Subscription without enabling them on Grace Server. Leave both
+[webhook retry settings](../src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire) unset until you verify the
+seven-day lifecycle rule. Enable them together in a separate, authorized configuration change.
+
+The partitioned broker check is still outstanding. In an authorized test namespace, receive a scheduled retry on the
+Topic's own Subscription. Using one client and the received partition key, schedule a replacement and complete the
+original in one transaction. Verify that commit delivers only the replacement at its due time. Repeat with rollback
+and verify that only the original returns. Check lock renewal during a slow attempt and recovery after restart.
+
 ## Build and deploy Grace Server
 
 The production container listens for HTTP on port 5000. Container Apps terminates public HTTPS and forwards requests to
@@ -156,7 +179,7 @@ month after the allowance is consumed.
 
 The lab profile creates these top-level billable resources in one disposable resource group:
 
-- Standard LRS StorageV2 account and Grace blob containers
+- Standard LRS StorageV2 account, Grace blob containers and the seven-day webhook retry lifecycle policy
 - Cosmos DB for NoSQL serverless account, database, and a MultiHash v2 container with ordered paths
   `/PartitionKey`, `/PartitionKey2`, and `/PartitionKey3`. For a fresh pre-production store, set
   `primaryContainerName` to an unused name such as `grace-events-hpk` in the lab or production template.
@@ -164,7 +187,9 @@ The lab profile creates these top-level billable resources in one disposable res
   server. Leave scalar containers intact. Grace rejects them at startup and does not migrate their data.
   The lab also creates the five `grace-library-*` containers with the partition-key paths the Aspire AppHost uses,
   because Grace Server does not create them.
-- Service Bus Standard namespace with a partitioned Grace event topic and subscription
+- Service Bus Standard namespace with separate partitioned Topics for Grace events and webhook retries.
+  Keep `grace-server` as the only Subscription on `gracewebhookretries`. All servers share that Subscription
+  and its dead-letter queue. Adding another matching Subscription would copy every retry to it.
 - Azure SQL Database General Purpose serverless database with Microsoft Entra-only administration
 - Public TLS-only Azure Container Instances group running `redis:7.4-alpine`
 
@@ -205,6 +230,10 @@ pwsh ./scripts/Invoke-GraceInfrastructureLab.ps1 `
 
 Review the complete `what-if` result before deployment. It must contain only the resource types listed above plus their
 child resources, deployments, and role assignments.
+
+Before running `Deploy`, set `grace:libraries:token_secret` in the [shared .NET user secrets file](../src/docs/ENVIRONMENT.md#user-secrets)
+for `Grace.Aspire.AppHost`. Use a base64 encoding of at least 32 random bytes. `DebugAzure` requires this key,
+and the lab wrapper doesn't prompt for it. Keep the value out of command arguments and deployment outputs.
 
 `Deploy` also starts `DebugAzure` and leaves it running after the authenticated Redis readiness proof. Generated Redis
 credentials and private keys are never written to the repository or printed by the runner. Stop any existing

@@ -26,9 +26,9 @@ type LocalPlannerSdkTests() =
 
     static member private BinaryPolicy thresholdBytes = { ManifestEligibilityPolicy.Default with ThresholdBytes = thresholdBytes; BinaryScanBytes = 16 }
 
-    /// Verifies that fallback plan always carries the original bytes.
+    /// Verifies that a small file uses whole-file content without planning any blocks.
     [<Test>]
-    member _.FallbackPlanAlwaysCarriesTheOriginalBytes() =
+    member _.SmallFileUsesWholeFileContentWithoutBlocks() =
         let payload = Encoding.UTF8.GetBytes("small source file")
         let options = { LocalPlanner.Options.Default with EligibilityPolicy = LocalPlannerSdkTests.BinaryPolicy 1024L }
 
@@ -36,8 +36,6 @@ type LocalPlannerSdkTests() =
 
         Assert.That(plan.ReferenceType, Is.EqualTo(FileContentReferenceType.WholeFileContent))
         Assert.That(plan.FileContentHash, Is.EqualTo(FileContentHash(ContentAddress.computeBlake3Hex payload)))
-        Assert.That(plan.FallbackUpload, Is.Not.Null)
-        Assert.That(plan.FallbackUpload.Value.Bytes = payload, Is.True)
         Assert.That(plan.Chunks, Is.Empty)
         Assert.That(plan.Blocks, Is.Empty)
         Assert.That(plan.ContentBlockUploads, Is.Empty)
@@ -52,8 +50,6 @@ type LocalPlannerSdkTests() =
 
         Assert.That(plan.ReferenceType, Is.EqualTo(FileContentReferenceType.WholeFileContent))
         Assert.That(plan.ManifestAddress, Is.EqualTo(None))
-        Assert.That(plan.FallbackUpload, Is.Not.Null)
-        Assert.That(plan.FallbackUpload.Value.Bytes = payload, Is.True)
         Assert.That(plan.Chunks, Is.Empty)
         Assert.That(plan.Blocks, Is.Empty)
         Assert.That(plan.ContentBlockUploads, Is.Empty)
@@ -90,7 +86,6 @@ type LocalPlannerSdkTests() =
         Assert.That(firstPlan.ReferenceType, Is.EqualTo(FileContentReferenceType.FileManifest))
         Assert.That(firstPlan.FileContentHash, Is.EqualTo(secondPlan.FileContentHash))
         Assert.That(firstPlan.ManifestAddress, Is.EqualTo(secondPlan.ManifestAddress))
-        Assert.That(firstPlan.FallbackUpload, Is.EqualTo(None))
         Assert.That(firstPlan.ChunkingSuiteId, Is.EqualTo(ChunkingSuiteId RabinChunking.SuiteName))
 
         Assert.That(

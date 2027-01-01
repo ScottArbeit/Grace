@@ -33,6 +33,8 @@ pub struct RepositoryDto {
     pub storage_account_name: Option<String>,
     #[serde(rename = "StorageContainerName", skip_serializing_if = "Option::is_none")]
     pub storage_container_name: Option<String>,
+    #[serde(rename = "RepositoryType", skip_serializing_if = "Option::is_none")]
+    pub repository_type: Option<models::RepositoryVisibility>,
     #[serde(rename = "RepositoryVisibility", skip_serializing_if = "Option::is_none")]
     pub repository_visibility: Option<models::RepositoryVisibility>,
     #[serde(rename = "RepositoryStatus", skip_serializing_if = "Option::is_none")]
@@ -62,6 +64,7 @@ impl RepositoryDto {
             storage_pool_id: None,
             storage_account_name: None,
             storage_container_name: None,
+            repository_type: None,
             repository_visibility: None,
             repository_status: None,
             branches: None,

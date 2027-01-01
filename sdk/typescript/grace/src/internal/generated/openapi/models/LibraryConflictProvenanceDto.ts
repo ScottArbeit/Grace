@@ -30,13 +30,13 @@ export interface LibraryConflictProvenanceDto {
      * @type {string}
      * @memberof LibraryConflictProvenanceDto
      */
-    BaseContentVersionId: string;
+    BaseContentVersionId: string | null;
     /**
      * Opaque repository cursor. Clients must not parse or compare its contents.
      * @type {string}
      * @memberof LibraryConflictProvenanceDto
      */
-    BaseContentRevision: string;
+    BaseContentRevision: string | null;
 }
 
 /**

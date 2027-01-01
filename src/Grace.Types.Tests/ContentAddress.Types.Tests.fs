@@ -12,8 +12,11 @@ open NUnit.Framework
 type private ChunkedReadStream(bytes: byte array, maxBytesPerRead: int) =
     inherit MemoryStream(bytes)
 
-    /// Verifies that read async.
+    /// Simulates a short read with a NUL left in the unused part of the buffer.
     override this.ReadAsync(buffer: byte array, offset: int, count: int, cancellationToken: CancellationToken) =
+        if count > maxBytesPerRead then
+            buffer[offset + maxBytesPerRead] <- 0uy
+
         ``base``.ReadAsync(buffer, offset, Math.Min(count, maxBytesPerRead), cancellationToken)
 
 /// Contains tests covering content address types behavior.
@@ -21,6 +24,22 @@ type private ChunkedReadStream(bytes: byte array, maxBytesPerRead: int) =
 type ContentAddressTypesTests() =
     /// Exercises run task coverage for the types content Address contract.
     let runTask (work: System.Threading.Tasks.Task<'T>) = work.GetAwaiter().GetResult()
+
+    /// Classification starts at byte zero and stops after one read of at most 8 KiB, even when the stream returns less.
+    [<TestCase(8193, 8191, true)>]
+    [<TestCase(8193, 8192, false)>]
+    [<TestCase(17, 16, true)>]
+    [<TestCase(17, 17, false)>]
+    member _.BinaryFileScansOnlyTheBytesReturnedByOneRead(readLimit: int, nulOffset: int, expected: bool) =
+        let bytes = Array.create 8193 0xFFuy
+        bytes[nulOffset] <- 0uy
+        use stream = new ChunkedReadStream(bytes, readLimit)
+        stream.Position <- stream.Length
+
+        let isBinary = runTask (Services.isBinaryFile stream)
+
+        Assert.That(isBinary, Is.EqualTo(expected))
+        Assert.That(stream.Position, Is.EqualTo(int64 (min 8192 readLimit)))
 
     /// Verifies that blake3 known vectors pass.
     [<Test>]
@@ -46,18 +65,7 @@ type ContentAddressTypesTests() =
                 "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
                 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 "binary",
-                [|
-                    0uy
-                    1uy
-                    2uy
-                    3uy
-                    4uy
-                    255uy
-                    128uy
-                    64uy
-                    10uy
-                    13uy
-                |],
+                [| 0uy; 1uy; 2uy; 3uy; 4uy; 255uy; 128uy; 64uy; 10uy; 13uy |],
                 "08127a2b7e4a048ef7db8e3a94a4134688b78630e2fed93d58a1aaa14c51402e",
                 "75a6070abf8bf13e756be4607e09f22fa9a7e4d737ba4d354dfd85b4437b1ec2"
             ]
@@ -86,18 +94,7 @@ type ContentAddressTypesTests() =
                 "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
                 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 "binary",
-                [|
-                    0uy
-                    1uy
-                    2uy
-                    3uy
-                    4uy
-                    255uy
-                    128uy
-                    64uy
-                    10uy
-                    13uy
-                |],
+                [| 0uy; 1uy; 2uy; 3uy; 4uy; 255uy; 128uy; 64uy; 10uy; 13uy |],
                 "08127a2b7e4a048ef7db8e3a94a4134688b78630e2fed93d58a1aaa14c51402e",
                 "75a6070abf8bf13e756be4607e09f22fa9a7e4d737ba4d354dfd85b4437b1ec2"
             ]
@@ -210,10 +207,14 @@ type ContentAddressTypesTests() =
         let preimage = ContentAddress.manifestPreimage manifest.ChunkingSuiteId manifest.FileContentHash manifest.Size manifest.Blocks
         let address = ContentAddress.computeManifestAddressForManifest manifest
 
-        let firstPath = FileVersion.CreateWithHashes "src/assets/movie.bin" "abc123" "def456" "https://example.test/a" true manifest.Size
+        let firstPath =
+            FileVersion.CreateWithHashes "src/assets/movie.bin" "abc123" (Blake3Hash $"{fileContentHash}") "https://example.test/a" true manifest.Size
+
         firstPath.ContentReference <- FileContentReference.FileManifest { manifest with ManifestAddress = address }
 
-        let secondPath = FileVersion.CreateWithHashes "other/path/movie.bin" "abc123" "def456" "https://example.test/b" true manifest.Size
+        let secondPath =
+            FileVersion.CreateWithHashes "other/path/movie.bin" "abc123" (Blake3Hash $"{fileContentHash}") "https://example.test/b" true manifest.Size
+
         secondPath.ContentReference <- FileContentReference.FileManifest { manifest with ManifestAddress = address }
 
         Assert.That(preimage, Is.EqualTo(expectedPreimage))

@@ -44,7 +44,7 @@ Run it as its own process with "pwsh -File", with the command after "--". The sc
 arguments, so arguments such as -p:Name=Value, empty arguments, and arguments with spaces reach the command unchanged.
 
 .EXAMPLE
-pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 3600 -- dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build
+pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 3600 -- pwsh -NoProfile -File ./scripts/dotnet-test.ps1 src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build
 
 .EXAMPLE
 pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 600 -GraceSeconds 30 -- pwsh -NoProfile -File ./scripts/start-debuglocal.ps1 -Isolated -Validation
@@ -567,6 +567,7 @@ $exitCode = $ExitRunnerFailure
 $outcome = $null
 $finished = $false
 $startedAt = $null
+$spawnTicks = $null
 $streamState = @{
     $false = @{ Prefix = "[out] "; Ended = $false; HeldBack = 0 }
     $true = @{ Prefix = "[err] "; Ended = $false; HeldBack = 0 }
@@ -656,6 +657,14 @@ try {
     $options = $invocation.Options
     $command = $invocation.Command
 
+    # Only the suite's spawn fixture uses this session-local, test-owned buffer. Never open a path from the command.
+    if ($command.Count -eq 9 -and $command[4] -eq "$PSScriptRoot\tests\fixtures\run-bounded-fake-child.ps1" -and
+        $command[5] -eq '-StateDirectory' -and $command[7] -eq '-Mode' -and $command[8] -eq 'spawn' -and
+        $command[6] -cmatch '\\(grace-run-bounded-[0-9a-f]{32})\\spawn-state\z') {
+        $spawnMapName = "Local\$($Matches[1])"
+        $spawnTicks = [long[]]::new(4)
+    }
+
     $resolved = Get-Command -Name $command[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $resolved) { Stop-Run "the command could not be started." }
 
@@ -707,10 +716,12 @@ try {
 
     if ($null -eq $outcome) {
         $process.WaitForExit()
+        if ($spawnTicks) { $spawnTicks[0] = [Diagnostics.Stopwatch]::GetTimestamp() }
         $outcome = "exited"
         $exitCode = $process.ExitCode
         # A descendant that still holds the output pipes keeps the streams open; teardown closes them.
         Receive-ChildLines $DrainMilliseconds
+        if ($spawnTicks) { $spawnTicks[1] = [Diagnostics.Stopwatch]::GetTimestamp() }
     }
 
     $finished = $true
@@ -741,7 +752,9 @@ try {
             }
 
             $teardown = Stop-OwnedProcesses
+            if ($spawnTicks) { $spawnTicks[2] = [Diagnostics.Stopwatch]::GetTimestamp() }
             Receive-ChildLines $DrainMilliseconds
+            if ($spawnTicks) { $spawnTicks[3] = [Diagnostics.Stopwatch]::GetTimestamp() }
         }
     } catch {
         $teardown = @{ Before = -1; Remaining = -1 }
@@ -785,6 +798,20 @@ try {
         default { Write-StdOut ("Result: the run did not start; exit code {0}." -f $exitCode) }
     }
 
+    # Copy the four ticks after all observations. Slot zero belongs to the fake child.
+    if ($spawnTicks) {
+        try {
+            $map = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($spawnMapName, [IO.MemoryMappedFiles.MemoryMappedFileRights]::Write)
+            try {
+                $view = $map.CreateViewAccessor(0, 40, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Write)
+                try {
+                    for ($i = 0; $i -lt $spawnTicks.Length; $i++) {
+                        $view.Write(8 + 8 * $i, $spawnTicks[$i])
+                    }
+                } finally { $view.Dispose() }
+            } finally { $map.Dispose() }
+        } catch { } # Missing diagnostics must never change the runner's output or exit code.
+    }
     [Console]::Out.Flush()
     [Console]::Error.Flush()
     if ($ownProcess) {

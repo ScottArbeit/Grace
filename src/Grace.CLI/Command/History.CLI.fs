@@ -124,7 +124,7 @@ module History =
             )
 
         let replace =
-            new Option<string []>(
+            new Option<string[]>(
                 OptionName.Replace,
                 Required = false,
                 Description = "Provide replacements for redacted values (name=value or argIndex=value).",
@@ -134,7 +134,8 @@ module History =
     /// Coordinates warn on corrupt config behavior for this CLI command path.
     let private warnOnCorruptConfig (parseResult: ParseResult) (loadResult: UserConfiguration.UserConfigurationLoadResult) =
         if
-            loadResult.WasCorrupt && not (parseResult |> json)
+            loadResult.WasCorrupt
+            && not (parseResult |> json)
             && not (parseResult |> silent)
         then
             let message =
@@ -163,14 +164,12 @@ module History =
                 try
                     let name = DirectoryInfo(root).Name
                     if String.IsNullOrWhiteSpace(name) then String.Empty else name
-                with
-                | _ -> String.Empty
+                with _ ->
+                    String.Empty
             | None -> String.Empty
 
     /// Formats repo branch values into the text shown in Spectre.Console tables or command output.
-    let private formatRepoBranch (entry: HistoryStorage.HistoryEntry) =
-        entry.repoBranch
-        |> Option.defaultValue String.Empty
+    let private formatRepoBranch (entry: HistoryStorage.HistoryEntry) = entry.repoBranch |> Option.defaultValue String.Empty
 
     /// Coordinates filter entries behavior for this CLI command path.
     let internal filterEntries
@@ -214,9 +213,7 @@ module History =
         | Some duration ->
             let cutoff = getCurrentInstant().Minus(duration)
 
-            filtered <-
-                filtered
-                |> List.filter (fun entry -> entry.timestampUtc >= cutoff)
+            filtered <- filtered |> List.filter (fun entry -> entry.timestampUtc >= cutoff)
         | None -> ()
 
         match normalizedContainsText with
@@ -239,21 +236,14 @@ module History =
         | None -> ()
 
         if filterFailed && not filterSuccess then
-            filtered <-
-                filtered
-                |> List.filter (fun entry -> entry.exitCode <> 0)
+            filtered <- filtered |> List.filter (fun entry -> entry.exitCode <> 0)
         elif filterSuccess && not filterFailed then
-            filtered <-
-                filtered
-                |> List.filter (fun entry -> entry.exitCode = 0)
+            filtered <- filtered |> List.filter (fun entry -> entry.exitCode = 0)
 
-        let ordered =
-            filtered
-            |> List.sortByDescending (fun entry -> entry.timestampUtc)
+        let ordered = filtered |> List.sortByDescending (fun entry -> entry.timestampUtc)
 
         if limit > 0 then
-            ordered
-            |> List.truncate (min limit ordered.Length)
+            ordered |> List.truncate (min limit ordered.Length)
         else
             ordered
 
@@ -341,14 +331,7 @@ module History =
     let private outputEntries (parseResult: ParseResult) (entries: HistoryStorage.HistoryEntry list) (showId: bool) (corruptCount: int) =
         if parseResult |> json then
             let dto: LocalOutputDto.HistoryEntriesDto =
-                {
-                    Entries =
-                        entries
-                        |> List.map toHistoryEntryDto
-                        |> List.toArray
-                    Count = entries.Length
-                    CorruptCount = corruptCount
-                }
+                { Entries = entries |> List.map toHistoryEntryDto |> List.toArray; Count = entries.Length; CorruptCount = corruptCount }
 
             GraceReturnValue.Create dto (getCorrelationId parseResult)
             |> Ok
@@ -472,20 +455,25 @@ module History =
                             |> Error
                             |> renderOutput parseResult
                     | Ok since ->
-                        let readResult = HistoryStorage.readHistoryEntries ()
+                        match HistoryStorage.readHistoryEntries () with
+                        | Error error ->
+                            return
+                                GraceError.Create error (getCorrelationId parseResult)
+                                |> Error
+                                |> renderOutput parseResult
+                        | Ok readResult ->
+                            let filtered =
+                                filterEntries
+                                    readResult.Entries
+                                    limit
+                                    filterRepo
+                                    filterFailed
+                                    filterSuccess
+                                    since
+                                    (if String.IsNullOrWhiteSpace(containsText) then None else Some containsText)
+                                    (if String.IsNullOrWhiteSpace(sourceText) then None else Some sourceText)
 
-                        let filtered =
-                            filterEntries
-                                readResult.Entries
-                                limit
-                                filterRepo
-                                filterFailed
-                                filterSuccess
-                                since
-                                (if String.IsNullOrWhiteSpace(containsText) then None else Some containsText)
-                                (if String.IsNullOrWhiteSpace(sourceText) then None else Some sourceText)
-
-                        return outputEntries parseResult filtered showId readResult.CorruptCount
+                            return outputEntries parseResult filtered showId readResult.CorruptCount
             }
 
     /// Executes the history search command by binding ParseResult values to the SDK request and CLI output contract.
@@ -525,20 +513,25 @@ module History =
                             |> Error
                             |> renderOutput parseResult
                     | Ok since ->
-                        let readResult = HistoryStorage.readHistoryEntries ()
+                        match HistoryStorage.readHistoryEntries () with
+                        | Error error ->
+                            return
+                                GraceError.Create error (getCorrelationId parseResult)
+                                |> Error
+                                |> renderOutput parseResult
+                        | Ok readResult ->
+                            let filtered =
+                                filterEntries
+                                    readResult.Entries
+                                    limit
+                                    filterRepo
+                                    filterFailed
+                                    filterSuccess
+                                    since
+                                    (if String.IsNullOrWhiteSpace(searchText) then None else Some searchText)
+                                    (if String.IsNullOrWhiteSpace(sourceText) then None else Some sourceText)
 
-                        let filtered =
-                            filterEntries
-                                readResult.Entries
-                                limit
-                                filterRepo
-                                filterFailed
-                                filterSuccess
-                                since
-                                (if String.IsNullOrWhiteSpace(searchText) then None else Some searchText)
-                                (if String.IsNullOrWhiteSpace(sourceText) then None else Some sourceText)
-
-                        return outputEntries parseResult filtered showId readResult.CorruptCount
+                            return outputEntries parseResult filtered showId readResult.CorruptCount
             }
 
     /// Parses command input into typed values.
@@ -610,9 +603,7 @@ module History =
             let key = $"{redaction.argIndex}"
 
             if not <| replacements.ContainsKey(key) then
-                let prompt =
-                    TextPrompt<string>($"Replacement for {redaction.name} (arg #{redaction.argIndex + 1}):")
-                        .Secret()
+                let prompt = TextPrompt<string>($"Replacement for {redaction.name} (arg #{redaction.argIndex + 1}):").Secret()
 
                 let value = AnsiConsole.Prompt(prompt)
                 replacements[key] <- value
@@ -650,35 +641,33 @@ module History =
             let dryRun = parseResult.GetValue(Options.dryRun)
             let replacementsInput = parseResult.GetValue(Options.replace)
 
-            let canPrompt =
-                not Console.IsInputRedirected
-                && not Console.IsOutputRedirected
+            let canPrompt = not Console.IsInputRedirected && not Console.IsOutputRedirected
 
             let loadResult = UserConfiguration.loadUserConfiguration ()
             warnOnCorruptConfig parseResult loadResult
             let historyConfig = loadResult.Configuration.History
 
-            let readResult = HistoryStorage.readHistoryEntries ()
+            /// Look up the requested entry only after the entire file was read.
+            let findEntry (readResult: HistoryStorage.ReadResult) =
+                let ordered = readResult.Entries |> List.sortByDescending (fun entry -> entry.timestampUtc)
 
-            let ordered =
-                readResult.Entries
-                |> List.sortByDescending (fun entry -> entry.timestampUtc)
-
-            let target =
                 if byId <> Guid.Empty then
-                    ordered
-                    |> List.tryFind (fun entry -> entry.id = byId)
+                    ordered |> List.tryFind (fun entry -> entry.id = byId)
                 else if number <= 0 || number > ordered.Length then
                     None
                 else
                     Some ordered[number - 1]
 
             let exitCode =
-                match target with
-                | None ->
+                match HistoryStorage.readHistoryEntries () |> Result.map findEntry with
+                | Error error ->
+                    GraceError.Create error (getCorrelationId parseResult)
+                    |> Error
+                    |> renderOutput parseResult
+                | Ok None ->
                     AnsiConsole.MarkupLine("[red]History entry not found.[/]")
                     -1
-                | Some entry ->
+                | Ok(Some entry) ->
                     match parseReplacements replacementsInput with
                     | Error error ->
                         AnsiConsole.MarkupLine($"[red]{Markup.Escape(error)}[/]")
@@ -692,18 +681,14 @@ module History =
                             argvToRun <- updated
                             missingRedactions <- missing
 
-                            if missingRedactions.Length > 0
-                               && canPrompt
-                               && not yes then
+                            if missingRedactions.Length > 0 && canPrompt && not yes then
                                 promptForReplacements missingRedactions replacements
                                 let updatedAfterPrompt, missingAfterPrompt = applyReplacements argvToRun entry.redactions replacements
 
                                 argvToRun <- updatedAfterPrompt
                                 missingRedactions <- missingAfterPrompt
 
-                        let stillRedacted =
-                            argvToRun
-                            |> Array.exists (fun arg -> arg.Contains(HistoryStorage.Placeholder))
+                        let stillRedacted = argvToRun |> Array.exists (fun arg -> arg.Contains(HistoryStorage.Placeholder))
 
                         if missingRedactions.Length > 0 || stillRedacted then
                             let missingKeys =
@@ -719,7 +704,7 @@ module History =
                             | Error message ->
                                 AnsiConsole.MarkupLine($"[red]{Markup.Escape(message)}[/]")
                                 -1
-                            | Ok (cwd, usedFallback) ->
+                            | Ok(cwd, usedFallback) ->
                                 if usedFallback && not (parseResult |> silent) then
                                     AnsiConsole.MarkupLine($"[yellow]Recorded working directory not found; using current directory: {Markup.Escape(cwd)}[/]")
 
@@ -730,8 +715,7 @@ module History =
                                 AnsiConsole.MarkupLine($"[bold]Working directory:[/] {Markup.Escape(cwd)}")
 
                                 let shouldProceed =
-                                    if HistoryStorage.isDestructive commandLine historyConfig
-                                       && not yes then
+                                    if HistoryStorage.isDestructive commandLine historyConfig && not yes then
                                         AnsiConsole.Confirm("This command looks destructive. Re-run?", defaultValue = false)
                                     else
                                         true
@@ -767,8 +751,7 @@ module History =
                                             else
                                                 AnsiConsole.MarkupLine("[red]Failed to start Grace process.[/]")
                                                 -1
-                                        with
-                                        | ex ->
+                                        with ex ->
                                             AnsiConsole.MarkupLine($"[red]Failed to start Grace process: {Markup.Escape(ex.Message)}[/]")
                                             -1
 

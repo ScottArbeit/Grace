@@ -1,6 +1,7 @@
 namespace Grace.Types
 
 open System
+open System.ComponentModel.DataAnnotations
 open Orleans
 
 /// Defines the Product V1 contract for Server-signed Cache artifact grants.
@@ -44,9 +45,9 @@ module ArtifactGrant =
     [<CLIMutable; GenerateSerializer>]
     type P256PublicJwk =
         {
-            [<Id(0u)>]
+            [<Id(0u); AllowedValues("EC")>]
             Kty: string
-            [<Id(1u)>]
+            [<Id(1u); AllowedValues("P-256")>]
             Crv: string
             [<Id(2u)>]
             X: string
@@ -61,11 +62,11 @@ module ArtifactGrant =
     [<CLIMutable; GenerateSerializer>]
     type DirectoryVersionZipCacheArtifact =
         {
-            [<Id(0u)>]
+            [<Id(0u); DataType("uuid")>]
             RepositoryId: string
-            [<Id(1u)>]
+            [<Id(1u); DataType("uuid")>]
             DirectoryVersionId: string
-            [<Id(2u)>]
+            [<Id(2u); RegularExpression("^[0-9a-f]{64}$")>]
             Blake3Hash: string
         }
 
@@ -80,14 +81,12 @@ module ArtifactGrant =
             if directoryVersionId = Guid.Empty then
                 invalidArg (nameof directoryVersionId) "DirectoryVersionId is required."
 
-            if String.IsNullOrEmpty(blake3Hash)
-               || blake3Hash.Length <> 64
-               || blake3Hash
-                  |> Seq.exists (fun value ->
-                      not (
-                          (value >= '0' && value <= '9')
-                          || (value >= 'a' && value <= 'f')
-                      )) then
+            if
+                String.IsNullOrEmpty(blake3Hash)
+                || blake3Hash.Length <> 64
+                || blake3Hash
+                   |> Seq.exists (fun value -> not ((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f')))
+            then
                 invalidArg (nameof blake3Hash) "BLAKE3 must be exactly 64 lowercase hexadecimal characters."
 
             { RepositoryId = repositoryId.ToString("D"); DirectoryVersionId = directoryVersionId.ToString("D"); Blake3Hash = blake3Hash }
@@ -118,11 +117,11 @@ module ArtifactGrant =
     [<CLIMutable; GenerateSerializer>]
     type CacheArtifactGrantValidationKey =
         {
-            [<Id(0u)>]
+            [<Id(0u); AllowedValues(CacheArtifactGrantContract.Issuer)>]
             Issuer: string
-            [<Id(1u)>]
+            [<Id(1u); AllowedValues(CacheArtifactGrantContract.Audience)>]
             Audience: string
-            [<Id(2u)>]
+            [<Id(2u); AllowedValues(CacheArtifactGrantContract.Algorithm)>]
             Algorithm: string
             [<Id(3u)>]
             KeyId: string
@@ -142,7 +141,8 @@ module ArtifactGrant =
 
         /// Builds the only supported request shape for one exact artifact.
         static member Create(artifact: DirectoryVersionZipCacheArtifact, issuedAt: DateTimeOffset) =
-            if isNull (box artifact) then nullArg (nameof artifact)
+            if isNull (box artifact) then
+                nullArg (nameof artifact)
 
             { Artifact = artifact; HttpMethod = CacheArtifactGrantContract.HttpMethod; Route = artifact.Route; IssuedAt = issuedAt }
 
@@ -157,7 +157,8 @@ module ArtifactGrant =
 
         /// Builds the only supported validation request for one exact artifact.
         static member Create(artifact: DirectoryVersionZipCacheArtifact) =
-            if isNull (box artifact) then nullArg (nameof artifact)
+            if isNull (box artifact) then
+                nullArg (nameof artifact)
 
             { Artifact = artifact; HttpMethod = CacheArtifactGrantContract.HttpMethod; Route = artifact.Route }
 

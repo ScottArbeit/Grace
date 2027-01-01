@@ -31,15 +31,11 @@ module Orleans =
 
     /// Provides partition keys for grains based on their type and context when Orleans is used with Cosmos DB.
     type GracePartitionKeyProvider() =
-        let log = loggerFactory.CreateLogger("OrleansFilters.Server")
-
         interface Cosmos.IPartitionKeyProvider with
             /// Chooses the Orleans request-context partition key used by grain-call filters.
             member _.GetPartitionKey(grainType: string, grainId: GrainId) =
                 ValueTask<string>(
                     task {
-                        //logToConsole $"****GracePartitionKeyProvider: grainType: {grainType}; grainId: {grainId}."
-
                         /// Orleans carries the caller's RequestContext to the silo that activates the grain, so any silo can read this.
                         let repositoryId () = $"{getRepositoryId ()}"
                         /// Implements first grain key segment for the server request pipeline.
@@ -69,7 +65,6 @@ module Orleans =
                             | StateName.Organization -> StateName.Organization
                             | StateName.Owner -> StateName.Owner
                             | StateName.PersonalAccessToken -> grainId.Key.ToString()
-                            | StateName.Policy -> repositoryId ()
                             | StateName.PromotionSet -> repositoryId ()
                             | StateName.PromotionQueue -> repositoryId ()
                             | StateName.RepositoryContentCounter -> firstGrainKeySegment ()
@@ -100,13 +95,6 @@ module Orleans =
                                     )
                                 )
 
-                                String.Empty
-
-                        let correlationid = getCorrelationId ()
-
-                        //logToConsole
-                        //    $"****GracePartitionKeyProvider: correlationId: {correlationid}; grainType: {grainType}; grainId: {grainId}; partitionKey: {partitionKey}."
-
                         return partitionKey
                     }
                 )
@@ -129,12 +117,7 @@ module Orleans =
                     task {
                         let! scope = scopes.GetPartitionKey(grainType, grainId)
 
-                        let values =
-                            [|
-                                scope
-                                grainType
-                                grainId.Key.ToString()
-                            |]
+                        let values = [| scope; grainType; grainId.Key.ToString() |]
 
                         return Cosmos.CosmosDocumentKey(ids.GetId(grainType, grainId), values)
                     }
@@ -159,7 +142,7 @@ module Orleans =
                     task {
                         let repository = getRepositoryId ()
                         let id = ids.Id grain
-                        let events = unbox<List<BranchEvent>> (box state.State)
+                        let events = unbox<List<BranchEvent>>(box state.State)
                         let document = envelope repository grain id events
                         let! version = write repository grain id state.ETag document
                         state.ETag <- version
@@ -177,7 +160,7 @@ module Orleans =
                         require (not (String.IsNullOrWhiteSpace state.ETag))
                         let! version = write repository grain id state.ETag (envelope repository grain id null)
                         state.ETag <- version
-                        state.State <- unbox<'T> (box (List<BranchEvent>()))
+                        state.State <- unbox<'T>(box (List<BranchEvent>()))
                         state.RecordExists <- false
                     }
                     :> Task
@@ -193,95 +176,11 @@ module Orleans =
             silo.Services.AddKeyedSingleton<Cosmos.IDocumentIdProvider, GraceDocumentIdProvider>(cosmosStorage)
             |> ignore
 
-            silo.Services.AddSingleton<IDocumentIds, BranchDocumentIds>()
-            |> ignore
+            silo.Services.AddSingleton<IDocumentIds, BranchDocumentIds>() |> ignore
 
-            silo.Services.AddSingleton<IStore, CosmosStore>()
-            |> ignore
+            silo.Services.AddSingleton<IStore, CosmosStore>() |> ignore
 
             Grace.Actors.RetireOnFailedSave.addStorage silo.Services Constants.GraceActorStorage Constants.backoffWithJitter (fun services ->
                 BranchStorage(services.GetRequiredKeyedService<Storage.IGrainStorage> cosmosStorage, services.GetRequiredService<IDocumentIds>()))
 
             silo.AddCosmosGrainStorage(cosmosStorage, configure)
-
-    /// Centralizes pre‑ and post‑invoke behavior for all grains.
-    type CorrelationLoggingFilter() =
-        let log = loggerFactory.CreateLogger("OrleansFilters.Server")
-
-        interface IIncomingGrainCallFilter with
-            /// Adds request partition metadata around Orleans grain calls before invoking the next filter.
-            member _.Invoke(context: IIncomingGrainCallContext) =
-                task {
-                    let correlationId = getCorrelationId ()
-                    let actorName = getActorName ()
-
-                    let sb = stringBuilderPool.Get()
-
-                    if not <| isNull (RequestContext.Entries) then
-                        RequestContext.Keys
-                        |> Seq.iter (fun key ->
-                            logToConsole $"RequestContext: {key}"
-
-                            let blah =
-                                match RequestContext.Get(key) with
-                                | :? string as s -> s
-                                | _ -> String.Empty
-
-                            sb.Append($"{key} = {blah}; ") |> ignore)
-
-                        log.LogInformation("RequestContext: {RequestContext}", sb)
-                        stringBuilderPool.Return(sb)
-
-                    let grainType = $"{context.TargetId.Type}"
-                    let grainId = $"{context.TargetId.Key}"
-                    let log = loggerFactory.CreateLogger(grainType)
-                    use _scope = log.BeginScope("Grain {GrainType}/{GrainId}", grainType, grainId)
-
-                    log.LogTrace(
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Reminder {ActorName}.{MethodName}; GrainId: {Id}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        correlationId,
-                        actorName,
-                        context.InterfaceMethod.Name,
-                        grainId
-                    )
-
-                    let actorStartTime = getCurrentInstant ()
-
-                    try
-                        // Invoke the grain method.
-                        do! context.Invoke()
-                    with
-                    | ex ->
-                        // Log the exception if it occurs during the grain method invocation.
-                        let duration_ms = getDurationRightAligned_ms actorStartTime
-
-                        log.LogError(
-                            ex,
-                            "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Exception in {ActorName}.{MethodName}; GrainId: {Id}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            duration_ms,
-                            correlationId,
-                            actorName,
-                            context.InterfaceMethod.Name,
-                            grainId
-                        )
-
-                    let command = getCurrentCommand ()
-
-                    let duration_ms = getDurationRightAligned_ms actorStartTime
-                    //if not <| String.IsNullOrEmpty(actorName) then
-                    log.LogInformation(
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Finished {ActorName}.{MethodName};{Command} GrainId: {Id}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        correlationId,
-                        actorName,
-                        context.InterfaceMethod.Name,
-                        command,
-                        grainId
-                    )
-                }

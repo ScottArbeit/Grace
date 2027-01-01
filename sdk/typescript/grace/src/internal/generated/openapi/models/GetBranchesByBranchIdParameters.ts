@@ -72,13 +72,7 @@ export interface GetBranchesByBranchIdParameters {
      * @type {Array<string>}
      * @memberof GetBranchesByBranchIdParameters
      */
-    BranchIds?: Array<string>;
-    /**
-     *
-     * @type {number}
-     * @memberof GetBranchesByBranchIdParameters
-     */
-    MaxCount?: number;
+    BranchIds: Array<string>;
     /**
      *
      * @type {boolean}
@@ -91,6 +85,7 @@ export interface GetBranchesByBranchIdParameters {
  * Check if a given object implements the GetBranchesByBranchIdParameters interface.
  */
 export function instanceOfGetBranchesByBranchIdParameters(value: object): value is GetBranchesByBranchIdParameters {
+    if (!('BranchIds' in value) || value['BranchIds'] === undefined) return false;
     return true;
 }
 
@@ -112,8 +107,7 @@ export function GetBranchesByBranchIdParametersFromJSONTyped(json: any, ignoreDi
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
-        'BranchIds': json['BranchIds'] == null ? undefined : json['BranchIds'],
-        'MaxCount': json['MaxCount'] == null ? undefined : json['MaxCount'],
+        'BranchIds': json['BranchIds'],
         'IncludeDeleted': json['IncludeDeleted'] == null ? undefined : json['IncludeDeleted'],
     };
 }
@@ -138,7 +132,6 @@ export function GetBranchesByBranchIdParametersToJSONTyped(value?: GetBranchesBy
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
         'BranchIds': value['BranchIds'],
-        'MaxCount': value['MaxCount'],
         'IncludeDeleted': value['IncludeDeleted'],
     };
 }

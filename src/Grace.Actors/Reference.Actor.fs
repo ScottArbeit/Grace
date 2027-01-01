@@ -7,7 +7,6 @@ open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
-open Grace.Actors.Timing
 open Grace.Actors.Types
 open Grace.Shared
 open Grace.Shared.Constants
@@ -87,7 +86,7 @@ module Reference =
     let internal createReferenceCreatedServiceBusMessage (referenceEvent: ReferenceEvent) =
         let referenceId =
             match referenceEvent.Event with
-            | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _, _) -> referenceId
+            | ReferenceEventType.Created(referenceId, _, _, _, _, _, _, _, _, _, _, _) -> referenceId
             | eventType -> invalidArg (nameof referenceEvent) $"Reference Created publication does not accept {getDiscriminatedUnionCaseName eventType} events."
 
         let graceEvent = GraceEvent.ReferenceEvent referenceEvent
@@ -97,10 +96,10 @@ module Reference =
         message.Subject <- "GraceEvent"
         message.CorrelationId <- referenceEvent.Metadata.CorrelationId
         message.MessageId <- $"Reference/{referenceId}/Created"
-        message.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName graceEvent
+        message.ApplicationProperties["graceEventType"] <- getDiscriminatedUnionFullName graceEvent
 
         for kvp in referenceEvent.Metadata.Properties do
-            message.ApplicationProperties[ kvp.Key ] <- kvp.Value
+            message.ApplicationProperties[kvp.Key] <- kvp.Value
 
         message
 
@@ -125,8 +124,7 @@ module Reference =
                     invalidOp "Azure Service Bus is selected for Reference Created publication, but its settings are missing."
                 | otherSystem, _ ->
                     invalidOp $"Reference Created publication requires Azure Service Bus, but Grace pub-sub is {getDiscriminatedUnionCaseName otherSystem}."
-            with
-            | ex when not requiresAcceptance ->
+            with ex when not requiresAcceptance ->
                 referencePublicationLog.Value.LogError(
                     ex,
                     "{CurrentInstant}: Best-effort Reference Created publication failed before stable identity propagation. CorrelationId: {CorrelationId}.",
@@ -153,7 +151,7 @@ module Reference =
         | RepositoryContentCounterCommand.RemoveReference _ -> ManifestContributionDirection.Decrement
 
     /// Coordinates workflow operation id logic for the Reference actor.
-    let private workflowOperationId (referenceId: ReferenceId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) direction =
+    let workflowOperationId (referenceId: ReferenceId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) direction =
         match direction with
         | ManifestContributionDirection.Increment ->
             ManifestContributionWorkflowOperationId $"reference:{referenceId:N}:{storagePoolId}:{manifestAddress}:fanout"
@@ -187,7 +185,7 @@ module Reference =
         if not (directoryVersionIds.Contains rootDirectoryVersionId) then
             Error(
                 (GraceError.Create "Recursive directory traversal did not include the root DirectoryVersion." correlationId)
-                    .enhance (nameof DirectoryVersionId, rootDirectoryVersionId)
+                    .enhance(nameof DirectoryVersionId, rootDirectoryVersionId)
             )
         else
             let missingChild =
@@ -198,12 +196,12 @@ module Reference =
                 |> Seq.tryFind (fun (_, childDirectoryVersionId) -> not (directoryVersionIds.Contains childDirectoryVersionId))
 
             match missingChild with
-            | Some (parentDirectoryVersion, childDirectoryVersionId) ->
+            | Some(parentDirectoryVersion, childDirectoryVersionId) ->
                 Error(
                     (GraceError.Create "Recursive directory traversal did not include a declared child DirectoryVersion." correlationId)
                         .enhance(nameof DirectoryVersionId, rootDirectoryVersionId)
                         .enhance("ParentDirectoryVersionId", parentDirectoryVersion.DirectoryVersionId)
-                        .enhance ("ChildDirectoryVersionId", childDirectoryVersionId)
+                        .enhance("ChildDirectoryVersionId", childDirectoryVersionId)
                 )
             | None -> Ok directoryVersionArray
 
@@ -222,9 +220,7 @@ module Reference =
     let validateReferenceRootDirectoryVersionHashes correlationId repositoryId directoryId sha256Hash blake3Hash (directoryVersion: DirectoryVersion) =
         let rootRelativePath = directoryVersion.RelativePath
 
-        let isRootDirectoryRelativePath =
-            rootRelativePath = Constants.RootDirectoryPath
-            || rootRelativePath = "/"
+        let isRootDirectoryRelativePath = rootRelativePath = Constants.RootDirectoryPath || rootRelativePath = "/"
 
         let directoryVersionBlake3IsEmpty = String.IsNullOrWhiteSpace(string directoryVersion.Blake3Hash)
         let commandBlake3IsEmpty = String.IsNullOrWhiteSpace(string blake3Hash)
@@ -233,40 +229,40 @@ module Reference =
             Error(
                 (GraceError.Create "Reference root DirectoryVersion does not exist." correlationId)
                     .enhance(nameof RepositoryId, repositoryId)
-                    .enhance (nameof DirectoryVersionId, directoryId)
+                    .enhance(nameof DirectoryVersionId, directoryId)
             )
         elif not isRootDirectoryRelativePath then
             Error(
                 (GraceError.Create "Reference root DirectoryVersion must use the repository root path." correlationId)
                     .enhance(nameof RepositoryId, repositoryId)
                     .enhance(nameof DirectoryVersionId, directoryId)
-                    .enhance (nameof RelativePath, directoryVersion.RelativePath)
+                    .enhance(nameof RelativePath, directoryVersion.RelativePath)
             )
         elif directoryVersionBlake3IsEmpty then
             Error(
                 (GraceError.Create "Reference root DirectoryVersion must include Blake3Hash before reference creation." correlationId)
                     .enhance(nameof RepositoryId, repositoryId)
-                    .enhance (nameof DirectoryVersionId, directoryId)
+                    .enhance(nameof DirectoryVersionId, directoryId)
             )
         elif commandBlake3IsEmpty then
             Error(
                 (GraceError.Create "Reference command must include the root DirectoryVersion Blake3Hash." correlationId)
                     .enhance(nameof RepositoryId, repositoryId)
-                    .enhance (nameof DirectoryVersionId, directoryId)
+                    .enhance(nameof DirectoryVersionId, directoryId)
             )
         elif directoryVersion.Sha256Hash <> sha256Hash then
             Error(
                 (GraceError.Create "Reference command Sha256Hash does not match the root DirectoryVersion Sha256Hash." correlationId)
                     .enhance(nameof RepositoryId, repositoryId)
                     .enhance(nameof DirectoryVersionId, directoryId)
-                    .enhance (nameof Sha256Hash, sha256Hash)
+                    .enhance(nameof Sha256Hash, sha256Hash)
             )
         elif directoryVersion.Blake3Hash <> blake3Hash then
             Error(
                 (GraceError.Create "Reference command Blake3Hash does not match the root DirectoryVersion Blake3Hash." correlationId)
                     .enhance(nameof RepositoryId, repositoryId)
                     .enhance(nameof DirectoryVersionId, directoryId)
-                    .enhance (nameof Blake3Hash, blake3Hash)
+                    .enhance(nameof Blake3Hash, blake3Hash)
             )
         else
             Ok()
@@ -283,14 +279,15 @@ module Reference =
         blake3Hash
         (directoryVersionDto: Grace.Types.DirectoryVersion.DirectoryVersionDto)
         =
-        if MissingDirectoryVersionChecks.isMissingOrCondemned directoryVersionDto
-           || directoryVersionDto.DirectoryVersion.RepositoryId
-              <> repositoryId then
+        if
+            MissingDirectoryVersionChecks.isMissingOrCondemned directoryVersionDto
+            || directoryVersionDto.DirectoryVersion.RepositoryId <> repositoryId
+        then
             let missingIds = if directoryId = DirectoryVersionId.Empty then [] else [ directoryId ]
 
             (GraceError.Create "Reference root DirectoryVersion does not exist." correlationId)
                 .enhance(nameof RepositoryId, repositoryId)
-                .enhance (nameof DirectoryVersionId, directoryId)
+                .enhance(nameof DirectoryVersionId, directoryId)
             |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
             |> Error
         else
@@ -301,7 +298,7 @@ module Reference =
     /// the anchor from the write that created it.
     let internal createCommandMatchesReference (referenceDto: ReferenceDto) command =
         match command with
-        | Create (referenceId, ownerId, organizationId, repositoryId, branchId, directoryId, sha256Hash, blake3Hash, referenceType, referenceText, links, _) ->
+        | Create(referenceId, ownerId, organizationId, repositoryId, branchId, directoryId, sha256Hash, blake3Hash, referenceType, referenceText, links, _) ->
             referenceDto.UpdatedAt.IsSome
             && referenceDto.ReferenceId = referenceId
             && referenceDto.OwnerId = ownerId
@@ -321,14 +318,14 @@ module Reference =
         events
         |> Seq.tryPick (fun referenceEvent ->
             match referenceEvent.Event with
-            | Revealed (eventOperationId, revealedBy, reason, fromVisibility, toVisibility) when eventOperationId = operationId ->
+            | Revealed(eventOperationId, revealedBy, reason, fromVisibility, toVisibility) when eventOperationId = operationId ->
                 Some(referenceEvent.Metadata, revealedBy, reason, fromVisibility, toVisibility)
             | _ -> None)
 
     /// Checks whether an already-persisted reveal event represents the same semantic reveal command.
     let internal revealEventMatchesCommand operationId reason revealedBy toVisibility (events: seq<ReferenceEvent>) =
         match tryFindRevealEventByOperationId operationId events with
-        | Some (_, eventRevealedBy, eventReason, _, eventToVisibility) ->
+        | Some(_, eventRevealedBy, eventReason, _, eventToVisibility) ->
             String.Equals(eventReason, reason, StringComparison.Ordinal)
             && String.Equals(eventRevealedBy, revealedBy, StringComparison.Ordinal)
             && eventToVisibility = toVisibility
@@ -338,18 +335,18 @@ module Reference =
     /// creation path read the Library catalog, is stored on the event as internal metadata; no public route returns it.
     let internal createdEventFor command =
         match command with
-        | Create (referenceId,
-                  ownerId,
-                  organizationId,
-                  repositoryId,
-                  branchId,
-                  directoryId,
-                  sha256Hash,
-                  blake3Hash,
-                  referenceType,
-                  referenceText,
-                  links,
-                  libraryAnchor) ->
+        | Create(referenceId,
+                 ownerId,
+                 organizationId,
+                 repositoryId,
+                 branchId,
+                 directoryId,
+                 sha256Hash,
+                 blake3Hash,
+                 referenceType,
+                 referenceText,
+                 links,
+                 libraryAnchor) ->
             Created(
                 referenceId,
                 ownerId,
@@ -396,14 +393,14 @@ module Reference =
     /// Attempts to create manifest contribution start and returns no value when the required invariant is not met.
     let tryCreateManifestContributionStart plan intent =
         match intent with
-        | RepositoryContentCounterIntent.IncrementManifestReferenceCount (repositoryId, storagePoolId, manifestAddress, counterRevision) when
+        | RepositoryContentCounterIntent.IncrementManifestReferenceCount(repositoryId, storagePoolId, manifestAddress, counterRevision) when
             repositoryId = plan.RepositoryId
             && storagePoolId = plan.Manifest.StoragePoolId
             && manifestAddress = plan.Manifest.ManifestAddress
             && counterCommandDirection plan.CounterCommand = ManifestContributionDirection.Increment
             ->
             Some(workflowStartCommandForPlan plan counterRevision)
-        | RepositoryContentCounterIntent.DecrementManifestReferenceCount (repositoryId, storagePoolId, manifestAddress, counterRevision) when
+        | RepositoryContentCounterIntent.DecrementManifestReferenceCount(repositoryId, storagePoolId, manifestAddress, counterRevision) when
             repositoryId = plan.RepositoryId
             && storagePoolId = plan.Manifest.StoragePoolId
             && manifestAddress = plan.Manifest.ManifestAddress
@@ -414,8 +411,7 @@ module Reference =
 
     /// Creates workflow work only from the counter decision's revision-bearing zero-crossing intent.
     let tryCreateManifestContributionStartForCounterDecision plan (decision: RepositoryContentCounterDecision) _events =
-        decision.Intents
-        |> List.tryPick (tryCreateManifestContributionStart plan)
+        decision.Intents |> List.tryPick (tryCreateManifestContributionStart plan)
 
     /// Implements the Orleans grain for reference actor.
     type ReferenceActor
@@ -491,7 +487,7 @@ module Reference =
                                 (GraceError.Create
                                     "Reference state is still being confirmed after a failed write; retry."
                                     physicalDeletionReminderState.CorrelationId)
-                                    .enhance ("IsRetryable", "true")
+                                    .enhance("IsRetryable", "true")
                             )
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                         referenceDto.DeletedAt.IsSome
@@ -636,7 +632,7 @@ module Reference =
                                 (GraceError.Create
                                     $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName state}."
                                     this.correlationId)
-                                    .enhance ("IsRetryable", "false")
+                                    .enhance("IsRetryable", "false")
                             )
                 }
 
@@ -685,8 +681,10 @@ module Reference =
                             let! directoryVersionDto = directoryVersionActor.Get reminder.CorrelationId
 
                             return
-                                if directoryVersionDto.DirectoryVersion.DirectoryVersionId = referenceDto.DirectoryId
-                                   && directoryVersionDto.DeletedAt.IsNone then
+                                if
+                                    directoryVersionDto.DirectoryVersion.DirectoryVersionId = referenceDto.DirectoryId
+                                    && directoryVersionDto.DeletedAt.IsNone
+                                then
                                     Some heldUntil
                                 else
                                     None
@@ -733,14 +731,12 @@ module Reference =
                             do! state.WriteStateAsync()
                             stateWrite <- StateWriteOutcome.Known
 
-                            referenceDto <-
-                                referenceDto
-                                |> ReferenceDto.UpdateDto referenceEvent
+                            referenceDto <- referenceDto |> ReferenceDto.UpdateDto referenceEvent
                         }
                         :> Task
 
                     match referenceEvent.Event with
-                    | ReferenceEventType.Revealed (_, _, _, _, ResourceVisibility.Public) when referenceDto.ReferenceType = ReferenceType.Promotion ->
+                    | ReferenceEventType.Revealed(_, _, _, _, ResourceVisibility.Public) when referenceDto.ReferenceType = ReferenceType.Promotion ->
                         let branchActorProxy = Branch.CreateActorProxy referenceDto.BranchId referenceDto.RepositoryId correlationId
                         do! branchActorProxy.MarkForRecompute correlationId
                     | _ -> ()
@@ -761,11 +757,10 @@ module Reference =
                             .enhance(nameof ReferenceId, referenceDto.ReferenceId)
                             .enhance(nameof DirectoryVersionId, referenceDto.DirectoryId)
                             .enhance(nameof ReferenceType, getDiscriminatedUnionCaseName referenceDto.ReferenceType)
-                            .enhance (nameof ReferenceEventType, getDiscriminatedUnionFullName referenceEvent.Event)
+                            .enhance(nameof ReferenceEventType, getDiscriminatedUnionFullName referenceEvent.Event)
 
                     return Ok graceReturnValue
-                with
-                | ex ->
+                with ex ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Failed to apply event {eventType} for reference {referenceId} in repository {repositoryId} on branch {branchId} with directory version {directoryVersionId}.",
@@ -786,7 +781,7 @@ module Reference =
                             .enhance(nameof ReferenceId, referenceDto.ReferenceId)
                             .enhance(nameof DirectoryVersionId, referenceDto.DirectoryId)
                             .enhance(nameof ReferenceType, getDiscriminatedUnionCaseName referenceDto.ReferenceType)
-                            .enhance (nameof ReferenceEventType, getDiscriminatedUnionFullName referenceEvent.Event)
+                            .enhance(nameof ReferenceEventType, getDiscriminatedUnionFullName referenceEvent.Event)
 
                     return
                         match referenceEvent.Event with
@@ -802,9 +797,7 @@ module Reference =
                 task {
                     do! this.EnsureStateResolvedAsync()
 
-                    return
-                        not
-                        <| referenceDto.ReferenceId.Equals(ReferenceDto.Default.ReferenceId)
+                    return not <| referenceDto.ReferenceId.Equals(ReferenceDto.Default.ReferenceId)
                 }
 
             /// Returns the current Reference actor state snapshot.
@@ -874,18 +867,15 @@ module Reference =
                 task {
                     this.correlationId <- correlationId
 
-                    match state.State
-                          |> Seq.tryFind (fun referenceEvent ->
-                              match referenceEvent.Event with
-                              | ReferenceEventType.Created _ -> true
-                              | _ -> false)
-                        with
+                    match
+                        state.State
+                        |> Seq.tryFind (fun referenceEvent ->
+                            match referenceEvent.Event with
+                            | ReferenceEventType.Created _ -> true
+                            | _ -> false)
+                    with
                     | None ->
-                        return
-                            Error(
-                                (GraceError.Create (getErrorMessage ReferenceError.FailedWhileApplyingEvent) correlationId)
-                                    .enhance ("IsRetryable", "true")
-                            )
+                        return Error((GraceError.Create (getErrorMessage ReferenceError.FailedWhileApplyingEvent) correlationId).enhance("IsRetryable", "true"))
                     | Some createdEvent ->
                         try
                             do! publishReferenceCreatedGraceEvent createdEvent
@@ -898,10 +888,9 @@ module Reference =
                                         .enhance(nameof ReferenceId, referenceDto.ReferenceId)
                                         .enhance(nameof DirectoryVersionId, referenceDto.DirectoryId)
                                         .enhance(nameof ReferenceType, getDiscriminatedUnionCaseName referenceDto.ReferenceType)
-                                        .enhance (nameof ReferenceEventType, getDiscriminatedUnionFullName createdEvent.Event)
+                                        .enhance(nameof ReferenceEventType, getDiscriminatedUnionFullName createdEvent.Event)
                                 )
-                        with
-                        | ex ->
+                        with ex ->
                             return
                                 Error(
                                     (GraceError.CreateWithException ex (getErrorMessage ReferenceError.FailedWhileApplyingEvent) correlationId)
@@ -910,7 +899,7 @@ module Reference =
                                         .enhance(nameof ReferenceId, referenceDto.ReferenceId)
                                         .enhance(nameof DirectoryVersionId, referenceDto.DirectoryId)
                                         .enhance(nameof ReferenceType, getDiscriminatedUnionCaseName referenceDto.ReferenceType)
-                                        .enhance ("IsRetryable", "true")
+                                        .enhance("IsRetryable", "true")
                                 )
                 }
 
@@ -933,7 +922,7 @@ module Reference =
                                 return Ok command
                             else
                                 match command with
-                                | Reveal (operationId, reason) when
+                                | Reveal(operationId, reason) when
                                     revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
                                     ->
                                     return Ok command
@@ -964,7 +953,7 @@ module Reference =
                             .enhance(nameof ReferenceId, referenceDto.ReferenceId)
                             .enhance(nameof DirectoryVersionId, referenceDto.DirectoryId)
                             .enhance(nameof ReferenceType, getDiscriminatedUnionCaseName referenceDto.ReferenceType)
-                            .enhance (nameof ReferenceEventType, getDiscriminatedUnionFullName referenceEventType)
+                            .enhance(nameof ReferenceEventType, getDiscriminatedUnionFullName referenceEventType)
 
                     /// Coordinates existing reference return value logic for the Reference actor.
                     let existingReferenceReturnValue () =
@@ -988,24 +977,24 @@ module Reference =
                     /// Reconstructs and republishes the persisted Created event for an exact matching identity retry.
                     let republishSavedCreatedEvent () =
                         task {
-                            match state.State
-                                  |> Seq.tryFind (fun referenceEvent ->
-                                      match referenceEvent.Event with
-                                      | ReferenceEventType.Created _ -> true
-                                      | _ -> false)
-                                with
+                            match
+                                state.State
+                                |> Seq.tryFind (fun referenceEvent ->
+                                    match referenceEvent.Event with
+                                    | ReferenceEventType.Created _ -> true
+                                    | _ -> false)
+                            with
                             | None ->
                                 return
                                     Error(
                                         (GraceError.Create (getErrorMessage ReferenceError.FailedWhileApplyingEvent) metadata.CorrelationId)
-                                            .enhance ("IsRetryable", "true")
+                                            .enhance("IsRetryable", "true")
                                     )
                             | Some createdEvent ->
                                 try
                                     do! publishReferenceCreatedGraceEvent createdEvent
                                     return Ok(existingReferenceReturnValue ())
-                                with
-                                | ex ->
+                                with ex ->
                                     return
                                         Error(
                                             (GraceError.CreateWithException ex (getErrorMessage ReferenceError.FailedWhileApplyingEvent) metadata.CorrelationId)
@@ -1014,7 +1003,7 @@ module Reference =
                                                 .enhance(nameof ReferenceId, referenceDto.ReferenceId)
                                                 .enhance(nameof DirectoryVersionId, referenceDto.DirectoryId)
                                                 .enhance(nameof ReferenceType, getDiscriminatedUnionCaseName referenceDto.ReferenceType)
-                                                .enhance ("IsRetryable", "true")
+                                                .enhance("IsRetryable", "true")
                                         )
                         }
 
@@ -1029,8 +1018,8 @@ module Reference =
                     task {
                         match command with
                         | Create _ when createCommandMatchesReference referenceDto command -> return! republishSavedCreatedEvent ()
-                        | Reveal (operationId, reason)
-                        | RevealWithBranch (operationId, reason) when
+                        | Reveal(operationId, reason)
+                        | RevealWithBranch(operationId, reason) when
                             referenceDto.Visibility = ResourceVisibility.Public
                             && revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
                             ->
@@ -1039,13 +1028,13 @@ module Reference =
                             let! (referenceEventTypeResult: Result<ReferenceEventType, GraceError>) =
                                 task {
                                     match command with
-                                    | Create (_, _, _, repositoryId, _, directoryId, sha256Hash, blake3Hash, _, _, _, _) ->
+                                    | Create(_, _, _, repositoryId, _, directoryId, sha256Hash, blake3Hash, _, _, _, _) ->
                                         match! validateRoot repositoryId directoryId sha256Hash blake3Hash with
-                                        | Ok () -> return Ok(createdEventFor command)
+                                        | Ok() -> return Ok(createdEventFor command)
                                         | Error graceError -> return Error graceError
                                     | AddLink link -> return Ok(LinkAdded link)
                                     | RemoveLink link -> return Ok(LinkRemoved link)
-                                    | DeleteLogical (force, deleteReason) ->
+                                    | DeleteLogical(force, deleteReason) ->
                                         /// Reads branch logical-delete retention days from event metadata when the caller supplied it.
                                         let tryGetLogicalDeleteDaysFromMetadata () =
                                             match metadata.Properties.TryGetValue("RepositoryLogicalDeleteDays") with
@@ -1081,8 +1070,7 @@ module Reference =
                                             }
 
                                         do!
-                                            (this :> IGraceReminderWithGuidKey)
-                                                .ScheduleReminderAsync
+                                            (this :> IGraceReminderWithGuidKey).ScheduleReminderAsync
                                                 ReminderTypes.PhysicalDeletion
                                                 // A Branch delete recovered after its event was missed counts the
                                                 // retention from the delete's own time, and is due at once when that has
@@ -1121,8 +1109,8 @@ module Reference =
 
                                         this.DeactivateActorOnIdle()
                                         return Ok PhysicalDeleted
-                                    | Reveal (operationId, reason)
-                                    | RevealWithBranch (operationId, reason) ->
+                                    | Reveal(operationId, reason)
+                                    | RevealWithBranch(operationId, reason) ->
                                         if String.IsNullOrWhiteSpace operationId then
                                             return Error(GraceError.Create "Reference reveal operationId is required." metadata.CorrelationId)
                                         elif referenceDto.DeletedAt.IsSome then

@@ -19,14 +19,14 @@ pub struct LibraryCatalogChangeResultDto {
     pub outcome: models::LibraryOutcomeKind,
     #[serde(rename = "LibraryCatalog")]
     pub library_catalog: Box<models::LibraryCatalogDto>,
-    #[serde(rename = "ReasonCode")]
-    pub reason_code: String,
+    #[serde(rename = "ReasonCode", deserialize_with = "Option::deserialize")]
+    pub reason_code: Option<String>,
     #[serde(rename = "RecordedAt")]
     pub recorded_at: chrono::DateTime<chrono::FixedOffset>,
 }
 
 impl LibraryCatalogChangeResultDto {
-    pub fn new(operation_id: uuid::Uuid, outcome: models::LibraryOutcomeKind, library_catalog: models::LibraryCatalogDto, reason_code: String, recorded_at: chrono::DateTime<chrono::FixedOffset>) -> LibraryCatalogChangeResultDto {
+    pub fn new(operation_id: uuid::Uuid, outcome: models::LibraryOutcomeKind, library_catalog: models::LibraryCatalogDto, reason_code: Option<String>, recorded_at: chrono::DateTime<chrono::FixedOffset>) -> LibraryCatalogChangeResultDto {
         LibraryCatalogChangeResultDto {
             operation_id,
             outcome,

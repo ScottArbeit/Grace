@@ -14,23 +14,11 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Parameters for the /owner/create endpoint.
+ *
  * @export
  * @interface CreateOwnerParameters
  */
 export interface CreateOwnerParameters {
-    /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
-     * @memberof CreateOwnerParameters
-     */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof CreateOwnerParameters
-     */
-    Principal?: string;
     /**
      *
      * @type {string}
@@ -43,6 +31,18 @@ export interface CreateOwnerParameters {
      * @memberof CreateOwnerParameters
      */
     OwnerName?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof CreateOwnerParameters
+     */
+    CorrelationId?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof CreateOwnerParameters
+     */
+    Principal?: string;
 }
 
 /**
@@ -62,10 +62,10 @@ export function CreateOwnerParametersFromJSONTyped(json: any, ignoreDiscriminato
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
         'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -80,9 +80,9 @@ export function CreateOwnerParametersToJSONTyped(value?: CreateOwnerParameters |
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
         'OwnerId': value['OwnerId'],
         'OwnerName': value['OwnerName'],
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }
