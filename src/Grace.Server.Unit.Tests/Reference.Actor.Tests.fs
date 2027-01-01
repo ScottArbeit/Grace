@@ -269,10 +269,13 @@ type ReferenceActorHashValidationTests() =
             ]
 
         let properties =
-            dict [ nameof RepositoryId, string repositoryId
-                   "InheritedVisibility", string ResourceVisibility.Private
-                   "InheritedOwnership", string ResourceOwnership.ContributorOwned
-                   "InheritedCreatorUserId", "reference-creator" ]
+            dict
+                [
+                    nameof RepositoryId, string repositoryId
+                    "InheritedVisibility", string ResourceVisibility.Private
+                    "InheritedOwnership", string ResourceOwnership.ContributorOwned
+                    "InheritedCreatorUserId", "reference-creator"
+                ]
 
         for referenceType in referenceTypes do
             let metadata =
@@ -310,7 +313,7 @@ type ReferenceActorHashValidationTests() =
             Assert.That(message.ContentType, Is.EqualTo("application/json"))
             Assert.That(message.ApplicationProperties["graceEventType"], Is.EqualTo("GraceEvent.ReferenceEvent"))
 
-            for KeyValue (key, value) in properties do
+            for KeyValue(key, value) in properties do
                 Assert.That(message.ApplicationProperties.ContainsKey(key), Is.True, $"Missing {key} for {referenceType}.")
                 Assert.That(message.ApplicationProperties[key], Is.EqualTo(value), $"Incorrect {key} for {referenceType}.")
 
@@ -367,13 +370,7 @@ type ReferenceActorHashValidationTests() =
             |> Seq.collect (fun eventJson -> eventJson.EnumerateObject())
             |> Seq.choose (fun caseProperty ->
                 match caseProperty.Value.TryGetProperty "LibraryAnchor" with
-                | true, anchorJson ->
-                    Some(
-                        anchorJson
-                            .GetProperty("CommittedCursor")
-                            .GetInt64(),
-                        anchorJson.GetProperty("CatalogVersion").GetGuid()
-                    )
+                | true, anchorJson -> Some(anchorJson.GetProperty("CommittedCursor").GetInt64(), anchorJson.GetProperty("CatalogVersion").GetGuid())
                 | _ -> None)
             |> Seq.toArray
 
@@ -383,19 +380,15 @@ type ReferenceActorHashValidationTests() =
             match decoded with
             | GraceEvent.ReferenceEvent bodyEvent ->
                 match bodyEvent.Event with
-                | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
+                | ReferenceEventType.Created(_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
                 | other -> box other
             | other -> box other
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(
                     encodedAnchor,
-                    Is.EqualTo(
-                        [|
-                            anchor.CommittedCursor, anchor.CatalogVersion
-                        |]
-                    ),
+                    Is.EqualTo([| anchor.CommittedCursor, anchor.CatalogVersion |]),
                     "The message body carries the Created event's LibraryAnchor with its exact values."
                 )
 
@@ -405,6 +398,118 @@ type ReferenceActorHashValidationTests() =
                     "The decoded GraceEvent.ReferenceEvent keeps its LibraryAnchor."
                 ))
         )
+
+    /// Exercise the Branch.Get response with the original deletion deadline and a separately chosen current policy.
+    [<TestCase("Save", 86399, 7, 7, true, 2)>]
+    [<TestCase("Save", 86400, 7, 7, false, 0)>]
+    [<TestCase("Save", -1, 7, 7, false, 0)>]
+    [<TestCase("Save", 28800, 1, 7, false, 2)>]
+    [<TestCase("Save", 28800, 7, 1, true, 2)>]
+    [<TestCase("Checkpoint", 3600, 365, 7, true, 2)>]
+    [<TestCase("Checkpoint", 3600, 1, 7, false, 2)>]
+    [<TestCase("Checkpoint", 86400, 365, 7, false, 0)>]
+    [<TestCase("Commit", 34560000, 0, 7, true, 0)>]
+    [<TestCase("Promotion", 1, 7, 7, false, 0)>]
+    [<TestCase("ordinary", 1, 7, 7, false, 0)>]
+    [<TestCase("hidden", 1, 7, 7, false, 0)>]
+    [<TestCase("wrong root", 1, 7, 7, false, 2)>]
+    [<TestCase("wrong actor", 1, 7, 7, false, 2)>]
+    [<TestCase("wrong scope", 1, 7, 7, false, 2)>]
+    [<TestCase("wrong hash", 1, 7, 7, false, 2)>]
+    [<TestCase("missing", 1, 7, 7, false, 2)>]
+    [<TestCase("unconfirmed", 1, 7, 7, false, 2)>]
+    [<TestCase("expired", 1, 0, 0, false, 2)>]
+    member _.SwitchSaveProtection(scenario: string, age: int, originalDays: int, saveDays: int, expected: bool, readCount: int) =
+        task {
+            let created = Instant.FromUtc(2026, 7, 26, 8, 0)
+
+            let reference =
+                { ReferenceDto.Default with
+                    ReferenceId = referenceId
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    DirectoryId = directoryVersionId
+                    Sha256Hash = sha256Hash
+                    Blake3Hash = blake3Hash
+                    CreatedAt = created
+                    ReferenceType =
+                        match scenario with
+                        | "Commit" -> ReferenceType.Commit
+                        | "Checkpoint" -> ReferenceType.Checkpoint
+                        | "Promotion" -> ReferenceType.Promotion
+                        | _ -> ReferenceType.Save
+                }
+
+            let branch =
+                { Grace.Types.Branch.BranchDto.Default with
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    LatestReference = reference
+                    ShouldRecomputeLatestReferences = false
+                    SaveEnabled = true
+                }
+
+            let repository =
+                { Grace.Types.Repository.RepositoryDto.Default with
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    SaveDays = single saveDays
+                }
+
+            let reminderId = automaticPhysicalDeletionReminderId repositoryId referenceId
+            let reminder = automaticPhysicalDeletionReminder reminderId correlationId (created + Duration.FromDays(originalDays)) "original"
+            let parameters = Grace.Shared.Parameters.Branch.GetBranchParameters(IncludeSwitchSaveProtection = (scenario <> "ordinary"))
+            let response = { GraceReturnValue.Create branch correlationId with EventTime = created + Duration.FromSeconds(int64 age) }
+            let reads = ResizeArray<Guid>()
+            let mutable visibilityChecks = 0
+
+            let visible _ =
+                visibilityChecks <- visibilityChecks + 1
+                Task.FromResult(scenario <> "hidden")
+
+            let readRepository id =
+                reads.Add id
+                Task.FromResult repository
+
+            let readReminder id =
+                reads.Add id
+
+                match scenario with
+                | "unconfirmed" -> Task.FromException<ReminderDto>(InvalidOperationException "read failed")
+                | "missing" -> Task.FromResult ReminderDto.Default
+                | "wrong actor" -> Task.FromResult { reminder with ActorId = $"referenceactor/{Guid.NewGuid():N}" }
+                | "wrong scope" -> Task.FromResult { reminder with OwnerId = Guid.NewGuid() }
+                | "wrong hash"
+                | "wrong root" ->
+                    match reminder.State with
+                    | ReminderState.ReferencePhysicalDeletion state ->
+                        let wrong =
+                            if scenario = "wrong hash" then
+                                { state with Blake3Hash = Blake3Hash "different" }
+                            else
+                                { state with DirectoryVersionId = Guid.NewGuid() }
+
+                        Task.FromResult { reminder with State = ReminderState.ReferencePhysicalDeletion wrong }
+                    | _ -> failwith "Expected Reference expiry"
+                | _ -> Task.FromResult reminder
+
+            do! Grace.Server.Branch.addSwitchSaveProtection parameters response visible readRepository readReminder
+            Assert.That(visibilityChecks, Is.EqualTo(if scenario = "ordinary" then 0 else 1))
+            Assert.That(reads.Count, Is.EqualTo(readCount))
+
+            if readCount > 0 then
+                Assert.That(reads, Is.EquivalentTo([| repositoryId; reminderId |]))
+
+            Assert.That(response.Properties.Count, Is.EqualTo(if expected then 1 else 0))
+
+            if expected then
+                Assert.That(string response.Properties["SwitchSaveProtectedReferenceId"], Is.EqualTo(string referenceId))
+        }
 
     /// Verifies automatic expiry identity depends only on Repository and Reference identity with pinned UUID bits.
     [<Test>]
@@ -480,15 +585,11 @@ type ReferenceActorHashValidationTests() =
         for referenceType in referenceTypes do
             let metadata = EventMetadata.New $"acceptance-{getDiscriminatedUnionCaseName referenceType}" "test"
 
-            metadata.Properties[
-                ReferenceCreatedRequiresBrokerAcceptanceProperty
-            ] <- "true"
+            metadata.Properties[ReferenceCreatedRequiresBrokerAcceptanceProperty] <- "true"
 
             Assert.That(referenceCreatedRequiresBrokerAcceptance metadata, Is.True, $"Expected {referenceType} to use the same capability.")
 
-            metadata.Properties[
-                ReferenceCreatedRequiresBrokerAcceptanceProperty
-            ] <- "false"
+            metadata.Properties[ReferenceCreatedRequiresBrokerAcceptanceProperty] <- "false"
 
             Assert.That(referenceCreatedRequiresBrokerAcceptance metadata, Is.False, $"Expected {referenceType} to use the same capability.")
 
@@ -587,14 +688,6 @@ type ReferenceActorHashValidationTests() =
 
         Assert.That(revealEventMatchesCommand "reveal-operation-1" "different reason" "reviewer@example.test" ResourceVisibility.Public events, Is.False)
 
-        Assert.That(
-            tryFindRevealEventByOperationId "reveal-operation-1" events
-            |> Option.isSome,
-            Is.True
-        )
+        Assert.That(tryFindRevealEventByOperationId "reveal-operation-1" events |> Option.isSome, Is.True)
 
-        Assert.That(
-            tryFindRevealEventByOperationId "other-operation" events
-            |> Option.isNone,
-            Is.True
-        )
+        Assert.That(tryFindRevealEventByOperationId "other-operation" events |> Option.isNone, Is.True)

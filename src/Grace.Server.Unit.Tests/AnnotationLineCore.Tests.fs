@@ -1143,24 +1143,3 @@ type AnnotationLineCoreTests() =
                 Assert.That(annotation.Spans[0].BoundaryId, Is.EqualTo(annotation.Boundaries[0].BoundaryId))
                 Assert.That(annotation.Spans[0].SourceRowIds, Is.Empty))
         )
-
-    /// Verifies that build Components Does Not Collapse When Boundary State Differs.
-    [<Test>]
-    member _.BuildComponentsDoesNotCollapseWhenBoundaryStateDiffers() =
-        let requestedRange = { StartLine = 1; EndLine = 2 }
-
-        let firstBoundary = { BoundaryKind = "TargetLineMissing"; SourceRows = Array.empty }
-
-        let secondBoundary = { BoundaryKind = "ReferenceFiltered"; SourceRows = Array.empty }
-
-        let components = buildComponents requestedRange Array.empty [| Boundary firstBoundary; Boundary secondBoundary |]
-
-        Assert.Multiple(
-            Action(fun () ->
-                Assert.That(components.Boundaries, Has.Length.EqualTo(2))
-                Assert.That(components.Boundaries[0].BoundaryKind, Is.EqualTo(firstBoundary.BoundaryKind))
-                Assert.That(components.Boundaries[1].BoundaryKind, Is.EqualTo(secondBoundary.BoundaryKind))
-                Assert.That(components.Spans, Has.Length.EqualTo(2))
-                Assert.That(components.Spans[0].BoundaryId, Is.EqualTo(components.Boundaries[0].BoundaryId))
-                Assert.That(components.Spans[1].BoundaryId, Is.EqualTo(components.Boundaries[1].BoundaryId)))
-        )

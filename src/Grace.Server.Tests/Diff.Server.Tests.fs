@@ -83,53 +83,10 @@ module DiffServerTestHelpers =
         | Some pair -> pair
         | None -> failwith "Could not generate same-prefix SHA-256 directory versions for diff route tests."
 
-/// Keep only a fixed category for the first writer. Never log frames, command arguments or captured text.
-type private DiffOutput() =
-    inherit IO.StringWriter()
-    let mutable source = "unobserved"
-
-    /// Classify the nearest recognized caller before the first write reaches the buffer.
-    member private this.Observe() =
-        if source = "unobserved" && this.GetStringBuilder().Length = 0 then
-            source <-
-                Diagnostics.StackTrace(false).GetFrames()
-                |> Array.tryPick (fun frame ->
-                    match frame.GetMethod() with
-                    | null -> None
-                    | methodInfo when isNull methodInfo.DeclaringType -> None
-                    | methodInfo ->
-                        match methodInfo.DeclaringType.Namespace, methodInfo.DeclaringType.FullName with
-                        | "Grace.Server.Tests", name when name.StartsWith("Grace.Server.Tests.AspireTestHost", StringComparison.Ordinal) -> Some "Aspire host"
-                        | "Grace.CLI", _ -> Some "CLI"
-                        | "Grace.CLI.Command", _ -> Some "CLI command"
-                        | "Spectre.Console", _ -> Some "Spectre"
-                        | _ -> None)
-                |> Option.defaultValue "other"
-
-    override this.WriteLine(value: string) =
-        if not (String.IsNullOrEmpty(value)) then
-            this.Observe()
-
-        base.WriteLine(value)
-
-    override this.Write(value: string) =
-        if not (String.IsNullOrEmpty(value)) then
-            this.Observe()
-
-        base.Write(value)
-
-    override this.Write(value: char) =
-        this.Observe()
-        base.Write(value)
-
-    override this.Write(buffer: char array, index, count) =
-        if count > 0 then
-            this.Observe()
-
-        base.Write(buffer, index, count)
-
-    /// Describe the original buffer without copying any part of it to test output.
-    member _.Summary(output: string) =
+/// Describe the isolated CLI stream without exposing its contents or stderr.
+module private DiffOutput =
+    /// Count characters and lines and classify the first non-whitespace character.
+    let summary (output: string) =
         let category =
             match output |> Seq.tryFind (Char.IsWhiteSpace >> not) with
             | None -> "empty"
@@ -143,7 +100,7 @@ type private DiffOutput() =
         while not (isNull (reader.ReadLine())) do
             lines <- lines + 1
 
-        $"first write nearest recognized frame={source}, category={category}, chars={output.Length}, lines={lines}"
+        $"source=CLI child stdout, category={category}, chars={output.Length}, lines={lines}"
 
 /// Covers diff server scenarios.
 [<Parallelizable(ParallelScope.Self)>]
@@ -549,7 +506,7 @@ type DiffServer() =
             Assert.That(changedLines, Is.EquivalentTo [| "old line"; "new line" |])
         }
 
-/// Run the CLI cases outside the parallel fixtures because they redirect process-wide stdout.
+/// Keep the CLI cases serial because the SDK fixture changes the current directory.
 [<NonParallelizable>]
 type DiffCliOutputTests() =
     /// Both CLI orders use the same Diff actor. Exercise each possible age order in its ID-sorted key.
@@ -584,14 +541,12 @@ type DiffCliOutputTests() =
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
                     task {
                         let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
-                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
 
                         for hash1, hash2 in [ older, newer; newer, older ] do
-                            use writer = new DiffOutput()
-
-                            let exitCode, output =
-                                BranchServerTestHelpers.runGraceCommandWithWriter
-                                    writer
+                            let! result =
+                                ReferenceCliTestHelpers.runGraceAsync
+                                    token
+                                    Environment.CurrentDirectory
                                     [|
                                         "diff"
                                         "blake3"
@@ -609,8 +564,9 @@ type DiffCliOutputTests() =
                                         "Json"
                                     |]
 
-                            let summary = writer.Summary(output)
-                            Assert.That(exitCode, Is.Zero, summary)
+                            let output = result.StandardOutput
+                            let summary = DiffOutput.summary output
+                            Assert.That(result.ExitCode, Is.Zero, summary)
 
                             use json =
                                 try

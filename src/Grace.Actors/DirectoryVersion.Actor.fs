@@ -47,23 +47,27 @@ module internal DirectoryVersionWrite =
     /// Provider fields safe to record in the actor log.
     type Diagnostic = { Status: System.Net.HttpStatusCode; SubStatus: int; ActivityId: Guid option; RequestCharge: float }
 
-    // GraceActorStorage is shared. Only the async flow saving a Created event opts in.
+    // GraceActorStorage is shared. Creation and writes with temporary groups opt in to size diagnostics.
     let private currentReport = AsyncLocal<(Diagnostic -> unit) option>()
 
     /// Restore the caller's scope before the actor updates its DTO or publishes the event.
-    let write event report (save: unit -> Task) =
-        match event with
-        | Created _ ->
-            task {
-                let previous = currentReport.Value
-                currentReport.Value <- Some report
+    let writeWithDiagnostics report (save: unit -> Task) =
+        task {
+            let previous = currentReport.Value
+            currentReport.Value <- Some report
 
-                try
-                    do! save ()
-                finally
-                    currentReport.Value <- previous
-            }
-            :> Task
+            try
+                do! save ()
+            finally
+                currentReport.Value <- previous
+        }
+        :> Task
+
+    /// Ordinary updates without temporary groups keep their original error handling.
+    let write event report save =
+        match event with
+        | Created _
+        | AccountingGroup _ -> writeWithDiagnostics report save
         | _ -> save ()
 
     /// Orleans preserves an existing WrappedException. Carry the reason without SDK text or headers.
@@ -93,11 +97,17 @@ module internal DirectoryVersionWrite =
             }
 
     /// A mixed aggregate must retain every cause in the existing exception response.
-    let rec private isSizeRejection (ex: exn) =
+    let rec isSizeRejection (ex: exn) =
         match ex with
         | :? SizeRejection -> true
         | :? AggregateException as errors when errors.InnerExceptions.Count = 1 -> isSizeRejection errors.InnerException
         | _ -> false
+
+    /// The in-process store can report the SDK rejection directly.
+    let isDefiniteSizeRejection (ex: exn) =
+        match ex with
+        | :? Microsoft.Azure.Cosmos.CosmosException as rejected -> rejected.StatusCode = System.Net.HttpStatusCode.RequestEntityTooLarge
+        | _ -> isSizeRejection ex
 
     /// Check for an embedded manifest without walking its blocks or requiring a content reference.
     let private hasManifest (file: FileVersion) =
@@ -841,6 +851,8 @@ module DirectoryVersion =
         /// A manifest's counter already holds its maximum unconfirmed removals; deletion stopped before releasing it
         /// and retries later.
         | WaitingForManifestCounterCapacity
+        /// An admitted writer can still add an outgoing relationship after the walk passes it.
+        | WaitingForAccounting
         /// This delivery handled as many positions as it may; the next delivery continues from where it stopped.
         | BatchLimitReached
         | ReadyToClear
@@ -1051,7 +1063,8 @@ module DirectoryVersion =
     /// Converges physical deletion from current exact evidence in one call, without recording deletion progress: it walks
     /// every position from the start, `BatchLimit` at a time, and answers the first disposition that isn't
     /// `BatchLimitReached`.
-    let convergePhysicalDeletionWith
+    let private convergePhysicalDeletionAfter
+        (stopAccounting: unit -> Task<bool>)
         (dependencies: PhysicalDeletionDependencies)
         (directoryVersionDto: DirectoryVersionDto)
         (metadata: EventMetadata)
@@ -1065,7 +1078,8 @@ module DirectoryVersion =
             if incoming.Length > 0 then
                 return BlockedByIncomingRelationship
             else
-                let mutable outcome = { Disposition = BatchLimitReached; NextPosition = 0 }
+                let! ready = stopAccounting ()
+                let mutable outcome = { Disposition = (if ready then BatchLimitReached else WaitingForAccounting); NextPosition = 0 }
 
                 while outcome.Disposition = BatchLimitReached do
                     let! next =
@@ -1076,6 +1090,10 @@ module DirectoryVersion =
                 return outcome.Disposition
         }
 
+    /// Runs the walk in isolation when the caller has already stopped outgoing accounting.
+    let convergePhysicalDeletionWith dependencies directoryVersionDto metadata cancellationToken =
+        convergePhysicalDeletionAfter (fun () -> Task.FromResult true) dependencies directoryVersionDto metadata cancellationToken
+
     /// Reclaims a DirectoryVersion with no recorded incoming relationships, one delivery of its reminder at a time from
     /// `position`, the position the reminder saved. Background accounting can still be recording a new Reference or
     /// parent when this check runs. Once `condemn` commits, later deliveries skip the check and subsequent Reference
@@ -1084,6 +1102,7 @@ module DirectoryVersion =
     /// Still reachable, it answers `BlockedByIncomingRelationship` and changes nothing.
     let reclaimWith
         (dependencies: PhysicalDeletionDependencies)
+        (hasOutstandingAccounting: bool)
         (condemn: unit -> Task)
         (scheduleChildReclaim: ParentChildRelationship -> Task)
         (directoryVersionDto: DirectoryVersionDto)
@@ -1107,7 +1126,10 @@ module DirectoryVersion =
                 if not condemned then
                     do! condemn ()
 
-                return! reclaimPositionsWith dependencies scheduleChildReclaim directoryVersionDto metadata position cancellationToken
+                if hasOutstandingAccounting then
+                    return { Disposition = WaitingForAccounting; NextPosition = position }
+                else
+                    return! reclaimPositionsWith dependencies scheduleChildReclaim directoryVersionDto metadata position cancellationToken
         }
 
     /// Converts a retained physical-deletion disposition into a retryable actor error.
@@ -1115,6 +1137,7 @@ module DirectoryVersion =
         let message =
             match disposition with
             | BlockedByIncomingRelationship -> "DirectoryVersion physical deletion is blocked by a current incoming relationship."
+            | WaitingForAccounting -> "DirectoryVersion physical deletion is waiting for outgoing accounting writes."
             | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
             | WaitingForManifestCounterCapacity ->
                 "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
@@ -1290,13 +1313,20 @@ module DirectoryVersion =
                         manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
                     )
 
+                let ranges () : ManifestContributionWorkflowRange array =
+                    manifest.Blocks
+                    |> Seq.distinctBy (fun block -> block.Address)
+                    |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
+                    |> Seq.toArray
+
                 match!
-                    counterActor.RemoveTrackedReference
-                        (manifestReleaseOperationId relationship)
-                        relationship.RepositoryId
-                        relationship.StoragePoolId
-                        relationship.ManifestAddress
-                        metadata
+                    withFirstFanOutRecovery counterActor ranges metadata (fun () ->
+                        counterActor.RemoveTrackedReference
+                            (manifestReleaseOperationId relationship)
+                            relationship.RepositoryId
+                            relationship.StoragePoolId
+                            relationship.ManifestAddress
+                            metadata)
                 with
                 | Error graceError -> return invalidOp graceError.Error
                 | Ok removal ->
@@ -1387,27 +1417,42 @@ module DirectoryVersion =
                 BatchLimit = reclaimBatchSize
             }
 
-        /// Runs the paginated incoming check and restart-safe outgoing convergence for physical deletion.
-        member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
-            convergePhysicalDeletionWith (this.PhysicalDeletionDependencies()) directoryVersionDto metadata cancellationToken
+        /// Both deletion paths stop new accounting before releasing the first outgoing relationship.
+        member private this.Condemn(metadata: EventMetadata) =
+            task {
+                let condemned: DirectoryVersionEvent =
+                    { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
 
-        /// Reclaims this DirectoryVersion if no retained Reference reaches it. Condemning persists `LogicalDeleted`, and
-        /// each removed child edge hands that child its own reclaim reminder.
+                // A failed write leaves this activation's state unresolved, so its next turn reads storage before
+                // it releases anything or returns a snapshot for Reference or Save validation.
+                match! this.ApplyEvent condemned with
+                | Ok _ -> ()
+                | Error graceError -> invalidOp graceError.Error
+            }
+            :> Task
+
+        /// A read of an absent relationship cannot resolve a request that may still commit.
+        member private this.HasOutstandingAccounting =
+            state.State.Exists(fun entry ->
+                match entry.Event with
+                | AccountingGroup _ -> true
+                | _ -> false)
+
+        /// Direct deletion also waits for previously admitted writes.
+        member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
+            let stopAccounting () =
+                task {
+                    if directoryVersionDto.DeletedAt.IsNone then
+                        do! this.Condemn metadata
+
+                    return not this.HasOutstandingAccounting
+                }
+
+            convergePhysicalDeletionAfter stopAccounting (this.PhysicalDeletionDependencies()) directoryVersionDto metadata cancellationToken
+
+        /// Defer the existing reminder at its current position while admitted accounting work is outstanding.
         member private this.Reclaim(metadata: EventMetadata, position: int, cancellationToken: CancellationToken) =
             let directoryVersion = directoryVersionDto.DirectoryVersion
-
-            let condemn () =
-                task {
-                    let condemned: DirectoryVersionEvent =
-                        { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
-
-                    // A failed write leaves this activation's state unresolved, so its next turn reads storage before
-                    // it releases anything or returns a snapshot for Reference or Save validation.
-                    match! this.ApplyEvent condemned with
-                    | Ok _ -> ()
-                    | Error graceError -> invalidOp graceError.Error
-                }
-                :> Task
 
             let scheduleChildReclaim (relationship: ParentChildRelationship) =
                 scheduleReclaimAsync
@@ -1419,7 +1464,15 @@ module DirectoryVersion =
                     $"Parent DirectoryVersion {relationship.ParentDirectoryVersionId} was reclaimed."
                     metadata.CorrelationId
 
-            reclaimWith (this.PhysicalDeletionDependencies()) condemn scheduleChildReclaim directoryVersionDto metadata position cancellationToken
+            reclaimWith
+                (this.PhysicalDeletionDependencies())
+                this.HasOutstandingAccounting
+                (fun () -> this.Condemn metadata)
+                scheduleChildReclaim
+                directoryVersionDto
+                metadata
+                position
+                cancellationToken
 
         /// Converts a retained physical-deletion disposition into a retryable actor error.
         member private this.PhysicalDeletionError(disposition, correlationId) = physicalDeletionError disposition correlationId
@@ -1663,7 +1716,19 @@ module DirectoryVersion =
                             diagnostic.RequestCharge
                         )
 
-                    do! DirectoryVersionWrite.write directoryVersionEvent.Event report (fun () -> state.WriteStateAsync())
+                    let hasGroups = this.HasOutstandingAccounting
+
+                    try
+                        if hasGroups then
+                            do! DirectoryVersionWrite.writeWithDiagnostics report (fun () -> state.WriteStateAsync())
+                        else
+                            do! DirectoryVersionWrite.write directoryVersionEvent.Event report (fun () -> state.WriteStateAsync())
+                    with ex when hasGroups && DirectoryVersionWrite.isDefiniteSizeRejection ex ->
+                        // A rejected append must not prevent the group from finishing and freeing space.
+                        state.State.RemoveAt(state.State.Count - 1)
+                        stateWrite <- StateWriteOutcome.Known
+                        raise ex
+
                     stateWrite <- StateWriteOutcome.Known
 
                     // Update the Dto with the event.
@@ -1687,7 +1752,86 @@ module DirectoryVersion =
                     return Error(DirectoryVersionWrite.error directoryVersionDto.DirectoryVersion directoryVersionEvent ex)
             }
 
+        /// Group changes share the parent's ETag with LogicalDeleted. Never publish these temporary records.
+        member private this.SaveAccountingGroups() =
+            task {
+                stateWrite <- StateWriteOutcome.Unknown
+                do! state.WriteStateAsync()
+                stateWrite <- StateWriteOutcome.Known
+            }
+
         interface IDirectoryVersionActor with
+            /// A fresh id identifies one admission, even for two deliveries of the same Reference.
+            member this.BeginAccountingGroup repositoryId keys correlationId =
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    let parent = directoryVersionDto.DirectoryVersion
+
+                    let belongsToParent key =
+                        match ExactRelationshipKey.tryParse key with
+                        | Ok(ExactRelationship.ParentChild child) ->
+                            child.RepositoryId = repositoryId
+                            && child.ParentDirectoryVersionId = parent.DirectoryVersionId
+                        | Ok(ExactRelationship.DirectoryVersionManifest manifest) ->
+                            manifest.RepositoryId = repositoryId
+                            && manifest.DirectoryVersionId = parent.DirectoryVersionId
+                        | _ -> false
+
+                    if stateWrite <> StateWriteOutcome.Known then
+                        invalidOp "DirectoryVersion state is uncertain."
+
+                    if
+                        parent.DirectoryVersionId = DirectoryVersionId.Empty
+                        || parent.RepositoryId <> repositoryId
+                        || directoryVersionDto.DeletedAt.IsSome
+                    then
+                        return None
+                    else
+                        if keys.Length < 1 || keys.Length > 100 || not (Array.forall belongsToParent keys) then
+                            invalidArg (nameof keys) "Expected 1 to 100 outgoing relationships for this DirectoryVersion."
+
+                        let id = Guid.NewGuid()
+                        let mutable count = keys.Length
+                        let mutable saved = false
+
+                        while not saved do
+                            let group = AccountingGroup(id, keys[.. count - 1])
+                            state.State.Add { Event = group; Metadata = EventMetadata.New correlationId "DirectoryVersionActor" }
+
+                            try
+                                do! DirectoryVersionWrite.write group ignore (fun () -> this.SaveAccountingGroups() :> Task)
+                                saved <- true
+                            with ex when DirectoryVersionWrite.isDefiniteSizeRejection ex ->
+                                // A definite 413 committed nothing, even when the last key cannot fit.
+                                state.State.RemoveAt(state.State.Count - 1)
+                                stateWrite <- StateWriteOutcome.Known
+
+                                if count = 1 then
+                                    raise ex
+
+                                count <- count / 2
+
+                        return Some(id, count)
+                }
+
+            /// Only the caller that observed every write finish can release its own admission.
+            member this.CompleteAccountingGroup groupId =
+                task {
+                    do! this.EnsureStateResolvedAsync()
+
+                    if stateWrite <> StateWriteOutcome.Known then
+                        invalidOp "DirectoryVersion state is uncertain."
+
+                    let removed =
+                        state.State.RemoveAll(fun entry ->
+                            match entry.Event with
+                            | AccountingGroup(id, _) -> id = groupId
+                            | _ -> false)
+
+                    if removed > 0 then
+                        do! this.SaveAccountingGroups()
+                }
+
             /// Reports whether this DirectoryVersion actor has persisted state.
             member this.Exists correlationId =
                 task {
