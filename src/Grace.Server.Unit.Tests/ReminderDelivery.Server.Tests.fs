@@ -194,6 +194,15 @@ type ReminderDeliveryFixture() =
                         failwith "The delivery addressed a different UploadSession."
 
                     box sessionReference
+                elif grainInterface = typeof<IBranchActor> then
+                    box (
+                        ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
+                            match methodInfo.Name with
+                            | "ReceiveReminderAsync" ->
+                                calls.Add "Branch.ReceiveReminderAsync"
+                                box (Task.FromResult<Result<unit, GraceError>>(Ok()))
+                            | name -> failwith $"Unexpected Branch call {name}.")
+                    )
                 elif grainInterface = typeof<IDirectoryVersionActor> then
                     box (directoryVersionReference (unbox<Guid> key))
                 else
@@ -705,6 +714,30 @@ type ReminderDeliveryTests() =
                 )
             })
 
+    /// A successful Branch handler must not clear a reschedule queued behind Remind.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.Issue1696BranchRescheduleSurvivesSuccessfulDelivery() =
+        inActorContext (fun fixture ->
+            task {
+                let original =
+                    { ReminderDto.Default with
+                        ReminderId = Guid.NewGuid()
+                        ActorId = $"branchactor/{Guid.NewGuid():N}"
+                        ActorName = ActorName.Branch
+                        ReminderTime = Instant.FromUtc(2026, 12, 26, 10, 15)
+                    }
+
+                let! id = fixture.StoreReminder original
+                let replacement = { original with ReminderTime = original.ReminderTime.Plus(Duration.FromHours 1.0) }
+                fixture.AfterRemind <- fun () -> fixture.StoreReminder replacement :> Task
+                fixture.ClearCalls()
+                let! result = Grace.Server.ReminderService.deliverDueReminder id "deliver"
+                Assert.That(Result.isOk result, Is.True)
+                Assert.That(fixture.Calls, Has.Exactly(1).EqualTo("Branch.ReceiveReminderAsync"))
+                Assert.That((fixture.Document id).ClearAttempts, Is.Zero)
+                Assert.That((fixture.Document id).Document, Is.EqualTo(Some(box replacement)))
+            })
+
     /// The delivery loop logs the returned error. It must identify the stored Reminder and leave it untouched.
     [<TestCase("unknown/16960000000040008000000000000004"); TestCase("opaque")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -1140,3 +1173,102 @@ type ReminderBatchSizeSetting() =
         match readBatchSize configured with
         | Ok batchSize -> Assert.Fail $"'{configured}' was accepted as {batchSize}."
         | Error error -> Assert.That(error, Does.Contain "grace__reminder__batch__size")
+
+/// Uses ordered synthetic Cosmos rows, with failures retained and successful rows removed.
+module ReminderSweepTests =
+    open Grace.Server.ReminderService
+
+    /// Five failures at the front cannot consume the next pass. New writes wait behind the sweep boundary.
+    [<TestCase(5, 7); TestCase(12, 1); TestCase(0, 6)>]
+    let Issue1696Sweep (failures: int, ready: int) =
+        task {
+            let row (n: int) = ReminderValue(Id = $"id{n:D3}", Written = int64 (n / 10))
+            let mutable rows = [ for n in 1 .. failures + ready -> row n ]
+            let original = rows
+            let attempted = ResizeArray<ReminderValue>()
+            let mutable bounds = 0
+
+            let read limit after upper =
+                let eligible =
+                    rows
+                    |> List.filter (fun r ->
+                        Option.forall (fun key -> position r > key) after
+                        && Option.forall (fun key -> position r <= key) upper)
+
+                let ordered =
+                    if upper.IsNone then
+                        bounds <- bounds + 1
+                        List.rev eligible
+                    else
+                        eligible
+
+                Task.FromResult(ordered |> List.truncate limit |> List.toArray)
+
+            let attempt (batch: ReminderValue array) =
+                Assert.That(batch.Length, Is.LessThanOrEqualTo 5)
+                attempted.AddRange batch
+
+                rows <-
+                    rows
+                    |> List.filter (fun item ->
+                        List.contains item (List.take failures original)
+                        || not (Array.contains item batch))
+
+                Task.CompletedTask
+
+            let mutable cursor = None
+
+            for pass in 1 .. ((original.Length + 4) / 5) do
+                let! next = runPass 5 cursor read attempt
+                cursor <- next
+
+                if pass = 1 then
+                    rows <- rows @ [ row 99 ]
+
+            Assert.That(attempted.ToArray(), Is.EqualTo(List.toArray original))
+            Assert.That(bounds, Is.EqualTo 1)
+            Assert.That(cursor.IsNone, Is.True)
+            attempted.Clear()
+            let expected = rows |> List.truncate 5 |> List.toArray
+            let! _ = runPass 5 cursor read attempt
+            Assert.That(bounds, Is.EqualTo 2)
+            Assert.That(attempted.ToArray(), Is.EqualTo(expected))
+        }
+
+    /// An interrupted pass leaves its previous position intact. A fresh instance starts from the oldest row.
+    [<Test>]
+    let Issue1696InterruptedSweep () =
+        task {
+            let rows = [| for n in 1..3 -> ReminderValue(Id = string n, Written = 1L) |]
+
+            let read limit after upper =
+                match upper with
+                | None -> Task.FromResult [| Array.last rows |]
+                | Some _ ->
+                    rows
+                    |> Array.filter (fun row -> Option.forall (fun key -> position row > key) after)
+                    |> Array.truncate limit
+                    |> Task.FromResult
+
+            let seen = ResizeArray<string>()
+
+            let attempt (batch: ReminderValue array) =
+                seen.Add(batch[0].Id)
+
+                if seen.Count = 2 then
+                    Task.FromException(InvalidOperationException("synthetic interruption"))
+                else
+                    Task.CompletedTask
+
+            let! first = runPass 1 None read attempt
+
+            try
+                let! _ = runPass 1 first read attempt
+                Assert.Fail "The interruption must reach the caller."
+            with :? InvalidOperationException as error ->
+                Assert.That(error.Message, Is.EqualTo "synthetic interruption")
+
+            let! _ = runPass 1 first read attempt
+            let! _ = runPass 1 None read attempt
+            Assert.That(seen.ToArray(), Is.EqualTo [| "1"; "2"; "2"; "1" |])
+        }
