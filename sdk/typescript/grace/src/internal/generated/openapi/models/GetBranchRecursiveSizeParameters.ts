@@ -80,17 +80,17 @@ export interface GetBranchRecursiveSizeParameters {
      */
     BranchName?: string;
     /**
-     * Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.
-     * @type {string}
-     * @memberof GetBranchRecursiveSizeParameters
-     */
-    Sha256Hash?: string;
-    /**
      *
      * @type {string}
      * @memberof GetBranchRecursiveSizeParameters
      */
     ReferenceId?: string;
+    /**
+     * Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.
+     * @type {string}
+     * @memberof GetBranchRecursiveSizeParameters
+     */
+    Sha256Hash?: string;
     /**
      * Empty value or lowercase or uppercase 2- to 64-character BLAKE3 version hash prefix.
      * @type {string}
@@ -126,8 +126,8 @@ export function GetBranchRecursiveSizeParametersFromJSONTyped(json: any, ignoreD
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'BranchName': json['BranchName'] == null ? undefined : json['BranchName'],
-        'Sha256Hash': json['Sha256Hash'] == null ? undefined : json['Sha256Hash'],
         'ReferenceId': json['ReferenceId'] == null ? undefined : json['ReferenceId'],
+        'Sha256Hash': json['Sha256Hash'] == null ? undefined : json['Sha256Hash'],
         'Blake3Hash': json['Blake3Hash'] == null ? undefined : json['Blake3Hash'],
     };
 }
@@ -153,8 +153,8 @@ export function GetBranchRecursiveSizeParametersToJSONTyped(value?: GetBranchRec
         'RepositoryName': value['RepositoryName'],
         'BranchId': value['BranchId'],
         'BranchName': value['BranchName'],
-        'Sha256Hash': value['Sha256Hash'],
         'ReferenceId': value['ReferenceId'],
+        'Sha256Hash': value['Sha256Hash'],
         'Blake3Hash': value['Blake3Hash'],
     };
 }

@@ -1343,19 +1343,20 @@ function Test-OpenApiBranchHashLookupContract {
     $hashQueryBlock = Get-OpenApiNamedBlock $branchComponentsText 'BranchHashQueryParameters'
     if ($null -eq $hashQueryBlock -or
         [string] $hashQueryBlock.Text -notmatch "(?m)^\s+-\s+\`$ref:\s*'#/BranchQueryParameters'\s*$" -or
+        [string] $hashQueryBlock.Text -notmatch "(?s)Sha256Hash:\s*\`$ref:\s*'Shared\.Components\.OpenAPI\.yaml#/components/schemas/Sha256HashOptionalPrefix'" -or
         [string] $hashQueryBlock.Text -notmatch "(?s)Blake3Hash:\s*\`$ref:\s*'Shared\.Components\.OpenAPI\.yaml#/components/schemas/Blake3HashOptionalPrefix'") {
-        Add-Failure 'BranchHashQueryParameters must inherit BranchQueryParameters and declare Blake3Hash as a Blake3HashOptionalPrefix.'
+        Add-Failure 'BranchHashQueryParameters must inherit BranchQueryParameters and declare both hash prefixes.'
     }
 
-    # SHA-256 regression: the shared base keeps the SHA-256 and ReferenceId locators.
+    # Only the hash lookup routes accept hash prefixes.
     $queryBlock = Get-OpenApiNamedBlock $branchComponentsText 'BranchQueryParameters'
     if ($null -eq $queryBlock -or
-        [string] $queryBlock.Text -notmatch "(?s)Sha256Hash:\s*\`$ref:\s*'Shared\.Components\.OpenAPI\.yaml#/components/schemas/Sha256HashOptionalPrefix'" -or
+        [string] $queryBlock.Text -match '(?m)^\s+Sha256Hash:' -or
         [string] $queryBlock.Text -notmatch '(?m)^\s+ReferenceId:\s*$') {
-        Add-Failure 'BranchQueryParameters must keep Sha256Hash as a Sha256HashOptionalPrefix and keep ReferenceId.'
+        Add-Failure 'BranchQueryParameters must keep ReferenceId and exclude Sha256Hash.'
     }
 
-    # Boundary: ID-only routes keep their inherited SHA-256 field for client compatibility but gain no BLAKE3 knob.
+    # ID-only routes accept no hash locator.
     foreach ($schemaName in @('GetBranchParameters', 'GetReferenceParameters', 'GetReferenceMaterializationBoundaryParameters')) {
         $block = Get-OpenApiNamedBlock $branchComponentsText $schemaName
         if ($null -eq $block) {
@@ -1462,8 +1463,8 @@ function Test-OpenApiBranchHashLookupBundleShapes {
             Add-Failure "Bundled $($expected.Path) request must not accept a BLAKE3 locator its route does not read."
         }
 
-        if (-not $bundled[0].Properties.Contains('Sha256Hash')) {
-            Add-Failure "Bundled $($expected.Path) request must keep its inherited Sha256Hash for client compatibility."
+        if ($bundled[0].Properties.Contains('Sha256Hash')) {
+            Add-Failure "Bundled $($expected.Path) request must not expose Sha256Hash."
         }
     }
 

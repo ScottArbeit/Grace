@@ -18,9 +18,8 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
-from typing_extensions import Annotated
 from uuid import UUID
 from grace_sdk._generated.openapi.models.reference_type import ReferenceType
 from typing import Optional, Set
@@ -29,7 +28,7 @@ from pydantic_core import to_jsonable_python
 
 class GetReferenceMaterializationBoundaryParameters(BaseModel):
     """
-    Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The inherited Sha256Hash field is accepted for client compatibility but is not read.
+    Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
     """ # noqa: E501
     correlation_id: Optional[StrictStr] = Field(default=None, description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.", alias="CorrelationId")
     principal: Optional[StrictStr] = Field(default=None, description="The entity on whose behalf the action is being performed.", alias="Principal")
@@ -41,24 +40,10 @@ class GetReferenceMaterializationBoundaryParameters(BaseModel):
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
     branch_id: Optional[UUID] = Field(default=None, alias="BranchId")
     branch_name: Optional[StrictStr] = Field(default=None, alias="BranchName")
-    sha256_hash: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.", alias="Sha256Hash")
     reference_id: Optional[UUID] = Field(default=None, alias="ReferenceId")
     directory_version_id: Optional[UUID] = Field(default=None, alias="DirectoryVersionId")
     reference_type: Optional[ReferenceType] = Field(default=None, alias="ReferenceType")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "Sha256Hash", "ReferenceId", "DirectoryVersionId", "ReferenceType"]
-
-    @field_validator('sha256_hash')
-    def sha256_hash_validate_regular_expression(cls, value):
-        """Validates the regular expression"""
-        if value is None:
-            return value
-
-        if not isinstance(value, str):
-            value = str(value)
-
-        if not re.match(r"^$|^[A-Fa-f0-9]{2,64}$", value):
-            raise ValueError(r"must validate the regular expression /^$|^[A-Fa-f0-9]{2,64}$/")
-        return value
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "ReferenceId", "DirectoryVersionId", "ReferenceType"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -121,7 +106,6 @@ class GetReferenceMaterializationBoundaryParameters(BaseModel):
             "RepositoryName": obj.get("RepositoryName"),
             "BranchId": obj.get("BranchId"),
             "BranchName": obj.get("BranchName"),
-            "Sha256Hash": obj.get("Sha256Hash"),
             "ReferenceId": obj.get("ReferenceId"),
             "DirectoryVersionId": obj.get("DirectoryVersionId"),
             "ReferenceType": obj.get("ReferenceType")

@@ -771,7 +771,6 @@ module private WorkItemIntegrationHelpers =
         (workItemIdentifier: string)
         (summaryContent: string)
         (promptContent: string option)
-        (promptOrigin: string option)
         (summaryArtifactIdOverride: string option)
         (correlationId: string)
         =
@@ -785,7 +784,6 @@ module private WorkItemIntegrationHelpers =
             parameters.SummaryMimeType <- "text/markdown"
             parameters.PromptContent <- promptContent |> Option.defaultValue String.Empty
             parameters.PromptMimeType <- if promptContent.IsSome then "text/markdown" else String.Empty
-            parameters.PromptOrigin <- promptOrigin |> Option.defaultValue String.Empty
 
             parameters.SummaryArtifactId <- summaryArtifactIdOverride |> Option.defaultValue String.Empty
 
@@ -802,11 +800,10 @@ module private WorkItemIntegrationHelpers =
         (workItemIdentifier: string)
         (summaryContent: string)
         (promptContent: string option)
-        (promptOrigin: string option)
         (correlationId: string)
         =
         task {
-            let! response = addSummaryResponseAsync client repositoryId workItemIdentifier summaryContent promptContent promptOrigin None correlationId
+            let! response = addSummaryResponseAsync client repositoryId workItemIdentifier summaryContent promptContent None correlationId
 
             if not response.IsSuccessStatusCode then
                 let! body = response.Content.ReadAsStringAsync()
@@ -2048,11 +2045,11 @@ type WorkItemAddSummaryIntegrationTests() =
             let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-summary-retry"
             let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "summary retry"
             let correlationId = generateCorrelationId ()
-            let! first = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "abcde" (Some "prompt") None correlationId
+            let! first = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "abcde" (Some "prompt") correlationId
             let! before = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
 
             for summary, prompt in [ "123456789", "prompt"; "ABCDE", "prompt"; "abcde", "PROMPT" ] do
-                use! response = WorkItemIntegrationHelpers.addSummaryResponseAsync Client repositoryId workItemId summary (Some prompt) None None correlationId
+                use! response = WorkItemIntegrationHelpers.addSummaryResponseAsync Client repositoryId workItemId summary (Some prompt) None correlationId
                 Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
 
             for id, expected in [ first.SummaryArtifactId, "abcde"; first.PromptArtifactId, "prompt" ] do
@@ -2060,7 +2057,7 @@ type WorkItemAddSummaryIntegrationTests() =
                 let! stored = (BlobClient uri).DownloadContentAsync()
                 Assert.That(stored.Value.Content.ToArray(), Is.EqualTo(Encoding.UTF8.GetBytes expected))
 
-            let! retry = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "abcde" (Some "prompt") None correlationId
+            let! retry = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "abcde" (Some "prompt") correlationId
             Assert.That(retry.SummaryArtifactId, Is.EqualTo(first.SummaryArtifactId))
             Assert.That(retry.PromptArtifactId, Is.EqualTo(first.PromptArtifactId))
             let! after = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
@@ -2079,7 +2076,7 @@ type WorkItemAddSummaryIntegrationTests() =
             let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "add-summary guid"
             let summaryContent = $"# Summary{Environment.NewLine}Guid flow replay validation"
 
-            let! firstResult = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId summaryContent None None (generateCorrelationId ())
+            let! firstResult = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId summaryContent None (generateCorrelationId ())
 
             Assert.That(firstResult.WorkItemId, Is.EqualTo(workItemId))
             Assert.That(firstResult.PromptArtifactId, Is.EqualTo(String.Empty))
@@ -2111,7 +2108,7 @@ type WorkItemAddSummaryIntegrationTests() =
             let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "attachment delete lifecycle"
 
             let! added =
-                WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "# Summary\nDeletion lifecycle" None None (generateCorrelationId ())
+                WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "# Summary\nDeletion lifecycle" None (generateCorrelationId ())
 
             let artifactId = Guid.Parse added.SummaryArtifactId
             let! downloadUri = WorkItemIntegrationHelpers.getArtifactDownloadUriAsync Client repositoryId artifactId
@@ -2237,14 +2234,7 @@ type WorkItemAddSummaryIntegrationTests() =
             let promptContent = $"# Prompt{Environment.NewLine}Number flow"
 
             let! addSummaryResult =
-                WorkItemIntegrationHelpers.addSummaryAsync
-                    Client
-                    repositoryId
-                    workItemNumber
-                    summaryContent
-                    (Some promptContent)
-                    (Some "agent://codex")
-                    (generateCorrelationId ())
+                WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemNumber summaryContent (Some promptContent) (generateCorrelationId ())
 
             let summaryArtifactId = Guid.Parse(addSummaryResult.SummaryArtifactId)
             let promptArtifactId = Guid.Parse(addSummaryResult.PromptArtifactId)
@@ -2287,7 +2277,6 @@ type WorkItemAddSummaryIntegrationTests() =
                     workItemNumber
                     "summary content"
                     None
-                    None
                     (Some(Guid.NewGuid().ToString()))
                     (generateCorrelationId ())
 
@@ -2316,7 +2305,6 @@ type WorkItemAttachmentEndpointsIntegrationTests() =
                     workItemId
                     "summary list content"
                     (Some "prompt list content")
-                    None
                     (generateCorrelationId ())
 
             let! otherArtifactId = WorkItemIntegrationHelpers.createArtifactAsync repositoryId "Other"
@@ -2357,13 +2345,11 @@ type WorkItemAttachmentEndpointsIntegrationTests() =
             let firstSummaryContent = "first summary content"
             let secondSummaryContent = "second summary content"
 
-            let! firstResult =
-                WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId firstSummaryContent None None (generateCorrelationId ())
+            let! firstResult = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId firstSummaryContent None (generateCorrelationId ())
 
             do! Task.Delay(20)
 
-            let! secondResult =
-                WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId secondSummaryContent None None (generateCorrelationId ())
+            let! secondResult = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId secondSummaryContent None (generateCorrelationId ())
 
             let! workItemByGuid = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
             let workItemNumber = workItemByGuid.WorkItemNumber.ToString()
@@ -2397,8 +2383,7 @@ type WorkItemAttachmentEndpointsIntegrationTests() =
             let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "attachments download"
             let summaryContent = "download summary content"
 
-            let! addSummaryResult =
-                WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId summaryContent None None (generateCorrelationId ())
+            let! addSummaryResult = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId summaryContent None (generateCorrelationId ())
 
             let! linkedOtherArtifactId = WorkItemIntegrationHelpers.createArtifactAsync repositoryId "Other"
             do! WorkItemIntegrationHelpers.linkArtifactAsync repositoryId workItemId linkedOtherArtifactId
@@ -2521,25 +2506,16 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             let summaryContent = "permission matrix summary"
 
             let! readerAddSummary =
-                WorkItemIntegrationHelpers.addSummaryResponseAsync readerClient repositoryId workItemId summaryContent None None None (generateCorrelationId ())
+                WorkItemIntegrationHelpers.addSummaryResponseAsync readerClient repositoryId workItemId summaryContent None None (generateCorrelationId ())
 
             Assert.That(readerAddSummary.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! crossRepoAddSummary =
-                WorkItemIntegrationHelpers.addSummaryResponseAsync
-                    crossRepoClient
-                    repositoryId
-                    workItemId
-                    summaryContent
-                    None
-                    None
-                    None
-                    (generateCorrelationId ())
+                WorkItemIntegrationHelpers.addSummaryResponseAsync crossRepoClient repositoryId workItemId summaryContent None None (generateCorrelationId ())
 
             Assert.That(crossRepoAddSummary.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
-            let! addedSummary =
-                WorkItemIntegrationHelpers.addSummaryAsync writerClient repositoryId workItemId summaryContent None None (generateCorrelationId ())
+            let! addedSummary = WorkItemIntegrationHelpers.addSummaryAsync writerClient repositoryId workItemId summaryContent None (generateCorrelationId ())
 
             let summaryArtifactId = Guid.Parse(addedSummary.SummaryArtifactId)
 
@@ -2739,7 +2715,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             let privatePromptId = Guid.Parse privateSource.PromptArtifactId
 
             let! publicSource =
-                WorkItemIntegrationHelpers.addSummaryAsync creatorClient repositoryId workItemId "# Summary\nPublic source" None None (generateCorrelationId ())
+                WorkItemIntegrationHelpers.addSummaryAsync creatorClient repositoryId workItemId "# Summary\nPublic source" None (generateCorrelationId ())
 
             let publicSummaryId = Guid.Parse publicSource.SummaryArtifactId
 
@@ -3386,12 +3362,12 @@ type WorkItemSdkSmokeIntegrationTests() =
                         let secondSummaryContent = "sdk summary two"
 
                         let! firstSummary =
-                            WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId firstSummaryContent None None (generateCorrelationId ())
+                            WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId firstSummaryContent None (generateCorrelationId ())
 
                         do! Task.Delay(20)
 
                         let! secondSummary =
-                            WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId secondSummaryContent None None (generateCorrelationId ())
+                            WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId secondSummaryContent None (generateCorrelationId ())
 
                         let listParameters = Parameters.WorkItem.ListWorkItemAttachmentsParameters()
                         listParameters.OwnerId <- ownerId

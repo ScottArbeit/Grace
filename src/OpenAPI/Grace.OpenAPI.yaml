@@ -1351,7 +1351,7 @@ paths:
       tags:
         - Branches
       summary: Get a branch.
-      description: Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+      description: Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
       operationId: GetBranch
       requestBody:
         required: true
@@ -1386,7 +1386,7 @@ paths:
       tags:
         - Branches
       summary: Get the parent branch.
-      description: Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
+      description: Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read.
       operationId: GetParentBranch
       requestBody:
         required: true
@@ -1421,7 +1421,7 @@ paths:
       tags:
         - Branches
       summary: Get a branch reference.
-      description: Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+      description: Gets the Reference selected by ReferenceId. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
       operationId: GetBranchReference
       requestBody:
         required: true
@@ -1498,7 +1498,7 @@ paths:
       tags:
         - Branches
       summary: Resolve a Connect materialization boundary.
-      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
       operationId: GetReferenceMaterializationBoundary
       requestBody:
         required: true
@@ -1627,7 +1627,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1663,7 +1662,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1699,7 +1697,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1735,7 +1732,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1771,7 +1767,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1807,7 +1802,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -4939,13 +4933,11 @@ components:
         RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
         BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
     BranchQueryParameters:
-      description: 'Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to select anything. Version lookup by hash uses BranchHashQueryParameters.'
+      description: Branch selection and the ReferenceId used by Reference lookup and materialization.
       allOf:
         - $ref: '#/components/schemas/BranchParameters'
         - type: object
           properties:
-            Sha256Hash:
-              $ref: '#/components/schemas/Sha256HashOptionalPrefix'
             ReferenceId:
               $ref: '#/components/schemas/ReferenceId'
     BranchHashQueryParameters:
@@ -4954,6 +4946,8 @@ components:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
           properties:
+            Sha256Hash:
+              $ref: '#/components/schemas/Sha256HashOptionalPrefix'
             Blake3Hash:
               $ref: '#/components/schemas/Blake3HashOptionalPrefix'
     CreateBranchParameters:
@@ -5070,7 +5064,7 @@ components:
             NewParentBranchName:
               $ref: '#/components/schemas/BranchName'
     GetReferenceParameters:
-      description: Parameters for the /branch/getReference endpoint, which selects one Reference by ReferenceId only. The inherited Sha256Hash field is accepted for client compatibility but is not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
+      description: Selects one Reference by ReferenceId. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
     GetDiffsForReferenceTypeParameters:
@@ -5101,7 +5095,7 @@ components:
               minimum: 1
               example: 50
     GetBranchParameters:
-      description: Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
+      description: Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. ReferenceId and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
@@ -8223,7 +8217,7 @@ components:
       format: uuid
       example: 33a4e36b-828f-4fae-9343-50b6560dc842
     GetReferenceMaterializationBoundaryParameters:
-      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The inherited Sha256Hash field is accepted for client compatibility but is not read.
+      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
@@ -8547,9 +8541,6 @@ components:
         - $ref: '#/components/schemas/BranchParameters'
         - type: object
           properties:
-            FullSha:
-              type: boolean
-              example: false
             MaxCount:
               type: integer
               format: int32

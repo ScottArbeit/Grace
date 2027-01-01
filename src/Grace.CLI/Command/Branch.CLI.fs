@@ -4592,7 +4592,6 @@ module Branch =
                                     RepositoryName = graceIds.RepositoryName,
                                     BranchId = switchParameters.ToBranchId,
                                     BranchName = switchParameters.ToBranchName,
-                                    Sha256Hash = switchParameters.Sha256Hash,
                                     ReferenceId = switchParameters.ReferenceId,
                                     CorrelationId = graceIds.CorrelationId
                                 )

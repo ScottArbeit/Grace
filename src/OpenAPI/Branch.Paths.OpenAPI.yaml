@@ -503,7 +503,7 @@
         - Branches
       summary: Get a branch.
       description: >-
-        Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted
+        Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted
         but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
       operationId: GetBranch
       requestBody:
@@ -580,7 +580,7 @@
         - Branches
       summary: Get the parent branch.
       description: >-
-        Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and
+        Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and
         IncludeDeleted are accepted but not read.
       operationId: GetParentBranch
       requestBody:
@@ -611,7 +611,7 @@
         - Branches
       summary: Get a branch reference.
       description: >-
-        Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look
+        Gets the Reference selected by ReferenceId. Use /branch/getVersion to look
         up a version by SHA-256 or BLAKE3 hash.
       operationId: GetBranchReference
       requestBody:
@@ -684,7 +684,7 @@
         Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root
         is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the
         later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at
-        the same time. Sha256Hash is accepted but not read.
+        the same time.
       operationId: GetReferenceMaterializationBoundary
       requestBody:
         required: true
@@ -800,7 +800,6 @@
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':

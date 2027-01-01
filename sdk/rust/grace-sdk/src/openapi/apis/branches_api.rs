@@ -861,7 +861,7 @@ pub async fn enable_branch_tag(configuration: &configuration::Configuration, ena
     }
 }
 
-/// Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+/// Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
 pub async fn get_branch(configuration: &configuration::Configuration, get_branch_parameters: models::GetBranchParameters) -> Result<models::BranchReturnValue, Error<GetBranchError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_branch_parameters = get_branch_parameters;
@@ -943,7 +943,7 @@ pub async fn get_branch_recursive_size(configuration: &configuration::Configurat
     }
 }
 
-/// Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+/// Gets the Reference selected by ReferenceId. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
 pub async fn get_branch_reference(configuration: &configuration::Configuration, get_reference_parameters: models::GetReferenceParameters) -> Result<models::ReferenceReturnValue, Error<GetBranchReferenceError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_reference_parameters = get_reference_parameters;
@@ -1066,7 +1066,7 @@ pub async fn get_connect(configuration: &configuration::Configuration, get_refer
     }
 }
 
-/// Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
+/// Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read.
 pub async fn get_parent_branch(configuration: &configuration::Configuration, get_branch_parameters: models::GetBranchParameters) -> Result<models::BranchReturnValue, Error<GetParentBranchError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_branch_parameters = get_branch_parameters;
@@ -1107,7 +1107,7 @@ pub async fn get_parent_branch(configuration: &configuration::Configuration, get
     }
 }
 
-/// Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+/// Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
 pub async fn get_reference_materialization_boundary(configuration: &configuration::Configuration, get_reference_materialization_boundary_parameters: models::GetReferenceMaterializationBoundaryParameters) -> Result<models::ReferenceMaterializationBoundaryReturnValue, Error<GetReferenceMaterializationBoundaryError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_reference_materialization_boundary_parameters = get_reference_materialization_boundary_parameters;
