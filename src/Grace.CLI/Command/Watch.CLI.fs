@@ -5657,7 +5657,7 @@ module Watch =
     /// Handles SignalR automation events that can drive Watch auto-rebase. A promotion starts an auto-rebase only when
     /// Watch trusts its target as the parent the hub granted in the current registration generation; one that arrives
     /// while that grant is pending, or after a disconnect or branch change cleared trust, is dropped.
-    let private handleSignalRAutomationEvent readStatus rebaseCurrentBranch (envelope: AutomationEventEnvelope) : Task<unit> =
+    let internal handleSignalRAutomationEvent readStatus rebaseCurrentBranch (envelope: AutomationEventEnvelope) : Task<unit> =
         task {
             try
                 match

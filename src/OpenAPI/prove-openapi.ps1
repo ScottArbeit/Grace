@@ -1437,8 +1437,7 @@ function Test-OpenApiBranchHashLookupBundleShapes {
     $failureCountBefore = $script:Failures.Count
     $bundleLines = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Grace.OpenAPI.yaml')
 
-    # ID-only routes: each operation keeps its ID-only request schema, and the resolved request carries the inherited
-    # SHA-256 field but no BLAKE3 locator, however the schema is composed.
+    # ID-only requests exclude both hash locators after resolving inherited fields.
     $idOnlyOperations = @(
         [pscustomobject]@{ OperationId = 'GetBranch'; Path = '/branch/get'; RequestSchema = 'GetBranchParameters' },
         [pscustomobject]@{ OperationId = 'GetParentBranch'; Path = '/branch/getParentBranch'; RequestSchema = 'GetBranchParameters' },
