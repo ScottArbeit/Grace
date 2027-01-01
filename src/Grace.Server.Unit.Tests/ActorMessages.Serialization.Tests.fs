@@ -194,7 +194,6 @@ type ActorMessageSerializationTests() =
                 "ApprovalRequestIndexCommand"
                 "ContentBlockMetadataCommand"
                 "ContentBlockRangePresence"
-                "FSharpOption<ConflictInspection>"
                 "FSharpOption<ReviewNotes>"
                 "IReadOnlyList<ApprovalRequestEvent>"
                 "IReadOnlyList<ContentBlockMetadataEvent>"

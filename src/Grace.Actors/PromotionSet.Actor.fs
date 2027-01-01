@@ -698,6 +698,70 @@ module PromotionSet =
         not (String.IsNullOrEmpty requested)
         && String.Equals(normalizeFilePath requested, normalizeFilePath actual, StringComparison.OrdinalIgnoreCase)
 
+    /// Keep every reviewed proposal available if another conflict blocks this step again.
+    let internal restoreProposals (outcomes: Dictionary<RelativePath, ConflictResolutionOutcome>) (entries: ConflictEntry list) =
+        for entry in entries do
+            match entry.Analysis |> Option.bind (fun analysis -> analysis.ProposedResolution) with
+            | Some outcome when (System.Text.Json.Serialization.Skippable.toOption outcome.Proposal).IsSome -> outcomes[entry.RelativePath] <- outcome
+            | _ -> ()
+
+    /// Only a new suggestion needs a model. A reviewed file bypasses the automatic confidence threshold.
+    let internal resolveProposal
+        stepId
+        path
+        (reviewed: HashSet<RelativePath>)
+        (outcomes: Dictionary<RelativePath, ConflictResolutionOutcome>)
+        (files: Dictionary<RelativePath, 'file>)
+        (suggest: unit -> Task<Result<ConflictResolutionOutcome, PromotionSetBlockedReason>>)
+        (save: byte array -> Task<Result<'file, unit>>)
+        =
+        task {
+            let accepted = reviewed.Contains path
+
+            let! answer =
+                if accepted then
+                    match outcomes.TryGetValue path with
+                    | true, outcome -> Task.FromResult(Ok { outcome with Accepted = Some true })
+                    | _ -> Task.FromResult(Error(SavedProposalUnavailable stepId))
+                else
+                    suggest ()
+
+            match answer with
+            | Error reason -> return Error reason
+            | Ok outcome ->
+                match System.Text.Json.Serialization.Skippable.toOption outcome.Proposal with
+                | Option.None
+                | Some(ConflictProposal.Text null) -> return Error(SavedProposalUnavailable stepId)
+                | Some proposal ->
+                    outcomes[path] <- outcome
+
+                    let! version =
+                        task {
+                            match proposal with
+                            | ConflictProposal.Delete -> return Ok Option.None
+                            | ConflictProposal.Text text ->
+                                let! result = save (Encoding.UTF8.GetBytes text)
+                                return Result.map Some result
+                        }
+
+                    match version with
+                    | Error() ->
+                        return
+                            Error(
+                                if accepted then
+                                    SavedProposalWriteFailed stepId
+                                else
+                                    ModelResolutionFailed stepId
+                            )
+                    | Ok file ->
+                        if accepted then
+                            match file with
+                            | Some value -> files[path] <- value
+                            | Option.None -> files.Remove path |> ignore
+
+                        return Ok(outcome, file)
+        }
+
     /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
         (existingEvents: seq<StoredPromotionSetEvent>)
@@ -1126,7 +1190,7 @@ module PromotionSet =
                 id,
                 details: BlockedDetails,
                 blockedId,
-                path,
+                includeAnalysis,
                 download: ArtifactMetadata -> Threading.CancellationToken -> Task<string>,
                 token: Threading.CancellationToken
             ) =
@@ -1184,7 +1248,7 @@ module PromotionSet =
                                         { entry with
                                             Proposed = Some analysis.ProposedResolution.IsSome
                                             Accepted = analysis.ProposedResolution |> Option.bind (fun outcome -> outcome.Accepted)
-                                            Analysis = if matchesPath path entry.RelativePath then Some analysis else Option.None
+                                            Analysis = if includeAnalysis entry.RelativePath then Some analysis else Option.None
                                         })
                                     report.inventory
                                     report.conflicts
@@ -1209,7 +1273,7 @@ module PromotionSet =
                 else
                     let! report =
                         match artifactId with
-                        | Some id -> this.TryReadReport(id, details, blockedId, request.Path, download, token)
+                        | Some id -> this.TryReadReport(id, details, blockedId, matchesPath request.Path, download, token)
                         | _ -> Task.FromResult Option.None
 
                     match report with
@@ -1538,32 +1602,25 @@ module PromotionSet =
                                         else
                                             "Model-suggested merge proposal."
 
-                                if modelResponse.ShouldDelete then
-                                    return
-                                        Ok(
-                                            { ModelResolution = modelResolutionSummary; Confidence = modelResponse.Confidence; Accepted = Option.None },
-                                            Option.None
-                                        )
-                                else
-                                    match modelResponse.ProposedContent with
-                                    | Option.None -> return Error()
-                                    | Some proposedContent ->
-                                        let! overrideFileVersionResult =
-                                            this.CreateOverrideFileVersion(
-                                                conflictFile.FilePath,
-                                                Encoding.UTF8.GetBytes proposedContent,
-                                                repositoryDto,
-                                                metadata
-                                            )
+                                let proposal =
+                                    if modelResponse.ShouldDelete then
+                                        Some ConflictProposal.Delete
+                                    else
+                                        modelResponse.ProposedContent
+                                        |> Option.filter (isNull >> not)
+                                        |> Option.map ConflictProposal.Text
 
-                                        match overrideFileVersionResult with
-                                        | Error _ -> return Error()
-                                        | Ok overrideFileVersion ->
-                                            return
-                                                Ok(
-                                                    { ModelResolution = modelResolutionSummary; Confidence = modelResponse.Confidence; Accepted = Option.None },
-                                                    Option.Some overrideFileVersion
-                                                )
+                                match proposal with
+                                | Option.None -> return Error()
+                                | Some value ->
+                                    return
+                                        Ok
+                                            {
+                                                ModelResolution = modelResolutionSummary
+                                                Confidence = modelResponse.Confidence
+                                                Accepted = Option.None
+                                                Proposal = System.Text.Json.Serialization.Skippable.Include value
+                                            }
             }
 
         /// Builds build conflict analyses data returned by the PromotionSet actor workflow.
@@ -1886,6 +1943,7 @@ module PromotionSet =
                 computedAgainstBaseDirectoryVersionId: DirectoryVersionId,
                 conflictResolutionPolicy: ConflictResolutionPolicy,
                 manualDecisionsForStep: ConflictResolutionDecision list option,
+                savedReport: Lazy<Task<ConflictEntry list option>>,
                 repositoryDto,
                 metadata: EventMetadata
             ) =
@@ -1975,6 +2033,18 @@ module PromotionSet =
                                 let resolutionMethodByPath = Dictionary<RelativePath, ConflictResolutionMethod>(StringComparer.OrdinalIgnoreCase)
                                 let modelResolvedFilesByPath = Dictionary<RelativePath, FileVersion option>(StringComparer.OrdinalIgnoreCase)
                                 let decisions = manualDecisionsForStep |> Option.defaultValue []
+
+                                if manualDecisionsForStep.IsSome then
+                                    let! entries = savedReport.Value
+                                    let previous = Option.defaultValue [] entries
+                                    restoreProposals outcomesByPath previous
+
+                                    for entry in previous do
+                                        match entry.Analysis with
+                                        | Some analysis when outcomesByPath.ContainsKey entry.RelativePath ->
+                                            resolutionMethodByPath[entry.RelativePath] <- analysis.ResolutionMethod
+                                        | _ -> ()
+
                                 let mutable decisionIndex = 0
 
                                 while decisionIndex < decisions.Length do
@@ -1986,7 +2056,7 @@ module PromotionSet =
                                     decisionIndex <- decisionIndex + 1
 
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
-                                let conflictsNeedingModel = ResizeArray<StepConflictFile>()
+                                let conflictsNeedingProposal = ResizeArray<StepConflictFile>()
                                 let mutable resolutionError: GraceError option = Option.None
                                 let mutable blockedReason: PromotionSetBlockedReason option = Option.None
                                 let mutable conflictIndex = 0
@@ -2017,6 +2087,7 @@ module PromotionSet =
                                                     outcomesByPath[conflictFile.FilePath] <-
                                                         {
                                                             ModelResolution = "Manual override artifact accepted."
+                                                            Proposal = System.Text.Json.Serialization.Skippable.Skip
                                                             Confidence = 1.0
                                                             Accepted = Option.Some true
                                                         }
@@ -2028,12 +2099,12 @@ module PromotionSet =
                                             else
                                                 manualAcceptedWithoutOverride.Add(conflictFile.FilePath) |> ignore
 
-                                                conflictsNeedingModel.Add(conflictFile)
+                                                conflictsNeedingProposal.Add(conflictFile)
                                     else
                                         unresolvedConflicts.Add(conflictFile)
 
                                         if not conflictFile.IsBinary then
-                                            conflictsNeedingModel.Add(conflictFile)
+                                            conflictsNeedingProposal.Add(conflictFile)
 
                                     conflictIndex <- conflictIndex + 1
 
@@ -2056,32 +2127,43 @@ module PromotionSet =
                                         | ConflictResolutionPolicy.NoConflicts _ -> blockedReason <- Option.Some(ConflictsNotAllowedByPolicy step.StepId)
                                         | ConflictResolutionPolicy.ConflictsAllowed _ -> ()
 
-                                    if blockedReason.IsNone && conflictsNeedingModel.Count > 0 then
-                                        let mutable modelIndex = 0
+                                    if blockedReason.IsNone && conflictsNeedingProposal.Count > 0 then
+                                        let mutable proposalIndex = 0
 
-                                        while modelIndex < conflictsNeedingModel.Count && blockedReason.IsNone do
-                                            let conflictFile = conflictsNeedingModel[modelIndex]
+                                        while proposalIndex < conflictsNeedingProposal.Count && blockedReason.IsNone do
+                                            let conflictFile = conflictsNeedingProposal[proposalIndex]
 
-                                            let! modelResolutionResult = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
+                                            let save bytes =
+                                                task {
+                                                    let! result = this.CreateOverrideFileVersion(conflictFile.FilePath, bytes, repositoryDto, metadata)
+                                                    return result |> Result.mapError ignore
+                                                }
 
-                                            match modelResolutionResult with
-                                            | Error() -> blockedReason <- Option.Some(ModelResolutionFailed step.StepId)
-                                            | Ok(modelOutcome, resolvedFileVersion) ->
-                                                outcomesByPath[conflictFile.FilePath] <- modelOutcome
-                                                modelResolvedFilesByPath[conflictFile.FilePath] <- resolvedFileVersion
+                                            let suggest () =
+                                                task {
+                                                    let! result = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
+                                                    return result |> Result.mapError (fun () -> ModelResolutionFailed step.StepId)
+                                                }
 
-                                                if manualAcceptedWithoutOverride.Contains(conflictFile.FilePath) then
-                                                    outcomesByPath[conflictFile.FilePath] <- { modelOutcome with Accepted = Option.Some true }
-
+                                            match!
+                                                resolveProposal
+                                                    step.StepId
+                                                    conflictFile.FilePath
+                                                    manualAcceptedWithoutOverride
+                                                    outcomesByPath
+                                                    mergedFilesByPath
+                                                    suggest
+                                                    save
+                                            with
+                                            | Error reason -> blockedReason <- Some reason
+                                            | Ok(_, version) ->
+                                                if manualAcceptedWithoutOverride.Contains conflictFile.FilePath then
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ManualOverride
-
-                                                    match resolvedFileVersion with
-                                                    | Option.Some fileVersion -> mergedFilesByPath[conflictFile.FilePath] <- fileVersion
-                                                    | Option.None -> mergedFilesByPath.Remove(conflictFile.FilePath) |> ignore
                                                 else
+                                                    modelResolvedFilesByPath[conflictFile.FilePath] <- version
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ModelSuggested
 
-                                            modelIndex <- modelIndex + 1
+                                            proposalIndex <- proposalIndex + 1
 
                                     if blockedReason.IsNone && hasUnresolvedConflicts then
                                         match conflictResolutionPolicy with
@@ -2521,10 +2603,34 @@ module PromotionSet =
                     | Some(currentTerminalReferenceId, targetBaseDirectoryVersionId, _) ->
 
                         // RecomputeStarted replaces the projected terminal, so capture the inspected inputs first.
+                        let inspectedBlock = latestBlock state.State
+
+                        let savedReport =
+                            lazy
+                                (task {
+                                    match inspectedBlock with
+                                    | Some(item, _, Some id) ->
+                                        match System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails with
+                                        | Some details ->
+                                            use deadline = new Threading.CancellationTokenSource(min 30000 maxStepTimeMilliseconds)
+
+                                            return!
+                                                this.TryReadReport(
+                                                    id,
+                                                    details,
+                                                    item.Metadata.CorrelationId,
+                                                    (fun _ -> true),
+                                                    this.DownloadReport,
+                                                    deadline.Token
+                                                )
+                                        | _ -> return Option.None
+                                    | _ -> return Option.None
+                                })
+
                         let inspectedInputs =
                             match manualResolution with
                             | Some(stepId, _) when promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some currentTerminalReferenceId ->
-                                latestBlock state.State
+                                inspectedBlock
                                 |> Option.bind (fun (item, _, _) -> System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails)
                                 |> Option.filter (fun details -> details.StepId = stepId)
                                 |> Option.bind (fun details -> System.Text.Json.Serialization.Skippable.toOption details.Inputs)
@@ -2555,6 +2661,24 @@ module PromotionSet =
                                             ->
                                             this.CheckVersionChoices(inspectedInputs, decisions, inspectedTrees)
                                         | _ -> Task.FromResult(Ok())
+
+                                    // A named report that cannot be read should remain available for retry.
+                                    // With no report, let recomputation check the current inputs and classify binary or text conflicts.
+                                    let! validation =
+                                        match validation, manualResolution, inspectedBlock with
+                                        | Ok(), Some(stepId, decisions), Some(_, _, Some _) when
+                                            inspectedInputs.IsSome
+                                            && (decisions
+                                                |> List.exists (fun d ->
+                                                    d.Accepted
+                                                    && d.OverrideContentArtifactId.IsNone
+                                                    && (System.Text.Json.Serialization.Skippable.toOption d.SelectedVersion).IsNone))
+                                            ->
+                                            task {
+                                                let! entries = savedReport.Value
+                                                return if entries.IsSome then Ok() else Error (SavedProposalUnavailable stepId).Message
+                                            }
+                                        | _ -> Task.FromResult validation
 
                                     match validation with
                                     | Error message -> return this.BuildError(message, metadata.CorrelationId)
@@ -2642,6 +2766,7 @@ module PromotionSet =
                                                         computedAgainstBaseDirectoryVersionId,
                                                         conflictResolutionPolicy,
                                                         manualDecisionsForStep,
+                                                        savedReport,
                                                         repositoryDto,
                                                         metadata
                                                     )

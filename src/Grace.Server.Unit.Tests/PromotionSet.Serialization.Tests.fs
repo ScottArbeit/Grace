@@ -11,6 +11,134 @@ open Orleans.Serialization.Invocation
 open Orleans.Serialization.NodaTime
 open System
 
+/// Exercises the same proposal selection before and after a report round trip without a silo.
+type SavedConflictProposalTests() =
+    /// Reports without a proposal still carry the original analysis and explanation.
+    [<Test>]
+    member _.MissingProposalDoesNotHideExplanation() =
+        let json = """{"ModelResolution":"why","Confidence":0.4,"Accepted":false}"""
+        let restored = Grace.Shared.Utilities.deserialize<ConflictResolutionOutcome> json
+        Assert.That(restored.ModelResolution, Is.EqualTo "why")
+
+        Assert.That(
+            System.Text.Json.Serialization.Skippable.toOption restored.Proposal
+            |> Option.isNone,
+            Is.True
+        )
+
+    /// A second suggestion would delete the reviewed text or replace the reviewed deletion.
+    [<Test>]
+    member _.ReviewUsesSavedAnswerOnly() =
+        for proposal in
+            [
+                ConflictProposal.Text "λ\r\n[green]\n"
+                ConflictProposal.Text ""
+                ConflictProposal.Delete
+            ] do
+            let mutable calls = 0
+
+            let suggest () =
+                calls <- calls + 1
+
+                let answer =
+                    if calls = 1 then proposal
+                    elif proposal = ConflictProposal.Delete then ConflictProposal.Text "changed"
+                    else ConflictProposal.Delete
+
+                System.Threading.Tasks.Task.FromResult(
+                    Ok
+                        {
+                            ModelResolution = "reason"
+                            Confidence = 0.1
+                            Accepted = Option.None
+                            Proposal = System.Text.Json.Serialization.Skippable.Include answer
+                        }
+                )
+
+            let files = Collections.Generic.Dictionary<string, string>()
+            let reviewed = Collections.Generic.HashSet<string>()
+            let outcomes = Collections.Generic.Dictionary<string, ConflictResolutionOutcome>()
+
+            let resolve () =
+                Grace.Actors.PromotionSet.resolveProposal Guid.Empty "a" reviewed outcomes files suggest (fun bytes ->
+                    System.Threading.Tasks.Task.FromResult(Ok(Text.Encoding.UTF8.GetString(bytes: byte array))))
+                |> Async.AwaitTask
+                |> Async.RunSynchronously
+
+            let first =
+                resolve ()
+                |> function
+                    | Ok(value, _) -> value
+                    | Error reason -> failwith reason.Message
+
+            let entry path =
+                {
+                    RelativePath = path
+                    Kind = "modify/modify"
+                    IsBinary = Some false
+                    BaseSha256 = Option.None
+                    AccumulatedPath = Option.None
+                    IncomingPath = Option.None
+                    AccumulatedSha256 = Option.None
+                    IncomingSha256 = Option.None
+                    Proposed = Some true
+                    Accepted = Option.None
+                    Analysis =
+                        Some
+                            { FilePath = path; OriginalHunks = []; ProposedResolution = Some first; ResolutionMethod = ConflictResolutionMethod.ModelSuggested }
+                }
+
+            let saved = [ entry "a"; entry "b" ] |> Grace.Shared.Utilities.serialize
+            reviewed.Add "a" |> ignore
+            files["a"] <- "previous"
+
+            for _ in 1..2 do
+                outcomes.Clear()
+                Grace.Actors.PromotionSet.restoreProposals outcomes (Grace.Shared.Utilities.deserialize<ConflictEntry list> saved)
+
+                match resolve () with
+                | Error reason -> failwith reason.Message
+                | Ok(answer, _) -> Assert.That(answer, Is.EqualTo { first with Accepted = Some true })
+
+                Assert.That(outcomes["b"], Is.EqualTo first)
+
+                match proposal with
+                | ConflictProposal.Text text -> Assert.That(files["a"], Is.EqualTo text)
+                | ConflictProposal.Delete -> Assert.That(files.ContainsKey "a", Is.False)
+
+            for missing in
+                [
+                    Option.None
+                    Some { first with Proposal = System.Text.Json.Serialization.Skippable.Skip }
+                    Some { first with Proposal = System.Text.Json.Serialization.Skippable.Include(ConflictProposal.Text null) }
+                ] do
+                outcomes.Clear()
+                missing |> Option.iter (fun value -> outcomes["a"] <- value)
+
+                match resolve () with
+                | Error(SavedProposalUnavailable _) -> ()
+                | _ -> Assert.Fail("Missing proposal did not block.")
+
+            match proposal with
+            | ConflictProposal.Delete -> ()
+            | ConflictProposal.Text _ ->
+                Grace.Actors.PromotionSet.restoreProposals outcomes (Grace.Shared.Utilities.deserialize<ConflictEntry list> saved)
+
+                let result =
+                    Grace.Actors.PromotionSet.resolveProposal Guid.Empty "a" reviewed outcomes files suggest (fun _ ->
+                        System.Threading.Tasks.Task.FromResult(Error()))
+                    |> Async.AwaitTask
+                    |> Async.RunSynchronously
+
+                match result with
+                | Error(SavedProposalWriteFailed _) -> ()
+                | _ -> Assert.Fail("The save callback declined the write.")
+
+                Assert.That(outcomes["a"].Proposal, Is.EqualTo first.Proposal)
+                Assert.That(outcomes["b"], Is.EqualTo first)
+
+            Assert.That(calls, Is.EqualTo 1)
+
 /// Checks both directions of the PromotionSet actor call without starting a silo.
 type PromotionSetVisibilitySerializationTests() =
     let assembly = Reflection.Assembly.Load("Grace.Orleans.CodeGen")
@@ -22,9 +150,8 @@ type PromotionSetVisibilitySerializationTests() =
         |> Array.map (fun t -> Activator.CreateInstance(t) :?> IInvokable)
         |> Array.find (fun request -> request.GetMethodName() = "CreatePromotionSet")
 
-    /// A default case can survive even when Orleans loses the union tag. Exercise each case independently.
-    [<Test>]
-    member _.CreatePromotionSetAndDtoPreserveVisibilityAndOwnership() =
+    /// Use the same JSON fallback as the server for both actor message tests.
+    let buildProvider () =
         let services = ServiceCollection()
 
         services.AddSerializer(fun builder ->
@@ -41,7 +168,67 @@ type PromotionSetVisibilitySerializationTests() =
             |> ignore)
         |> ignore
 
-        use provider = services.BuildServiceProvider()
+        services.BuildServiceProvider()
+
+    /// Check the whole inspection reply, including the nested proposal and the resolution method.
+    [<Test>]
+    member _.InspectionPreservesProposedFile() =
+        use provider = buildProvider ()
+        let serializer = provider.GetRequiredService<Serializer>()
+        let copier = provider.GetRequiredService<DeepCopier>()
+
+        for proposal in
+            [
+                Some(ConflictProposal.Text "λ\r\n")
+                Some(ConflictProposal.Text "")
+                Some ConflictProposal.Delete
+                Option.None
+            ] do
+            let outcome =
+                { ModelResolution = "reason"; Confidence = 0.1; Accepted = Option.None; Proposal = System.Text.Json.Serialization.Skippable.ofOption proposal }
+
+            let analysis = { FilePath = "a"; OriginalHunks = []; ProposedResolution = Some outcome; ResolutionMethod = ConflictResolutionMethod.ModelSuggested }
+
+            let entry =
+                {
+                    RelativePath = "a"
+                    Kind = "modify/modify"
+                    IsBinary = Some false
+                    BaseSha256 = Option.None
+                    AccumulatedPath = Option.None
+                    IncomingPath = Option.None
+                    AccumulatedSha256 = Option.None
+                    IncomingSha256 = Option.None
+                    Proposed = Some proposal.IsSome
+                    Accepted = Option.None
+                    Analysis = Some analysis
+                }
+
+            let reply =
+                Some
+                    {
+                        PromotionSetId = Guid.NewGuid()
+                        StepId = Guid.NewGuid()
+                        Order = 1
+                        BlockedCorrelationId = "blocked"
+                        Reason = "review"
+                        ReportStatus = "Available"
+                        TotalCount = 1
+                        AvailableCount = 1
+                        ReturnedCount = 1
+                        Complete = true
+                        NextOffset = Option.None
+                        Recovery = Option.None
+                        Entries = [ entry ]
+                    }
+
+            Assert.That(copier.Copy reply, Is.EqualTo reply)
+            Assert.That(serializer.Deserialize<ConflictInspection option>(serializer.SerializeToArray(reply)), Is.EqualTo reply)
+
+    /// A default case can survive even when Orleans loses the union tag. Exercise each case independently.
+    [<Test>]
+    member _.CreatePromotionSetAndDtoPreserveVisibilityAndOwnership() =
+        use provider = buildProvider ()
         let serializer = provider.GetRequiredService<Serializer>()
         let copier = provider.GetRequiredService<DeepCopier>()
 
@@ -267,6 +454,8 @@ type PromotionSetSerializationTests() =
                         ModelResolutionFailed step.StepId
                         ModelResolutionReturnedNoContent step.StepId
                         ModelResolutionReturnedNoProposal step.StepId
+                        SavedProposalUnavailable step.StepId
+                        SavedProposalWriteFailed step.StepId
                         ConfidenceBelowThreshold(step.StepId, 0.25, 0.9)
                     ]
 
@@ -811,7 +1000,14 @@ type PromotionSetSerializationTests() =
                                             [
                                                 { StartLine = 1; EndLine = 1; OursContent = "ours"; TheirsContent = "theirs" }
                                             ]
-                                        ProposedResolution = Some { ModelResolution = "proposal"; Confidence = 0.5; Accepted = Some false }
+                                        ProposedResolution =
+                                            Some
+                                                {
+                                                    ModelResolution = "proposal"
+                                                    Proposal = System.Text.Json.Serialization.Skippable.Include(ConflictProposal.Text "reviewed")
+                                                    Confidence = 0.5
+                                                    Accepted = Some false
+                                                }
                                         ResolutionMethod = ConflictResolutionMethod.ModelSuggested
                                     }
 
@@ -838,6 +1034,12 @@ type PromotionSetSerializationTests() =
                         let! selected, _, _ = read @"NESTED\PRIVATE.BIN" CancellationToken.None
                         Assert.That(selected.Head.Analysis.Value.OriginalHunks.Head.OursContent, Is.EqualTo "ours")
                         Assert.That(selected.Head.Analysis.Value.ProposedResolution.Value.ModelResolution, Is.EqualTo "proposal")
+
+                        Assert.That(
+                            System.Text.Json.Serialization.Skippable.toOption selected.Head.Analysis.Value.ProposedResolution.Value.Proposal,
+                            Is.EqualTo(Some(ConflictProposal.Text "reviewed"))
+                        )
+
                         Assert.That(reads, Is.EqualTo 6)
                         reportMetadata <- Some { metadata with RepositoryId = Guid.NewGuid() }
                         let! foreign, _, _ = read "" CancellationToken.None

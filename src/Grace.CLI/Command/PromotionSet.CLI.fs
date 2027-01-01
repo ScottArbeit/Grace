@@ -535,6 +535,28 @@ module PromotionSetCommand =
                         AnsiConsole.WriteLine($"  Incoming     {incoming}")
 
                     if not (String.IsNullOrEmpty(parseResult.GetValue Options.conflictPath)) then
+                        match
+                            entry.Analysis
+                            |> Option.bind (fun analysis -> analysis.ProposedResolution)
+                            |> Option.bind (fun outcome -> System.Text.Json.Serialization.Skippable.toOption outcome.Proposal)
+                        with
+                        | Some(ConflictProposal.Text "") -> AnsiConsole.WriteLine("Proposal: keep an empty file.")
+                        | Some(ConflictProposal.Text content) when not (isNull content) ->
+                            AnsiConsole.WriteLine("Proposed text:")
+
+                            AnsiConsole.WriteLine(
+                                if
+                                    content.Replace("\r\n", "\n")
+                                    |> Seq.exists (fun c -> Char.IsControl c && c <> '\n' && c <> '\t')
+                                then
+                                    serialize content
+                                else
+                                    content
+                            )
+                        | Some ConflictProposal.Delete -> AnsiConsole.WriteLine("Proposal: delete this file.")
+                        | _ when entry.IsBinary = Some false -> AnsiConsole.WriteLine("No saved proposal is available.")
+                        | _ -> ()
+
                         AnsiConsole.WriteLine(serialize entry)
 
                 match page.Recovery with
