@@ -37,6 +37,132 @@ open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
 
+/// A process instance is never reused. An attempt identifies one coordinator, including direct Handle calls.
+type RecomputeIdentity = { ProcessId: Guid; AttemptId: Guid }
+
+/// Track coordinator lifetimes independently of caller timeouts and Orleans activation lifetimes.
+module internal RecomputeCompletion =
+    /// The subscriber must leave this refusal unsettled for delivery after shutdown.
+    [<Literal>]
+    let Stopping = "Grace Server is stopping."
+
+    /// Release one admission exactly once, after the coordinator's final save attempt.
+    type Reservation(identity: RecomputeIdentity, release: unit -> unit) =
+        let once = lazy (release ())
+        member _.ProcessId = identity.ProcessId
+        member _.AttemptId = identity.AttemptId
+        member _.Identity = identity
+        member _.Dispose() = once.Force()
+
+        interface IDisposable with
+            member this.Dispose() = this.Dispose()
+
+    /// Closing and admitting share a lock so an empty snapshot cannot race a new coordinator.
+    type Registry() =
+        let gate = obj ()
+        let instance = Guid.NewGuid()
+        let drained = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let mutable closed = false
+        let active = System.Collections.Generic.HashSet<Guid>()
+
+        /// Signal only after closing, even if the registry was idle earlier.
+        let signal () =
+            if closed && active.Count = 0 then
+                drained.TrySetResult(()) |> ignore
+
+        /// A diagnostic snapshot only. An empty registry does not establish completion until closed.
+        member _.ActiveCount = lock gate (fun () -> active.Count)
+
+        /// A process match without the exact live reservation is insufficient.
+        member _.Running(identity: RecomputeIdentity) = lock gate (fun () -> identity.ProcessId = instance && active.Contains identity.AttemptId)
+
+        /// Reserve before any RecomputeStarted write.
+        member _.TryEnter() =
+            lock gate (fun () ->
+                if closed then
+                    Option.None
+                else
+                    let attempt = Guid.NewGuid()
+                    active.Add attempt |> ignore
+
+                    let release () =
+                        lock gate (fun () ->
+                            active.Remove attempt |> ignore
+                            signal ())
+
+                    Some(new Reservation({ ProcessId = instance; AttemptId = attempt }, release)))
+
+        /// Reject future coordinators, including requests queued before shutdown.
+        member _.Close() =
+            lock gate (fun () ->
+                closed <- true
+                signal ())
+
+        /// Cancellation stops the wait without certifying unfinished work.
+        member this.Complete(save: Guid -> Task, token: System.Threading.CancellationToken) =
+            task {
+                this.Close()
+                do! drained.Task.WaitAsync(token)
+                token.ThrowIfCancellationRequested()
+                do! save instance
+            }
+
+    /// One registry for the entire Grace Server process, never per activation.
+    let registry = Registry()
+
+    /// Fail closed until the server binds its deployment-scoped reader.
+    let mutable confirmed: Guid -> Task<bool> = fun _ -> Task.FromResult false
+
+    /// A missing or malformed identity never authorizes a lookup or restart.
+    let inspect (owner: Registry) (lookup: Guid -> Task<bool>) (identity: RecomputeIdentity option) =
+        task {
+            let unknown = { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
+
+            match identity with
+            | Some id when owner.Running id -> return { unknown with RecomputeStatus = RecomputeStatus.Running }
+            | Some id when id.ProcessId <> Guid.Empty && id.AttemptId <> Guid.Empty ->
+                try
+                    let! complete = lookup id.ProcessId
+
+                    if complete then
+                        return
+                            { RecomputeStatus = RecomputeStatus.Restartable; RestartAttemptId = System.Text.Json.Serialization.Skippable.Include id.AttemptId }
+                    else
+                        return unknown
+                with _ ->
+                    return unknown
+            | _ -> return unknown
+        }
+
+    /// Exact format shared by the create-only writer and the bounded reader.
+    type Receipt(scope: string, instance: Guid) =
+        let name = $"recompute-completion/v1/{scope}/{instance:N}.json"
+
+        let body =
+            System.Text.Json.JsonSerializer.Serialize(
+                {| schemaVersion = 1; deploymentScope = scope; processInstanceId = instance; recomputeExecutionEnded = true |}
+            )
+
+        /// Only the expected bytes for this deployment and process are positive evidence.
+        member _.Exists(read: string -> Task<string option>) =
+            task {
+                try
+                    let! actual = read name
+                    return actual = Some body
+                with _ ->
+                    return false
+            }
+
+        /// A duplicate create or lost response needs one exact readback. Never overwrite an existing record.
+        member this.Confirm(create: string -> string -> Task, read) =
+            task {
+                try
+                    do! create name body
+                    return true
+                with _ ->
+                    return! this.Exists read
+            }
+
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
@@ -218,6 +344,7 @@ module PromotionSet =
             Event: PromotionSetEventType
             Metadata: EventMetadata
             BlockedDetails: System.Text.Json.Serialization.Skippable<BlockedDetails>
+            RecomputeIdentity: System.Text.Json.Serialization.Skippable<RecomputeIdentity>
         }
 
         /// Only the original event crosses the actor boundary, including publication and history reads.
@@ -226,6 +353,19 @@ module PromotionSet =
     type private RecomputeFailure =
         | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option * details: BlockedDetails
         | Failed of reason: string
+
+    /// Check the total time once before starting a step. An expired budget must skip even the first Reference read.
+    let internal hydrateWithinRecomputeBudget
+        (elapsedMilliseconds: int64)
+        (limitMilliseconds: int)
+        (correlationId: CorrelationId)
+        (hydrate: unit -> Task<Result<PromotionSetStep, GraceError>>)
+        =
+        if elapsedMilliseconds > int64 limitMilliseconds then
+            let reason = $"Recompute exceeded total time budget ({elapsedMilliseconds} ms > {limitMilliseconds} ms)."
+            Task.FromResult(Error(GraceError.Create reason correlationId))
+        else
+            hydrate ()
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
 
@@ -744,6 +884,9 @@ module PromotionSet =
                     Error(GraceError.Create "Decisions do not match the current blocked step. Inspect conflicts again." eventMetadata.CorrelationId)
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
+            // InputPromotionsUpdated clears Computing before starting another Recompute.
+            | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing ->
+                Error(GraceError.Create "PromotionSet steps are already computing." eventMetadata.CorrelationId)
             | _ -> Ok promotionSetCommand
 
     let private approvalSubject = "promotion"
@@ -964,6 +1107,15 @@ module PromotionSet =
         let log = loggerFactory.CreateLogger("PromotionSet.Actor")
 
         let mutable promotionSetDto = PromotionSetDto.Default
+        let mutable interrupted: (RecomputeIdentity * ReferenceId) option = Option.None
+
+        /// Only a committed start at the event tail may be recovered.
+        let captureStart (item: StoredPromotionSetEvent) =
+            match item.Event with
+            | PromotionSetEventType.RecomputeStarted terminal ->
+                System.Text.Json.Serialization.Skippable.toOption item.RecomputeIdentity
+                |> Option.map (fun id -> id, terminal)
+            | _ -> Option.None
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
         let mutable outcomeUnknown = false
@@ -995,6 +1147,9 @@ module PromotionSet =
         let maxTotalTimeMilliseconds = getIntEnvironmentSetting "grace__promotionset__recompute__max_total_time_ms" 300000
 
         let maxFilesPerStep = getIntEnvironmentSetting "grace__promotionset__recompute__max_files_per_step" 20000
+
+        /// In-process tests can advance this activation's total budget clock without changing process-wide settings.
+        member val internal RecomputeBudgetOverride: (int * (unit -> int64)) option = Option.None with get, set
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -2340,6 +2495,7 @@ module PromotionSet =
 
             // Replay the same stored events used by the live projection.
             promotionSetDto <- state.State |> Seq.fold projectEvent promotionSetDto
+            interrupted <- state.State |> Seq.tryLast |> Option.bind captureStart
 
             committedTerminal <- appliedReference state.State
             Task.CompletedTask
@@ -2382,7 +2538,7 @@ module PromotionSet =
         member private this.RetireActivation() = this.DeactivateOnIdle()
 
         /// Persists a PromotionSet event before updating the projection and publishing it.
-        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?details: BlockedDetails) =
+        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?details: BlockedDetails, ?identity: RecomputeIdentity) =
             task {
                 let normalizedMetadata = this.WithActorMetadata promotionSetEvent.Metadata
                 let normalizedEvent = { promotionSetEvent with Metadata = normalizedMetadata }
@@ -2397,6 +2553,7 @@ module PromotionSet =
                             Event = normalizedEvent.Event
                             Metadata = normalizedMetadata
                             BlockedDetails = System.Text.Json.Serialization.Skippable.ofOption details
+                            RecomputeIdentity = System.Text.Json.Serialization.Skippable.ofOption identity
                         }
                     )
 
@@ -2410,6 +2567,7 @@ module PromotionSet =
                         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(ex)
 
                     promotionSetDto <- projectEvent promotionSetDto events[index]
+                    interrupted <- captureStart events[index]
 
                     match normalizedEvent.Event with
                     | PromotionSetEventType.Applied id -> committedTerminal <- Some id
@@ -2509,10 +2667,26 @@ module PromotionSet =
                                     Ok())
             }
 
-        /// Coordinates recompute steps logic for the PromotionSet actor.
+        /// Keep admission until every coordinator continuation, including failure handling, returns.
         member private this.RecomputeSteps
             (metadata: EventMetadata, reason: string option, manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option)
             =
+            task {
+                match RecomputeCompletion.registry.TryEnter() with
+                | Option.None -> return this.BuildError(RecomputeCompletion.Stopping, metadata.CorrelationId)
+                | Some reservation ->
+                    use admission = reservation
+                    return! this.RunRecompute(metadata, reason, manualResolution, admission.Identity)
+            }
+
+        /// Compute under the reservation shared by all four entry points.
+        member private this.RunRecompute
+            (
+                metadata: EventMetadata,
+                reason: string option,
+                manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option,
+                identity: RecomputeIdentity
+            ) =
             task {
                 if promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing then
                     return this.BuildError("PromotionSet steps are already computing.", metadata.CorrelationId)
@@ -2561,7 +2735,10 @@ module PromotionSet =
                                     | Error message -> return this.BuildError(message, metadata.CorrelationId)
                                     | Ok() ->
                                         return!
-                                            this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata }
+                                            this.ApplyEvent(
+                                                { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata },
+                                                identity = identity
+                                            )
                                 }
 
                             match! beginRecompute with
@@ -2591,17 +2768,17 @@ module PromotionSet =
                                             Option.Some(Failed($"Recompute exceeded configured step budget ({orderedSteps.Length} > {maxStepsPerRecompute})."))
 
                                     while index < orderedSteps.Length && recomputeFailure.IsNone do
-                                        if recomputeStopwatch.ElapsedMilliseconds > int64 maxTotalTimeMilliseconds then
-                                            recomputeFailure <-
-                                                Option.Some(
-                                                    Failed(
-                                                        $"Recompute exceeded total time budget ({recomputeStopwatch.ElapsedMilliseconds} ms > {maxTotalTimeMilliseconds} ms)."
-                                                    )
-                                                )
+                                        let struct (limitMilliseconds, elapsedMilliseconds) =
+                                            match this.RecomputeBudgetOverride with
+                                            | Some(limit, elapsed) -> struct (limit, elapsed ())
+                                            | Option.None -> struct (maxTotalTimeMilliseconds, recomputeStopwatch.ElapsedMilliseconds)
 
                                         let currentStep = orderedSteps[index]
                                         let stepStopwatch = Stopwatch.StartNew()
-                                        let! hydratedStepResult = this.HydrateStepProvenance currentStep
+
+                                        let! hydratedStepResult =
+                                            hydrateWithinRecomputeBudget elapsedMilliseconds limitMilliseconds metadata.CorrelationId (fun () ->
+                                                this.HydrateStepProvenance currentStep)
 
                                         match hydratedStepResult with
                                         | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
@@ -3232,7 +3409,32 @@ module PromotionSet =
                         | _ -> ()
             }
 
+        /// Never expose the process identity or an uncommitted attempt.
+        member private _.InspectRecovery() =
+            task {
+                if promotionSetDto.StepsComputationStatus <> StepsComputationStatus.Computing then
+                    return { RecomputeStatus = RecomputeStatus.NotComputing; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
+                else
+                    let snapshot = interrupted
+                    let! result = RecomputeCompletion.inspect RecomputeCompletion.registry RecomputeCompletion.confirmed (snapshot |> Option.map fst)
+
+                    if outcomeUnknown || snapshot <> interrupted then
+                        return { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
+                    else
+                        return result
+            }
+
         interface IPromotionSetActor with
+            member this.RecomputeStatus() = this.InspectRecovery()
+
+            /// Input replacement and conflict resolution can own a live reservation outside Admit.
+            /// Refuse before queuing a self-call behind a coordinator whose final save may retire this activation.
+            member this.RestartRecompute expected metadata =
+                match interrupted with
+                | Some(identity, _) when RecomputeCompletion.registry.Running identity ->
+                    Task.FromResult(Error(GraceError.Create OperationInProgress metadata.CorrelationId))
+                | _ -> this.Admit(PromotionSetCommand.RestartRecompute expected, metadata)
+
             /// Only the projection changes after a successful write. Leave the active correlation alone.
             member _.GetForOperation() = Task.FromResult promotionSetDto
 
@@ -3501,6 +3703,32 @@ module PromotionSet =
                                     result
                                     |> Result.map (fun returnValue -> returnValue.enhance (nameof ReferenceId, referenceId))
                             | _ -> return result
+                        | PromotionSetCommand.RestartRecompute expected ->
+                            match interrupted with
+                            | Some(identity, terminal) when identity.AttemptId = expected && not outcomeUnknown && committedTerminal.IsNone ->
+                                let! evidence = this.InspectRecovery()
+
+                                if
+                                    System.Text.Json.Serialization.Skippable.toOption evidence.RestartAttemptId
+                                    <> Some expected
+                                then
+                                    return this.BuildError("Recompute termination is unconfirmed.", eventMetadata.CorrelationId)
+                                else
+                                    match RecomputeCompletion.registry.TryEnter() with
+                                    | Option.None -> return this.BuildError(RecomputeCompletion.Stopping, eventMetadata.CorrelationId)
+                                    | Some reservation ->
+                                        use admission = reservation
+
+                                        match!
+                                            this.ApplyEvent
+                                                {
+                                                    Event = PromotionSetEventType.RecomputeFailed("Interrupted before completion.", terminal)
+                                                    Metadata = eventMetadata
+                                                }
+                                        with
+                                        | Error e -> return Error e
+                                        | Ok _ -> return! this.RunRecompute(eventMetadata, Option.None, Option.None, admission.Identity)
+                            | _ -> return this.BuildError("The interrupted Recompute attempt is no longer current.", eventMetadata.CorrelationId)
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
                         | PromotionSetCommand.ResolveConflicts(stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))

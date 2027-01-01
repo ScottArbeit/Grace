@@ -387,6 +387,7 @@ module PromotionSet =
                         task {
                             let! promotionSet =
                                 match command with
+                                | PromotionSetCommand.RestartRecompute _
                                 | PromotionSetCommand.RecomputeStepsIfStale _
                                 | PromotionSetCommand.Apply _ -> actorProxy.GetForOperation()
                                 | _ -> actorProxy.Get correlationId
@@ -469,6 +470,7 @@ module PromotionSet =
                                 else
                                     return Error(GraceError.Create Grace.Actors.PromotionSet.InputPromotionNotFoundMessage correlationId)
                             }
+                        | PromotionSetCommand.RestartRecompute expected -> actorProxy.RestartRecompute expected metadata
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> actorProxy.Recompute reason metadata
                         | PromotionSetCommand.Apply([], caller) -> actorProxy.Apply caller metadata
                         | _ -> actorProxy.Handle command metadata
@@ -825,6 +827,72 @@ module PromotionSet =
                     | Ok promotionSetId ->
                         let command = PromotionSetCommand.UpdateInputPromotions parameters.PromotionPointers
                         return! processCommand context parameters validations promotionSetId true command
+            }
+
+    /// Hide inaccessible sets exactly like unused ids and never consult their process records.
+    let RecomputeStatus: HttpHandler =
+        fun _ context ->
+            task {
+                let ids = getGraceIds context
+                let correlation = getCorrelationId context
+                let! parameters = context |> parse<RecomputeStatusParameters>
+
+                match RequiredInputs.parseId parameters.PromotionSetId QueueError.InvalidPromotionSetId with
+                | Error error ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) correlation)
+                | Ok id ->
+                    let actor = PromotionSet.CreateActorProxy id ids.RepositoryId correlation
+                    let! dto = actor.GetForOperation()
+
+                    let! visible =
+                        if dto.PromotionSetId = PromotionSetId.Empty then
+                            Task.FromResult false
+                        else
+                            canObserveRequestedPromotionSet context ids.RepositoryId dto
+
+                    let! status =
+                        if visible then
+                            actor.RecomputeStatus()
+                        else
+                            Task.FromResult
+                                {
+                                    RecomputeStatus = Grace.Types.PromotionSet.RecomputeStatus.NotComputing
+                                    RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip
+                                }
+
+                    return! context |> result200Ok (GraceReturnValue.Create status correlation)
+            }
+
+    /// Require the token supplied by an explicit status inspection.
+    let RestartRecompute: HttpHandler =
+        fun (_next: HttpFunc) (context: HttpContext) ->
+            task {
+                let graceIds = getGraceIds context
+                let! parameters = context |> parse<RestartRecomputeParameters>
+                parameters.OwnerId <- graceIds.OwnerIdString
+                parameters.OrganizationId <- graceIds.OrganizationIdString
+                parameters.RepositoryId <- graceIds.RepositoryIdString
+
+                /// Implements validations for the server request pipeline.
+                let validations (_: RestartRecomputeParameters) =
+                    [|
+                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                    |]
+
+                match RequiredInputs.parseId parameters.PromotionSetId QueueError.InvalidPromotionSetId with
+                | Error error ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
+                | Ok _ when parameters.ExpectedAttemptId = Guid.Empty ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create "ExpectedAttemptId is required." (getCorrelationId context))
+                | Ok promotionSetId ->
+                    return!
+                        processCommand context parameters validations promotionSetId true (PromotionSetCommand.RestartRecompute parameters.ExpectedAttemptId)
             }
 
     /// Requests server-side recomputation for a promotion set.

@@ -3884,6 +3884,7 @@ module LocalStateDb =
 
     /// Advances one exact branch cursor and its accepted root only when the previously read boundary is still current.
     let private advanceRemoteReferenceBoundaryCursorCore
+        requireMaterializedRoot
         (dbPath: string)
         (expectedBoundary: ReferenceMaterializationBoundaryDto)
         (acceptedBoundary: ReferenceMaterializationBoundaryDto)
@@ -3924,6 +3925,16 @@ module LocalStateDb =
 
                             command.CommandText <-
                                 "UPDATE remote_reference_boundaries SET root_directory_version_id = $accepted_root_id, root_directory_sha256_hash = $accepted_root_sha256_hash, root_directory_blake3_hash = $accepted_root_blake3_hash, event_cursor = $accepted_event_cursor WHERE repository_id = $repository_id AND branch_id = $branch_id AND root_directory_version_id = $expected_root_id AND root_directory_sha256_hash = $expected_root_sha256_hash AND root_directory_blake3_hash = $expected_root_blake3_hash AND event_cursor = $expected_event_cursor;"
+
+                            if requireMaterializedRoot then
+                                match readStatusMetaInternal connection with
+                                | Some status when
+                                    status.RootDirectoryId = acceptedBoundary.DirectoryId
+                                    && status.RootDirectorySha256Hash = acceptedBoundary.Sha256Hash
+                                    && status.RootDirectoryBlake3Hash = acceptedBoundary.Blake3Hash
+                                    ->
+                                    ()
+                                | _ -> invalidOp "The switched root changed before its Watch cursor could be recorded."
 
                             command.Parameters.AddWithValue("$accepted_root_id", acceptedBoundary.DirectoryId.ToString())
                             |> ignore
@@ -3974,11 +3985,15 @@ module LocalStateDb =
 
     /// Persists a terminally acknowledged opaque cursor without rewriting the already accepted local status snapshot.
     let advanceRemoteReferenceBoundaryCursor dbPath expectedBoundary acceptedBoundary cancellationToken =
-        advanceRemoteReferenceBoundaryCursorCore dbPath expectedBoundary acceptedBoundary cancellationToken ignore
+        advanceRemoteReferenceBoundaryCursorCore false dbPath expectedBoundary acceptedBoundary cancellationToken ignore
+
+    /// Replace a stale Switch cursor only while both the prior boundary and the newly installed root still match.
+    let internal advanceSwitchedBranchBoundary dbPath expectedBoundary acceptedBoundary cancellationToken =
+        advanceRemoteReferenceBoundaryCursorCore true dbPath expectedBoundary acceptedBoundary cancellationToken ignore
 
     /// Exposes the final pre-commit seam so cancellation and persistence failures prove that cursor replay remains safe.
     let internal advanceRemoteReferenceBoundaryCursorWithBeforeCommit dbPath expectedBoundary acceptedBoundary cancellationToken beforeCommit =
-        advanceRemoteReferenceBoundaryCursorCore dbPath expectedBoundary acceptedBoundary cancellationToken beforeCommit
+        advanceRemoteReferenceBoundaryCursorCore false dbPath expectedBoundary acceptedBoundary cancellationToken beforeCommit
 
     /// Replaces the local status snapshot while preserving the existing unit-returning caller contract.
     let replaceStatusSnapshot (dbPath: string) (graceStatus: GraceStatus) =

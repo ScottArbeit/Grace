@@ -164,6 +164,8 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/promotion-set/get" Authenticated
             endpoint "POST" "/promotion-set/get-events" Authenticated
             endpoint "POST" "/promotion-set/update-input-promotions" Authenticated
+            endpoint "POST" "/promotion-set/recompute-status" Authenticated
+            endpoint "POST" "/promotion-set/restart-recompute" Authenticated
             endpoint "POST" "/promotion-set/recompute" Authenticated
             endpoint "POST" "/promotion-set/apply" Authenticated
             endpoint "POST" "/promotion-set/%O/resolve-conflicts" Authenticated
@@ -283,23 +285,23 @@ module EndpointAuthorizationManifest =
                         Authorized(OrganizationWrite, Organization)
                     ])
             endpoint "POST" "/repository/delete" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/exists" Authenticated
+            endpoint "POST" "/repository/exists" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/get" (Authorized(RepositoryRead, Repository))
             |> openWhenRepositoryDeleted
-            endpoint "POST" "/repository/getBranches" Authenticated
-            endpoint "POST" "/repository/getBranchesByBranchId" Authenticated
+            endpoint "POST" "/repository/getBranches" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/repository/getBranchesByBranchId" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/getReferencesByReferenceId" (Authorized(RepositoryRead, Repository))
-            endpoint "POST" "/repository/isEmpty" Authenticated
-            endpoint "POST" "/repository/setAllowsLargeFiles" Authenticated
+            endpoint "POST" "/repository/isEmpty" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/repository/setAllowsLargeFiles" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setAnonymousAccess" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setCheckpointDays" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/setConflictResolutionPolicy" Authenticated
+            endpoint "POST" "/repository/setConflictResolutionPolicy" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setDefaultServerApiVersion" Authenticated
             endpoint "POST" "/repository/setDescription" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setDiffCacheDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setDirectoryVersionCacheDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setLogicalDeleteDays" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/setName" Authenticated
+            endpoint "POST" "/repository/setName" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setRecordSaves" Authenticated
             endpoint "POST" "/repository/setSaveDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setStatus" (Authorized(RepositoryAdmin, Repository))

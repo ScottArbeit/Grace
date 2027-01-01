@@ -1109,7 +1109,10 @@ module Notification =
                 | _ -> ()
             | _ -> ()
 
-        /// Processes one Service Bus delivery through exactly one truthful settlement intent.
+        /// The receiving silo has closed Recompute admission. Allow the broker lock to expire without consuming retries immediately.
+        exception private RecomputeStopping
+
+        /// Process one delivery. A shutdown refusal leaves it unsettled for redelivery.
         let internal processGraceEventWith
             (dependencies: GraceEventSettlementDependencies)
             (metadata: GraceEventMessageMetadata)
@@ -1156,6 +1159,7 @@ module Notification =
                         }
 
                     match handlerError with
+                    | Some(:? RecomputeStopping) -> ()
                     | None ->
                         cancellationToken.ThrowIfCancellationRequested()
 
@@ -1276,6 +1280,7 @@ module Notification =
 
                         match! promotionSetActorProxy.Recompute (Some reason) metadata with
                         | Ok _ -> ()
+                        | Error error when error.Error = Grace.Actors.RecomputeCompletion.Stopping -> return raise RecomputeStopping
                         | Error graceError ->
                             log.LogWarning(
                                 "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to recompute PromotionSetId {PromotionSetId}: {GraceError}",
@@ -1285,7 +1290,7 @@ module Notification =
                                 promotionSetId,
                                 graceError
                             )
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while triggering recompute for PromotionSetId {PromotionSetId}.",
@@ -1318,7 +1323,7 @@ module Notification =
                         do! triggerPromotionSetRecompute repositoryId promotionSetId reason correlationId
 
                     return isPresent && outcome.IsSome && not isApplied
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while reading queued PromotionSetId {PromotionSetId}.",
@@ -1354,7 +1359,7 @@ module Notification =
                             let! isWaiting = recomputeQueuedPromotionSet repositoryId queuedPromotionSetIds[index] reason correlationId
                             foundWaiting <- isWaiting
                             index <- index + 1
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while scheduling queue recompute for target branch {BranchId}.",
@@ -2578,6 +2583,7 @@ module Notification =
                                             do! handleEventWithPublication publication graceEvent
                                         with
                                         | :? OperationCanceledException as ex -> return raise ex
+                                        | :? RecomputeStopping as ex -> return raise ex
                                         | ex ->
                                             subscriptionLog.LogError(
                                                 ex,
