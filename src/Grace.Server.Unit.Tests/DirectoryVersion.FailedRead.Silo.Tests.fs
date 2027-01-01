@@ -17,8 +17,9 @@ open System.Collections.Generic
 open System.Text.Json.Serialization
 open System.Threading.Tasks
 
-/// Issue #1679 on the Orleans runtime: one DirectoryVersion's stored state can't be read when Orleans activates it on
-/// another silo. Recompute must fail and be retryable, and must save no merged tree. These tests never send Apply.
+/// Issue #1679 on the Orleans runtime: one DirectoryVersion's stored state can't be read when Orleans activates it.
+/// The placement hint names another silo, and the test confirms that silo once the read works. Recompute must fail and be
+/// retryable, and must save no merged tree. These tests never send Apply.
 ///
 /// Two in-process silos host the real PromotionSet grain and the real grains of the submitted, receiving and base trees.
 /// Simulated: grain storage and its read failure, Blob responses, and every other grain, which `IncompleteTreeFixture`
@@ -160,7 +161,15 @@ type FailedDirectoryVersionReadSiloTests() =
                         let failedReads = ConcurrentQueue<GrainId>()
                         let unreadableRanOn = ConcurrentQueue<SiloAddress>()
                         let callersRanOn = ConcurrentQueue<SiloAddress>()
-                        let callers = [ (directoryVersionGrain home root).GetGrainId(); promotionSet.GetGrainId() ]
+
+                        /// The PromotionSet and every readable DirectoryVersion.
+                        let callers =
+                            promotionSet.GetGrainId()
+                            :: [
+                                for id in hosted do
+                                    if id <> unreadable.DirectoryVersionId then
+                                        (directoryVersionGrain home id).GetGrainId()
+                            ]
 
                         try
                             // Trees that existed before the test, and the PromotionSet, are Orleans grains. The rest stay simulated.
@@ -247,7 +256,20 @@ type FailedDirectoryVersionReadSiloTests() =
 
                             Assert.That(afterFailure.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
                             Assert.That(fixture.CreatedDirectoryVersions, Is.Empty, "No merged DirectoryVersion is saved.")
-                            Assert.That(fixture.Blobs.StoredLength(fixture.ListingPath root), Is.EqualTo Option.None, "No short listing is saved.")
+
+                            // The unreadable directory is below each of these, so a saved listing of one would be short.
+                            for directoryVersion in treeUnder fixture root do
+                                if
+                                    directoryVersion.Directories.Contains unreadable.DirectoryVersionId
+                                    || directoryVersion.DirectoryVersionId = root
+                                then
+                                    let listing = fixture.ListingPath directoryVersion.DirectoryVersionId
+
+                                    Assert.That(
+                                        fixture.Blobs.StoredLength listing,
+                                        Is.EqualTo Option.None,
+                                        $"A short listing of {directoryVersion.RelativePath} is saved."
+                                    )
 
                             storage.BeforeRead <- ignore
                             let! retried = recompute "after-recovery"
