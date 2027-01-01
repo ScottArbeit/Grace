@@ -1134,54 +1134,24 @@ module Review =
                 return Ok(createCandidateActionResult identity "retry" [] [ result.ReturnValue ])
             | Ok _ ->
                 let queueActorProxy = PromotionQueue.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
-                let mutable appliedOperations = [ "PromotionSet.RecomputeStepsIfStale" ]
+                let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
 
-                let! queueExists = queueActorProxy.Exists correlationId
-
-                if not queueExists then
-                    let policyActorProxy = Policy.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
-                    let! policySnapshot = policyActorProxy.GetCurrent correlationId
-
-                    match policySnapshot with
-                    | Option.Some snapshot ->
-                        let snapshotId = string snapshot.PolicySnapshotId
-
-                        if String.IsNullOrWhiteSpace(snapshotId) then
-                            return
-                                Error(
-                                    StatusCodes.Status400BadRequest,
-                                    GraceError.Create "Candidate retry requires queue initialization, but policy snapshot context is unavailable." correlationId
-                                )
-                        else
-                            // The queue handles each CorrelationId once, so Initialize can't share the one Enqueue uses.
-                            let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
-
-                            match!
-                                queueActorProxy.Handle
-                                    (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId))
-                                    initializeMetadata
-                            with
-                            | Error error -> return Error(StatusCodes.Status400BadRequest, error)
-                            | Ok _ ->
-                                appliedOperations <- appliedOperations @ [ "Queue.Initialize" ]
-
-                                match! queueActorProxy.Handle (PromotionQueueCommand.Enqueue promotionSet.PromotionSetId) metadata with
-                                | Ok _ ->
-                                    appliedOperations <- appliedOperations @ [ "Queue.Enqueue" ]
-                                    return Ok(createCandidateActionResult identity "retry" appliedOperations [])
-                                | Error error -> return Error(StatusCodes.Status400BadRequest, error)
-                    | Option.None ->
-                        return
-                            Error(
-                                StatusCodes.Status400BadRequest,
-                                GraceError.Create "Candidate retry requires queue initialization, but no policy snapshot is currently available." correlationId
-                            )
-                else
+                match! queueActorProxy.InitializeForRoute promotionSet.TargetBranchId String.Empty initializeMetadata with
+                | Error error -> return Error(StatusCodes.Status400BadRequest, error)
+                | Ok initialization ->
                     match! queueActorProxy.Handle (PromotionQueueCommand.Enqueue promotionSet.PromotionSetId) metadata with
-                    | Ok _ ->
-                        appliedOperations <- appliedOperations @ [ "Queue.Enqueue" ]
-                        return Ok(createCandidateActionResult identity "retry" appliedOperations [])
                     | Error error -> return Error(StatusCodes.Status400BadRequest, error)
+                    | Ok _ ->
+                        // Only the call that persisted Initialized reports the operation.
+                        let appliedOperations =
+                            [
+                                "PromotionSet.RecomputeStepsIfStale"
+                                if initialization.Properties.ContainsKey(nameof PromotionQueueEventType) then
+                                    "Queue.Initialize"
+                                "Queue.Enqueue"
+                            ]
+
+                        return Ok(createCandidateActionResult identity "retry" appliedOperations [])
         }
 
     /// Implements execute candidate cancel for the server request pipeline.

@@ -11,19 +11,6 @@ open System
 /// Covers queue Promotion Set behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
 type QueuePromotionSetTests() =
-    /// Verifies that queue Initialization Requires Policy Snapshot When Queue Missing.
-    [<Test>]
-    member _.QueueInitializationRequiresPolicySnapshotWhenQueueMissing() =
-        let requiresSnapshot = Grace.Server.Queue.requiresPolicySnapshotForInitialization false ""
-
-        let noRequirementWhenProvided = Grace.Server.Queue.requiresPolicySnapshotForInitialization false "snapshot"
-
-        let noRequirementWhenQueueExists = Grace.Server.Queue.requiresPolicySnapshotForInitialization true ""
-
-        Assert.That(requiresSnapshot, Is.True)
-        Assert.That(noRequirementWhenProvided, Is.False)
-        Assert.That(noRequirementWhenQueueExists, Is.False)
-
     /// Verifies that queue status with no caller-visible PromotionSets matches idle no-work shape.
     [<Test>]
     member _.QueueStatusProjectionHidesPrivateOnlyWorkAsIdleNoWork() =
@@ -58,11 +45,7 @@ type QueuePromotionSetTests() =
 
         let queue =
             { PromotionQueue.Default with
-                PromotionSetIds =
-                    [
-                        hiddenPromotionSetId
-                        visiblePromotionSetId
-                    ]
+                PromotionSetIds = [ hiddenPromotionSetId; visiblePromotionSetId ]
                 RunningPromotionSetId = Some visiblePromotionSetId
                 State = QueueState.Running
                 UpdatedAt = Some updatedAt
@@ -119,14 +102,7 @@ type QueuePromotionSetTests() =
 
         let visibleQueue = { PromotionQueue.Default with PromotionSetIds = [ visiblePromotionSetId ] }
 
-        let mixedQueue =
-            { PromotionQueue.Default with
-                PromotionSetIds =
-                    [
-                        visiblePromotionSetId
-                        hiddenPromotionSetId
-                    ]
-            }
+        let mixedQueue = { PromotionQueue.Default with PromotionSetIds = [ visiblePromotionSetId; hiddenPromotionSetId ] }
 
         let mixedRunningQueue = { PromotionQueue.Default with PromotionSetIds = [ visiblePromotionSetId ]; RunningPromotionSetId = Some hiddenPromotionSetId }
 
