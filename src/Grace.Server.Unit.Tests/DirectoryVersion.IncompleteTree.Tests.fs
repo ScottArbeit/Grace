@@ -1148,6 +1148,62 @@ type IncompleteTreeTests() =
                 Assert.That(blobs.Downloads |> Seq.map fst, Is.EqualTo [| size |])
             })
 
+    /// `/branch/listContents` answers every DirectoryVersion under a Reference, whole and in path order: when it builds the
+    /// listing and again once that listing is saved. The requests show that ForceRecompute rebuilds a saved listing, and
+    /// that without it the saved one is read.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ListContentsAnswersTheWholeTree(forceRecompute: bool) =
+        let fixture = IncompleteTreeFixture()
+        let parameters = listContents fixture
+        parameters.ForceRecompute <- forceRecompute
+
+        /// The DirectoryVersions stored under a root, each before its children.
+        let rec stored directoryVersionId =
+            fixture.StoredEvents directoryVersionId
+            |> List.collect (fun event ->
+                match event with
+                | DirectoryVersionEventType.Created directoryVersion ->
+                    directoryVersion
+                    :: (directoryVersion.Directories |> Seq.toList |> List.collect stored)
+                | _ -> [])
+
+        fixture.Run(fun () ->
+            task {
+                let expected = stored fixture.InputRoot
+
+                Assert.That(
+                    expected
+                    |> List.map (fun directoryVersion -> string directoryVersion.RelativePath),
+                    Is.EqualTo [ string Constants.RootDirectoryPath; "src"; "src/deep" ]
+                )
+
+                let reads = Array.create fixture.InputDirectoryCount "GET"
+                let saves = Array.create fixture.InputDirectoryCount "PUT"
+
+                let expectedRequests =
+                    if forceRecompute then
+                        [ "building", saves; "saved", saves ]
+                    else
+                        [ "building", Array.append reads saves; "saved", [| "GET" |] ]
+
+                for listing, requests in expectedRequests do
+                    fixture.Blobs.Requests.Clear()
+                    let! status, body = fixture.Send Grace.Server.Branch.ListContents parameters
+                    TestContext.Out.WriteLine $"ForceRecompute={forceRecompute}, {listing}: {status}, %A{fixture.Blobs.Requests.ToArray()}"
+                    Assert.That(status, Is.EqualTo 200, body)
+                    let answer = Json.JsonSerializer.Deserialize<GraceReturnValue<DirectoryVersionDto array>>(body, Constants.JsonSerializerOptions)
+
+                    let returned =
+                        answer.ReturnValue
+                        |> Array.map (fun dto -> dto.DirectoryVersion)
+                        |> Array.toList
+
+                    Assert.That(Utilities.serialize returned, Is.EqualTo(Utilities.serialize expected), listing)
+                    Assert.That(fixture.Blobs.Requests, Is.EqualTo requests, listing)
+            })
+
     /// A forced read skips all saved listings and replaces each one, scheduling cleanup again.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ForcedTraversalSkipsEveryListing() =

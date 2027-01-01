@@ -35,8 +35,7 @@
       "routes": [
         { "method": "POST", "path": "/admin/deleteAllFromCosmosDB" },
         { "method": "POST", "path": "/admin/deleteAllRemindersFromCosmosDB" },
-        { "method": "POST", "path": "/approval/request/_seedGenerated" },
-        { "method": "POST", "path": "/policy/_seedSnapshot" }
+        { "method": "POST", "path": "/approval/request/_seedGenerated" }
       ]
     },
     {
@@ -117,8 +116,6 @@
         { "method": "GET", "path": "/artifact/%O/download-uri" },
         { "method": "POST", "path": "/artifact/create" },
         { "method": "POST", "path": "/directory/getZipFile" },
-        { "method": "POST", "path": "/policy/acknowledge" },
-        { "method": "POST", "path": "/policy/current" },
         { "method": "POST", "path": "/promotion-set/%O/resolve-conflicts" },
         { "method": "POST", "path": "/promotion-set/apply" },
         { "method": "POST", "path": "/promotion-set/create" },

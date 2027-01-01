@@ -23,7 +23,7 @@ pub struct BranchDto {
     #[serde(rename = "ParentBranchId", skip_serializing_if = "Option::is_none")]
     pub parent_branch_id: Option<uuid::Uuid>,
     #[serde(rename = "BasedOn", skip_serializing_if = "Option::is_none")]
-    pub based_on: Option<uuid::Uuid>,
+    pub based_on: Option<Box<models::ReferenceApiDto>>,
     #[serde(rename = "RepositoryId", skip_serializing_if = "Option::is_none")]
     pub repository_id: Option<uuid::Uuid>,
     #[serde(rename = "UserId", skip_serializing_if = "Option::is_none")]
@@ -38,20 +38,22 @@ pub struct BranchDto {
     pub save_enabled: Option<bool>,
     #[serde(rename = "TagEnabled", skip_serializing_if = "Option::is_none")]
     pub tag_enabled: Option<bool>,
+    #[serde(rename = "LatestReference", skip_serializing_if = "Option::is_none")]
+    pub latest_reference: Option<Box<models::ReferenceApiDto>>,
     #[serde(rename = "LatestPromotion", skip_serializing_if = "Option::is_none")]
-    pub latest_promotion: Option<uuid::Uuid>,
+    pub latest_promotion: Option<Box<models::TypedReferenceApiDto>>,
     #[serde(rename = "LatestCommit", skip_serializing_if = "Option::is_none")]
-    pub latest_commit: Option<uuid::Uuid>,
+    pub latest_commit: Option<Box<models::TypedReferenceApiDto>>,
     #[serde(rename = "LatestCheckpoint", skip_serializing_if = "Option::is_none")]
-    pub latest_checkpoint: Option<uuid::Uuid>,
+    pub latest_checkpoint: Option<Box<models::TypedReferenceApiDto>>,
     #[serde(rename = "LatestSave", skip_serializing_if = "Option::is_none")]
-    pub latest_save: Option<uuid::Uuid>,
+    pub latest_save: Option<Box<models::TypedReferenceApiDto>>,
     #[serde(rename = "CreatedAt", skip_serializing_if = "Option::is_none")]
     pub created_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "UpdatedAt", skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<Box<models::BranchDtoUpdatedAt>>,
-    #[serde(rename = "DeletedAt", skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<Box<models::BranchDtoUpdatedAt>>,
+    #[serde(rename = "UpdatedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "DeletedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
 }
 
 impl BranchDto {
@@ -70,6 +72,7 @@ impl BranchDto {
             checkpoint_enabled: None,
             save_enabled: None,
             tag_enabled: None,
+            latest_reference: None,
             latest_promotion: None,
             latest_commit: None,
             latest_checkpoint: None,

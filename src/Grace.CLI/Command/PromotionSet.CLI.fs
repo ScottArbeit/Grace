@@ -1401,14 +1401,6 @@ module PromotionSetCommand =
         applyCommand.Action <- new ApplyPromotionSet()
         promotionSetCommand.Subcommands.Add(applyCommand)
 
-        let requestApprovalCommand =
-            new Command("request-approval", Description = "Request approval for a promotion set.")
-            |> addOption Options.promotionSetId
-            |> addCommonOptions
-
-        requestApprovalCommand.Action <- new ApplyPromotionSet()
-        promotionSetCommand.Subcommands.Add(requestApprovalCommand)
-
         let deleteCommand =
             new Command("delete", Description = "Logically delete a promotion set.")
             |> addOption Options.promotionSetId

@@ -447,7 +447,7 @@ type PromotionSetRouteIntegrationTests() =
             apply.CorrelationId <- generateCorrelationId ()
             use! firstResponse = PromotionSetIntegrationHelpers.postAsync "/promotion-set/apply" (createJsonContent apply)
             let! firstBody = firstResponse.Content.ReadAsStringAsync()
-            let firstError = (deserialize<GraceError> firstBody).Error
+            let firstError = deserialize<GraceError> firstBody
 
             // Whatever the first Apply answers, it must not promote.
             Assert.That(firstResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), firstBody)
@@ -457,7 +457,7 @@ type PromotionSetRouteIntegrationTests() =
             Assert.That(afterFirst.LatestPromotion.ReferenceId, Is.EqualTo(before.LatestPromotion.ReferenceId), firstBody)
 
             Assert.That(
-                firstError,
+                firstError.Error,
                 Is.EqualTo("Approval is required before apply can continue."),
                 $"The first Apply must save an ApprovalRequest and ask for approval. {firstBody}"
             )
@@ -483,7 +483,12 @@ type PromotionSetRouteIntegrationTests() =
                 }
 
             let requestId = $"{Grace.Server.ApprovalStore.buildGeneratedApprovalRequestId expected}"
-            Assert.That(firstBody, Does.Contain(requestId), "Apply must name the saved ApprovalRequest.")
+            let value = firstError.Properties["ApprovalSummary"] :?> JsonElement
+            Assert.That(value.ValueKind, Is.EqualTo(JsonValueKind.Object))
+            let summary = deserialize<Webhooks.PromotionSetApprovalSummary>(value.GetRawText())
+            Assert.That(summary.State, Is.EqualTo(Webhooks.PromotionSetApprovalState.Pending))
+            Assert.That(summary.ApprovalRequestId, Is.EqualTo(Some(Guid.Parse requestId)))
+            Assert.That(summary.RequiredResponder, Is.EqualTo(Some create.RequiredResponder))
 
             /// Posts one ApprovalRequest route as Alice and requires success.
             let postAsAlice (route: string) parameters =

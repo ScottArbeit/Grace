@@ -14136,6 +14136,38 @@ module WatchTests =
             TestContext.Out.WriteLine(detail)
             Assert.That(detail, Does.Contain("pages[id]%20copy")))
 
+    /// Checks that a stopped replay prints brackets and percent signs from the exception as they were written.
+    [<Test>]
+    let ``replay failure prints brackets and percent signs literally`` () =
+        let output =
+            captureAnsiConsoleOutput (fun () ->
+                AnsiConsole.Profile.Width <- 1024
+
+                Watch.reportReplayFailure CancellationToken.None (Services.logToAnsiConsole Colors.Error) (IOException("Cannot read [id]/my%20file")))
+
+        TestContext.Out.WriteLine(output)
+        Assert.That(output, Does.Contain("the failing event: Cannot read [id]/my%20file."))
+
+    /// Checks both ways a SignalR refresh can fail, a returned GraceError and a thrown exception, without opening a connection.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``SignalR refresh failure prints brackets and percent signs literally`` throws =
+        let refresh () =
+            if throws then
+                raise (IOException("Cannot read [id]/my%20file"))
+            else
+                Task.FromResult(Error(GraceError.Create "Cannot read [id]/my%20file" "signalr-literal-test"))
+
+        let output =
+            captureAnsiConsoleOutput (fun () ->
+                AnsiConsole.Profile.Width <- 1024
+
+                Watch.refreshSignalRSubscriptionsForActiveConnectionForWatchTests refresh
+                |> should equal false)
+
+        TestContext.Out.WriteLine(output)
+        Assert.That(output, Does.Contain("Cannot read [id]/my%20file"))
+
     /// Verifies that renamed directory enumeration failure keeps old path trigger for retry.
     [<Test>]
     let ``renamed directory enumeration failure keeps old path trigger for retry`` () =

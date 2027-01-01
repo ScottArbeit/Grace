@@ -433,7 +433,6 @@ module Maintenance =
                                 progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure directory versions are uploaded to Grace Server.[/]", autoStart = false)
 
                             // Read the existing Grace status file.
-                            t0.Increment(0.0)
                             let! previousGraceStatus = operations.ReadStatus()
                             t0.Increment(100.0)
 

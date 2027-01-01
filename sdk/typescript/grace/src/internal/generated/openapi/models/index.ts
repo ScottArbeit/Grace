@@ -35,7 +35,6 @@ export * from './BranchContentsMissingDirectoryVersionDirectoryVersion.js';
 export * from './BranchContentsReturnValue.js';
 export * from './BranchContentsReturnValueReturnValueInner.js';
 export * from './BranchDto.js';
-export * from './BranchDtoUpdatedAt.js';
 export * from './BranchHashQueryParameters.js';
 export * from './BranchLookupResponsePropertiesValue.js';
 export * from './BranchParameters.js';
