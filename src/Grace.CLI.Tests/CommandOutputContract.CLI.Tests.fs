@@ -520,7 +520,8 @@ module CommandOutputContractRegistryTests =
         Assert.That(result.GetProperty("title").GetString(), Is.EqualTo("DiffDto"))
         Assert.That(result.GetProperty("properties").GetProperty("HasDifferences").GetProperty("type").GetString(), Is.EqualTo("boolean"))
 
-        let diff = { Grace.Types.Diff.DiffDto.Default with HasDifferences = true }
+        let change = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "removed.txt"
+        let diff = { Grace.Types.Diff.DiffDto.Default with HasDifferences = true; Differences = ResizeArray [ change ] }
         let success = GraceReturnValue.Create diff "diff-success"
         let successCode, output = captureStdout (fun () -> Common.renderOutput parsed (Ok success))
         Assert.That(successCode, Is.Zero, output)
@@ -547,9 +548,25 @@ module CommandOutputContractRegistryTests =
         for envelope in [ examples[0].GetProperty("Document"); document.RootElement ] do
             let payload = envelope.GetProperty("ReturnValue")
             fields payload |> should equal (fields properties)
-            payload.GetProperty("HasDifferences").GetBoolean() |> ignore
-            payload.GetProperty("Differences").GetArrayLength() |> ignore
+            Assert.That(payload.GetProperty("HasDifferences").GetBoolean(), Is.True)
+            let differences = payload.GetProperty("Differences")
+            Assert.That(differences.GetArrayLength(), Is.Positive, $"Expected a file change for diff {verb}.")
+            let item = differences[0]
+            let itemSchema = properties.GetProperty("Differences").GetProperty("items").GetProperty("properties")
+            fields item |> should equal (fields itemSchema)
+            Assert.That(item.GetProperty("RelativePath").GetString(), Is.Not.Empty)
+
+            for name in [ "DifferenceType"; "FileSystemEntryType" ] do
+                let allowed =
+                    itemSchema.GetProperty(name).GetProperty("enum").EnumerateArray()
+                    |> Seq.map _.GetString()
+
+                Assert.That(allowed, Does.Contain(item.GetProperty(name).GetString()))
+
             payload.GetProperty("FileDiffs").GetArrayLength() |> ignore
+
+        let removed = document.RootElement.GetProperty("ReturnValue").GetProperty("Differences")[0]
+        Assert.That(removed.GetProperty("RelativePath").GetString(), Is.EqualTo(change.RelativePath))
 
         Assert.That(examples[1].GetProperty("Document").GetProperty("Error").GetString(), Is.Not.Empty)
 

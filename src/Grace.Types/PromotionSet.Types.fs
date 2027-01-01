@@ -139,6 +139,10 @@ module PromotionSet =
             Accepted: bool option
             [<Id(8u)>]
             Analysis: ConflictAnalysis option
+            [<Id(9u)>]
+            AccumulatedPath: RelativePath option
+            [<Id(10u)>]
+            IncomingPath: RelativePath option
         }
 
     /// AvailableCount describes the source inventory. ReturnedCount describes this page.
@@ -173,6 +177,12 @@ module PromotionSet =
             Entries: ConflictEntry list
         }
 
+    /// Selects an existing version without changing its object key.
+    [<RequireQualifiedAccess; GenerateSerializer>]
+    type ConflictVersion =
+        | Accumulated
+        | Incoming
+
     /// Represents the conflict resolution decision contract.
     [<GenerateSerializer>]
     type ConflictResolutionDecision =
@@ -183,6 +193,8 @@ module PromotionSet =
             Accepted: bool
             [<Id(2u)>]
             OverrideContentArtifactId: ArtifactId option
+            [<Id(3u)>]
+            SelectedVersion: System.Text.Json.Serialization.Skippable<ConflictVersion>
         }
 
     // PromotionPointer, PromotionSetStep and PromotionSetDto use Grace's Orleans JSON fallback.
@@ -362,6 +374,7 @@ module PromotionSet =
         | ModelResolutionFailed of stepId: PromotionSetStepId
         | ModelResolutionReturnedNoContent of stepId: PromotionSetStepId
         | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
+        | StoredVersionRequired of stepId: PromotionSetStepId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetBlockedReason>()
@@ -377,6 +390,7 @@ module PromotionSet =
             | ModelResolutionFailed stepId -> $"Model resolution failed at step {stepId}."
             | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
             | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
+            | StoredVersionRequired stepId -> $"Choose an existing Accumulated or Incoming version for each conflicting path at step {stepId}."
 
     /// Represents promotion set event type.
     [<KnownType("GetKnownTypes")>]

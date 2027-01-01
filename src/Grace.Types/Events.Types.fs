@@ -13,12 +13,7 @@ module Events =
     /// size limit, so it stays in actor storage.
     [<RequireQualifiedAccess>]
     type DirectoryVersionCreatedNotification =
-        {
-            DirectoryVersionId: DirectoryVersionId
-            OwnerId: OwnerId
-            OrganizationId: OrganizationId
-            RepositoryId: RepositoryId
-        }
+        { DirectoryVersionId: DirectoryVersionId; OwnerId: OwnerId; OrganizationId: OrganizationId; RepositoryId: RepositoryId }
 
     /// The DirectoryVersion event types as Service Bus messages carry them. Only Created differs from
     /// DirectoryVersion.DirectoryVersionEventType, which is what actor storage holds.
@@ -72,7 +67,6 @@ module Events =
         | ReferenceEvent of Reference.ReferenceEvent
         | RepositoryEvent of Repository.RepositoryEvent
         | WorkItemEvent of WorkItem.WorkItemEvent
-        | PolicyEvent of Policy.PolicyEvent
         | ReviewEvent of Review.ReviewEvent
         | QueueEvent of Queue.PromotionQueueEvent
         | PromotionSetEvent of PromotionSet.PromotionSetEvent
@@ -95,7 +89,6 @@ module Events =
             | ReferenceEvent e -> serialize e
             | RepositoryEvent e -> serialize e
             | WorkItemEvent e -> serialize e
-            | PolicyEvent e -> serialize e
             | ReviewEvent e -> serialize e
             | QueueEvent e -> serialize e
             | PromotionSetEvent e -> serialize e

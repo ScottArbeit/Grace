@@ -1706,21 +1706,6 @@ module Application =
                             ]
                     ]
                 subRoute
-                    "/policy"
-                    [
-                        POST
-                            [
-                                route "/current" Policy.GetCurrent
-                                |> addMetadata typeof<Policy.GetPolicyParameters>
-
-                                route "/acknowledge" Policy.Acknowledge
-                                |> addMetadata typeof<Policy.AcknowledgePolicyParameters>
-
-                                route "/_seedSnapshot" Policy.SeedSnapshot
-                                |> addMetadata typeof<Policy.SeedPolicySnapshotParameters>
-                            ]
-                    ]
-                subRoute
                     "/review"
                     [
                         POST
@@ -2372,6 +2357,7 @@ module Application =
                 .AddHostedService<ReminderService>()
                 .AddHostedService<Notification.Subscriber.GraceEventSubscriptionService>()
                 .AddSingleton<WebhookDispatch.IOutboundWebhookTransport, WebhookDispatch.HttpOutboundWebhookTransport>()
+                .AddSingleton<WebhookDispatch.RetryTopicConnection>()
                 .AddHostedService<WebhookRetryHostedService>()
                 .AddOrleans(fun siloBuilder ->
                     siloBuilder.Services.AddSerializer(fun serializerBuilder -> serializerBuilder.AddNodaTimeSerializers() |> ignore)

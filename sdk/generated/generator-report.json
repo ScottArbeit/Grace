@@ -2,23 +2,12 @@
   "schemaVersion": 1,
   "generatedBy": "grace-sdk-harness",
   "generatorVersion": "0.1.0",
-  "generatorPinned": true,
   "generatedClientBoundary": "internal-behind-facades",
   "sourceProjection": "src/OpenAPI/Grace.OpenAPI.3.1.2.yaml",
-  "sourceProjectionSha256": "ed7393f1d0179e47fd401a8a20cc7d95dda46a0e0e73f7bfb3bb183f0b6cf266",
+  "sourceProjectionSha256": "821ac9e8e0700f9a24846e86934a96d573feeb15702574ba684c309ecc3d7b97",
   "openApiVersion": "3.1.2",
   "apiContractVersion": "2023-10-01",
   "pathCount": 134,
-  "toolVersionDiagnostics": "console-only",
-  "toolVersionCommands": [
-    "pwsh",
-    "dotnet",
-    "node",
-    "npm",
-    "python",
-    "cargo",
-    "rustc"
-  ],
   "generatedFiles": [
     {
       "path": "sdk/typescript/grace/src/internal/generated/grace-raw-client-metadata.ts",
@@ -35,10 +24,6 @@
     {
       "path": "sdk/rust/grace-sdk/src/generated.rs",
       "kind": "rust-generated-metadata"
-    },
-    {
-      "path": "sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs",
-      "kind": "dotnet-generated-metadata"
     }
   ],
   "generatedClients": [
@@ -51,6 +36,8 @@
       "generatorOptions": [
         "-g",
         "typescript-fetch",
+        "--openapi-normalizer",
+        "KEEP_ONLY_FIRST_TAG_IN_OPERATION=true",
         "--global-property",
         "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
         "--additional-properties",
@@ -76,6 +63,8 @@
       "generatorOptions": [
         "-g",
         "python",
+        "--openapi-normalizer",
+        "KEEP_ONLY_FIRST_TAG_IN_OPERATION=true",
         "--global-property",
         "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
         "--additional-properties",
@@ -105,6 +94,8 @@
       "generatorOptions": [
         "-g",
         "rust",
+        "--openapi-normalizer",
+        "KEEP_ONLY_FIRST_TAG_IN_OPERATION=true",
         "--global-property",
         "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
         "--additional-properties",
@@ -120,6 +111,7 @@
         "src/lib.rs"
       ],
       "projectionTransforms": [
+        "BranchLookupResponseProperties: express string, boolean and null as oneOf",
         "TypedReferenceApiDto.oneOf: ReferenceDefaultSentinel before ReferenceApiDto"
       ]
     }

@@ -39,22 +39,22 @@ module PromotionSetCommandTests =
             |]
 
     /// Runs the supplied action with ids and silent applied.
-    let private withIdsAndSilent (args: string array) =
-        args
-        |> Array.append [| "--output"; "Silent" |]
-        |> withIds
+    let private withIdsAndSilent (args: string array) = args |> Array.append [| "--output"; "Silent" |] |> withIds
 
     /// Verifies that promotion set create rejects invalid promotion set id.
     [<Test>]
     let ``promotion-set create rejects invalid promotion set id`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "create"
-                                    "--promotion-set"
-                                    "not-a-guid"
-                                    "--target-branch-id"
-                                    (Guid.NewGuid().ToString()) |]
+                withIdsAndSilent
+                    [|
+                        "promotion-set"
+                        "create"
+                        "--promotion-set"
+                        "not-a-guid"
+                        "--target-branch-id"
+                        (Guid.NewGuid().ToString())
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -63,13 +63,7 @@ module PromotionSetCommandTests =
     /// Verifies that promotion set create rejects invalid target branch id.
     [<Test>]
     let ``promotion-set create rejects invalid target branch id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "create"
-                                    "--target-branch-id"
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "promotion-set"; "create"; "--target-branch-id"; "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -77,13 +71,7 @@ module PromotionSetCommandTests =
     /// Verifies that promotion set get rejects invalid promotion set id.
     [<Test>]
     let ``promotion-set get rejects invalid promotion set id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "get"
-                                    "--promotion-set"
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "promotion-set"; "get"; "--promotion-set"; "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -91,13 +79,7 @@ module PromotionSetCommandTests =
     /// Verifies that promotion set get events rejects invalid promotion set id.
     [<Test>]
     let ``promotion-set get-events rejects invalid promotion set id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "get-events"
-                                    "--promotion-set"
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "promotion-set"; "get-events"; "--promotion-set"; "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -107,12 +89,15 @@ module PromotionSetCommandTests =
     let ``promotion-set update-input-promotions rejects invalid promotion set id`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "update-input-promotions"
-                                    "--promotion-set"
-                                    "not-a-guid"
-                                    "--promotion-pointers-file"
-                                    "pointers.json" |]
+                withIdsAndSilent
+                    [|
+                        "promotion-set"
+                        "update-input-promotions"
+                        "--promotion-set"
+                        "not-a-guid"
+                        "--promotion-pointers-file"
+                        "pointers.json"
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -125,12 +110,15 @@ module PromotionSetCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "update-input-promotions"
-                                    "--promotion-set"
-                                    (Guid.NewGuid().ToString())
-                                    "--promotion-pointers-file"
-                                    missingFile |]
+                withIdsAndSilent
+                    [|
+                        "promotion-set"
+                        "update-input-promotions"
+                        "--promotion-set"
+                        (Guid.NewGuid().ToString())
+                        "--promotion-pointers-file"
+                        missingFile
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -146,29 +134,27 @@ module PromotionSetCommandTests =
 
             let parseResult =
                 GraceCommand.fullRootCommand.Value.Parse(
-                    withIdsAndSilent [| "promotion-set"
-                                        "update-input-promotions"
-                                        "--promotion-set"
-                                        (Guid.NewGuid().ToString())
-                                        "--promotion-pointers-file"
-                                        tempFile |]
+                    withIdsAndSilent
+                        [|
+                            "promotion-set"
+                            "update-input-promotions"
+                            "--promotion-set"
+                            (Guid.NewGuid().ToString())
+                            "--promotion-pointers-file"
+                            tempFile
+                        |]
                 )
 
             let exitCode = parseResult.Invoke()
             exitCode |> should equal -1
         finally
-            if File.Exists tempFile then File.Delete tempFile
+            if File.Exists tempFile then
+                File.Delete tempFile
 
     /// Verifies that promotion set recompute rejects invalid promotion set id.
     [<Test>]
     let ``promotion-set recompute rejects invalid promotion set id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "recompute"
-                                    "--promotion-set"
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "promotion-set"; "recompute"; "--promotion-set"; "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -176,13 +162,7 @@ module PromotionSetCommandTests =
     /// Verifies that promotion set apply rejects invalid promotion set id.
     [<Test>]
     let ``promotion-set apply rejects invalid promotion set id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "apply"
-                                    "--promotion-set"
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "promotion-set"; "apply"; "--promotion-set"; "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -190,13 +170,7 @@ module PromotionSetCommandTests =
     /// Verifies that promotion set delete rejects invalid promotion set id.
     [<Test>]
     let ``promotion-set delete rejects invalid promotion set id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "delete"
-                                    "--promotion-set"
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "promotion-set"; "delete"; "--promotion-set"; "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -204,14 +178,7 @@ module PromotionSetCommandTests =
     /// Verifies that promotion set conflicts show rejects invalid promotion set id.
     [<Test>]
     let ``promotion-set conflicts show rejects invalid promotion set id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "conflicts"
-                                    "show"
-                                    "--promotion-set"
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "promotion-set"; "conflicts"; "show"; "--promotion-set"; "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -226,23 +193,27 @@ module PromotionSetCommandTests =
 
             let parseResult =
                 GraceCommand.fullRootCommand.Value.Parse(
-                    withIdsAndSilent [| "promotion-set"
-                                        "conflicts"
-                                        "resolve"
-                                        "--promotion-set"
-                                        (Guid.NewGuid().ToString())
-                                        "--step"
-                                        "not-a-guid"
-                                        "--blocked-correlation-id"
-                                        "blocked"
-                                        "--decisions-file"
-                                        tempFile |]
+                    withIdsAndSilent
+                        [|
+                            "promotion-set"
+                            "conflicts"
+                            "resolve"
+                            "--promotion-set"
+                            (Guid.NewGuid().ToString())
+                            "--step"
+                            "not-a-guid"
+                            "--blocked-correlation-id"
+                            "blocked"
+                            "--decisions-file"
+                            tempFile
+                        |]
                 )
 
             let exitCode = parseResult.Invoke()
             exitCode |> should equal -1
         finally
-            if File.Exists tempFile then File.Delete tempFile
+            if File.Exists tempFile then
+                File.Delete tempFile
 
     /// Verifies that promotion set conflicts resolve rejects missing decisions file.
     [<Test>]
@@ -251,17 +222,20 @@ module PromotionSetCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "promotion-set"
-                                    "conflicts"
-                                    "resolve"
-                                    "--promotion-set"
-                                    (Guid.NewGuid().ToString())
-                                    "--step"
-                                    (Guid.NewGuid().ToString())
-                                    "--blocked-correlation-id"
-                                    "blocked"
-                                    "--decisions-file"
-                                    missingFile |]
+                withIdsAndSilent
+                    [|
+                        "promotion-set"
+                        "conflicts"
+                        "resolve"
+                        "--promotion-set"
+                        (Guid.NewGuid().ToString())
+                        "--step"
+                        (Guid.NewGuid().ToString())
+                        "--blocked-correlation-id"
+                        "blocked"
+                        "--decisions-file"
+                        missingFile
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -277,23 +251,27 @@ module PromotionSetCommandTests =
 
             let parseResult =
                 GraceCommand.fullRootCommand.Value.Parse(
-                    withIdsAndSilent [| "promotion-set"
-                                        "conflicts"
-                                        "resolve"
-                                        "--promotion-set"
-                                        (Guid.NewGuid().ToString())
-                                        "--step"
-                                        (Guid.NewGuid().ToString())
-                                        "--blocked-correlation-id"
-                                        "blocked"
-                                        "--decisions-file"
-                                        tempFile |]
+                    withIdsAndSilent
+                        [|
+                            "promotion-set"
+                            "conflicts"
+                            "resolve"
+                            "--promotion-set"
+                            (Guid.NewGuid().ToString())
+                            "--step"
+                            (Guid.NewGuid().ToString())
+                            "--blocked-correlation-id"
+                            "blocked"
+                            "--decisions-file"
+                            tempFile
+                        |]
                 )
 
             let exitCode = parseResult.Invoke()
             exitCode |> should equal -1
         finally
-            if File.Exists tempFile then File.Delete tempFile
+            if File.Exists tempFile then
+                File.Delete tempFile
 
     /// Runs the action in a temporary connected working directory with the supplied current Branch.
     let private withCurrentBranch (branchId: BranchId) (action: unit -> unit) =
@@ -343,25 +321,11 @@ module PromotionSetCommandTests =
             Task.FromResult(Ok(GraceReturnValue.Create { PromotionSetDto.Default with PromotionSetId = Guid.Parse parameters.PromotionSetId } "corr"))
 
         let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                Array.append
-                    [|
-                        "promotion-set"
-                        "list"
-                        "--output"
-                        "Silent"
-                        "--correlation-id"
-                        "corr"
-                    |]
-                    args
-            )
+            GraceCommand.fullRootCommand.Value.Parse(Array.append [| "promotion-set"; "list"; "--output"; "Silent"; "--correlation-id"; "corr" |] args)
 
         parseResult.Errors.Count |> should equal 0
 
-        let result =
-            (PromotionSetCommand.listPromotionSetsWith getBranch getQueueStatus getPromotionSet parseResult)
-                .GetAwaiter()
-                .GetResult()
+        let result = (PromotionSetCommand.listPromotionSetsWith getBranch getQueueStatus getPromotionSet parseResult).GetAwaiter().GetResult()
 
         result, List.ofSeq queueRequests, List.ofSeq branchLookups
 
@@ -369,8 +333,7 @@ module PromotionSetCommandTests =
     let private assertBranchRequired (args: string array) =
         match runList args with
         | Error error, [], [] ->
-            error.Error
-            |> should contain "A Branch is required"
+            error.Error |> should contain "A Branch is required"
 
             error.Error |> should contain "--branch"
         | result -> Assert.Fail($"Expected a request for --branch before any service call, but got {result}.")
@@ -381,24 +344,14 @@ module PromotionSetCommandTests =
         let currentBranchId = Guid.NewGuid()
 
         withCurrentBranch currentBranchId (fun () ->
-            for repository in
-                [
-                    [||]
-                    [|
-                        "--repository-id"
-                        string repositoryId
-                    |]
-                ] do
+            for repository in [ [||]; [| "--repository-id"; string repositoryId |] ] do
                 match runList repository, runList (Array.append repository [| "--branch"; string currentBranchId |]) with
                 | (Ok omitted, [ omittedRequest ], []), (Ok explicitBranch, [ explicitRequest ], []) ->
-                    omittedRequest.TargetBranchId
-                    |> should equal (string currentBranchId)
+                    omittedRequest.TargetBranchId |> should equal (string currentBranchId)
 
-                    omittedRequest.RepositoryId
-                    |> should equal (string repositoryId)
+                    omittedRequest.RepositoryId |> should equal (string repositoryId)
 
-                    serialize omittedRequest
-                    |> should equal (serialize explicitRequest)
+                    serialize omittedRequest |> should equal (serialize explicitRequest)
 
                     serialize omitted.ReturnValue
                     |> should equal (serialize explicitBranch.ReturnValue)
@@ -411,45 +364,29 @@ module PromotionSetCommandTests =
             let otherRepositoryId = string (Guid.NewGuid())
             let explicitBranchId = string (Guid.NewGuid())
 
-            match
-                runList [| "--repository-id"
-                           otherRepositoryId
-                           "--branch"
-                           explicitBranchId |]
-                with
+            match runList [| "--repository-id"; otherRepositoryId; "--branch"; explicitBranchId |] with
             | Ok _, [ request ], [] ->
-                request.TargetBranchId
-                |> should equal explicitBranchId
+                request.TargetBranchId |> should equal explicitBranchId
 
-                request.RepositoryId
-                |> should equal otherRepositoryId
+                request.RepositoryId |> should equal otherRepositoryId
             | result -> Assert.Fail($"Expected the explicit Branch ID to be used without a lookup, but got {result}.")
 
-            match
-                runList [| "--repository-id"
-                           otherRepositoryId
-                           "--branch"
-                           "release" |]
-                with
+            match runList [| "--repository-id"; otherRepositoryId; "--branch"; "release" |] with
             | Ok _, [ request ], [ lookup ] ->
                 lookup.BranchName |> should equal "release"
 
-                lookup.RepositoryId
-                |> should equal otherRepositoryId
+                lookup.RepositoryId |> should equal otherRepositoryId
 
-                request.TargetBranchId
-                |> should equal "11111111-1111-1111-1111-111111111111"
+                request.TargetBranchId |> should equal "11111111-1111-1111-1111-111111111111"
             | result -> Assert.Fail($"Expected the Branch name to be looked up, but got {result}."))
 
     /// The current Branch belongs only to the current RepositoryId, and a name alone can't show that the ID matches.
     [<Test>]
     let ``promotion-set list requires a Branch when the Repository is not known to be current`` () =
         withCurrentBranch (Guid.NewGuid()) (fun () ->
-            assertBranchRequired [| "--repository-id"
-                                    string (Guid.NewGuid()) |]
+            assertBranchRequired [| "--repository-id"; string (Guid.NewGuid()) |]
 
-            assertBranchRequired [| "--repository-name"
-                                    "other-repository" |])
+            assertBranchRequired [| "--repository-name"; "other-repository" |])
 
     /// A connected working directory without a Branch has no default to use.
     [<Test>]
@@ -458,22 +395,11 @@ module PromotionSetCommandTests =
     /// The help must say what happens when --branch is omitted.
     [<Test>]
     let ``promotion-set list help documents the current Branch default`` () =
-        let command =
-            GraceCommand
-                .fullRootCommand
-                .Value
-                .Parse(
-                    [| "promotion-set"; "list" |]
-                )
-                .CommandResult
-                .Command
+        let command = GraceCommand.fullRootCommand.Value.Parse([| "promotion-set"; "list" |]).CommandResult.Command
 
-        let branchOption =
-            command.Options
-            |> Seq.find (fun option -> option.Name = "--branch")
+        let branchOption = command.Options |> Seq.find (fun option -> option.Name = "--branch")
 
-        branchOption.Description
-        |> should contain "[default: current branch]"
+        branchOption.Description |> should contain "[default: current branch]"
 
     /// Sets ansi console output needed by the conflicts show scenarios.
     let private setAnsiConsoleOutput (writer: TextWriter) =
@@ -482,10 +408,19 @@ module PromotionSetCommandTests =
         AnsiConsole.Console <- AnsiConsole.Create(settings)
 
     /// Runs conflicts show against a supplied PromotionSet and returns exit code, output, and artifact lookup count.
-    let private runConflictsShow (outputFormat: string) (promotionSet: PromotionSetDto) =
+    /// `stepsOutOfDate` is the server's answer. The SDK delivers it as a JsonElement.
+    let private runConflictsShowWith (stepsOutOfDate: bool option) (outputFormat: string) (promotionSet: PromotionSetDto) =
         let mutable artifactLookups = 0
 
-        let getPromotionSet _ _ _ = Task.FromResult(Ok(GraceReturnValue.Create promotionSet "corr"))
+        let getPromotionSet _ _ _ =
+            let response = GraceReturnValue.Create promotionSet "corr"
+
+            stepsOutOfDate
+            |> Option.iter (fun value ->
+                response.enhance ("StepsOutOfDate", JsonSerializer.SerializeToElement value)
+                |> ignore)
+
+            Task.FromResult(Ok response)
 
         let getArtifactDownloadUri _ (artifactId: ArtifactId) =
             artifactLookups <- artifactLookups + 1
@@ -496,13 +431,16 @@ module PromotionSetCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "promotion-set"
-                           "conflicts"
-                           "show"
-                           "--promotion-set"
-                           promotionSet.PromotionSetId.ToString()
-                           "--output"
-                           outputFormat |]
+                withIds
+                    [|
+                        "promotion-set"
+                        "conflicts"
+                        "show"
+                        "--promotion-set"
+                        promotionSet.PromotionSetId.ToString()
+                        "--output"
+                        outputFormat
+                    |]
             )
 
         use writer = new StringWriter()
@@ -514,15 +452,15 @@ module PromotionSetCommandTests =
             // Keep identifiers on one line so table cells can be matched.
             AnsiConsole.Console.Profile.Width <- 400
 
-            let exitCode =
-                (PromotionSetCommand.showConflictsWith getPromotionSet getArtifactDownloadUri parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            let exitCode = (PromotionSetCommand.showConflictsWith getPromotionSet getArtifactDownloadUri parseResult).GetAwaiter().GetResult()
 
             exitCode, writer.ToString(), artifactLookups
         finally
             Console.SetOut(originalOut)
             setAnsiConsoleOutput originalOut
+
+    /// Runs conflicts show for a PromotionSet whose steps are current.
+    let private runConflictsShow = runConflictsShowWith (Some false)
 
     /// A continuation must use the first block even when the step and computation counter repeat.
     [<Test>]
@@ -540,6 +478,8 @@ module PromotionSetCommandTests =
                     Kind = "modify/modify"
                     IsBinary = Some true
                     BaseSha256 = Option.None
+                    AccumulatedPath = Some "src/b.fs"
+                    IncomingPath = if request.Offset = 0 then Some "Src/b.fs" else Option.None
                     AccumulatedSha256 = Option.None
                     IncomingSha256 = Option.None
                     Proposed = Option.None
@@ -567,20 +507,23 @@ module PromotionSetCommandTests =
             Task.FromResult(
                 Ok(
                     (GraceReturnValue.Create dto "corr")
-                        .enhance ("ConflictInspection", JsonSerializer.SerializeToElement(page, Grace.Shared.Constants.JsonSerializerOptions))
+                        .enhance("ConflictInspection", JsonSerializer.SerializeToElement(page, Grace.Shared.Constants.JsonSerializerOptions))
                 )
             )
 
         let parsed =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "promotion-set"
-                           "conflicts"
-                           "show"
-                           "--promotion-set"
-                           string id
-                           "--all"
-                           "--output"
-                           "Json" |]
+                withIds
+                    [|
+                        "promotion-set"
+                        "conflicts"
+                        "show"
+                        "--promotion-set"
+                        string id
+                        "--all"
+                        "--output"
+                        "Json"
+                    |]
             )
 
         use writer = new StringWriter()
@@ -600,13 +543,37 @@ module PromotionSetCommandTests =
             Assert.That(calls[1].BlockedCorrelationId, Is.EqualTo "blocked")
             use json = JsonDocument.Parse(writer.ToString())
 
-            let page =
-                json
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("ConflictInspection")
+            let page = json.RootElement.GetProperty("ReturnValue").GetProperty("ConflictInspection")
 
             Assert.That(page.GetProperty("Entries").GetArrayLength(), Is.EqualTo 2)
+            let first = page.GetProperty("Entries")[0]
+            Assert.That(first.GetProperty("AccumulatedPath").GetString(), Is.EqualTo "src/b.fs")
+            Assert.That(first.GetProperty("IncomingPath").GetString(), Is.EqualTo "Src/b.fs")
+
+            let textRequest =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    withIds
+                        [|
+                            "promotion-set"
+                            "conflicts"
+                            "show"
+                            "--promotion-set"
+                            string id
+                            "--all"
+                        |]
+                )
+
+            writer.GetStringBuilder().Clear() |> ignore
+
+            let textCode =
+                PromotionSetCommand.showConflictsWith read (fun _ _ -> failwith "unexpected Artifact lookup") textRequest
+                |> Async.AwaitTask
+                |> Async.RunSynchronously
+
+            Assert.That(textCode, Is.Zero)
+            Assert.That(writer.ToString(), Does.Contain("Accumulated  src/b.fs"))
+            Assert.That(writer.ToString(), Does.Contain("Incoming     Src/b.fs"))
+            Assert.That(writer.ToString(), Does.Contain("Incoming     (absent)"))
         finally
             Console.SetOut original
             setAnsiConsoleOutput original
@@ -687,8 +654,7 @@ module PromotionSetCommandTests =
         exitCode |> should equal 0
         output |> should contain (artifactId.ToString())
 
-        output
-        |> should contain "may not match the computation that blocked"
+        output |> should contain "may not match the computation that blocked"
 
         artifactLookups |> should equal 1
 
@@ -698,10 +664,7 @@ module PromotionSetCommandTests =
         let promotionSet =
             { PromotionSetDto.Default with
                 PromotionSetId = Guid.NewGuid()
-                Steps =
-                    [
-                        step 0 StepConflictStatus.NoConflicts Option.None
-                    ]
+                Steps = [ step 0 StepConflictStatus.NoConflicts Option.None ]
                 Status = PromotionSetStatus.Ready
                 StepsComputationStatus = StepsComputationStatus.Computed
                 StepsComputationAttempt = 1
@@ -711,11 +674,156 @@ module PromotionSetCommandTests =
 
         exitCode |> should equal 0
 
-        output
-        |> should contain "No conflicts found on the current PromotionSet steps."
+        output |> should contain "No conflicts found on the current PromotionSet steps."
 
         output |> should not' (contain "blocked")
         artifactLookups |> should equal 0
+
+    /// A computed PromotionSet with one step and no conflicts.
+    let private computedPromotionSet =
+        { PromotionSetDto.Default with
+            PromotionSetId = Guid.NewGuid()
+            Steps = [ step 0 StepConflictStatus.NoConflicts Option.None ]
+            StepsComputationStatus = StepsComputationStatus.Computed
+            StepsComputationAttempt = 1
+        }
+
+    /// Out-of-date or unchecked steps must not be described as current.
+    [<TestCase(true, "These steps are out of date.")>]
+    [<TestCase(false, "Grace couldn't check whether these steps are out of date.")>]
+    let ``conflicts show does not call steps current when they are out of date or unchecked`` (isOutOfDate: bool, expected: string) =
+        let answer = if isOutOfDate then Some true else Option.None
+        let exitCode, output, _ = runConflictsShowWith answer "Normal" computedPromotionSet
+        exitCode |> should equal 0
+        output |> should contain expected
+        output |> should contain "No conflicts found on the saved PromotionSet steps."
+        output |> should not' (contain "on the current PromotionSet steps")
+
+    /// A failed computation leaves the earlier steps in place, so only an answer from the server makes them current.
+    [<Test>]
+    let ``conflicts show calls steps saved after a failed computation`` () =
+        let failed = { computedPromotionSet with Status = PromotionSetStatus.Failed; StepsComputationStatus = StepsComputationStatus.ComputeFailed }
+        let exitCode, output, _ = runConflictsShowWith Option.None "Normal" failed
+        exitCode |> should equal 0
+        output |> should contain "No conflicts found on the saved PromotionSet steps."
+
+    /// The list marks only the sets that are out of date, and its result stays the same.
+    [<Test>]
+    let ``promotion-set list marks out-of-date sets in the table only`` () =
+        let items =
+            [ Some true; Some false; Option.None ]
+            |> List.map (fun answer -> { computedPromotionSet with PromotionSetId = Guid.NewGuid(); Status = PromotionSetStatus.Ready }, answer)
+
+        let queue = { PromotionQueue.Default with TargetBranchId = Guid.NewGuid(); PromotionSetIds = items |> List.map (fun (set, _) -> set.PromotionSetId) }
+
+        /// Returns each PromotionSet with the server's answer.
+        let getPromotionSet (parameters: Parameters.PromotionSet.GetPromotionSetParameters) =
+            let set, answer =
+                items
+                |> List.find (fun (set, _) -> string set.PromotionSetId = parameters.PromotionSetId)
+
+            let response = GraceReturnValue.Create set "corr"
+
+            answer
+            |> Option.iter (fun value ->
+                response.enhance ("StepsOutOfDate", JsonSerializer.SerializeToElement value)
+                |> ignore)
+
+            Task.FromResult(Ok response)
+
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds [| "promotion-set"; "list"; "--branch"; string queue.TargetBranchId |])
+
+        use writer = new StringWriter()
+        let originalOut = Console.Out
+
+        let result =
+            try
+                setAnsiConsoleOutput writer
+                AnsiConsole.Console.Profile.Width <- 400
+
+                (PromotionSetCommand.listPromotionSetsWith
+                    (fun _ -> failwith "unexpected Branch lookup")
+                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create queue "corr")))
+                    getPromotionSet
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+            finally
+                setAnsiConsoleOutput originalOut
+
+        match result with
+        | Error error -> Assert.Fail error.Error
+        | Ok value ->
+            let expected: (PromotionSetDto * Grace.Types.Webhooks.PromotionSetApprovalSummary option) list =
+                items |> List.map (fun (set, _) -> set, Option.None)
+
+            serialize value.ReturnValue |> should equal (serialize expected)
+            value.Properties.Count |> should equal 0
+
+        let lines = writer.ToString().Split('\n')
+
+        for set, answer in items do
+            let row = lines |> Array.find (fun line -> line.Contains(string set.PromotionSetId))
+
+            Assert.That(row.Contains "Ready (out of date)", Is.EqualTo((answer = Some true)), row)
+
+    /// promotion-set get says when the computed steps can't be trusted as current, and stays quiet otherwise.
+    [<Test>]
+    let ``promotion-set get warns about out-of-date and unchecked steps only`` () =
+        let applied = { computedPromotionSet with Status = PromotionSetStatus.Succeeded }
+
+        for promotionSet, answer, expected in
+            [
+                computedPromotionSet, Some true, Some "These steps are out of date."
+                computedPromotionSet, Option.None, Some "Grace couldn't check whether these steps are out of date."
+                computedPromotionSet, Some false, Option.None
+                applied, Option.None, Option.None
+            ] do
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    withIds
+                        [|
+                            "promotion-set"
+                            "get"
+                            "--promotion-set"
+                            string promotionSet.PromotionSetId
+                        |]
+                )
+
+            let response = GraceReturnValue.Create promotionSet "corr"
+
+            answer
+            |> Option.iter (fun value ->
+                response.enhance ("StepsOutOfDate", JsonSerializer.SerializeToElement value)
+                |> ignore)
+
+            use writer = new StringWriter()
+            let originalOut = Console.Out
+
+            try
+                setAnsiConsoleOutput writer
+                AnsiConsole.Console.Profile.Width <- 400
+                PromotionSetCommand.renderPromotionSetWithApprovalSummary parseResult promotionSet response.Properties
+            finally
+                setAnsiConsoleOutput originalOut
+
+            match expected with
+            | Some warning -> writer.ToString() |> should contain warning
+            | Option.None -> writer.ToString() |> should not' (contain "out of date")
+
+    /// Scripts read the answer from the return value Properties. A missing answer stays missing.
+    [<Test>]
+    let ``conflicts show passes the out-of-date answer to JSON output`` () =
+        for answer in [ Some true; Some false; Option.None ] do
+            let _, output, _ = runConflictsShowWith answer "Json" computedPromotionSet
+            use document = JsonDocument.Parse output
+
+            let actual =
+                document.RootElement.GetProperty("Properties").EnumerateArray()
+                |> Seq.tryFind (fun item -> item.GetProperty("Key").GetString() = "StepsOutOfDate")
+                |> Option.map (fun item -> item.GetProperty("Value").GetBoolean())
+
+            actual |> should equal answer
 
     /// Verifies that JSON output for a blocked PromotionSet keeps its existing shape and adds no console text.
     [<Test>]
@@ -745,10 +853,6 @@ module PromotionSetCommandTests =
                 "ConflictedSteps"
             ]
 
-        returnValue.GetProperty("Status").GetString()
-        |> should equal "Blocked"
+        returnValue.GetProperty("Status").GetString() |> should equal "Blocked"
 
-        returnValue
-            .GetProperty("ConflictedSteps")
-            .GetArrayLength()
-        |> should equal 0
+        returnValue.GetProperty("ConflictedSteps").GetArrayLength() |> should equal 0

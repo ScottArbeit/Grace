@@ -859,23 +859,6 @@ module private VisibilityBaseline =
             return string setId
         }
 
-    /// Seed main through the fixture client, independently of the three users.
-    let seedPolicyAsync repositoryId (main: Branch.BranchDto) =
-        task {
-            let seed =
-                Grace.Server.Policy.SeedPolicySnapshotParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    TargetBranchId = string main.BranchId,
-                    PolicySnapshotId = $"{Guid.NewGuid():N}{Guid.NewGuid():N}",
-                    CorrelationId = generateCorrelationId ()
-                )
-
-            use! response = Client.PostAsync("/policy/_seedSnapshot", createJsonContent seed)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Seed policy for main")
-        }
-
     /// Read the fresh set's checkpoints independently of the public projection.
     let readCheckpointsAsync (setId: Guid) =
         task {
@@ -928,47 +911,6 @@ module private VisibilityBaseline =
         (save: Reference.ReferenceDto)
         =
         task {
-            let current =
-                Parameters.Policy.GetPolicyParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = string main.RepositoryId,
-                    TargetBranchId = string main.BranchId,
-                    CorrelationId = generateCorrelationId ()
-                )
-
-            /// Resolve the effective policy, including any policy already present on main.
-            let currentAsync () =
-                task {
-                    let! response = reviewer.PostAsync("/policy/current", createJsonContent current)
-                    return! readAsync<Policy.PolicySnapshot option> "Current policy" response
-                }
-
-            let! existing = currentAsync ()
-
-            let! policy =
-                task {
-                    match existing with
-                    | Some _ -> return existing
-                    | None ->
-                        do! seedPolicyAsync (string main.RepositoryId) main
-                        return! currentAsync ()
-                }
-
-            let snapshot =
-                policy
-                |> Option.defaultWith (fun () -> raise (AssertionException("Missing policy for main.")))
-
-            Assert.That(
-                (snapshot.OwnerId = main.OwnerId
-                 && snapshot.OrganizationId = main.OrganizationId
-                 && snapshot.RepositoryId = main.RepositoryId
-                 && snapshot.TargetBranchId = main.BranchId
-                 && not (String.IsNullOrWhiteSpace snapshot.PolicySnapshotId)),
-                Is.True,
-                "Expected a policy for main."
-            )
-
             let checkpoint =
                 Parameters.Review.ReviewCheckpointParameters(
                     OwnerId = ownerId,
@@ -976,7 +918,6 @@ module private VisibilityBaseline =
                     RepositoryId = string main.RepositoryId,
                     PromotionSetId = setId,
                     ReviewedUpToReferenceId = string save.ReferenceId,
-                    PolicySnapshotId = snapshot.PolicySnapshotId,
                     CorrelationId = generateCorrelationId ()
                 )
 
@@ -989,7 +930,6 @@ module private VisibilityBaseline =
             let stored = rows.Head
             Assert.That((stored.PromotionSetId = Some key), Is.True, "Stored checkpoint PromotionSet")
             Assert.That((stored.ReviewedUpToReferenceId = save.ReferenceId), Is.True, "Stored checkpoint Save")
-            Assert.That((stored.PolicySnapshotId = snapshot.PolicySnapshotId), Is.True, "Stored checkpoint policy")
 
             let candidate =
                 Parameters.Review.CandidateProjectionParameters(
@@ -2830,7 +2770,7 @@ type VisibilityServer() =
     [<Test>]
     member _.ThreeUserPublicBaseline() = runAsync (fun _ _ _ _ _ -> Task.FromResult(()))
 
-    /// Verify the stored Save and policy, then require credit for the designated reviewer.
+    /// Verify the stored Save, then require credit for the designated reviewer.
     [<Test; Explicit("Select separately for Issue #1249 reviewer checkpoint coverage.")>]
     member _.ThreeUserReviewerCheckpoint() = runAsync (VisibilityBaseline.checkpointAsync VisibilityBaseline.readCheckpointsAsync)
 

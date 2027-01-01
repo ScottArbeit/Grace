@@ -1694,7 +1694,7 @@ type MigratedLookupTests() =
             let branch = Guid.NewGuid()
 
             let requirement: Validation.Validation =
-                { Name = "build"; Version = "1"; RequiredForApply = true; ExecutionMode = Validation.ValidationExecutionMode.Synchronous }
+                { Name = "build"; Version = "1"; RequiredForApply = true; ExecutionMode = Validation.ValidationExecutionMode.AsyncCallback }
 
             let ids = [ for _ in 1..501 -> Guid.NewGuid() ]
             let pages = Collections.Generic.Queue<_>(ids |> List.chunkBySize 100)
@@ -1745,7 +1745,7 @@ type MigratedLookupTests() =
         let template = Validation.ValidationResultDto.Default
 
         let required: Validation.Validation =
-            { Name = "Build"; Version = "V1"; ExecutionMode = Validation.ValidationExecutionMode.Synchronous; RequiredForApply = true }
+            { Name = "Build"; Version = "V1"; ExecutionMode = Validation.ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
 
         let passing =
             { template with

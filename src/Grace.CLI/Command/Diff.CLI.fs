@@ -321,13 +321,23 @@ module Diff =
                 return Ok result
             })
 
-    /// Stop a JSON Reference comparison or single-ID capture if a failed read would leave a file out.
+    /// Keep JSON projections on their existing path even when an output mode was also supplied.
+    let private quietComparison parseResult = (minimal parseResult || silent parseResult) && not (json parseResult)
+
+    /// Minimal prints the cause without the diagnostic prefix. Silent reports only the exit code.
+    let private reportComparisonError parseResult (message: string) =
+        if minimal parseResult then
+            AnsiConsole.WriteLine message
+        elif not (silent parseResult) then
+            logToAnsiConsole Colors.Error message
+
+    /// Stop capture if a failed read would leave a file out.
     let private stopOnFileErrors (fileErrors: ConcurrentQueue<string>) =
         if not fileErrors.IsEmpty then
             let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
             raise (InvalidOperationException($"The working directory could not be compared. {details}"))
 
-    /// Builds the new DirectoryVersions, which reads each changed file again. A JSON run stops here, before anything is uploaded
+    /// Builds the new DirectoryVersions, which reads each changed file again. A run collecting errors stops here, before anything is uploaded
     /// or saved, if one of those reads reported an error. Takes the build step so a test can make a read fail there.
     let internal buildDirectoryVersions (fileErrors: ConcurrentQueue<string>) (build: unit -> Task<'T>) =
         task {
@@ -336,9 +346,31 @@ module Diff =
             return built
         }
 
+    /// Operations used to prepare a Save and compare it with a Checkpoint without requiring a server in tests.
+    type internal ReferenceDiffOperations =
+        {
+            UploadFiles: GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>
+            ReadSavedTree: GraceStatus -> seq<LocalDirectoryVersion> -> FileVersion array -> CorrelationId -> Task<Result<DirectoryVersion array, GraceError>>
+            SaveDirectories: SaveDirectoryVersionsParameters -> Task<GraceResult<string>>
+            CreateSave: LocalDirectoryVersion -> string -> CorrelationId -> Task<GraceResult<string>>
+            GetCheckpoints: GetReferencesParameters -> Task<GraceResult<ReferenceDto array>>
+            GetDiff: GetDiffParameters -> Task<GraceResult<DiffDto>>
+        }
+
+    /// Uses the same SDK operations for every production invocation.
+    let private referenceDiffOperations =
+        {
+            UploadFiles = uploadFilesToObjectStorage
+            ReadSavedTree = getSavedDirectoryVersionsForSave
+            SaveDirectories = DirectoryVersion.SaveDirectoryVersions
+            CreateSave = createSaveReference
+            GetCheckpoints = Branch.GetCheckpoints
+            GetDiff = Diff.GetDiff
+        }
+
     /// Builds and runs the diff request for a specific reference type. JSON output runs the same steps as Normal and prints one
     /// document, either the server's DiffDto envelope or the first error.
-    let private runDiffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
+    let internal runDiffToReferenceTypeWith (operations: ReferenceDiffOperations) (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
             if parseResult |> verbose then
                 printParseResult parseResult
@@ -351,7 +383,9 @@ module Diff =
 
                 let jsonOutput = parseResult |> json
 
-                if parseResult |> hasOutput || jsonOutput then
+                let quietTag = referenceType = Tag && quietComparison parseResult
+
+                if parseResult |> hasOutput || jsonOutput || quietTag then
                     // The diff is printed after the progress display closes.
                     let fetchedDiff = ref None
 
@@ -363,11 +397,13 @@ module Diff =
                         if firstError.Value.IsNone then
                             firstError.Value <- Some error
 
-                        if not jsonOutput then
+                        if quietTag then
+                            reportComparisonError parseResult error.Error
+                        elif not jsonOutput then
                             logToAnsiConsole Colors.Error message
 
                     let fileErrors = ConcurrentQueue<string>()
-                    use _fileErrors = if jsonOutput then collectFileErrors fileErrors else null
+                    use _fileErrors = if jsonOutput || quietTag then collectFileErrors fileErrors else null
 
                     let compareWorkingTree () =
                         (progressForOutput parseResult)
@@ -447,7 +483,7 @@ module Diff =
                                                              |> Seq.toArray)
                                                     )
 
-                                                let! uploadResult = uploadFilesToObjectStorage getUploadMetadataForFilesParameters
+                                                let! uploadResult = operations.UploadFiles getUploadMetadataForFilesParameters
 
                                                 let uploadedFileVersions =
                                                     match uploadResult with
@@ -465,7 +501,7 @@ module Diff =
                                                         let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                         let! savedDirectoryVersionsResult =
-                                                            getSavedDirectoryVersionsForSave
+                                                            operations.ReadSavedTree
                                                                 previousGraceStatus
                                                                 newDirectoryVersions
                                                                 uploadedFileVersions
@@ -485,7 +521,7 @@ module Diff =
                                                                 savedDirectoryVersions
                                                                 newDirectoryVersions
 
-                                                        match! DirectoryVersion.SaveDirectoryVersions saveParameters with
+                                                        match! operations.SaveDirectories saveParameters with
                                                         | Ok returnValue -> retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                                         | Error error ->
                                                             raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
@@ -501,7 +537,7 @@ module Diff =
 
                                                     (task {
                                                         match!
-                                                            createSaveReference
+                                                            operations.CreateSave
                                                                 (getRootDirectoryVersion updatedGraceStatus)
                                                                 $"Created during `grace diff {(getDiscriminatedUnionCaseName referenceType).ToLowerInvariant()}` operation."
                                                                 (getCorrelationId parseResult)
@@ -539,7 +575,7 @@ module Diff =
                                         task {
                                             match referenceType with
                                             | Commit -> return! Branch.GetCommits getReferencesParameters
-                                            | Checkpoint -> return! Branch.GetCheckpoints getReferencesParameters
+                                            | Checkpoint -> return! operations.GetCheckpoints getReferencesParameters
                                             | Save -> return! Branch.GetSaves getReferencesParameters
                                             | Tag ->
                                                 getReferencesParameters.TagName <- parseResult.GetValue(Options.tag)
@@ -628,7 +664,7 @@ module Diff =
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
-                                        let! getDiffResult = Diff.GetDiff(getDiffParameters)
+                                        let! getDiffResult = operations.GetDiff getDiffParameters
 
                                         match getDiffResult with
                                         | Ok returnValue -> fetchedDiff.Value <- Some returnValue
@@ -645,19 +681,23 @@ module Diff =
                                 })
 
                     match! runWorkingTreeDiff (getCorrelationId parseResult) compareWorkingTree with
+                    | Error error when quietTag ->
+                        reportComparisonError parseResult error.Error
+                        return 1
                     | Error error -> return (Error error) |> renderOutput parseResult
                     | Ok() ->
                         match firstError.Value, fetchedDiff.Value with
                         | Some error, _ when jsonOutput -> return (Error error: GraceResult<DiffDto>) |> renderOutput parseResult
                         | Some _, _ -> return 1
                         | None, Some returnValue when jsonOutput -> return Ok returnValue |> renderOutput parseResult
+                        | None, _ when silent parseResult -> return 0
                         | None, returnValue ->
                             returnValue
                             |> Option.iter (fun returnValue -> printDiffResults returnValue.ReturnValue)
 
                             return 0
                 else
-                    // Minimal and Silent do not run the diff.
+                    // Other Reference commands retain their existing output behavior.
                     return 0
             | Error error -> return (Error error) |> renderOutput parseResult
         }
@@ -667,8 +707,12 @@ module Diff =
     let private diffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
             try
-                return! runDiffToReferenceType parseResult referenceType
-            with ex when parseResult |> json ->
+                return! runDiffToReferenceTypeWith referenceDiffOperations parseResult referenceType
+            with
+            | ex when referenceType = Tag && quietComparison parseResult ->
+                reportComparisonError parseResult (ex.GetBaseException().Message)
+                return 1
+            | ex when parseResult |> json ->
                 // A step that was waited on wraps its exception in an AggregateException.
                 let cause = ex.GetBaseException()
 
@@ -718,13 +762,18 @@ module Diff =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task { return! diffToReferenceType parseResult ReferenceType.Tag }
 
+    /// Preserve the existing JSON behavior for SHA-256 and DirectoryVersion comparisons.
+    let private runsWorkingTreeDiff parseResult = hasOutput parseResult || quietComparison parseResult
+
     /// The filtered working copy check and the handler must agree about which comparisons can create a Save.
     let internal directoryIdUsesWorkingTree (parseResult: ParseResult) =
-        hasOutput parseResult
+        runsWorkingTreeDiff parseResult
         && isNull (parseResult.GetResult(Options.directoryVersionId2))
 
     /// A second hash makes the comparison read-only even while Rebase blocks capture.
-    let internal shaUsesWorkingTree (parseResult: ParseResult) = hasOutput parseResult && isNull (parseResult.GetResult(Options.sha256Hash2))
+    let internal shaUsesWorkingTree (parseResult: ParseResult) =
+        runsWorkingTreeDiff parseResult
+        && isNull (parseResult.GetResult(Options.sha256Hash2))
 
     /// A single DirectoryVersionId and a single SHA-256 hash use the same working copy.
     module private WorkingTreeDiff =
@@ -773,7 +822,7 @@ module Diff =
 
                 match Validations.CommonValidations parseResult with
                 | Error error -> return (Error error) |> renderOutput parseResult
-                | Ok _ when not (hasOutput parseResult) -> return 0
+                | Ok _ when not (runsWorkingTreeDiff parseResult) -> return 0
                 | Ok _ when
                     (comparison = ById && not (directoryIdUsesWorkingTree parseResult))
                     || (comparison = BySha && not (shaUsesWorkingTree parseResult))
@@ -787,27 +836,38 @@ module Diff =
 
                     match result with
                     | Ok value ->
-                        printDiffResults value.ReturnValue
+                        if not (silent parseResult) then
+                            printDiffResults value.ReturnValue
+
                         return 0
+                    | Error error when quietComparison parseResult ->
+                        reportComparisonError parseResult error.Error
+                        return 1
                     | Error error when comparison = BySha ->
                         logToAnsiConsole Colors.Error $"Failed to get diff by sha256 hash. {error}"
                         return 1
                     | Error error ->
                         logToAnsiConsole Colors.Error $"Error submitting diff: {error.Error}"
+
                         return 1
                 | Ok _ ->
                     let! graceIds = getDirectoryWriteIds parseResult
 
-                    if parseResult |> hasOutput then
+                    if runsWorkingTreeDiff parseResult then
                         let command = if comparison = ById then "directoryid" else "sha"
                         let fileErrors = ConcurrentQueue<string>()
-                        use _fileErrors = if comparison = ById then collectFileErrors fileErrors else null
+
+                        use _fileErrors =
+                            if comparison = ById || quietComparison parseResult then
+                                collectFileErrors fileErrors
+                            else
+                                null
 
                         // The diff is printed after the progress display closes.
                         let fetchedDiff = ref None
 
                         let compareWorkingTree () =
-                            progress
+                            (progressForOutput parseResult)
                                 .Columns(progressColumns)
                                 .StartAsync(fun progressContext ->
                                     task {
@@ -953,6 +1013,7 @@ module Diff =
 
                                         match result with
                                         | Ok returnValue -> fetchedDiff.Value <- Some returnValue.ReturnValue
+                                        | Error error when quietComparison parseResult -> reportComparisonError parseResult error.Error
                                         | Error error when comparison = ById -> logToAnsiConsole Colors.Error $"Error submitting diff: {error.Error}"
                                         | Error error -> logToAnsiConsole Colors.Error $"Failed to get diff by sha256 hash. {error}"
 
@@ -960,11 +1021,16 @@ module Diff =
                                     })
 
                         match! runWorkingTreeDiff (getCorrelationId parseResult) compareWorkingTree with
+                        | Error error when quietComparison parseResult ->
+                            reportComparisonError parseResult error.Error
+                            return 1
                         | Error error -> return (Error error) |> renderOutput parseResult
                         | Ok() ->
                             match fetchedDiff.Value with
                             | Some diff ->
-                                printDiffResults diff
+                                if not (silent parseResult) then
+                                    printDiffResults diff
+
                                 return 0
                             | None -> return 1
                     else
@@ -980,8 +1046,8 @@ module Diff =
             task {
                 try
                     return! WorkingTreeDiff.run parseResult WorkingTreeDiff.ById
-                with ex when directoryIdUsesWorkingTree parseResult ->
-                    logToAnsiConsole Colors.Error (ex.GetBaseException().Message)
+                with ex when directoryIdUsesWorkingTree parseResult || quietComparison parseResult ->
+                    reportComparisonError parseResult (ex.GetBaseException().Message)
                     return 1
             }
 
@@ -991,9 +1057,15 @@ module Diff =
 
         /// Use the working copy hash when the caller omits the second hash.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
-            WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
+            task {
+                try
+                    return! WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
+                with ex when quietComparison parseResult ->
+                    reportComparisonError parseResult (ex.GetBaseException().Message)
+                    return 1
+            }
 
-    /// Executes the blake3 handler command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Compare both explicit BLAKE3 hashes even when the caller suppresses output.
     type Blake3Handler() =
         inherit AsynchronousCommandLineAction()
 
@@ -1009,7 +1081,7 @@ module Diff =
                 | Ok _ ->
                     let graceIds = getNormalizedIdsAndNames parseResult
 
-                    if (parseResult |> hasOutput) || (parseResult |> json) then
+                    if hasOutput parseResult || json parseResult || quietComparison parseResult then
                         let blake3Hash1 = parseResult.GetValue(Options.blake3Hash1)
                         let blake3Hash2 = parseResult.GetValue(Options.blake3Hash2)
 
@@ -1031,12 +1103,16 @@ module Diff =
                             if parseResult |> json then
                                 return Ok returnValue |> renderOutput parseResult
                             else
-                                printDiffResults returnValue.ReturnValue
+                                if not (silent parseResult) then
+                                    printDiffResults returnValue.ReturnValue
 
                                 return 0
                         | Error error ->
                             if parseResult |> json then
                                 return Error error |> renderOutput parseResult
+                            elif quietComparison parseResult then
+                                reportComparisonError parseResult error.Error
+                                return 1
                             else
                                 logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {Markup.Escape(error.Error)}"
 
