@@ -117,6 +117,7 @@
     <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
     <Compile Include="Services.LiveChildren.Tests.fs" />
     <Compile Include="NameCache.Server.Tests.fs" />
+    <Compile Include="OwnerNameDeletion.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
     <Compile Include="ValidationResult.Recording.Tests.fs" />
     <Compile Include="Evidence.Determinism.Tests.fs" />
