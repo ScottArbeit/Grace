@@ -10971,7 +10971,7 @@ module Watch =
                         logToAnsiConsole Colors.Error $"{Markup.Escape(invalidOperationException.Message)}"
                         return -1
                 | ex ->
-                    //let exceptionMarkup = Markup.Escape($"{ExceptionResponse.Create ex}").Replace("\\\\", @"\").Replace("\n", Environment.NewLine)
+                    //let exceptionMarkup = Markup.Escape($"{ExceptionResponse.Create ex}").Replace("\\\\", @"\").Replace("\r\n", Environment.NewLine)
                     //logToAnsiConsole Colors.Error $"{exceptionMarkup}"
                     if parseResult |> json then
                         return renderJsonError parseResult $"{ExceptionResponse.Create ex}"

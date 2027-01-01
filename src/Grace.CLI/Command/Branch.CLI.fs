@@ -1398,7 +1398,7 @@ module Branch =
         let bidiControls = Regex("[\u202A-\u202E\u2066-\u2069]", RegexOptions.Compiled)
 
         // 1. Normalize newlines to '\n'
-        let step1 = message.Trim().Replace("\n", "\n").Replace("\r", "\n")
+        let step1 = message.Trim().Replace("\r\n", "\n").Replace("\r", "\n")
 
         // 2. Trim trailing whitespace per line
         let step2 =
