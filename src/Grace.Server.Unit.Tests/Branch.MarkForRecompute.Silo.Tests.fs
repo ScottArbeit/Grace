@@ -923,6 +923,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             let setEvent eventType : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
                 {
                     Event = eventType
+                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
                     BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
                     Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser
                 }
@@ -1052,7 +1053,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                         ActorTestHarness.toCosmosGrainDocument (
                             List<PromotionQueueEvent>(
                                 [
-                                    seed (Initialized(branchId, String.replicate 64 "a"))
+                                    seed (Initialized branchId)
                                     seed (PromotionSetEnqueued appliedSetId)
                                     if this.WaitingSets.IsEmpty then
                                         seed (PromotionSetEnqueued otherSetId)
@@ -3598,6 +3599,7 @@ type ReferenceRevealSiloTests() =
                 let stored event : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
                     {
                         Event = event
+                        RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
                         BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
                         Metadata = EventMetadata.New (generateCorrelationId ()) creator
                     }

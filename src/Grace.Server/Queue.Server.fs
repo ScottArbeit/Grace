@@ -237,7 +237,7 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: QueueStatusParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
                     |]
 
                 let! parameters = context |> parse<QueueStatusParameters>
@@ -288,7 +288,7 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: QueueActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
                     |]
 
                 let! parameters = context |> parse<QueueActionParameters>
@@ -328,7 +328,7 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: QueueActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
                     |]
 
                 let! parameters = context |> parse<QueueActionParameters>
@@ -368,12 +368,8 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: EnqueueParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
-                        (if String.IsNullOrEmpty(parameters.PolicySnapshotId) then
-                             Ok() |> returnValueTask
-                         else
-                             String.isNotEmpty parameters.PolicySnapshotId QueueError.InvalidPolicySnapshotId)
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let! parameters = context |> parse<EnqueueParameters>
@@ -404,7 +400,7 @@ module Queue =
 
                         let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
 
-                        match! actorProxy.InitializeForRoute targetBranchId String.Empty initializeMetadata with
+                        match! actorProxy.InitializeForRoute targetBranchId initializeMetadata with
                         | Error error -> return! context |> result400BadRequest error
                         | Ok _ ->
                             match! actorProxy.EnqueueForRoute promotionSetId metadata with
@@ -427,8 +423,8 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: PromotionSetActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let! parameters = context |> parse<PromotionSetActionParameters>

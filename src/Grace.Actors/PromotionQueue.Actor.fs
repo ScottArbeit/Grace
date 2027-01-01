@@ -10,7 +10,6 @@ open Grace.Shared.Constants
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open Grace.Types.Events
-open Grace.Types.Policy
 open Grace.Types.Queue
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
@@ -94,7 +93,7 @@ module PromotionQueue =
             member this.GetEvents correlationId = state.State :> IReadOnlyList<PromotionQueueEvent> |> returnTask
 
             /// Serialized grain calls let concurrent first enqueues share one initialization without resetting the queue.
-            member this.InitializeForRoute targetBranchId policySnapshotId metadata =
+            member this.InitializeForRoute targetBranchId metadata =
                 if
                     promotionQueue.TargetBranchId = targetBranchId
                     && targetBranchId <> BranchId.Empty
@@ -102,7 +101,7 @@ module PromotionQueue =
                     Ok(GraceReturnValue.Create "The queue is already initialized." metadata.CorrelationId)
                     |> returnTask
                 else
-                    (this :> IPromotionQueueActor).Handle (PromotionQueueCommand.Initialize(targetBranchId, PolicySnapshotId policySnapshotId)) metadata
+                    (this :> IPromotionQueueActor).Handle (PromotionQueueCommand.Initialize targetBranchId) metadata
 
             /// Adds enqueue for route data to the PromotionQueue actor workflow or state.
             member this.EnqueueForRoute promotionSetId metadata = (this :> IPromotionQueueActor).Handle (PromotionQueueCommand.Enqueue promotionSetId) metadata
@@ -165,14 +164,13 @@ module PromotionQueue =
                         let! (queueEventType: PromotionQueueEventType) =
                             task {
                                 match command with
-                                | Initialize(targetBranchId, policySnapshotId) -> return Initialized(targetBranchId, policySnapshotId)
+                                | Initialize targetBranchId -> return Initialized targetBranchId
                                 | Enqueue promotionSetId -> return PromotionSetEnqueued promotionSetId
                                 | Dequeue promotionSetId -> return PromotionSetDequeued promotionSetId
                                 | SetRunning promotionSetId -> return RunningPromotionSetSet promotionSetId
                                 | Pause -> return Paused
                                 | Resume -> return Resumed
                                 | SetDegraded -> return Degraded
-                                | UpdatePolicySnapshot policySnapshotId -> return PolicySnapshotUpdated policySnapshotId
                             }
 
                         let queueEvent: PromotionQueueEvent = { Event = queueEventType; Metadata = metadata }

@@ -358,21 +358,21 @@ module WorkItem =
     let internal validateLinkReferenceParameters (parameters: LinkReferenceParameters) =
         [|
             validateWorkItemIdentifier parameters.WorkItemId
-            Guid.isValidAndNotEmptyGuid parameters.ReferenceId WorkItemError.InvalidReferenceId
+            RequiredInputs.validateId parameters.ReferenceId WorkItemError.InvalidReferenceId
         |]
 
     /// Validates validate link artifact parameters inputs before server processing continues.
     let internal validateLinkArtifactParameters (parameters: LinkArtifactParameters) =
         [|
             validateWorkItemIdentifier parameters.WorkItemId
-            Guid.isValidAndNotEmptyGuid parameters.ArtifactId WorkItemError.InvalidArtifactId
+            RequiredInputs.validateId parameters.ArtifactId WorkItemError.InvalidArtifactId
         |]
 
     /// Validates validate link promotion set parameters inputs before server processing continues.
     let internal validateLinkPromotionSetParameters (parameters: LinkPromotionSetParameters) =
         [|
             validateWorkItemIdentifier parameters.WorkItemId
-            Guid.isValidAndNotEmptyGuid parameters.PromotionSetId WorkItemError.InvalidPromotionSetId
+            RequiredInputs.validateId parameters.PromotionSetId WorkItemError.InvalidPromotionSetId
         |]
 
     /// Maps artifact-type filters that are allowed when removing work-item artifacts.
@@ -1140,7 +1140,7 @@ module WorkItem =
 
                 let validations =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.WorkItemId WorkItemError.InvalidWorkItemId
+                        RequiredInputs.validateId parameters.WorkItemId WorkItemError.InvalidWorkItemId
                     |]
 
                 let! validationsPassed = validations |> allPass
@@ -1359,7 +1359,9 @@ module WorkItem =
                                 .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
-                            return! context |> result200Ok graceReturnValue
+                            return!
+                                context
+                                |> result200Ok (CreateWorkItemResult.FromSuccess workItemId graceReturnValue)
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
@@ -2290,7 +2292,7 @@ module WorkItem =
                 let validations (parameters: RemoveReferenceLinkParameters) =
                     [|
                         validateWorkItemIdentifier parameters.WorkItemId
-                        Guid.isValidAndNotEmptyGuid parameters.ReferenceId WorkItemError.InvalidReferenceId
+                        RequiredInputs.validateId parameters.ReferenceId WorkItemError.InvalidReferenceId
                     |]
 
                 /// Implements command for the server request pipeline.
@@ -2326,7 +2328,7 @@ module WorkItem =
                 let validations (parameters: RemovePromotionSetLinkParameters) =
                     [|
                         validateWorkItemIdentifier parameters.WorkItemId
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId WorkItemError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.PromotionSetId WorkItemError.InvalidPromotionSetId
                     |]
 
                 /// Implements command for the server request pipeline.
@@ -2351,29 +2353,33 @@ module WorkItem =
                     let graceIds = getGraceIds context
                     let correlationId = getCorrelationId context
 
-                    Array.append
-                        (validateLinkArtifactParameters parameters)
-                        [|
-                            ValueTask<Result<unit, WorkItemError>>(
-                                task {
-                                    match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                                    // validateLinkArtifactParameters reports a malformed identifier first, so callers see this only for a missing WorkItem.
-                                    | Error _ -> return Error WorkItemError.WorkItemDoesNotExist
-                                    | Ok workItemId ->
-                                        let artifactId = Guid.Parse parameters.ArtifactId
-                                        let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
+                    let checks = validateLinkArtifactParameters parameters
 
-                                        match! artifactActorProxy.Get correlationId with
-                                        | Some artifact when
-                                            artifact.RepositoryId = graceIds.RepositoryId
-                                            && (artifact.WorkItemId.IsNone || artifact.WorkItemId = Some workItemId)
-                                            ->
-                                            linkableArtifact <- Some artifact
-                                            return Ok()
-                                        | _ -> return Error WorkItemError.InvalidArtifactId
-                                }
-                            )
-                        |]
+                    match RequiredInputs.parseId parameters.ArtifactId WorkItemError.InvalidArtifactId with
+                    | Error _ -> checks
+                    | Ok artifactId ->
+                        Array.append
+                            checks
+                            [|
+                                ValueTask<Result<unit, WorkItemError>>(
+                                    task {
+                                        match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                                        // validateLinkArtifactParameters reports a malformed identifier first, so callers see this only for a missing WorkItem.
+                                        | Error _ -> return Error WorkItemError.WorkItemDoesNotExist
+                                        | Ok workItemId ->
+                                            let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
+
+                                            match! artifactActorProxy.Get correlationId with
+                                            | Some artifact when
+                                                artifact.RepositoryId = graceIds.RepositoryId
+                                                && (artifact.WorkItemId.IsNone || artifact.WorkItemId = Some workItemId)
+                                                ->
+                                                linkableArtifact <- Some artifact
+                                                return Ok()
+                                            | _ -> return Error WorkItemError.InvalidArtifactId
+                                    }
+                                )
+                            |]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: LinkArtifactParameters) =
@@ -2584,7 +2590,7 @@ module WorkItem =
                 let validations =
                     [|
                         validateWorkItemIdentifier parameters.WorkItemId
-                        Guid.isValidAndNotEmptyGuid parameters.ArtifactId WorkItemError.InvalidArtifactId
+                        RequiredInputs.validateId parameters.ArtifactId WorkItemError.InvalidArtifactId
                     |]
 
                 let! validationsPassed = validations |> allPass

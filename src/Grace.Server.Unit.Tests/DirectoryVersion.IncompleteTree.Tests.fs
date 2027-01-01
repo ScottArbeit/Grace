@@ -558,7 +558,8 @@ type IncompleteTreeFixture() =
                 )
             ]
             |> List.mapi (fun index event ->
-                ({ Event = event; Metadata = EventMetadata.New $"setup-{index}" "alice"; BlockedDetails = Skippable.Skip }: StoredPromotionSetEvent))
+                ({ Event = event; Metadata = EventMetadata.New $"setup-{index}" "alice"; RecomputeIdentity = Skippable.Skip; BlockedDetails = Skippable.Skip }
+                : StoredPromotionSetEvent))
 
         document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (ResizeArray events)))
 

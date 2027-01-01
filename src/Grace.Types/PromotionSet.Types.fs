@@ -339,6 +339,17 @@ module PromotionSet =
                 DeleteReason = String.Empty
             }
 
+    /// Recovery evidence for the currently committed computation.
+    [<RequireQualifiedAccess>]
+    type RecomputeStatus =
+        | NotComputing
+        | Running
+        | Unconfirmed
+        | Restartable
+
+    /// Only a confirmed interruption supplies a restart token.
+    type RecomputeStatusDto = { RecomputeStatus: RecomputeStatus; RestartAttemptId: System.Text.Json.Serialization.Skippable<Guid> }
+
     /// Represents promotion set command.
     [<KnownType("GetKnownTypes")>]
     type PromotionSetCommand =
@@ -352,6 +363,7 @@ module PromotionSet =
             ownership: ResourceOwnership *
             creatorUserId: UserId option
         | UpdateInputPromotions of promotionPointers: PromotionPointer list
+        | RestartRecompute of expectedAttemptId: Guid
         | RecomputeStepsIfStale of reason: string option
         | ResolveConflicts of stepId: PromotionSetStepId * blockedCorrelationId: CorrelationId * resolutions: ConflictResolutionDecision list
         /// `callerUserId` is the authenticated Grace user, recorded as the creator of an ApprovalRequest that Apply saves.
@@ -375,6 +387,7 @@ module PromotionSet =
         | ModelResolutionReturnedNoContent of stepId: PromotionSetStepId
         | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
         | StoredVersionRequired of stepId: PromotionSetStepId
+        | ProposalRejected of stepId: PromotionSetStepId * filePath: RelativePath
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetBlockedReason>()
@@ -390,6 +403,8 @@ module PromotionSet =
             | ModelResolutionFailed stepId -> $"Model resolution failed at step {stepId}."
             | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
             | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
+            | ProposalRejected(stepId, filePath) ->
+                $"The reviewer rejected the proposal for {filePath} at step {stepId}. Supply override content to resolve the conflict."
             | StoredVersionRequired stepId -> $"Choose an existing Accumulated or Incoming version for each conflicting path at step {stepId}."
 
     /// Represents promotion set event type.

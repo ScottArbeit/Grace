@@ -81,8 +81,8 @@ fn approval_policy() {
 fn file_version() {
     let body = &vectors()["FileVersion"];
     let file: FileVersion = from_value(body.clone()).unwrap();
-    assert!(file.is_binary);
-    assert_eq!(file.size, 4096);
+    assert_eq!(file.is_binary, Some(true));
+    assert_eq!(file.size, Some(4096));
     assert_eq!(
         file.content_reference.reference_type,
         ReferenceType::WholeFileContent

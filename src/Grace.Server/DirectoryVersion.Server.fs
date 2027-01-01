@@ -799,12 +799,11 @@ module DirectoryVersion =
     /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for so a
     /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions. `respond` writes a successful
     /// answer, so a route can make a last check before its result leaves the server.
-    let private processQueryResponding<'T, 'U when 'T :> DirectoryVersionParameters>
+    let private processValidatedQuery<'T, 'U when 'T :> DirectoryVersionParameters>
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
-        maxCount
-        (query: QueryResult<IDirectoryVersionActor, 'U>)
+        (query: 'T -> RepositoryId -> CorrelationId -> Task<'U>)
         (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
         (checkQueryResult: CorrelationId -> DirectoryVersionId seq -> 'U -> Result<'U, GraceError>)
         (respond: HttpContext -> GraceReturnValue<'U> -> Task<HttpContext option>)
@@ -818,10 +817,7 @@ module DirectoryVersion =
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let directoryVersionGuid = Guid.Parse(parameters.DirectoryVersionId)
-                    let actorProxy = DirectoryVersion.CreateActorProxy directoryVersionGuid repositoryId correlationId
-
-                    let! queryResult = query context maxCount actorProxy
+                    let! queryResult = query parameters repositoryId correlationId
 
                     match checkQueryResult correlationId (queriedDirectoryVersionIds parameters) queryResult with
                     | Error graceError ->
@@ -851,6 +847,24 @@ module DirectoryVersion =
                         ex
                         (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
+
+    /// Run a single-ID query after its validations pass.
+    let private processQueryResponding<'T, 'U when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        maxCount
+        (query: QueryResult<IDirectoryVersionActor, 'U>)
+        (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
+        (checkQueryResult: CorrelationId -> DirectoryVersionId seq -> 'U -> Result<'U, GraceError>)
+        (respond: HttpContext -> GraceReturnValue<'U> -> Task<HttpContext option>)
+        =
+        /// Only single-ID queries need an actor for DirectoryVersionId.
+        let run (request: 'T) repositoryId correlationId =
+            let actorProxy = DirectoryVersion.CreateActorProxy (Guid.Parse(request.DirectoryVersionId)) repositoryId correlationId
+            query context maxCount actorProxy
+
+        processValidatedQuery context parameters validations run queriedDirectoryVersionIds checkQueryResult respond
 
     /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for, and answers a
     /// result with 200.
@@ -944,26 +958,31 @@ module DirectoryVersion =
                 let validations (parameters: GetParameters) =
                     [|
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                        Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                        Repository.repositoryIdExists
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            $"{parameters.RepositoryId}"
-                            parameters.CorrelationId
-                            DirectoryVersionError.RepositoryDoesNotExist
-                        DirectoryVersion.directoryIdExists
-                            (Guid.Parse(parameters.DirectoryVersionId))
-                            repositoryId
-                            parameters.CorrelationId
-                            DirectoryVersionError.DirectoryDoesNotExist
-                        directoryIdIsObservable
-                            context
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            $"{parameters.RepositoryId}"
-                            $"{parameters.DirectoryVersionId}"
-                            parameters.CorrelationId
-                        visible canRead [ Guid.Parse parameters.DirectoryVersionId ]
+                        match RequiredInputs.parseId parameters.DirectoryVersionId DirectoryVersionError.InvalidDirectoryVersionId with
+                        | Error error -> Error error |> returnValueTask
+                        | Ok directoryVersionId ->
+                            Repository.repositoryIdExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{parameters.RepositoryId}"
+                                parameters.CorrelationId
+                                DirectoryVersionError.RepositoryDoesNotExist
+
+                            DirectoryVersion.directoryIdExists
+                                directoryVersionId
+                                repositoryId
+                                parameters.CorrelationId
+                                DirectoryVersionError.DirectoryDoesNotExist
+
+                            directoryIdIsObservable
+                                context
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{parameters.RepositoryId}"
+                                $"{parameters.DirectoryVersionId}"
+                                parameters.CorrelationId
+
+                            visible canRead [ directoryVersionId ]
                     |]
 
                 /// Implements query for the server request pipeline.
@@ -989,26 +1008,31 @@ module DirectoryVersion =
                 let validations (parameters: GetParameters) =
                     [|
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                        Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                        Repository.repositoryIdExists
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            $"{parameters.RepositoryId}"
-                            parameters.CorrelationId
-                            DirectoryVersionError.RepositoryDoesNotExist
-                        DirectoryVersion.directoryIdExists
-                            (Guid.Parse(parameters.DirectoryVersionId))
-                            repositoryId
-                            parameters.CorrelationId
-                            DirectoryVersionError.DirectoryDoesNotExist
-                        directoryIdIsObservable
-                            context
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            $"{parameters.RepositoryId}"
-                            $"{parameters.DirectoryVersionId}"
-                            parameters.CorrelationId
-                        visible canRead [ Guid.Parse parameters.DirectoryVersionId ]
+                        match RequiredInputs.parseId parameters.DirectoryVersionId DirectoryVersionError.InvalidDirectoryVersionId with
+                        | Error error -> Error error |> returnValueTask
+                        | Ok directoryVersionId ->
+                            Repository.repositoryIdExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{parameters.RepositoryId}"
+                                parameters.CorrelationId
+                                DirectoryVersionError.RepositoryDoesNotExist
+
+                            DirectoryVersion.directoryIdExists
+                                directoryVersionId
+                                repositoryId
+                                parameters.CorrelationId
+                                DirectoryVersionError.DirectoryDoesNotExist
+
+                            directoryIdIsObservable
+                                context
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{parameters.RepositoryId}"
+                                $"{parameters.DirectoryVersionId}"
+                                parameters.CorrelationId
+
+                            visible canRead [ directoryVersionId ]
                     |]
 
                 /// Implements query for the server request pipeline.
@@ -1023,6 +1047,18 @@ module DirectoryVersion =
                 let! parameters = context |> parse<GetParameters>
                 return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId (fun _ _ result -> Ok result)
             }
+
+    /// Read validated DirectoryIds sequentially, preserving request order and repeated IDs.
+    let internal readBatch (parameters: GetByDirectoryIdsParameters) (read: DirectoryVersionId -> Task<DirectoryVersionDto>) =
+        task {
+            let results = List<DirectoryVersionDto>()
+
+            for id in parameters.DirectoryIds do
+                let! dto = read id
+                results.Add(dto)
+
+            return results :> IEnumerable<DirectoryVersionDto>
+        }
 
     /// Get a list of directory versions by directory ids.
     let GetByDirectoryIds: HttpHandler =
@@ -1057,25 +1093,17 @@ module DirectoryVersion =
                         visible canRead parameters.DirectoryIds
                     |]
 
-                /// Implements query for the server request pipeline.
-                let query (context: HttpContext) (maxCount: int) (actorProxy: IDirectoryVersionActor) =
-                    task {
-                        let directoryVersionDtos = List<DirectoryVersionDto>()
-
-                        let directoryIds = context.Items[nameof GetByDirectoryIdsParameters] :?> List<DirectoryVersionId>
-
-                        for directoryId in directoryIds do
-                            let actorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId (getCorrelationId context)
-
-                            let! directoryVersionDto = actorProxy.Get(getCorrelationId context)
-                            directoryVersionDtos.Add(directoryVersionDto)
-
-                        return directoryVersionDtos :> IEnumerable<DirectoryVersionDto>
-                    }
+                /// Use the Repository selected by the request context for each validated ID.
+                let query parameters _ correlationId =
+                    readBatch parameters (fun id ->
+                        let actorProxy = DirectoryVersion.CreateActorProxy id repositoryId correlationId
+                        actorProxy.Get(correlationId))
 
                 let! parameters = context |> parse<GetByDirectoryIdsParameters>
-                context.Items[nameof GetByDirectoryIdsParameters] <- parameters.DirectoryIds
-                return! processQuery context parameters validations 1 query
+
+                return!
+                    processValidatedQuery context parameters validations query (fun _ -> Seq.empty) (fun _ _ result -> Ok result) (fun context value ->
+                        context |> result200Ok value)
             }
 
     /// Get a directory version by its SHA256 hash.
@@ -1256,25 +1284,25 @@ module DirectoryVersion =
                 let validations (parameters: GetZipFileParameters) =
                     [|
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                        Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                        Repository.repositoryIdExists
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            $"{parameters.RepositoryId}"
-                            parameters.CorrelationId
-                            DirectoryVersionError.RepositoryDoesNotExist
-                        DirectoryVersion.zipRootExists
-                            (Guid.Parse(parameters.DirectoryVersionId))
-                            repositoryId
-                            parameters.CorrelationId
-                            DirectoryVersionError.DirectoryDoesNotExist
-                        directoryIdIsObservable
-                            context
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            $"{parameters.RepositoryId}"
-                            $"{parameters.DirectoryVersionId}"
-                            parameters.CorrelationId
+                        match RequiredInputs.parseId parameters.DirectoryVersionId DirectoryVersionError.InvalidDirectoryVersionId with
+                        | Error error -> Error error |> returnValueTask
+                        | Ok directoryVersionId ->
+                            Repository.repositoryIdExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{parameters.RepositoryId}"
+                                parameters.CorrelationId
+                                DirectoryVersionError.RepositoryDoesNotExist
+
+                            DirectoryVersion.zipRootExists directoryVersionId repositoryId parameters.CorrelationId DirectoryVersionError.DirectoryDoesNotExist
+
+                            directoryIdIsObservable
+                                context
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{parameters.RepositoryId}"
+                                $"{parameters.DirectoryVersionId}"
+                                parameters.CorrelationId
                     |]
 
                 /// Implements query for the server request pipeline.

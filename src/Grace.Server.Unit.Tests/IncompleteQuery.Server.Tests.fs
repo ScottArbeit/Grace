@@ -21,7 +21,8 @@ type IncompleteQueryTests() =
     let owner, org, repo = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
 
     /// Run the real handler with the supplied in-memory actor and reject all other actor requests.
-    let runWithRetries
+    let runPages
+        (roots: obj array)
         retries
         (failedPage: int)
         (firstRows: obj array)
@@ -53,7 +54,13 @@ type IncompleteQueryTests() =
                             yield Error(TimeoutException("scripted query timeout") :> exn)
                     ]
 
-                let container = RecordingCosmosContainer(fun _ -> pages)
+                let precedingReads = if Array.isEmpty roots then 0 else 1
+                let mutable opened = 0
+
+                let container =
+                    RecordingCosmosContainer(fun _ ->
+                        opened <- opened + 1
+                        if opened <= precedingReads then [ Ok roots ] else pages)
 
                 try
                     ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
@@ -75,8 +82,8 @@ type IncompleteQueryTests() =
 
                     context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes body)
                     let! answer = EntityNotFoundAnswers.run handler context
-                    Assert.That(container.Received.Count, Is.EqualTo 1, answer.Body)
-                    Assert.That(container.PagesRead, Is.EqualTo(failedPage + retries))
+                    Assert.That(container.Received.Count, Is.EqualTo(1 + precedingReads), answer.Body)
+                    Assert.That(container.PagesRead, Is.EqualTo(failedPage + retries + precedingReads))
                     Assert.That(unexpected, Is.Empty)
                     verify ()
                     Assert.That(answer.Status, Is.EqualTo 503, answer.Body)
@@ -87,6 +94,9 @@ type IncompleteQueryTests() =
                     Grace.Actors.Context.setActorStateStorageProvider provider
                     ApplicationContext.loggerFactory <- logger
             })
+
+    /// Fail the initial query after any configured retries.
+    let runWithRetries = runPages [||]
 
     /// Most callers read the failing page once.
     let run = runWithRetries 0
@@ -180,3 +190,54 @@ type IncompleteQueryTests() =
     [<TestCase(1); TestCase(2)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.AssignByBothHashes(page: int) = this.CheckAssign(true, true, page, Seq.length Constants.backoffWithJitter)
+
+    /// Two roots have the same hashes. One live Save on an incomplete page cannot settle which root to assign.
+    [<TestCase(1); TestCase(2)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AssignByLiveReference(page: int) =
+        let full = String('b', 64)
+        let first = Guid.NewGuid()
+        let metadata = EventMetadata.New "created" "test"
+
+        let rootRow id =
+            let root =
+                DirectoryVersion.CreateWithHashes
+                    id
+                    owner
+                    org
+                    repo
+                    (RelativePath Constants.RootDirectoryPath)
+                    (Sha256Hash full)
+                    (Blake3Hash full)
+                    (ResizeArray())
+                    (ResizeArray())
+                    0L
+
+            let created: Grace.Types.DirectoryVersion.DirectoryVersionEvent = { Event = Grace.Types.DirectoryVersion.Created root; Metadata = metadata }
+            box (Grace.Actors.Services.DirectoryVersionEventValue(State = [| created |]))
+
+        let save: Grace.Types.Reference.ReferenceEvent =
+            {
+                Event =
+                    Grace.Types.Reference.ReferenceEventType.Created(
+                        Guid.NewGuid(),
+                        owner,
+                        org,
+                        repo,
+                        Guid.NewGuid(),
+                        first,
+                        Sha256Hash full,
+                        Blake3Hash full,
+                        ReferenceType.Save,
+                        "save",
+                        Seq.empty,
+                        System.Text.Json.Serialization.Skippable.Skip
+                    )
+                Metadata = metadata
+            }
+
+        let reference = Grace.Actors.Services.ReferenceEventValue(State = [| save |])
+        let body = serialize {| Sha256Hash = full; Blake3Hash = full |}
+
+        runPages [| rootRow first; rootRow (Guid.NewGuid()) |] 0 page [| box reference |] body Branch.Assign (fun () ->
+            Task.FromResult((fun _ _ -> None), ignore))

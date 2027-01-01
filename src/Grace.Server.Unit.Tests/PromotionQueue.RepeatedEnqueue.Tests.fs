@@ -11,7 +11,6 @@ open Grace.Shared.Utilities
 open Grace.Types.Authorization
 open Grace.Types.Common
 open Grace.Types.Events
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Queue
 open Grace.Types.Visibility
@@ -30,7 +29,7 @@ open System.Threading.Tasks
 ///
 /// Real: the Enqueue, Dequeue, Status and RetryCandidate handlers, the caller's permission check, and the PromotionQueue
 /// grain over a stored document that enforces ETags. Events go through Grace's own publisher to a recording sender.
-/// Substituted: the PromotionSet grains, which accept every recompute. Any Policy grain lookup fails.
+/// Substituted: the PromotionSet grains, which accept every recompute.
 [<NonParallelizable>]
 type PromotionQueueRepeatedEnqueueTests() =
     let ownerId, organizationId, repositoryId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
@@ -190,7 +189,7 @@ type PromotionQueueRepeatedEnqueueTests() =
             return (deserialize<GraceReturnValue<CandidateActionResult>> body).ReturnValue.AppliedOperations
         }
 
-    let initialized = Initialized(branchId, PolicySnapshotId "")
+    let initialized = Initialized branchId
 
     /// Checks the queue that status reports, and that the same events were stored and published. Every check reports, and
     /// comparing %A text makes a failure show both lists.
@@ -225,8 +224,8 @@ type PromotionQueueRepeatedEnqueueTests() =
         withQueue (fun _ stored published _ queue ->
             task {
                 let metadata id = EventMetadata.New id "test"
-                let! a = queue.InitializeForRoute branchId "" (metadata "a:initialize")
-                let! b = queue.InitializeForRoute branchId "" (metadata "b:initialize")
+                let! a = queue.InitializeForRoute branchId (metadata "a:initialize")
+                let! b = queue.InitializeForRoute branchId (metadata "b:initialize")
                 let! firstResult = queue.EnqueueForRoute first (metadata "a")
                 let! secondResult = queue.EnqueueForRoute second (metadata "b")
 

@@ -37,8 +37,7 @@ module WebhookApprovalCommandParsingTests =
     let private assertDoesNotParse (args: string array) =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse(args)
 
-        parseResult.Errors.Count
-        |> should be (greaterThan 0)
+        parseResult.Errors.Count |> should be (greaterThan 0)
 
     /// Verifies that webhook command parses required verbs.
     [<TestCase("create")>]
@@ -67,13 +66,7 @@ module WebhookApprovalCommandParsingTests =
                     "https://example.test/webhook"
                 |]
             | "list" -> [| "webhook"; "list" |]
-            | "show" ->
-                [|
-                    "webhook"
-                    "show"
-                    "--webhook"
-                    webhookId
-                |]
+            | "show" -> [| "webhook"; "show"; "--webhook"; webhookId |]
             | "update" ->
                 [|
                     "webhook"
@@ -85,38 +78,15 @@ module WebhookApprovalCommandParsingTests =
                     "--url"
                     "https://example.test/webhook"
                 |]
-            | "test" ->
-                [|
-                    "webhook"
-                    "test"
-                    "--webhook"
-                    webhookId
-                |]
-            | "deliveries" ->
-                [|
-                    "webhook"
-                    "deliveries"
-                    "--webhook"
-                    webhookId
-                |]
-            | other ->
-                [|
-                    "webhook"
-                    other
-                    "--webhook"
-                    webhookId
-                |]
+            | "test" -> [| "webhook"; "test"; "--webhook"; webhookId |]
+            | "deliveries" -> [| "webhook"; "deliveries"; "--webhook"; webhookId |]
+            | other -> [| "webhook"; other; "--webhook"; webhookId |]
 
         assertParses args
 
     /// Verifies that webhook delivery show parses.
     [<Test>]
-    let ``webhook delivery show parses`` () =
-        assertParses [| "webhook"
-                        "delivery"
-                        "show"
-                        "--delivery"
-                        Guid.NewGuid().ToString() |]
+    let ``webhook delivery show parses`` () = assertParses [| "webhook"; "delivery"; "show"; "--delivery"; Guid.NewGuid().ToString() |]
 
     /// Verifies that approval policy command parses required verbs.
     [<TestCase("create")>]
@@ -145,14 +115,7 @@ module WebhookApprovalCommandParsingTests =
                     "maintainer"
                 |]
             | "list" -> [| "approval"; "policy"; "list" |]
-            | "show" ->
-                [|
-                    "approval"
-                    "policy"
-                    "show"
-                    "--policy"
-                    policyId
-                |]
+            | "show" -> [| "approval"; "policy"; "show"; "--policy"; policyId |]
             | "update" ->
                 [|
                     "approval"
@@ -167,22 +130,8 @@ module WebhookApprovalCommandParsingTests =
                     "--required-responder"
                     "maintainer"
                 |]
-            | "evaluate" ->
-                [|
-                    "approval"
-                    "policy"
-                    "evaluate"
-                    "--subject"
-                    Guid.NewGuid().ToString()
-                |]
-            | other ->
-                [|
-                    "approval"
-                    "policy"
-                    other
-                    "--policy"
-                    policyId
-                |]
+            | "evaluate" -> [| "approval"; "policy"; "evaluate"; "--subject"; Guid.NewGuid().ToString() |]
+            | other -> [| "approval"; "policy"; other; "--policy"; policyId |]
 
         assertParses args
 
@@ -209,113 +158,113 @@ module WebhookApprovalCommandParsingTests =
                     "--reason"
                     "needs more review"
                 |]
-            | other ->
-                [|
-                    "approval"
-                    "request"
-                    other
-                    "--request"
-                    requestId
-                |]
+            | other -> [| "approval"; "request"; other; "--request"; requestId |]
 
         assertParses args
 
-    /// Verifies that promotion set approval commands parse.
+    /// Verifies that the PromotionSet inspection commands parse.
     [<Test>]
     let ``promotion set approval commands parse`` () =
         let promotionSetId = Guid.NewGuid().ToString()
 
-        assertParses [| "promotion-set"
-                        "show"
-                        "--promotion-set"
-                        promotionSetId |]
+        assertParses [| "promotion-set"; "show"; "--promotion-set"; promotionSetId |]
 
-        assertParses [| "promotion-set"
-                        "list"
-                        "--branch"
-                        branchId.ToString() |]
+        assertParses [| "promotion-set"; "list"; "--branch"; branchId.ToString() |]
 
-        assertParses [| "promotion-set"
-                        "request-approval"
-                        "--promotion-set"
-                        promotionSetId |]
+    /// Uses the same scope and PromotionSet for both verbs without invoking either action.
+    [<Test>]
+    let ``approval command removal rejects request-approval and keeps apply`` () =
+        let promotionSetId = Guid.NewGuid().ToString()
+
+        /// Builds matching arguments for the removed verb and the positive control.
+        let arguments verb = [| "promotion-set"; verb; "--promotion-set"; promotionSetId |]
+
+        assertParses (arguments "apply")
+        assertDoesNotParse (withIds (arguments "request-approval"))
+
+    /// Checks that CLI introspection no longer offers the removed command.
+    [<Test>]
+    let ``approval command removal keeps only apply in the output contract`` () =
+        let registered =
+            CommandOutputContract.entries
+            |> List.map (fun entry -> entry.Identity.CommandId)
+
+        registered |> should contain "promotion-set.apply"
+        registered |> should not' (contain "promotion-set.request-approval")
 
     /// Verifies that forbidden webhook and approval nouns do not parse.
     [<Test>]
     let ``forbidden webhook and approval nouns do not parse`` () =
         assertDoesNotParse [| "hook"; "list" |]
 
-        assertDoesNotParse [| "subscription"
-                              "list" |]
+        assertDoesNotParse [| "subscription"; "list" |]
 
-        assertDoesNotParse [| "notification"
-                              "rule"
-                              "list" |]
+        assertDoesNotParse [| "notification"; "rule"; "list" |]
 
-        assertDoesNotParse [| "approval"
-                              "request"
-                              "create" |]
+        assertDoesNotParse [| "approval"; "request"; "create" |]
 
     /// Verifies that webhook create requires event and url.
     [<Test>]
     let ``webhook create requires event and url`` () =
-        assertDoesNotParse (
-            withIds [| "webhook"
-                       "create"
-                       "--url"
-                       "https://example.test/webhook" |]
-        )
+        assertDoesNotParse (withIds [| "webhook"; "create"; "--url"; "https://example.test/webhook" |])
 
-        assertDoesNotParse (
-            withIds [| "webhook"
-                       "create"
-                       "--event"
-                       "promotion-set.applied" |]
-        )
+        assertDoesNotParse (withIds [| "webhook"; "create"; "--event"; "promotion-set.applied" |])
 
     /// Verifies that webhook update requires url to match server update contract.
     [<Test>]
     let ``webhook update requires url to match server update contract`` () =
         assertDoesNotParse (
-            withIds [| "webhook"
-                       "update"
-                       "--webhook"
-                       Guid.NewGuid().ToString()
-                       "--event"
-                       "promotion-set.applied" |]
+            withIds
+                [|
+                    "webhook"
+                    "update"
+                    "--webhook"
+                    Guid.NewGuid().ToString()
+                    "--event"
+                    "promotion-set.applied"
+                |]
         )
 
     /// Verifies that approval policy create requires name subject and required responder.
     [<Test>]
     let ``approval policy create requires name subject and required responder`` () =
         assertDoesNotParse (
-            withIds [| "approval"
-                       "policy"
-                       "create"
-                       "--subject"
-                       "promotion"
-                       "--required-responder"
-                       "maintainer" |]
+            withIds
+                [|
+                    "approval"
+                    "policy"
+                    "create"
+                    "--subject"
+                    "promotion"
+                    "--required-responder"
+                    "maintainer"
+                |]
         )
 
         assertDoesNotParse (
-            withIds [| "approval"
-                       "policy"
-                       "create"
-                       "--name"
-                       "release"
-                       "--required-responder"
-                       "maintainer" |]
+            withIds
+                [|
+                    "approval"
+                    "policy"
+                    "create"
+                    "--name"
+                    "release"
+                    "--required-responder"
+                    "maintainer"
+                |]
         )
 
         assertDoesNotParse (
-            withIds [| "approval"
-                       "policy"
-                       "create"
-                       "--name"
-                       "release"
-                       "--subject"
-                       "promotion" |]
+            withIds
+                [|
+                    "approval"
+                    "policy"
+                    "create"
+                    "--name"
+                    "release"
+                    "--subject"
+                    "promotion"
+                |]
         )
 
     /// Verifies that every webhook and approval leaf command registers an output contract and common options.
@@ -329,13 +278,9 @@ module WebhookApprovalCommandParsingTests =
             |> Seq.map (fun opt -> opt.Name)
             |> Set.ofSeq
 
-        rootRecursiveOptionNames
-        |> Set.contains "--output"
-        |> should equal true
+        rootRecursiveOptionNames |> Set.contains "--output" |> should equal true
 
-        rootRecursiveOptionNames
-        |> Set.contains "--correlation-id"
-        |> should equal true
+        rootRecursiveOptionNames |> Set.contains "--correlation-id" |> should equal true
 
         let registeredIds =
             CommandOutputContract.entries
@@ -382,10 +327,7 @@ module WebhookApprovalCommandParsingTests =
 
             let command = findLeafCommand leaf.CommandPath
 
-            let optionNames =
-                command.Options
-                |> Seq.map (fun opt -> opt.Name)
-                |> Set.ofSeq
+            let optionNames = command.Options |> Seq.map (fun opt -> opt.Name) |> Set.ofSeq
 
             for requiredCommonOption in expectedCommonOptions do
                 if not (optionNames.Contains(requiredCommonOption)) then
