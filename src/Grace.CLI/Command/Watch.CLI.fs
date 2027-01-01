@@ -776,14 +776,6 @@ module Watch =
     /// Defines structured data exchanged by CLI helpers.
     type internal PendingWatchWorkSnapshot = { FilesToProcess: string array; DirectoriesToProcess: string array; StatusUpdateTriggers: string array }
 
-    /// Executes the watch parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type WatchParameters() =
-        inherit ParameterBase()
-        /// Stores a parsed command value for handler execution.
-        member val public RepositoryPath: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public NamedSections: string[] = Array.empty with get, set
-
     let mutable private graceStatus = GraceStatus.Default
     let mutable private graceStatusDirectoryIds = HashSet<DirectoryVersionId>()
     let mutable graceStatusMemoryStream: MemoryStream = null

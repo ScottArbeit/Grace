@@ -197,8 +197,6 @@ module CommandOutputContract =
             None
         elif candidate.IsArray then
             Some(candidate.GetElementType())
-        elif isGenericTypeOf typedefof<list<_>> candidate then
-            Some(candidate.GetGenericArguments()[0])
         else
             candidate.GetInterfaces()
             |> Array.append [| candidate |]

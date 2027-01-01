@@ -18,7 +18,6 @@ open Grace.Types.Diff
 open Grace.Types.Reference
 open Grace.Types.Common
 open Grace.Shared.Validation.Errors
-open Spectre.Console
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -28,10 +27,8 @@ open System.CommandLine.Parsing
 open System.Linq
 open System.IO
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Spectre.Console
 open Spectre.Console
 open Grace.Shared.Parameters.Storage
 
@@ -305,13 +302,6 @@ module Diff =
             flush ()
         finally
             stringBuilderPool.Return buffer
-
-    /// Formats the diff summary against the latest reference of the requested type.
-    type GetDiffByReferenceTypeParameters() =
-        /// Stores a parsed command value for handler execution.
-        member val public BranchId = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public BranchName = BranchName String.Empty with get, set
 
     /// Reference, SHA and single-ID comparisons can scan the working tree and create an implicit Save.
     let internal runWorkingTreeDiff correlationId (run: unit -> Task<'a>) =
