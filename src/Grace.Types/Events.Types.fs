@@ -54,6 +54,7 @@ module Events =
                 | DirectoryVersion.DirectoryVersionEventType.LogicalDeleted deleteReason -> DirectoryVersionNotificationType.LogicalDeleted deleteReason
                 | DirectoryVersion.DirectoryVersionEventType.PhysicalDeleted -> DirectoryVersionNotificationType.PhysicalDeleted
                 | DirectoryVersion.DirectoryVersionEventType.Undeleted -> DirectoryVersionNotificationType.Undeleted
+                | DirectoryVersion.DirectoryVersionEventType.AccountingGroup _ -> invalidOp "An accounting group is private to its DirectoryVersion."
 
             { DirectoryVersionNotification.Event = notificationType; Metadata = directoryVersionEvent.Metadata }
 

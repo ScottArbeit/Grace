@@ -54,6 +54,16 @@ module RepositoryContentCounter =
     /// reminder service checks for due reminders once a minute, so a shorter wait would not run any sooner.
     let CounterCapacityRetryDelay = NodaTime.Duration.FromMinutes 1.0
 
+    /// The first DirectoryVersion add and the workflow that must finish before another count change.
+    [<GenerateSerializer>]
+    type RepositoryContentCounterFirstFanOut =
+        {
+            [<Id(0u)>]
+            Change: RepositoryContentCounterCompletedChange
+            [<Id(1u)>]
+            WorkflowOperationId: ManifestContributionWorkflowOperationId
+        }
+
     /// One storage meter change committed with a zero crossing that the repository's storage meter has not released yet.
     /// The revision is the counter revision of the crossing, so (StoragePoolId, ManifestAddress, Revision) names it once.
     [<GenerateSerializer>]
@@ -189,6 +199,9 @@ module RepositoryContentCounter =
             /// field existed. It is never defaulted to zero and never backfilled, and no count decision reads it yet.
             [<Id(12u)>]
             LibraryHolderCount: int64 option
+            /// The manifest supplies the ordered blocks again on recovery.
+            [<Id(13u)>]
+            PendingFirstFanOut: RepositoryContentCounterFirstFanOut option
         }
 
         /// Preserves the established read name while the durable snapshot stores the contract's `Count` field.
@@ -202,9 +215,7 @@ module RepositoryContentCounter =
                 RepositoryContentCounterLifecycleState.Referenced
 
         /// Projects the latest operation identity for existing callers without persisting another field.
-        member this.LastOperationId =
-            this.LastCompletedChange
-            |> Option.map (fun change -> change.OperationId)
+        member this.LastOperationId = this.LastCompletedChange |> Option.map (fun change -> change.OperationId)
 
         /// Represents the deterministic default instance used when callers need an initialized contract value.
         static member Default =
@@ -217,6 +228,7 @@ module RepositoryContentCounter =
                 Revision = 0L
                 LastCompletedChange = None
                 PendingTrackedAdd = None
+                PendingFirstFanOut = None
                 LogicalSize = 0L
                 PendingMeterChanges = []
                 PendingMeterChangeCount = 0
@@ -244,16 +256,14 @@ module RepositoryContentCounter =
                 counter
                 |> RepositoryContentCounterDto.WithPendingMeterChanges(
                     counter.PendingMeterChanges
-                    @ [
-                        { Revision = revision; LogicalBytesDelta = delta; RecordedAt = recordedAt }
-                    ]
+                    @ [ { Revision = revision; LogicalBytesDelta = delta; RecordedAt = recordedAt } ]
                 )
 
         /// Creates the DTO shape used to carry partial updates without mutating the persisted aggregate directly. A zero
         /// crossing records its storage meter change at `recordedAt`, the counter's own clock reading.
         static member UpdateDto (recordedAt: Instant) counterEvent current =
             match counterEvent.Event with
-            | RepositoryContentCounterEventType.ReferenceAdded (operationId, repositoryId, storagePoolId, manifestAddress, logicalSize) ->
+            | RepositoryContentCounterEventType.ReferenceAdded(operationId, repositoryId, storagePoolId, manifestAddress, logicalSize) ->
                 let nextCount = current.Count + 1L
 
                 { current with
@@ -348,9 +358,7 @@ module RepositoryContentCounter =
 
     /// The counter grain's persisted state: one `RepositoryContentCounterDto`, stored as that document.
     and [<System.Text.Json.Serialization.JsonConverter(typeof<RepositoryContentCounterStateJsonConverter>)>] RepositoryContentCounterState
-        (
-            counter: RepositoryContentCounterDto
-        ) =
+        (counter: RepositoryContentCounterDto) =
 
         /// Starts an activation with no stored document at the default counter.
         new() = RepositoryContentCounterState(RepositoryContentCounterDto.Default)

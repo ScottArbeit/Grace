@@ -204,6 +204,16 @@ module Interfaces =
         /// DeletedAt. Get answers the same question, but copies every file and manifest to do it.
         abstract member AcceptsOutgoingEdges: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<bool>
 
+        /// Returns the group id and number of keys saved, or None if deletion has started.
+        abstract member BeginAccountingGroup:
+            repositoryId: RepositoryId ->
+            keys: Grace.Types.ManifestContributionAccounting.ExactRelationshipKey array ->
+            correlationId: CorrelationId ->
+                Task<(Guid * int) option>
+
+        /// Removes only the named group after all its writes have returned successfully.
+        abstract member CompleteAccountingGroup: groupId: Guid -> Task
+
         /// Returns this DirectoryVersion and all of its descendants, and raises when any of them can't be read. A child
         /// that doesn't exist is left out, while its parent still names it.
         ///
@@ -950,6 +960,17 @@ module Interfaces =
         /// Validates incoming commands and converts them to persisted events and zero-crossing intents.
         abstract member Handle: command: RepositoryContentCounterCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
+        /// Finishes an earlier increment before applying this DirectoryVersion add and its first fan-out.
+        abstract member AddDirectoryVersionReference:
+            command: RepositoryContentCounterCommand ->
+            workflowOperationId: ManifestContributionWorkflowOperationId ->
+            ranges: ManifestContributionWorkflowRange array ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<unit>>
+
+        /// Lets another holder finish the saved increment using the same manifest.
+        abstract member ResumeFirstFanOut: ranges: ManifestContributionWorkflowRange array -> eventMetadata: EventMetadata -> Task<GraceResult<unit>>
+
         /// Adds one reference whose exact transition remains replayable until its dependent workflow and receipt complete.
         abstract member AddTrackedReference:
             operationId: RepositoryContentCounterOperationId ->
@@ -988,6 +1009,21 @@ module Interfaces =
         /// Atomically raises a logical count to its rebuilt value without emitting physical contribution intents. Refuses to lower it.
         abstract member ReconcilePositiveCount:
             command: RepositoryContentCounterRepairCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
+    /// A caller with the manifest can finish the saved increment and retry its own change.
+    [<Literal>]
+    let FirstFanOutRequired = "FirstFanOutRequired"
+
+    /// Supply blocks only when the previous add was interrupted. A second interruption leaves the caller free to retry.
+    let withFirstFanOutRecovery (counter: IRepositoryContentCounterActor) ranges metadata (change: unit -> Task<GraceResult<'T>>) =
+        task {
+            match! change () with
+            | Error error when error.Properties.ContainsKey FirstFanOutRequired ->
+                match! counter.ResumeFirstFanOut (ranges ()) metadata with
+                | Error failure -> return Error failure
+                | Ok _ -> return! change ()
+            | result -> return result
+        }
 
     /// Defines the operations for a repository's storage meter, keyed by the repository ID in "N" format.
     /// The meter reads zero crossings from RepositoryContentCounter actors; it never decides what Grace keeps.

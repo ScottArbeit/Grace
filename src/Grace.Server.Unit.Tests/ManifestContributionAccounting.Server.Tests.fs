@@ -27,6 +27,15 @@ module CounterTypes = Grace.Types.RepositoryContentCounter
 module CounterActor = Grace.Actors.RepositoryContentCounter
 module DirectoryVersionActor = Grace.Actors.DirectoryVersion
 
+/// Compose the production read and ordered writes with the fixture's persistence callbacks.
+module ManifestAccountingFixture =
+    /// A failed lookup happens before either effect, just as in the traversal.
+    let ensureDirectoryVersionManifestWith verify applyContribution ensurePresent relationship cancellationToken =
+        whenManifestAbsent (verify relationship cancellationToken) ExactRelationshipWriteOutcome.AlreadyConverged (fun () ->
+            applyAndRecordManifest applyContribution ensurePresent relationship cancellationToken)
+
+open ManifestAccountingFixture
+
 /// A Branch grain reference that Orleans can identify, for a turn-simulating test double.
 type IGatedBranchActor =
     inherit IBranchActor
@@ -247,6 +256,10 @@ type ManifestContributionAccountingServerTests() =
                 member _.EnumerateAsync(_, _, _, _) = Task.FromResult { Relationships = Array.empty; ContinuationToken = None }
 
                 member _.VerifyAsync(relationship, _) =
+                    match relationship with
+                    | ExactRelationship.DirectoryVersionManifest _ -> failStep "manifest-read"
+                    | _ -> ()
+
                     effects.Add "edge-read"
 
                     Task.FromResult(
@@ -275,6 +288,7 @@ type ManifestContributionAccountingServerTests() =
                     fun _ _ _ ->
                         effects.Add "directory-read"
                         Task.FromResult(currentDirectoryVersionDto ())
+                BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                 AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                 ExactRelationships = store
                 EnsureAutomaticPhysicalDeletionReminder =
@@ -647,6 +661,7 @@ type ManifestContributionAccountingServerTests() =
                     let! outcome =
                         DirectoryVersionActor.reclaimWith
                             reclaim.Dependencies
+                            false
                             (fun () ->
                                 isCondemned <- true
                                 Task.CompletedTask)
@@ -908,6 +923,7 @@ type ManifestContributionAccountingServerTests() =
                 let dependencies: ManifestContributionAccountingDependencies =
                     {
                         ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                        BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                         AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                         GetReference =
                             fun _ _ _ ->
@@ -960,6 +976,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges =
                         fun _ _ _ ->
                             effectOrder.Add("deletion-check")
@@ -1067,6 +1084,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ directoryVersionId _ ->
                             effects.Add "directory-read"
                             Task.FromResult directories[directoryVersionId]
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ directoryVersionId _ -> Task.FromResult directories[directoryVersionId].DeletedAt.IsNone
                     EnsureDirectoryVersionManifest =
                         fun relationship _ _ _ ->
@@ -1085,6 +1103,201 @@ type ManifestContributionAccountingServerTests() =
                 |> Seq.sort
 
             return $"""manifests={String.Join(",", Seq.sort manifests)}; links={String.Join(",", links)}"""
+        }
+
+    /// Exercise registration, a delayed write, uncertain outcomes and restart with the real parent actor.
+    [<TestCase("complete")>]
+    [<TestCase("uncertain")>]
+    [<TestCase("lost-registration")>]
+    [<TestCase("lost-completion")>]
+    [<TestCase("batches")>]
+    [<TestCase("child-read")>]
+    [<TestCase("size")>]
+    [<TestCase("single-size")>]
+    [<TestCase("condemn-size")>]
+    [<TestCase("manifest-read")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.OutgoingAccountingSurvivesRestart(case: string) =
+        task {
+            let metadata = EventMetadata.New "held-write" "test"
+
+            let fileCount =
+                match case with
+                | "batches" -> 101
+                | "size" -> 4
+                | _ -> 1
+
+            let folder, edges = wideDirectoryVersion fileCount (if case = "child-read" then 1 else 0)
+
+            let document =
+                StoredGrainDocument<List<DirectoryVersionEvent>>(
+                    (ActorTestHarness.toCosmosGrainDocument >> box),
+                    (fun stored -> ActorTestHarness.fromCosmosGrainDocument<List<DirectoryVersionEvent>>(unbox<string> stored)),
+                    (fun () -> List<DirectoryVersionEvent>())
+                )
+
+            let created: DirectoryVersionEvent = { Event = DirectoryVersionEventType.Created folder.DirectoryVersion; Metadata = metadata }
+            document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<DirectoryVersionEvent>([ created ]))))
+            document.EnforceEtag <- true
+            let present = HashSet<ExactRelationship>()
+            let recording, _, _ = lateRootAccounting present (fun _ -> true) case
+            let mutable admittingActor: IDirectoryVersionActor option = None
+            let factory = ActorTestHarness.grainFactory (fun kind _ -> failwith $"Unexpected cleanup effect {kind.Name}")
+
+            let activate () =
+                task {
+                    let grain = DirectoryVersionActor.DirectoryVersionActor(document.Activate(), inMemoryExactStore present)
+
+                    ActorTestHarness.attachGrain
+                        grain
+                        (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(currentDirectoryVersionId)))
+                        factory
+                        ignore
+
+                    do! grain.OnActivateAsync CancellationToken.None
+                    return grain :> IDirectoryVersionActor
+                }
+
+            let pending () =
+                ActorTestHarness.fromCosmosGrainDocument<List<DirectoryVersionEvent>>(unbox<string> document.Document.Value)
+                |> Seq.toList
+                |> List.choose (fun e ->
+                    match e.Event with
+                    | AccountingGroup(id, keys) -> Some(id, keys)
+                    | _ -> None)
+
+            let mutable writes = 0
+            let mutable interrupted = false
+
+            if case = "size" || case = "single-size" || case = "condemn-size" then
+                document.BeforeCommit <-
+                    fun events ->
+                        for entry in events do
+                            match entry.Event with
+                            | DirectoryVersionEventType.LogicalDeleted _ when case = "condemn-size" ->
+                                raise (
+                                    Microsoft.Azure.Cosmos.CosmosException("synthetic size rejection", Net.HttpStatusCode.RequestEntityTooLarge, 0, "test", 0.0)
+                                )
+                            | AccountingGroup(_, keys) when keys.Length > 2 || case = "single-size" ->
+                                raise (
+                                    Microsoft.Azure.Cosmos.CosmosException("synthetic size rejection", Net.HttpStatusCode.RequestEntityTooLarge, 0, "test", 0.0)
+                                )
+                            | _ -> ()
+
+            let dependencies =
+                { recording with
+                    GetDirectoryVersion =
+                        fun _ id _ ->
+                            if case = "child-read" && id <> currentDirectoryVersionId then
+                                raise (TimeoutException())
+
+                            Task.FromResult folder
+                    BeginGroup =
+                        fun repo _ keys correlation ->
+                            task {
+                                let! grain = activate ()
+                                admittingActor <- Some grain
+                                let! id = grain.BeginAccountingGroup repo keys correlation
+
+                                return
+                                    id
+                                    |> Option.map (fun (groupId, count) ->
+                                        let finish () =
+                                            task {
+                                                let! restarted = activate ()
+                                                do! restarted.CompleteAccountingGroup groupId
+                                            }
+                                            :> Task
+
+                                        count, finish)
+                            }
+                    EnsureDirectoryVersionManifest =
+                        fun relationship _ _ _ ->
+                            task {
+                                let _, keys = pending () |> List.exactlyOne
+                                let width = if case = "size" then 2 else 100
+                                let expected = edges |> Seq.skip (writes / width * width) |> Seq.truncate width |> Seq.toArray
+                                let parsed: Result<ExactRelationship, string> array = expected |> Array.map Ok
+                                Assert.That(keys |> Array.map ExactRelationshipKey.tryParse, Is.EqualTo parsed)
+                                writes <- writes + 1
+
+                                if case = "condemn-size" then
+                                    present.Clear()
+                                    let! grain = activate ()
+
+                                    try
+                                        let! _ = grain.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId "delete")
+                                        Assert.Fail "A rejected deletion marker must fail the reminder."
+                                    with :? InvalidOperationException ->
+                                        ()
+
+                                    let! current = grain.Get "after-rejection"
+                                    Assert.That(current.DeletedAt.IsNone, Is.True)
+                                elif case <> "batches" && case <> "size" && case <> "child-read" then
+                                    present.Clear()
+                                    let! restarted = activate ()
+                                    let! deferred = restarted.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId "delete")
+                                    Assert.That(Result.isError deferred, Is.True)
+                                    let! deleted = restarted.Get "deleted"
+                                    Assert.That(deleted.DeletedAt.IsSome, Is.True)
+                                    let! rejected = restarted.BeginAccountingGroup repositoryId keys "retry"
+                                    Assert.That(rejected.IsNone, Is.True)
+                                    do! restarted.CompleteAccountingGroup(Guid.NewGuid())
+                                    Assert.That(pending (), Has.Length.EqualTo 1)
+                                    present.Add(ExactRelationship.DirectoryVersionManifest relationship) |> ignore
+
+                                    if case = "uncertain" then
+                                        raise (TimeoutException())
+                            }
+                }
+
+            document.AfterCommit <-
+                fun _ ->
+                    if
+                        (case = "lost-registration" && document.Writes = 1)
+                        || (case = "lost-completion" && document.Writes = 3)
+                    then
+                        raise (TimeoutException())
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        try
+                            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+                        with
+                        | :? TimeoutException -> interrupted <- true
+                        | :? Microsoft.Azure.Cosmos.CosmosException when case = "single-size" ->
+                            let! readBack = admittingActor.Value.Get "after-rejection"
+                            Assert.That(readBack.DirectoryVersion.DirectoryVersionId, Is.EqualTo currentDirectoryVersionId)
+                            interrupted <- true
+
+                        Assert.That(
+                            interrupted,
+                            Is.EqualTo(
+                                case <> "complete"
+                                && case <> "batches"
+                                && case <> "size"
+                                && case <> "condemn-size"
+                            )
+                        )
+
+                        let noWrite = List.contains case [ "lost-registration"; "single-size"; "manifest-read" ]
+                        Assert.That(writes, Is.EqualTo(if noWrite then 0 else fileCount))
+
+                        if case = "batches" || case = "size" then
+                            Assert.That(document.Writes, Is.EqualTo 4)
+
+                        if case = "uncertain" || case = "lost-registration" then
+                            present.Clear()
+                            let! restarted = activate ()
+                            let! deferred = restarted.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId "retry")
+                            Assert.That(Result.isError deferred, Is.True)
+                            Assert.That(pending (), Has.Length.EqualTo 1)
+                        else
+                            Assert.That(pending (), Is.Empty)
+
+                        Assert.That(document.ClearAttempts, Is.Zero)
+                    })
         }
 
     /// A folder's deletion that starts, or finishes, between two manifest writes stops the second write. The folder is the
@@ -1136,6 +1349,7 @@ type ManifestContributionAccountingServerTests() =
                                 let! grain = activate ()
                                 return! grain.Get correlationId
                             }
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges =
                         fun repositoryId _ correlationId ->
                             task {
@@ -1389,6 +1603,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1570,6 +1785,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1636,6 +1852,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1688,6 +1905,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1742,6 +1960,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1808,6 +2027,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -2203,6 +2423,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -2267,6 +2488,7 @@ type ManifestContributionAccountingServerTests() =
             let! outcome =
                 DirectoryVersionActor.reclaimWith
                     dependencies
+                    false
                     condemn
                     scheduleChild
                     dto
@@ -2321,6 +2543,7 @@ type ManifestContributionAccountingServerTests() =
             let! outcome =
                 DirectoryVersionActor.reclaimWith
                     dependencies
+                    false
                     condemn
                     scheduleChild
                     dto
@@ -2442,7 +2665,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies, condemn, scheduleChild = recordingReclaim present Array.empty calls
             let metadata = EventMetadata.New "reclaim-unreachable" "unit-test"
 
-            let! outcome = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild dto metadata 0 CancellationToken.None
+            let! outcome = DirectoryVersionActor.reclaimWith dependencies false condemn scheduleChild dto metadata 0 CancellationToken.None
 
             Assert.That(outcome.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
 
@@ -2469,7 +2692,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies, condemn, scheduleChild = recordingReclaim present [| lateIncoming |] retryCalls
             let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
 
-            let! retried = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild condemned metadata 0 CancellationToken.None
+            let! retried = DirectoryVersionActor.reclaimWith dependencies false condemn scheduleChild condemned metadata 0 CancellationToken.None
 
             Assert.That(retried.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
 
