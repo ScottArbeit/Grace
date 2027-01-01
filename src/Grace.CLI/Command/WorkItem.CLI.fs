@@ -122,6 +122,10 @@ module WorkItemCommand =
         let stdin = new Option<bool>("--stdin", Required = false, Description = "Read attachment content from standard input.", Arity = ArgumentArity.ZeroOrOne)
 
         let attachmentType =
+            let types = [| AttachmentType.Summary; AttachmentType.Prompt; AttachmentType.Notes |]
+
+            let comparer = StringComparer.OrdinalIgnoreCase
+
             let option =
                 new Option<AttachmentType>(
                     "--type",
@@ -131,16 +135,16 @@ module WorkItemCommand =
                 )
 
             option.CustomParser <-
-                Func<ArgumentResult, AttachmentType> (fun argumentResult ->
-                    match argumentResult.Tokens[0].Value with
-                    | "summary" -> AttachmentType.Summary
-                    | "prompt" -> AttachmentType.Prompt
-                    | "notes" -> AttachmentType.Notes
-                    | value ->
+                Func<ArgumentResult, AttachmentType>(fun argumentResult ->
+                    let value = argumentResult.Tokens[0].Value
+
+                    match types |> Array.tryFind (fun kind -> comparer.Equals(kind.Label, value)) with
+                    | Some kind -> kind
+                    | None ->
                         argumentResult.AddError($"Argument '{value}' not recognized. Must be one of: summary, prompt, notes.")
                         Unchecked.defaultof<AttachmentType>)
 
-            option.AcceptOnlyFromAmong([| "summary"; "prompt"; "notes" |])
+            option.AcceptOnlyFromAmong(comparer, types |> Array.map (fun kind -> kind.Label))
 
         let latest =
             new Option<bool>(
@@ -237,9 +241,11 @@ module WorkItemCommand =
     let private tryParseGuid (value: string) (error: WorkItemError) (parseResult: ParseResult) =
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace(value)
-           || Guid.TryParse(value, &parsed) = false
-           || parsed = Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace(value)
+            || Guid.TryParse(value, &parsed) = false
+            || parsed = Guid.Empty
+        then
             Error(GraceError.Create (WorkItemError.getErrorMessage error) (getCorrelationId parseResult))
         else
             Ok parsed
@@ -250,10 +256,7 @@ module WorkItemCommand =
 
         if String.IsNullOrWhiteSpace(value) then
             Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.InvalidWorkItemId) (getCorrelationId parseResult))
-        elif
-            Guid.TryParse(value, &parsedGuid)
-            && parsedGuid <> Guid.Empty
-        then
+        elif Guid.TryParse(value, &parsedGuid) && parsedGuid <> Guid.Empty then
             Ok(parsedGuid.ToString())
         else
             let mutable parsedNumber = 0L
@@ -268,7 +271,7 @@ module WorkItemCommand =
 
     /// Submits a work-item creation request while keeping Spectre progress output in sync.
     let private createWorkItemWithProgress
-        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<CreateWorkItemResult>>)
         (parameters: Parameters.WorkItem.CreateWorkItemParameters)
         =
         progress
@@ -366,8 +369,7 @@ module WorkItemCommand =
                 try
                     do! uploadArtifactContent createdArtifact.UploadUri attachmentInput.Bytes
                     return Ok createdArtifact.ArtifactId
-                with
-                | ex ->
+                with ex ->
                     return
                         Error(
                             GraceError.Create
@@ -390,18 +392,15 @@ module WorkItemCommand =
                 let outputFilePath = Path.GetFullPath(outputFileRaw)
                 let outputFileName = Path.GetFileName(outputFilePath)
 
-                if
-                    outputFileName.IndexOfAny(Path.GetInvalidFileNameChars())
-                    >= 0
-                then
+                if outputFileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 then
                     Error(GraceError.Create $"Output file path is invalid: {outputFileRaw}" (getCorrelationId parseResult))
                 elif Directory.Exists(outputFilePath) then
                     Error(GraceError.Create $"Output file path points to a directory: {outputFilePath}" (getCorrelationId parseResult))
                 else
                     Ok outputFilePath
 
-            with
-            | ex -> Error(GraceError.Create $"Output file path is invalid: {ex.Message}" (getCorrelationId parseResult))
+            with ex ->
+                Error(GraceError.Create $"Output file path is invalid: {ex.Message}" (getCorrelationId parseResult))
 
     /// Reads download attachment bytes data needed by the command workflow without changing remote state.
     let private downloadAttachmentBytes (downloadUri: string) (parseResult: ParseResult) =
@@ -413,20 +412,17 @@ module WorkItemCommand =
                     let blobClient = BlobClient(Uri(downloadUri))
                     let! downloadResult = blobClient.DownloadContentAsync()
                     return Ok(downloadResult.Value.Content.ToArray())
-                with
-                | ex -> return Error(GraceError.Create ($"Failed to download attachment bytes: {ex.Message}") (getCorrelationId parseResult))
+                with ex ->
+                    return Error(GraceError.Create ($"Failed to download attachment bytes: {ex.Message}") (getCorrelationId parseResult))
         }
 
     /// Routes the create handler command from parsed options through validation, the SDK call, and result rendering.
     let private createHandlerImpl
-        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<CreateWorkItemResult>>)
         (parseResult: ParseResult)
-        : Task<GraceResult<string>>
+        : Task<GraceResult<CreateWorkItemResult>>
         =
-        if
-            parseResult |> verbose
-            && not (parseResult |> json)
-        then
+        if parseResult |> verbose && not (parseResult |> json) then
             printParseResult parseResult
 
         let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -441,13 +437,9 @@ module WorkItemCommand =
                 |> Option.ofObj
                 |> Option.defaultValue String.Empty
 
-            let suppliedWorkItemId =
-                parseResult.GetValue(Options.workItemId)
-                |> Option.ofObj
+            let suppliedWorkItemId = parseResult.GetValue(Options.workItemId) |> Option.ofObj
 
-            let workItemId =
-                suppliedWorkItemId
-                |> Option.defaultValue (Guid.NewGuid().ToString())
+            let workItemId = suppliedWorkItemId |> Option.defaultValue (Guid.NewGuid().ToString())
 
             let parameters =
                 Parameters.WorkItem.CreateWorkItemParameters(
@@ -465,15 +457,12 @@ module WorkItemCommand =
 
             task {
                 let! result =
-                    if
-                        parseResult |> hasOutput
-                        && not (parseResult |> json)
-                    then
+                    if parseResult |> hasOutput && not (parseResult |> json) then
                         createWorkItemWithProgress createWorkItem parameters
                     else
                         createWorkItem parameters
 
-                // The user has no other way to learn a generated ID. JSON output already carries it in the server's Properties.
+                // The user has no other way to learn a generated ID. JSON carries it in ReturnValue and Properties.
                 if
                     Result.isOk result
                     && suppliedWorkItemId.IsNone
@@ -487,15 +476,15 @@ module WorkItemCommand =
 
     /// Runs WorkItem creation with an injected server call so tests can check its output without a server.
     let internal createHandlerWith
-        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<CreateWorkItemResult>>)
         (parseResult: ParseResult)
-        : Task<GraceResult<string>>
+        : Task<GraceResult<CreateWorkItemResult>>
         =
         task {
             try
                 return! createHandlerImpl createWorkItem parseResult
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Routes the create command from parsed options through validation, the SDK call, and result rendering.
@@ -512,14 +501,11 @@ module WorkItemCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the show command from parsed options through validation, the SDK call, and result rendering.
-    let private showHandler (parseResult: ParseResult) =
+    /// Runs Show with an injected Get call so tests can capture handler output without a server.
+    let internal showHandlerWith (getWorkItem: Parameters.WorkItem.GetWorkItemParameters -> Task<GraceResult<WorkItemDto>>) (parseResult: ParseResult) =
         task {
             try
-                if
-                    parseResult |> verbose
-                    && not (parseResult |> json)
-                then
+                if parseResult |> verbose && not (parseResult |> json) then
                     printParseResult parseResult
 
                 let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -540,22 +526,19 @@ module WorkItemCommand =
                             CorrelationId = graceIds.CorrelationId
                         )
 
-                    let! result = WorkItem.Get(parameters)
+                    let! result = getWorkItem parameters
 
                     match result with
                     | Ok graceReturnValue ->
-                        if
-                            parseResult |> hasOutput
-                            && not (parseResult |> json)
-                        then
+                        if parseResult |> hasOutput && not (parseResult |> json) then
                             let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
                             AnsiConsole.Write(jsonText)
                             AnsiConsole.WriteLine()
 
                         return Ok graceReturnValue
                     | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the show command by binding ParseResult values to the SDK request and CLI output contract.
@@ -565,7 +548,7 @@ module WorkItemCommand =
         /// Runs the asynchronous show action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
-                let! result = showHandler parseResult
+                let! result = showHandlerWith WorkItem.Get parseResult
                 return result |> renderOutput parseResult
             }
 
@@ -573,7 +556,9 @@ module WorkItemCommand =
     let private setStatusHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
 
@@ -599,8 +584,8 @@ module WorkItemCommand =
                             )
 
                         return! WorkItem.Update(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes set-status while preserving the existing work item update result envelope.
@@ -617,13 +602,9 @@ module WorkItemCommand =
     /// Resolves exactly one local Markdown source without changing its Unicode or line-ending content before dispatch.
     let private tryGetDescriptionInput (parseResult: ParseResult) =
         task {
-            let filePath =
-                parseResult.GetValue(Options.descriptionFile)
-                |> Option.ofObj
+            let filePath = parseResult.GetValue(Options.descriptionFile) |> Option.ofObj
 
-            let textInput =
-                parseResult.GetValue(Options.descriptionText)
-                |> Option.ofObj
+            let textInput = parseResult.GetValue(Options.descriptionText) |> Option.ofObj
 
             let readFromStdin = parseResult.GetValue(Options.descriptionStdin)
 
@@ -658,8 +639,7 @@ module WorkItemCommand =
                         else
                             let! text = File.ReadAllTextAsync(path)
                             return if String.IsNullOrEmpty(text) then Error emptyInputError else Ok text
-                    with
-                    | ex ->
+                    with ex ->
                         return
                             Error(
                                 GraceError.Create
@@ -671,8 +651,7 @@ module WorkItemCommand =
                     try
                         let! text = Console.In.ReadToEndAsync()
                         return if String.IsNullOrEmpty(text) then Error emptyInputError else Ok text
-                    with
-                    | ex ->
+                    with ex ->
                         return
                             Error(
                                 GraceError.Create
@@ -716,8 +695,8 @@ module WorkItemCommand =
                             )
 
                         return! WorkItem.SetDescription(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the dedicated description set command through the normal CLI output contract.
@@ -754,8 +733,8 @@ module WorkItemCommand =
                         )
 
                     return! WorkItem.ClearDescription(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the dedicated description clear command through the normal CLI output contract.
@@ -773,7 +752,9 @@ module WorkItemCommand =
     let private linkReferenceHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
                 let referenceIdRaw = parseResult.GetValue(Arguments.referenceId)
@@ -798,8 +779,8 @@ module WorkItemCommand =
                             )
 
                         return! WorkItem.LinkReference(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the link reference command by binding ParseResult values to the SDK request and CLI output contract.
@@ -817,7 +798,9 @@ module WorkItemCommand =
     let private linkPromotionSetHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
                 let promotionSetIdRaw = parseResult.GetValue(Arguments.promotionSetId)
@@ -842,8 +825,8 @@ module WorkItemCommand =
                             )
 
                         return! WorkItem.LinkPromotionSet(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the link promotion set command by binding ParseResult values to the SDK request and CLI output contract.
@@ -867,7 +850,9 @@ module WorkItemCommand =
         =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
                 let attachmentType = parseResult.GetValue(Options.attachmentType)
@@ -914,17 +899,14 @@ module WorkItemCommand =
                                 | Ok _ ->
                                     let result = { WorkItem = workItem; ArtifactId = artifactId; ArtifactType = attachmentType.Label }
 
-                                    if
-                                        not (parseResult |> json)
-                                        && not (parseResult |> silent)
-                                    then
+                                    if not (parseResult |> json) && not (parseResult |> silent) then
                                         AnsiConsole.MarkupLine(
                                             $"[green]Attached {Markup.Escape(attachmentType.Label)} content[/] [grey](artifact {Markup.Escape(artifactId.ToString())})[/] [green]to work item[/] {Markup.Escape(workItem)}"
                                         )
 
                                     return Ok(GraceReturnValue.Create result graceIds.CorrelationId)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Routes canonical attachment creation through input validation, upload, linking, and result rendering once.
@@ -1000,7 +982,9 @@ module WorkItemCommand =
     /// Routes the attachments list handler command from parsed options through validation, the SDK call, and result rendering.
     let private attachmentsListHandlerImpl (parseResult: ParseResult) =
         task {
-            if parseResult |> verbose then printParseResult parseResult
+            if parseResult |> verbose then
+                printParseResult parseResult
+
             let graceIds = parseResult |> getNormalizedIdsAndNames
             let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
 
@@ -1024,10 +1008,7 @@ module WorkItemCommand =
                 match result with
                 | Error error -> return Error error
                 | Ok graceReturnValue ->
-                    if
-                        not (parseResult |> json)
-                        && not (parseResult |> silent)
-                    then
+                    if not (parseResult |> json) && not (parseResult |> silent) then
                         writeAttachmentListTable graceReturnValue.ReturnValue
 
                     return Ok graceReturnValue
@@ -1038,8 +1019,8 @@ module WorkItemCommand =
         task {
             try
                 return! attachmentsListHandlerImpl parseResult
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the attachments list command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1056,7 +1037,9 @@ module WorkItemCommand =
     /// Routes the attachments show handler command from parsed options through validation, the SDK call, and result rendering.
     let private attachmentsShowHandlerImpl (parseResult: ParseResult) =
         task {
-            if parseResult |> verbose then printParseResult parseResult
+            if parseResult |> verbose then
+                printParseResult parseResult
+
             let graceIds = parseResult |> getNormalizedIdsAndNames
             let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
 
@@ -1085,10 +1068,7 @@ module WorkItemCommand =
                 match result with
                 | Error error -> return Error error
                 | Ok graceReturnValue ->
-                    if
-                        not (parseResult |> json)
-                        && not (parseResult |> silent)
-                    then
+                    if not (parseResult |> json) && not (parseResult |> silent) then
                         writeShowAttachmentOutput workItem graceReturnValue.ReturnValue
 
                     return Ok graceReturnValue
@@ -1099,8 +1079,8 @@ module WorkItemCommand =
         task {
             try
                 return! attachmentsShowHandlerImpl parseResult
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the attachments show command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1117,7 +1097,9 @@ module WorkItemCommand =
     /// Routes the attachments download handler command from parsed options through validation, the SDK call, and result rendering.
     let private attachmentsDownloadHandlerImpl (parseResult: ParseResult) =
         task {
-            if parseResult |> verbose then printParseResult parseResult
+            if parseResult |> verbose then
+                printParseResult parseResult
+
             let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
             let artifactIdRaw = parseResult.GetValue(Options.artifactId)
 
@@ -1154,15 +1136,11 @@ module WorkItemCommand =
                                 let outputDirectory = Path.GetDirectoryName(outputFilePath)
 
                                 if not (String.IsNullOrWhiteSpace outputDirectory) then
-                                    Directory.CreateDirectory(outputDirectory)
-                                    |> ignore
+                                    Directory.CreateDirectory(outputDirectory) |> ignore
 
                                 do! File.WriteAllBytesAsync(outputFilePath, bytes)
 
-                                if
-                                    not (parseResult |> json)
-                                    && not (parseResult |> silent)
-                                then
+                                if not (parseResult |> json) && not (parseResult |> silent) then
                                     AnsiConsole.MarkupLine(
                                         $"[green]Downloaded[/] {Markup.Escape(returnValue.ReturnValue.AttachmentType)} [green]attachment[/] [grey](artifact {Markup.Escape(returnValue.ReturnValue.ArtifactId)})[/] [green]to[/] {Markup.Escape(outputFilePath)}"
                                     )
@@ -1184,8 +1162,8 @@ module WorkItemCommand =
         task {
             try
                 return! attachmentsDownloadHandlerImpl parseResult
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the attachments download command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1230,10 +1208,7 @@ module WorkItemCommand =
                 let! result = deleteAttachment parameters
 
                 match result with
-                | Ok value when
-                    not (parseResult |> json)
-                    && not (parseResult |> silent)
-                    ->
+                | Ok value when not (parseResult |> json) && not (parseResult |> silent) ->
                     AnsiConsole.MarkupLine(
                         $"[green]Logically deleted attachment[/] [grey]{Markup.Escape(value.ReturnValue.ArtifactId.ToString())}[/] [green]until[/] {Markup.Escape(value.ReturnValue.PhysicalDeletionAt.ToString())}."
                     )
@@ -1285,10 +1260,7 @@ module WorkItemCommand =
                 let! result = undeleteAttachment parameters
 
                 match result with
-                | Ok _ when
-                    not (parseResult |> json)
-                    && not (parseResult |> silent)
-                    ->
+                | Ok _ when not (parseResult |> json) && not (parseResult |> silent) ->
                     AnsiConsole.MarkupLine($"[green]Restored attachment[/] [grey]{Markup.Escape artifactId}[/].")
                 | _ -> ()
 
@@ -1322,16 +1294,14 @@ module WorkItemCommand =
     let private writeLinksTable (links: WorkItemLinksDto) =
         let table = Table(Border = TableBorder.Rounded)
 
-        table.AddColumn("[bold]Link category[/]")
-        |> ignore
+        table.AddColumn("[bold]Link category[/]") |> ignore
 
         table.AddColumn("[bold]Values[/]") |> ignore
 
         table.AddRow("Work item ID", Markup.Escape(links.WorkItemId.ToString()))
         |> ignore
 
-        table.AddRow("Work item number", links.WorkItemNumber.ToString())
-        |> ignore
+        table.AddRow("Work item number", links.WorkItemNumber.ToString()) |> ignore
 
         table.AddRow("References", Markup.Escape(formatGuidList links.ReferenceIds))
         |> ignore
@@ -1356,7 +1326,9 @@ module WorkItemCommand =
     /// Routes the links list handler command from parsed options through validation, the SDK call, and result rendering.
     let private linksListHandlerImpl (parseResult: ParseResult) =
         task {
-            if parseResult |> verbose then printParseResult parseResult
+            if parseResult |> verbose then
+                printParseResult parseResult
+
             let graceIds = parseResult |> getNormalizedIdsAndNames
             let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
 
@@ -1380,10 +1352,7 @@ module WorkItemCommand =
                 match result with
                 | Error error -> return Error error
                 | Ok graceReturnValue ->
-                    if
-                        not (parseResult |> json)
-                        && not (parseResult |> silent)
-                    then
+                    if not (parseResult |> json) && not (parseResult |> silent) then
                         writeLinksTable graceReturnValue.ReturnValue
 
                     return Ok graceReturnValue
@@ -1394,8 +1363,8 @@ module WorkItemCommand =
         task {
             try
                 return! linksListHandlerImpl parseResult
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the links list command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1413,7 +1382,9 @@ module WorkItemCommand =
     let private removeReferenceLinkHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
                 let referenceIdRaw = parseResult.GetValue(Arguments.referenceId)
@@ -1438,8 +1409,8 @@ module WorkItemCommand =
                             )
 
                         return! WorkItem.RemoveReferenceLink(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the remove reference link command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1457,7 +1428,9 @@ module WorkItemCommand =
     let private removePromotionSetLinkHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
                 let promotionSetIdRaw = parseResult.GetValue(Arguments.promotionSetId)
@@ -1482,8 +1455,8 @@ module WorkItemCommand =
                             )
 
                         return! WorkItem.RemovePromotionSetLink(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
     /// Executes the remove promotion set link command by binding ParseResult values to the SDK request and CLI output contract.

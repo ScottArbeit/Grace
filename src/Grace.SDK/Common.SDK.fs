@@ -9,17 +9,11 @@ open Grace.Shared.Parameters.Common
 open Grace.Shared.Utilities
 open Grace.Shared.Validation
 open NodaTime
-open Polly
 open System
-open System.Diagnostics
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json
-open System.Net.Security
-open System.Text
-open System.Text.Json
 open System.Threading.Tasks
-open Microsoft.Extensions.Caching.Memory
 
 // Supresses the warning for using AllowNoEncryption in Debug builds.
 #nowarn "0044"

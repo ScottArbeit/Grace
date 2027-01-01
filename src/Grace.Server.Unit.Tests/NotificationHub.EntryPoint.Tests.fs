@@ -108,9 +108,16 @@ type InMemoryNotificationGroups() =
             member _.Users _ = unexpected "Users"
         }
 
+    /// The server sends through the same in-memory groups the registrations join.
+    member this.Context =
+        { new IHubContext<NotificationHub, IGraceClientConnection> with
+            member _.Groups = this.Groups
+            member _.Clients = this.Clients :> IHubClients<IGraceClientConnection>
+        }
+
 /// #1244 through the hub's own entry points: `NotificationHub.RegisterRepository` and `NotificationHub.RegisterParentBranch`
 /// load the stored repository or parent branch through the process-wide grain factory, check permission with the
-/// connection's evaluator, and join the SignalR group, and the hub's publishers then send to that group. The grain
+/// connection's evaluator, and join the SignalR group, and the server's publishers then send to that group. The grain
 /// factory is process-wide, so these run in the grain test process.
 [<Parallelizable(ParallelScope.Self)>]
 type NotificationHubEntryPointTests() =
@@ -134,15 +141,7 @@ type NotificationHubEntryPointTests() =
         }
 
     /// A signed-in caller named `userId`, as the hub sees it.
-    let signedIn (userId: string) =
-        ClaimsPrincipal(
-            ClaimsIdentity(
-                [|
-                    Claim(PrincipalMapper.GraceUserIdClaim, userId)
-                |],
-                "test"
-            )
-        )
+    let signedIn (userId: string) = ClaimsPrincipal(ClaimsIdentity([| Claim(PrincipalMapper.GraceUserIdClaim, userId) |], "test"))
 
     /// The real permission evaluator over `grants`, each a user, the scope of the assignment, and its role.
     let evaluatorGranting (grants: (string * Scope * string) list) =
@@ -165,10 +164,7 @@ type NotificationHubEntryPointTests() =
 
     /// The real permission evaluator, granting `RepositoryReader` on the test repository to `readers` only.
     let evaluatorGrantingRepositoryReaderTo (readers: string list) =
-        evaluatorGranting (
-            readers
-            |> List.map (fun reader -> reader, repositoryScope, "RepositoryReader")
-        )
+        evaluatorGranting (readers |> List.map (fun reader -> reader, repositoryScope, "RepositoryReader"))
 
     /// Passes each check to `evaluator` and records the operation it was asked about.
     let recordingOperations (asked: ResizeArray<Operation>) (evaluator: IGracePermissionEvaluator) =
@@ -194,7 +190,7 @@ type NotificationHubEntryPointTests() =
         let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
 
         let repository =
-            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "Get" -> box (Task.FromResult storedRepository)
                 | name -> failwith $"Unexpected Repository call {name}.")
@@ -207,7 +203,7 @@ type NotificationHubEntryPointTests() =
                     storedBranch branchId parentBranchId
 
             let grain =
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Exists" -> box (Task.FromResult true)
                     | "Get" -> box (Task.FromResult stored)
@@ -216,8 +212,10 @@ type NotificationHubEntryPointTests() =
             ActorTestHarness.turnGated<IGatedBranchActor> branchTurns (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(id))) grain
 
         ActorTestHarness.grainFactory (fun grainInterface key ->
-            if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor>
-               && key = box repositoryId then
+            if
+                grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor>
+                && key = box repositoryId
+            then
                 box repository
             elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
                 box (branch (unbox<Guid> key))
@@ -227,10 +225,7 @@ type NotificationHubEntryPointTests() =
     /// A hub instance serving one connection: its caller context carries `user`, an empty connection item bag, and an
     /// HTTP context whose services give `evaluator`; its groups and clients are the shared in-memory routing.
     let hubFor (server: InMemoryNotificationGroups) (connectionId: string) (user: ClaimsPrincipal) (evaluator: IGracePermissionEvaluator) =
-        let services =
-            ServiceCollection()
-                .AddSingleton<IGracePermissionEvaluator>(evaluator)
-                .BuildServiceProvider()
+        let services = ServiceCollection().AddSingleton<IGracePermissionEvaluator>(evaluator).BuildServiceProvider()
 
         let httpContext = DefaultHttpContext(RequestServices = services)
         let features = FeatureCollection()
@@ -268,8 +263,8 @@ type NotificationHubEntryPointTests() =
             try
                 do! registration ()
                 return None
-            with
-            | :? HubException as ex -> return Some ex.Message
+            with :? HubException as ex ->
+                return Some ex.Message
         }
 
     /// A signed-in caller with repository read joins the repository group through `RegisterRepository` and receives the
@@ -281,7 +276,7 @@ type NotificationHubEntryPointTests() =
             let evaluator = evaluatorGrantingRepositoryReaderTo [ "repository-reader" ]
             use reader = hubFor server "reader" (signedIn "repository-reader") evaluator
             use noGrant = hubFor server "no-grant" (signedIn "no-grant-user") evaluator
-            use publisher = hubFor server "publisher" (signedIn "publisher") evaluator
+
             let observed = ref (None, None)
 
             do!
@@ -304,7 +299,7 @@ type NotificationHubEntryPointTests() =
                     "actor"
                     "{}"
 
-            do! publisher.NotifyAutomationEvent envelope
+            do! Subscriber.emitAutomationEvent server.Context envelope
             let clients () = server.Clients :> IHubClients<IGraceClientConnection>
             do! notifyLibraryCatalogChanged clients repositoryId Grace.Types.Library.OutcomeKind.Rejected
             do! notifyLibraryCatalogChanged clients (Guid.NewGuid()) Grace.Types.Library.OutcomeKind.Accepted
@@ -312,20 +307,12 @@ type NotificationHubEntryPointTests() =
             let readerRefusal, noGrantRefusal = observed.Value
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(readerRefusal, Is.EqualTo(None))
                     Assert.That(noGrantRefusal, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
                     Assert.That(server.Members(repositoryGroupKey repositoryId), Is.EqualTo([ "reader" ]))
 
-                    Assert.That(
-                        server.Received "reader",
-                        Is.EqualTo(
-                            [
-                                "NotifyAutomationEvent"
-                                $"NotifyLibraryCatalogChanged/{repositoryId}"
-                            ]
-                        )
-                    )
+                    Assert.That(server.Received "reader", Is.EqualTo([ "NotifyAutomationEvent"; $"NotifyLibraryCatalogChanged/{repositoryId}" ]))
 
                     Assert.That(server.Received "no-grant", Is.Empty))
             )
@@ -344,13 +331,16 @@ type NotificationHubEntryPointTests() =
             let branchOnlyAsked = ResizeArray<Operation>()
             // A real branch-scoped BranchReader grant on the current branch, which gives branch read but not repository read.
             let branchOnlyEvaluator =
-                evaluatorGranting [ "branch-only-user", Scope.Branch(ownerId, organizationId, repositoryId, branchId), "BranchReader" ]
+                evaluatorGranting
+                    [
+                        "branch-only-user", Scope.Branch(ownerId, organizationId, repositoryId, branchId), "BranchReader"
+                    ]
                 |> recordingOperations branchOnlyAsked
 
             use reader = hubFor server "reader" (signedIn "repository-reader") readerEvaluator
             use branchOnly = hubFor server "branch-only" (signedIn "branch-only-user") branchOnlyEvaluator
             use unregistered = hubFor server "unregistered" (signedIn "repository-reader") readerEvaluator
-            use publisher = hubFor server "publisher" (signedIn "publisher") readerEvaluator
+
             let observed = ref (None, None, None, None, None)
 
             do!
@@ -365,11 +355,11 @@ type NotificationHubEntryPointTests() =
                     }
                     :> Task)
 
-            do! publisher.NotifyOnSave(BranchName "child", BranchName "parent", parentBranchId, Guid.NewGuid())
+            do! Subscriber.notifyOnSave server.Context (storedBranch branchId parentBranchId) (storedBranch parentBranchId (Guid.NewGuid())) (Guid.NewGuid())
             let readerCurrent, readerParent, branchOnlyCurrent, branchOnlyParent, unregisteredParent = observed.Value
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(readerCurrent, Is.EqualTo(None))
                     Assert.That(readerParent, Is.EqualTo(None))
                     Assert.That(branchOnlyCurrent, Is.EqualTo(None))

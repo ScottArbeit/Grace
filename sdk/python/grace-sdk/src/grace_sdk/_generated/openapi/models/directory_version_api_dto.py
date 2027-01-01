@@ -79,6 +79,11 @@ class DirectoryVersionApiDto(BaseModel):
         # override the default output from pydantic by calling `to_dict()` of directory_version
         if self.directory_version:
             _dict['DirectoryVersion'] = self.directory_version.to_dict()
+        # set to None if deleted_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.deleted_at is None and "deleted_at" in self.model_fields_set:
+            _dict['DeletedAt'] = None
+
         return _dict
 
     @classmethod

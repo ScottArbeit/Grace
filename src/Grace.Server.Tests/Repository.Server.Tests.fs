@@ -356,7 +356,6 @@ type Repository() =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.ReferenceIds <- [| ReferenceId.Empty |]
-            parameters.MaxCount <- 1
             let correlationId = generateCorrelationId ()
             parameters.CorrelationId <- correlationId
 
@@ -374,11 +373,7 @@ type Repository() =
             Assert.That(error.Error, Is.EqualTo(expected))
             Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
 
-            Assert.That(
-                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
-                |> Seq.head,
-                Is.EqualTo(correlationId)
-            )
+            Assert.That(response.Headers.GetValues(Constants.CorrelationIdHeaderKey) |> Seq.head, Is.EqualTo(correlationId))
         }
 
     /// Verifies repository Reference lookup rejects a mixed list before a real Reference can reach Services.
@@ -391,7 +386,6 @@ type Repository() =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.ReferenceIds <- [| Guid.NewGuid(); ReferenceId.Empty |]
-            parameters.MaxCount <- 2
             let correlationId = generateCorrelationId ()
             parameters.CorrelationId <- correlationId
 
@@ -409,11 +403,7 @@ type Repository() =
             Assert.That(error.Error, Is.EqualTo(expected))
             Assert.That(error.CorrelationId, Is.EqualTo(correlationId))
 
-            Assert.That(
-                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
-                |> Seq.head,
-                Is.EqualTo(correlationId)
-            )
+            Assert.That(response.Headers.GetValues(Constants.CorrelationIdHeaderKey) |> Seq.head, Is.EqualTo(correlationId))
         }
 
     /// Verifies the set description with valid values scenario.
@@ -826,10 +816,7 @@ type Repository() =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-            return
-                (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> body)
-                    .ReturnValue
-                    .Token
+            return (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> body).ReturnValue.Token
         }
 
     /// Creates one repository through the public route and returns it with its default branch.
@@ -854,9 +841,7 @@ type Repository() =
             let! branchBody = branchResponse.Content.ReadAsStringAsync()
             Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchBody)
 
-            let branch =
-                (deserialize<GraceReturnValue<Branch.BranchDto>> branchBody)
-                    .ReturnValue
+            let branch = (deserialize<GraceReturnValue<Branch.BranchDto>> branchBody).ReturnValue
 
             return branch
         }
@@ -904,8 +889,8 @@ type Repository() =
 
                 try
                     Directory.Delete(root, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
         }
 
     /// #1191: real `grace connect` with no selector on a new repository succeeds and leaves only `.grace` in the working copy.
@@ -927,13 +912,11 @@ type Repository() =
                 startInfo.RedirectStandardError <- true
                 startInfo.UseShellExecute <- false
 
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceToken
-                ] <- token
+                startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <- token
 
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceServerUri
-                ] <- graceServerBaseAddress
+                startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
+
+                Grace.CLI.Tests.TestUserDirectory.addTo startInfo
 
                 for argument in
                     [
@@ -985,6 +968,6 @@ type Repository() =
             finally
                 try
                     Directory.Delete(workingCopy, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
         }

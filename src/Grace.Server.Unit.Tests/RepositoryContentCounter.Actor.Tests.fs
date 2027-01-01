@@ -1,6 +1,8 @@
 namespace Grace.Server.Tests
 
+open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.RepositoryContentCounter
+open Grace.Actors.Interfaces
 open Grace.Types.Common
 open NodaTime
 open NUnit.Framework
@@ -77,12 +79,7 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
 
     /// Starts one activation's view of the stored document.
     member this.Activate() =
-        let current =
-            ref (
-                this.Document
-                |> Option.map load
-                |> Option.defaultWith createEmpty
-            )
+        let current = ref (this.Document |> Option.map load |> Option.defaultWith createEmpty)
 
         let etag = ref this.CurrentEtag
         let recordExists = ref this.Document.IsSome
@@ -108,26 +105,20 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                     if this.StaleReads > 0 then
                         this.StaleReads <- this.StaleReads - 1
 
-                        current.Value <-
-                            this.PreviousDocument
-                            |> Option.map load
-                            |> Option.defaultWith createEmpty
+                        current.Value <- this.PreviousDocument |> Option.map load |> Option.defaultWith createEmpty
 
                         etag.Value <- if this.PreviousDocument.IsSome then $"v{this.PreviousVersion}" else null
 
                         recordExists.Value <- this.PreviousDocument.IsSome
                     else
-                        current.Value <-
-                            this.Document
-                            |> Option.map load
-                            |> Option.defaultWith createEmpty
+                        current.Value <- this.Document |> Option.map load |> Option.defaultWith createEmpty
 
                         etag.Value <- this.CurrentEtag
                         recordExists.Value <- this.Document.IsSome
 
                     Task.CompletedTask
-                with
-                | ex -> Task.FromException ex
+                with ex ->
+                    Task.FromException ex
 
             member _.WriteStateAsync() =
                 try
@@ -145,8 +136,8 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                     etag.Value <- this.CurrentEtag
                     recordExists.Value <- true
                     Task.CompletedTask
-                with
-                | ex -> Task.FromException ex
+                with ex ->
+                    Task.FromException ex
 
             member _.ClearStateAsync() =
                 this.ClearAttempts <- this.ClearAttempts + 1
@@ -188,9 +179,11 @@ type SimulatedGrainTurns(name: string, timeout: TimeSpan) =
         task {
             let caller = currentTurn.Value
 
-            if not (String.IsNullOrEmpty caller) then crossTurnCalls.Enqueue((caller, name))
+            if not (String.IsNullOrEmpty caller) then
+                crossTurnCalls.Enqueue((caller, name))
 
-            if gate.CurrentCount = 0 then this.OnContended()
+            if gate.CurrentCount = 0 then
+                this.OnContended()
 
             let! entered = gate.WaitAsync(timeout)
 
@@ -222,10 +215,7 @@ type IGatedDirectoryVersionActor =
 /// serializer that Grace's grain storage uses.
 module ActorTestHarness =
 
-    let private instanceMembers =
-        BindingFlags.Instance
-        ||| BindingFlags.Public
-        ||| BindingFlags.NonPublic
+    let private instanceMembers = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
 
     /// Creates an interface double whose calls all go to `handler`.
     let dispatchProxy<'T> (handler: MethodInfo -> obj array -> obj) =
@@ -237,31 +227,33 @@ module ActorTestHarness =
     /// interface plus `IGrainBase`, so Orleans helpers can read the grain's identity from it.
     let turnGated<'T> (turns: SimulatedGrainTurns) (grainId: GrainId) (target: obj) =
         let context =
-            dispatchProxy<IGrainContext> (fun methodInfo _ ->
+            dispatchProxy<IGrainContext>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "get_GrainId" -> box grainId
                 | name -> failwith $"Unexpected grain context call {name}.")
 
-        dispatchProxy<'T> (fun methodInfo arguments ->
+        dispatchProxy<'T>(fun methodInfo arguments ->
             let invoke () =
                 try
                     methodInfo.Invoke(target, arguments)
-                with
-                | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+                with :? TargetInvocationException as ex when not (isNull ex.InnerException) ->
+                    raise ex.InnerException
 
             let returnType = methodInfo.ReturnType
 
             if methodInfo.Name = "get_GrainContext" then
                 box context
-            elif returnType.IsGenericType
-                 && returnType.GetGenericTypeDefinition() = typedefof<Task<_>> then
+            elif
+                returnType.IsGenericType
+                && returnType.GetGenericTypeDefinition() = typedefof<Task<_>>
+            then
                 typeof<SimulatedGrainTurns>
                     .GetMethod("RunBoxed")
                     .MakeGenericMethod(returnType.GetGenericArguments()[0])
                     .Invoke(null, [| box turns; box (Func<obj>(invoke)) |])
             elif returnType = typeof<Task> then
                 turns.Run<unit>(
-                    Func<Task<unit>> (fun () ->
+                    Func<Task<unit>>(fun () ->
                         task {
                             do! (invoke () :?> Task)
                             return ()
@@ -275,13 +267,13 @@ module ActorTestHarness =
     /// Gives a grain constructed in a test the identity, grain factory, and idle-deactivation hook of an activation.
     let attachGrain (grain: Grain) (grainId: GrainId) (grainFactory: IGrainFactory) (onDeactivate: unit -> unit) =
         let context =
-            dispatchProxy<IGrainContext> (fun methodInfo _ ->
+            dispatchProxy<IGrainContext>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "get_GrainId" -> box grainId
                 | name -> failwith $"Unexpected grain context call {name}.")
 
         let runtime =
-            dispatchProxy<IGrainRuntime> (fun methodInfo _ ->
+            dispatchProxy<IGrainRuntime>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "get_GrainFactory" -> box grainFactory
                 | "DeactivateOnIdle" ->
@@ -289,57 +281,33 @@ module ActorTestHarness =
                     null
                 | name -> failwith $"Unexpected grain runtime call {name}.")
 
-        typeof<Grain>
-            .GetProperty("GrainContext", instanceMembers)
-            .SetValue(grain, context)
+        typeof<Grain>.GetProperty("GrainContext", instanceMembers).SetValue(grain, context)
 
-        typeof<Grain>
-            .GetField("<Runtime>k__BackingField", instanceMembers)
-            .SetValue(grain, runtime)
+        typeof<Grain>.GetField("<Runtime>k__BackingField", instanceMembers).SetValue(grain, runtime)
 
     /// Default serializer for tests of the shared domain encoding.
     let cosmosSerializer =
-        Microsoft
-            .Azure
-            .Cosmos
-            .CosmosClientOptions(
-                UseSystemTextJsonSerializerWithOptions = Grace.Shared.Constants.JsonSerializerOptions
-            )
-            .Serializer
+        Microsoft.Azure.Cosmos.CosmosClientOptions(UseSystemTextJsonSerializerWithOptions = Grace.Shared.Constants.JsonSerializerOptions).Serializer
 
     /// Orleans' Cosmos grain document, `GrainStateEntity<T>`: the envelope Cosmos grain storage writes and reads.
     let private grainStateEntityType (stateType: Type) =
-        Type
-            .GetType("Orleans.Persistence.Cosmos.GrainStateEntity`1, Orleans.Persistence.Cosmos", true)
-            .MakeGenericType(stateType)
+        Type.GetType("Orleans.Persistence.Cosmos.GrainStateEntity`1, Orleans.Persistence.Cosmos", true).MakeGenericType(stateType)
 
     /// Writes `state` as Cosmos grain storage stores it: inside a `GrainStateEntity<'T>`, through the Cosmos serializer.
     let toCosmosGrainDocumentWith<'T> (serializer: Microsoft.Azure.Cosmos.CosmosSerializer) (state: 'T) =
         let entityType = grainStateEntityType typeof<'T>
         let entity = Activator.CreateInstance entityType
 
-        entityType
-            .GetProperty("Id")
-            .SetValue(entity, "repositorycontentcounter__fixture")
+        entityType.GetProperty("Id").SetValue(entity, "repositorycontentcounter__fixture")
 
-        entityType
-            .GetProperty("GrainType")
-            .SetValue(entity, "repositorycontentcounter")
+        entityType.GetProperty("GrainType").SetValue(entity, "repositorycontentcounter")
 
-        entityType
-            .GetProperty("PartitionKey")
-            .SetValue(entity, "fixture-partition")
+        entityType.GetProperty("PartitionKey").SetValue(entity, "fixture-partition")
 
-        entityType
-            .GetProperty("State")
-            .SetValue(entity, box state)
+        entityType.GetProperty("State").SetValue(entity, box state)
 
         use stream =
-            typeof<Microsoft.Azure.Cosmos.CosmosSerializer>
-                .GetMethod("ToStream")
-                .MakeGenericMethod(entityType)
-                .Invoke(serializer, [| entity |])
-            :?> Stream
+            typeof<Microsoft.Azure.Cosmos.CosmosSerializer>.GetMethod("ToStream").MakeGenericMethod(entityType).Invoke(serializer, [| entity |]) :?> Stream
 
         use reader = new StreamReader(stream)
         reader.ReadToEnd()
@@ -352,12 +320,9 @@ module ActorTestHarness =
 
         let entity =
             try
-                typeof<Microsoft.Azure.Cosmos.CosmosSerializer>
-                    .GetMethod("FromStream")
-                    .MakeGenericMethod(entityType)
-                    .Invoke(serializer, [| box stream |])
-            with
-            | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+                typeof<Microsoft.Azure.Cosmos.CosmosSerializer>.GetMethod("FromStream").MakeGenericMethod(entityType).Invoke(serializer, [| box stream |])
+            with :? TargetInvocationException as ex when not (isNull ex.InnerException) ->
+                raise ex.InnerException
 
         entityType.GetProperty("State").GetValue(entity) :?> 'T
 
@@ -371,7 +336,7 @@ module ActorTestHarness =
     let counterDocument () =
         StoredGrainDocument<RepositoryContentCounterState>(
             (fun state -> box (toCosmosGrainDocument state)),
-            (fun document -> fromCosmosGrainDocument<RepositoryContentCounterState> (unbox<string> document)),
+            (fun document -> fromCosmosGrainDocument<RepositoryContentCounterState>(unbox<string> document)),
             (fun () -> RepositoryContentCounterState())
         )
 
@@ -404,7 +369,8 @@ module ActorTestHarness =
                 inProcessGrainEnvironment
                 |> List.forall (fun (name, value) -> Environment.GetEnvironmentVariable name = value)
 
-            if not inChildProcess then Assert.Fail(InProcessGrainsOnly)
+            if not inChildProcess then
+                Assert.Fail(InProcessGrainsOnly)
 
             do! actorContextGate.WaitAsync()
             let previousClient = Grace.Actors.Context.orleansClient
@@ -427,7 +393,7 @@ module ActorTestHarness =
 
     /// Builds a grain factory whose `GetGrain` calls go to `resolve` with the requested interface and key.
     let grainFactory (resolve: Type -> obj -> obj) =
-        dispatchProxy<IGrainFactory> (fun methodInfo arguments ->
+        dispatchProxy<IGrainFactory>(fun methodInfo arguments ->
             match methodInfo.Name, methodInfo.GetGenericArguments() with
             | "GetGrain", [| grainInterface |] -> resolve grainInterface arguments[0]
             | name, _ -> failwith $"Unexpected grain factory call {name}.")
@@ -436,7 +402,7 @@ module ActorTestHarness =
     let clearingNameGrain<'T> (key: obj) (clearMethod: string) (recordClear: string -> unit) =
         let nameKey = unbox<string> key
 
-        dispatchProxy<'T> (fun methodInfo _ ->
+        dispatchProxy<'T>(fun methodInfo _ ->
             if methodInfo.Name <> clearMethod then
                 failwith $"Unexpected {typeof<'T>.Name} call {methodInfo.Name}."
 
@@ -454,15 +420,13 @@ module ActorTestHarness =
         let grain = RepositoryContentCounterActor.RepositoryContentCounterActor(document.Activate(), recentResult)
         attachGrain grain (GrainId.Create(GrainType.Create("repositorycontentcounter"), primaryKey)) factory ignore
 
-        (grain.OnActivateAsync CancellationToken.None)
-            .GetAwaiter()
-            .GetResult()
+        (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
         grain :> Grace.Actors.Interfaces.IRepositoryContentCounterActor
 
     /// A storage meter that accepts every pending-change hint.
     let acceptingStorageMeter () =
-        dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> (fun methodInfo _ ->
+        dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor>(fun methodInfo _ ->
             match methodInfo.Name with
             | "NotifyPendingChange" -> box Task.CompletedTask
             | name -> failwith $"Unexpected storage meter call {name}.")
@@ -478,12 +442,10 @@ module CounterOrleansSerialization =
     let productionServices () =
         let services = ServiceCollection()
 
-        services.AddSerializer (fun builder ->
-            builder.AddAssembly(typeof<RepositoryContentCounterDto>.Assembly)
-            |> ignore
+        services.AddSerializer(fun builder ->
+            builder.AddAssembly(typeof<RepositoryContentCounterDto>.Assembly) |> ignore
 
-            builder.AddAssembly(Reflection.Assembly.Load("Grace.Orleans.CodeGen"))
-            |> ignore
+            builder.AddAssembly(Reflection.Assembly.Load("Grace.Orleans.CodeGen")) |> ignore
 
             builder.AddNodaTimeSerializers() |> ignore
 
@@ -567,6 +529,220 @@ type RepositoryContentCounterActorTests() =
          |> expectDecision)
             .Counter
 
+    /// A saved removal can be interrupted before its workflow starts or before its last block succeeds.
+    [<TestCase("unstarted")>]
+    [<TestCase("in-progress")>]
+    [<TestCase("library")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ResumeDecrementBeforePendingIncrement(case: string) =
+        task {
+            let document = ActorTestHarness.counterDocument ()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+            let ranges: ManifestContributionWorkflowRange array = [| { StoragePoolId = storagePoolId; ContentBlockAddress = "a" } |]
+            let mutable saved = ManifestContributionWorkflowDto.Default
+
+            let decide command =
+                match Grace.Actors.ManifestContributionWorkflow.decideCommand [] saved command (metadata "workflow") with
+                | Error error -> failwith error.Error
+                | Ok decision -> saved <- decision.Workflow
+
+            let start id direction revision =
+                decide (ManifestContributionWorkflowCommand.Start(id, repositoryId, storagePoolId, manifestAddress, direction, ranges, revision))
+
+            let finish id = decide (ManifestContributionWorkflowCommand.RecordRangeSucceeded(id, repositoryId, storagePoolId, manifestAddress, ranges[0]))
+
+            let workflow =
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo args ->
+                    match methodInfo.Name with
+                    | "Start" ->
+                        start (unbox args[0]) (unbox args[4]) (unbox args[6])
+                        finish "finish-A"
+                        let result: GraceResult<ManifestContributionWorkflowDecision> = Ok Unchecked.defaultof<_>
+                        box (Task.FromResult result)
+                    | "Get" -> box (Task.FromResult saved)
+                    | name -> failwith name)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun kind _ ->
+                    if kind = typeof<IManifestContributionWorkflowActor> then
+                        box workflow
+                    else
+                        box (ActorTestHarness.acceptingStorageMeter ()))
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let activate () = ActorTestHarness.activateCounter document unavailableRedis key factory
+                        let release () = (activate ()).RemoveTrackedReference "release-X" repositoryId storagePoolId manifestAddress (metadata "remove")
+                        let save () = (activate ()).AddDirectoryVersionReference (add "A") "reference:A:fanout" ranges (metadata "save")
+                        let! initial = (activate ()).Handle (add "X") (metadata "initial")
+                        Assert.That(Result.isOk initial, Is.True)
+                        let! first = release ()
+                        Assert.That(Result.isOk first, Is.True)
+                        start "first" ManifestContributionDirection.Increment 1L
+                        finish "finish-X"
+
+                        if case = "in-progress" then
+                            start "remove" ManifestContributionDirection.Decrement 2L
+
+                        if case = "library" then
+                            let! library = (activate ()).AddTrackedReference "library" repositoryId storagePoolId manifestAddress 2765L (metadata "library")
+                            Assert.That(Result.isError library, Is.True)
+
+                        let! blocked = save ()
+                        Assert.That(Result.isError blocked, Is.True)
+                        let! retry = release ()
+
+                        match retry with
+                        | Ok { ReturnValue = RepositoryContentCounterRemoval.Removed decision } ->
+                            Assert.That(decision.WasIdempotentReplay, Is.True)
+
+                            Assert.That(
+                                decision.Intents,
+                                Is.EqualTo
+                                    [
+                                        RepositoryContentCounterIntent.DecrementManifestReferenceCount(repositoryId, storagePoolId, manifestAddress, 2L)
+                                    ]
+                            )
+                        | _ -> Assert.Fail("The earlier decrement must remain replayable.")
+
+                        if case <> "in-progress" then
+                            start "remove" ManifestContributionDirection.Decrement 2L
+
+                        finish "finish-remove"
+                        let! resumed = save ()
+                        Assert.That(Result.isOk resumed, Is.True)
+                        let! current = (activate ()).Get "after"
+                        Assert.That(current.Count, Is.EqualTo 1L)
+                        Assert.That(current.PendingFirstFanOut.IsNone, Is.True)
+                    })
+        }
+
+    /// Lose the first counter reply, then retry through another activation without Redis. A failed or stale
+    /// workflow must leave the original increment recoverable and prevent the next count change.
+    [<TestCase("original")>]
+    [<TestCase("other")>]
+    [<TestCase("stale")>]
+    [<TestCase("lost-clear")>]
+    [<TestCase("library")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FirstFanOutSurvivesLostReply(case: string) =
+        task {
+            let document = ActorTestHarness.counterDocument ()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+
+            let ranges: ManifestContributionWorkflowRange array =
+                [|
+                    for address in [ "b"; "a" ] -> { StoragePoolId = storagePoolId; ContentBlockAddress = address }
+                |]
+
+            let starts = ResizeArray<string * int64 * ManifestContributionWorkflowRange array>()
+            let mutable stale = case = "stale"
+
+            let workflow =
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo args ->
+                    match methodInfo.Name with
+                    | "Start" ->
+                        starts.Add((unbox args[0], unbox args[6], unbox args[5]))
+                        box (Task.FromResult<GraceResult<ManifestContributionWorkflowDecision>>(Ok Unchecked.defaultof<_>))
+                    | "Get" ->
+                        let saved =
+                            { ManifestContributionWorkflowDto.Default with
+                                RepositoryId = repositoryId
+                                StoragePoolId = storagePoolId
+                                ManifestAddress = manifestAddress
+                                Ranges = ranges
+                                CompletedRanges =
+                                    ranges
+                                    |> Array.map (fun range ->
+                                        {
+                                            OperationId = "completed"
+                                            RepositoryId = repositoryId
+                                            StoragePoolId = storagePoolId
+                                            ManifestAddress = manifestAddress
+                                            Range = range
+                                        })
+                                StartOperationId = starts |> Seq.tryLast |> Option.map (fun (id, _, _) -> id)
+                                CounterRevision = (if stale then 2L else 1L)
+                                LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
+                            }
+
+                        box (Task.FromResult saved)
+                    | name -> failwith name)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun kind _ ->
+                    if kind = typeof<IManifestContributionWorkflowActor> then
+                        box workflow
+                    else
+                        box (ActorTestHarness.acceptingStorageMeter ()))
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let activate () = ActorTestHarness.activateCounter document unavailableRedis key factory
+                        let save id = (activate ()).AddDirectoryVersionReference (add id) $"reference:{id}:fanout" ranges (metadata "save")
+
+                        let loseReply id =
+                            task {
+                                document.AfterCommit <- fun _ -> raise (TimeoutException())
+
+                                try
+                                    let! _ = save id
+                                    Assert.Fail("Expected the reply to be lost after the write.")
+                                with :? TimeoutException ->
+                                    ()
+
+                                document.AfterCommit <- ignore
+                            }
+
+                        do! loseReply "A"
+                        let! pending = (activate ()).Get "pending"
+                        Assert.That(pending.PendingFirstFanOut.Value.Change.OperationId, Is.EqualTo "A")
+                        Assert.That(pending.PendingTrackedAdd.IsNone, Is.True)
+                        let next = if case = "original" then "A" else "B"
+
+                        if stale then
+                            let! rejected = save next
+                            Assert.That(Result.isError rejected, Is.True)
+                            Assert.That(document.Writes, Is.EqualTo 1)
+                            stale <- false
+
+                        if case = "lost-clear" then
+                            do! loseReply next
+
+                        if case = "library" then
+                            do!
+                                Grace.Actors.LibraryUploadContent.retainManifest
+                                    (activate ())
+                                    workflow
+                                    "library:B"
+                                    repositoryId
+                                    storagePoolId
+                                    manifestAddress
+                                    2765L
+                                    ranges
+                                    (metadata "library")
+
+                            let! tracked = (activate ()).Get "library"
+                            Assert.That(tracked.PendingTrackedAdd.Value.OperationId, Is.EqualTo "library:B")
+                        else
+                            let! saved = save next
+                            Assert.That(Result.isOk saved, Is.True)
+                        // A still has no link when B finished A's workflow and replaced the last counter operation.
+                        let! retried = save "A"
+                        Assert.That(Result.isOk retried, Is.True)
+                        let! current = (activate ()).Get "after"
+                        Assert.That(current.PendingFirstFanOut.IsNone, Is.True)
+                        Assert.That(current.Count, Is.EqualTo(if next = "A" then 1L else 2L))
+                        Assert.That(document.Writes, Is.EqualTo(if next = "A" then 2 else 3))
+                        Assert.That(starts.Count, Is.EqualTo(if case = "stale" then 2 else 1))
+
+                        for start in starts do
+                            Assert.That(start, Is.EqualTo(("reference:A:fanout", 1L, ranges)))
+                    })
+        }
+
     /// Verifies repeated counter changes retain only the latest bounded completion snapshot.
     [<Test>]
     member _.RepeatedChangesRetainOnlyLatestCompletedSnapshot() =
@@ -580,7 +756,7 @@ type RepositoryContentCounterActorTests() =
         let removeDecision =
             match
                 RepositoryContentCounterActor.decideCommand addDecision.Events addDecision.Counter (remove "op-remove-bounded") (metadata "corr-remove-bounded")
-                with
+            with
             | Ok decision -> decision
             | Error error ->
                 Assert.Fail($"Expected bounded remove to succeed, got {error.Error}.")
@@ -1244,14 +1420,7 @@ type RepositoryContentCounterActorTests() =
             let change = written.PendingMeterChanges |> List.last
             Assert.That((change.Revision, change.LogicalBytesDelta), Is.EqualTo((2L, -2765L)))
 
-            Assert.That(
-                written.PendingRemovals,
-                Is.EqualTo(
-                    [
-                        decision.Counter.LastCompletedChange.Value
-                    ]
-                )
-            )
+            Assert.That(written.PendingRemovals, Is.EqualTo([ decision.Counter.LastCompletedChange.Value ]))
         }
 
     /// #1129: a repair that brings a counter back from zero records its storage meter change with the counter's own
@@ -1299,7 +1468,8 @@ type RepositoryContentCounterActorTests() =
                 RepositoryContentCounterActor.commitSnapshot
                     Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
                     (fun next ->
-                        if failWrite then raise (TimeoutException "Cosmos write failed")
+                        if failWrite then
+                            raise (TimeoutException "Cosmos write failed")
 
                         stored <- next
                         Task.CompletedTask)
@@ -1405,7 +1575,7 @@ type RepositoryContentCounterActorTests() =
                     CancellationToken.None
 
             match tracked with
-            | Ok (RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount) -> Assert.That(pendingRemovalCount, Is.EqualTo(MaximumPendingRemovals))
+            | Ok(RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount) -> Assert.That(pendingRemovalCount, Is.EqualTo(MaximumPendingRemovals))
             | other -> Assert.Fail($"Expected AtCapacity, got {other}.")
 
             Assert.That(persisted, Is.False)
@@ -1439,7 +1609,7 @@ type RepositoryContentCounterActorTests() =
                     CancellationToken.None
 
             match tracked with
-            | Ok (RepositoryContentCounterRemoval.Removed decision) ->
+            | Ok(RepositoryContentCounterRemoval.Removed decision) ->
                 Assert.That(decision.WasIdempotentReplay, Is.False)
                 Assert.That(decision.Counter.Count, Is.EqualTo(0L))
                 Assert.That(decision.Counter.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals))
@@ -1469,7 +1639,7 @@ type RepositoryContentCounterActorTests() =
                     CancellationToken.None
 
             match replay with
-            | Ok (RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.True)
+            | Ok(RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.True)
             | other -> Assert.Fail($"Expected a pending removal to replay at capacity, got {other}.")
 
             Assert.That(stored, Is.EqualTo(full))
@@ -1502,7 +1672,7 @@ type RepositoryContentCounterActorTests() =
                     CancellationToken.None
 
             match drained with
-            | Ok (RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.False)
+            | Ok(RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.False)
             | other -> Assert.Fail($"Expected a new removal after the list drained, got {other}.")
 
             Assert.That(stored.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals))
@@ -1681,7 +1851,7 @@ type RepositoryContentCounterActorTests() =
                     CancellationToken.None
 
             match removal with
-            | Ok (RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.False)
+            | Ok(RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.False)
             | other -> Assert.Fail($"Expected the removal to apply, got {other}.")
 
             expect 4L 2L "a DirectoryVersion removal"
@@ -1690,7 +1860,7 @@ type RepositoryContentCounterActorTests() =
     /// The stored `LibraryHolderCount` of one counter, as its Cosmos grain document writes it.
     static member StoredLibraryHolderCount(counter: RepositoryContentCounterDto) =
         let document = JsonNode.Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState counter))
-        let state = document[ "State" ].AsObject()
+        let state = document["State"].AsObject()
 
         let mutable value: JsonNode = null
 
@@ -1716,21 +1886,11 @@ type RepositoryContentCounterActorTests() =
         task {
             let stored = this.StoredCounter()
 
-            let document =
-                JsonNode
-                    .Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored))
-                    .AsObject()
+            let document = JsonNode.Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)).AsObject()
 
-            Assert.That(
-                document["State"]
-                    .AsObject()
-                    .Remove "LibraryHolderCount",
-                Is.True
-            )
+            Assert.That(document["State"].AsObject().Remove "LibraryHolderCount", Is.True)
 
-            let loaded =
-                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString()))
-                    .Counter
+            let loaded = (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState>(document.ToJsonString())).Counter
 
             Assert.That(loaded.LibraryHolderCount, Is.EqualTo(None))
             Assert.That(loaded, Is.EqualTo({ stored with LibraryHolderCount = None }), "Only the missing field reads as unknown.")
@@ -1742,7 +1902,7 @@ type RepositoryContentCounterActorTests() =
             Assert.That(RepositoryContentCounterActorTests.StoredLibraryHolderCount decision.Counter, Is.EqualTo("null"))
 
             let reloaded =
-                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (
+                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState>(
                     ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState decision.Counter)
                 ))
                     .Counter
@@ -1765,15 +1925,9 @@ type RepositoryContentCounterActorTests() =
     /// The Cosmos grain document the build before `PendingRemovals` stored for `counter`: Orleans' envelope around the
     /// bare counter, without that one field.
     member private _.DocumentStoredBeforePendingRemovals(counter: RepositoryContentCounterDto) =
-        let document =
-            JsonNode
-                .Parse(ActorTestHarness.toCosmosGrainDocument counter)
-                .AsObject()
+        let document = JsonNode.Parse(ActorTestHarness.toCosmosGrainDocument counter).AsObject()
 
-        document["State"]
-            .AsObject()
-            .Remove "PendingRemovals"
-        |> ignore
+        document["State"].AsObject().Remove "PendingRemovals" |> ignore
 
         document
 
@@ -1782,9 +1936,7 @@ type RepositoryContentCounterActorTests() =
     static member OtherRequiredCounterFields =
         Microsoft.FSharp.Reflection.FSharpType.GetRecordFields(typeof<RepositoryContentCounterDto>)
         |> Array.map (fun field -> field.Name)
-        |> Array.filter (fun name ->
-            name <> "PendingRemovals"
-            && name <> "LibraryHolderCount")
+        |> Array.filter (fun name -> name <> "PendingRemovals" && name <> "LibraryHolderCount")
 
     /// Review P1: through Orleans' Cosmos grain document, `GrainStateEntity<T>`, and the Cosmos serializer with Grace's
     /// production JSON options, the counter's stored document is byte for byte what a grain holding the bare counter
@@ -1795,11 +1947,7 @@ type RepositoryContentCounterActorTests() =
     member this.CounterGrainDocumentChangesNothingButTheDefaultedPendingRemovals() =
         let stored = this.StoredCounter()
 
-        Assert.That(
-            stored.LastCompletedChange.IsSome
-            && not stored.PendingMeterChanges.IsEmpty,
-            Is.True
-        )
+        Assert.That(stored.LastCompletedChange.IsSome && not stored.PendingMeterChanges.IsEmpty, Is.True)
 
         let written = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)
         let bareCounterDocument = ActorTestHarness.toCosmosGrainDocument stored
@@ -1808,7 +1956,7 @@ type RepositoryContentCounterActorTests() =
         let writtenDocument = JsonNode.Parse written
 
         let stateFields =
-            writtenDocument[ "State" ].AsObject()
+            writtenDocument["State"].AsObject()
             |> Seq.map (fun property -> property.Key)
             |> Seq.toList
 
@@ -1820,16 +1968,13 @@ type RepositoryContentCounterActorTests() =
         Assert.That(stateFields, Is.EqualTo(recordFields), "The state carries every record field, named and cased as declared.")
 
         let oldDocument = this.DocumentStoredBeforePendingRemovals stored
-        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (oldDocument.ToJsonString())
+        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState>(oldDocument.ToJsonString())
         Assert.That(loaded.Counter, Is.EqualTo(stored), "Only the missing field may be defaulted.")
 
-        let rewritten =
-            JsonNode
-                .Parse(ActorTestHarness.toCosmosGrainDocument loaded)
-                .AsObject()
+        let rewritten = JsonNode.Parse(ActorTestHarness.toCosmosGrainDocument loaded).AsObject()
 
         let expected = oldDocument.DeepClone().AsObject()
-        expected[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
+        expected["State"].AsObject()["PendingRemovals"] <- JsonArray()
 
         Assert.That(
             JsonNode.DeepEquals(rewritten, expected),
@@ -1838,24 +1983,16 @@ type RepositoryContentCounterActorTests() =
         )
 
         let explicitEmpty = this.DocumentStoredBeforePendingRemovals stored
-        explicitEmpty[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
+        explicitEmpty["State"].AsObject()["PendingRemovals"] <- JsonArray()
 
-        Assert.That(
-            (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (explicitEmpty.ToJsonString()))
-                .Counter,
-            Is.EqualTo(stored)
-        )
+        Assert.That((ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState>(explicitEmpty.ToJsonString())).Counter, Is.EqualTo(stored))
 
     /// Review P1: pending removals survive a write and a read of the Cosmos grain document unchanged.
     [<Test>]
     member this.PopulatedPendingRemovalsRoundTripThroughTheCosmosGrainDocument() =
         let stored = decideOn (decideOn (this.StoredCounter()) (remove "op-pending-a")) (remove "op-pending-b")
 
-        Assert.That(
-            stored.PendingRemovals
-            |> List.map (fun pending -> pending.OperationId),
-            Is.EqualTo([ "op-pending-a"; "op-pending-b" ])
-        )
+        Assert.That(stored.PendingRemovals |> List.map (fun pending -> pending.OperationId), Is.EqualTo([ "op-pending-a"; "op-pending-b" ]))
 
         let written = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)
         let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> written
@@ -1867,11 +2004,11 @@ type RepositoryContentCounterActorTests() =
     [<TestCaseSource("OtherRequiredCounterFields")>]
     member this.CounterGrainDocumentMissingAnyOtherFieldIsStillRejected(field: string) =
         let document = this.DocumentStoredBeforePendingRemovals(this.StoredCounter())
-        document[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
-        Assert.That(document[ "State" ].AsObject().Remove field, Is.True)
+        document["State"].AsObject()["PendingRemovals"] <- JsonArray()
+        Assert.That(document["State"].AsObject().Remove field, Is.True)
 
-        Assert.Throws<System.Text.Json.JsonException> (fun () ->
-            ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString())
+        Assert.Throws<System.Text.Json.JsonException>(fun () ->
+            ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState>(document.ToJsonString())
             |> ignore)
         |> ignore
 
@@ -1887,15 +2024,9 @@ type RepositoryContentCounterActorTests() =
             let stored = this.StoredCounter()
 
             if counterShape = "stored-before-field" then
-                let document =
-                    JsonNode
-                        .Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored))
-                        .AsObject()
+                let document = JsonNode.Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)).AsObject()
 
-                document["State"]
-                    .AsObject()
-                    .Remove "LibraryHolderCount"
-                |> ignore
+                document["State"].AsObject().Remove "LibraryHolderCount" |> ignore
 
                 storedDocument.Document <- Some(box (document.ToJsonString()))
 
@@ -1910,14 +2041,15 @@ type RepositoryContentCounterActorTests() =
                     task {
                         let libraryAdd operationId =
                             task {
-                                match! (activate ()).AddTrackedReference
-                                           operationId
-                                           repositoryId
-                                           storagePoolId
-                                           manifestAddress
-                                           2765L
-                                           (metadata $"corr-{operationId}")
-                                    with
+                                match!
+                                    (activate ()).AddTrackedReference
+                                        operationId
+                                        repositoryId
+                                        storagePoolId
+                                        manifestAddress
+                                        2765L
+                                        (metadata $"corr-{operationId}")
+                                with
                                 | Ok returnValue -> return returnValue.ReturnValue
                                 | Error error -> return failwith $"The Library add failed: {error.Error}"
                             }
@@ -1960,7 +2092,7 @@ type RepositoryContentCounterActorTests() =
             let mutable redisCalls = 0
 
             let meter =
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor>(fun methodInfo _ ->
                     meterCalls <- meterCalls + 1
 
                     match methodInfo.Name with
@@ -2054,7 +2186,7 @@ type RepositoryContentCounterActorTests() =
             let mutable meterCalls = 0
 
             let meter =
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor>(fun methodInfo _ ->
                     meterCalls <- meterCalls + 1
 
                     match methodInfo.Name with
@@ -2107,7 +2239,7 @@ type RepositoryContentCounterActorTests() =
                                         storagePoolId
                                         manifestAddress
                                         (callerMetadata correlationId callerTime)
-                                    with
+                                with
                                 | Ok returnValue ->
                                     match returnValue.ReturnValue with
                                     | RepositoryContentCounterRemoval.Removed _ -> ()
@@ -2162,9 +2294,7 @@ type RepositoryContentCounterActorTests() =
                         let! releaseIo = measure (fun () -> counter.ReleaseMeterChanges [ added.Revision ] "corr-release")
                         Assert.That(releaseIo, Is.EqualTo((1, 0, 0)), "A release writes once and never hints.")
 
-                        let! afterRelease =
-                            (activate ())
-                                .GetPendingMeterChanges "corr-after-release"
+                        let! afterRelease = (activate ()).GetPendingMeterChanges "corr-after-release"
 
                         Assert.That(afterRelease, Is.EqualTo([ removed ]))
 
@@ -2181,24 +2311,21 @@ type RepositoryContentCounterActorTests() =
         let stored = this.StoredCounter()
         Assert.That(stored.PendingMeterChanges, Is.Not.Empty)
 
-        let document =
-            JsonNode
-                .Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored))
-                .AsObject()
+        let document = JsonNode.Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)).AsObject()
 
-        let state = document[ "State" ].AsObject()
-        let pendingChanges = state[ "PendingMeterChanges" ].AsArray()
-        let pendingChange = pendingChanges[ 0 ].AsObject()
+        let state = document["State"].AsObject()
+        let pendingChanges = state["PendingMeterChanges"].AsArray()
+        let pendingChange = pendingChanges[0].AsObject()
 
         Assert.That(pendingChange.ContainsKey "RecordedAt", Is.True, "The stored change carries its recorded time.")
 
-        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString())
+        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState>(document.ToJsonString())
         Assert.That(loaded.Counter, Is.EqualTo(stored), "The recorded time reads back unchanged.")
 
         Assert.That(pendingChange.Remove "RecordedAt", Is.True)
 
-        Assert.Throws<System.Text.Json.JsonException> (fun () ->
-            ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString())
+        Assert.Throws<System.Text.Json.JsonException>(fun () ->
+            ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState>(document.ToJsonString())
             |> ignore)
         |> ignore
 
@@ -2210,15 +2337,15 @@ type RepositoryContentCounterActorTests() =
         let roundTrip value = CounterOrleansSerialization.roundTrip serviceProvider value
 
         // A time with sub-millisecond ticks, the precision the counter's clock reads.
-        let recordedAt =
-            Instant
-                .FromUtc(2026, 12, 11, 23, 0, 0)
-                .PlusTicks(1_234_567L)
+        let recordedAt = Instant.FromUtc(2026, 12, 11, 23, 0, 0).PlusTicks(1_234_567L)
 
         let counter =
             this.StoredCounter()
-            |> RepositoryContentCounterDto.WithPendingMeterChanges [ { Revision = 1L; LogicalBytesDelta = 2765L; RecordedAt = recordedAt }
-                                                                     { Revision = 2L; LogicalBytesDelta = -2765L; RecordedAt = recordedAt.PlusTicks(1L) } ]
+            |> RepositoryContentCounterDto.WithPendingMeterChanges
+                [
+                    { Revision = 1L; LogicalBytesDelta = 2765L; RecordedAt = recordedAt }
+                    { Revision = 2L; LogicalBytesDelta = -2765L; RecordedAt = recordedAt.PlusTicks(1L) }
+                ]
 
         Assert.That(roundTrip counter.PendingMeterChanges, Is.EqualTo(counter.PendingMeterChanges))
         Assert.That(roundTrip counter, Is.EqualTo(counter))
@@ -2236,7 +2363,7 @@ type RepositoryContentCounterActorTests() =
             let document = this.DocumentStoredBeforePendingRemovals stored
 
             if pendingRemovalsShape = "empty" then
-                document[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
+                document["State"].AsObject()["PendingRemovals"] <- JsonArray()
 
             let storedDocument = ActorTestHarness.counterDocument ()
             storedDocument.Document <- Some(box (document.ToJsonString()))
@@ -2270,21 +2397,14 @@ type RepositoryContentCounterActorTests() =
 
                         Assert.That(storedDocument.Writes, Is.EqualTo(1))
 
-                        let written =
-                            JsonNode
-                                .Parse(unbox<string> storedDocument.Document.Value)
-                                .AsObject()
+                        let written = JsonNode.Parse(unbox<string> storedDocument.Document.Value).AsObject()
 
-                        Assert.That(written[ "State" ].AsObject().ContainsKey "Count", Is.True, "The written state must be the bare counter.")
+                        Assert.That(written["State"].AsObject().ContainsKey "Count", Is.True, "The written state must be the bare counter.")
 
                         let! afterReload = (activate ()).Get "corr-reload"
                         Assert.That(afterReload.Count, Is.EqualTo(1L))
 
-                        Assert.That(
-                            afterReload.PendingRemovals
-                            |> List.map (fun pending -> pending.OperationId),
-                            Is.EqualTo([ "op-new-remove" ])
-                        )
+                        Assert.That(afterReload.PendingRemovals |> List.map (fun pending -> pending.OperationId), Is.EqualTo([ "op-new-remove" ]))
 
                         let! _ = (activate ()).Handle (add "op-intervening-add") (metadata "corr-intervening")
                         let! retried = (activate ()).RemoveTrackedReference "op-new-remove" repositoryId storagePoolId manifestAddress (metadata "corr-retry")
@@ -2457,7 +2577,8 @@ type RepositoryContentCounterActorTests() =
                                     reported.Count)
 
                             // The removal starts two writes: the change leaving the one-slot memory, and its own.
-                            if count = 2 then bothReported.TrySetResult() |> ignore
+                            if count = 2 then
+                                bothReported.TrySetResult() |> ignore
 
                             if failure = "logger-throws" then
                                 raise (InvalidOperationException($"{marker}: the logger failed too"))
@@ -2473,9 +2594,11 @@ type RepositoryContentCounterActorTests() =
             let unobserved = ResizeArray<exn>()
 
             let onUnobserved =
-                EventHandler<UnobservedTaskExceptionEventArgs> (fun _ args ->
-                    if args.Exception.Flatten().InnerExceptions
-                       |> Seq.exists (fun ex -> ex.Message.StartsWith marker) then
+                EventHandler<UnobservedTaskExceptionEventArgs>(fun _ args ->
+                    if
+                        args.Exception.Flatten().InnerExceptions
+                        |> Seq.exists (fun ex -> ex.Message.StartsWith marker)
+                    then
                         lock unobserved (fun () -> unobserved.Add args.Exception))
 
             let storedDocument = this.CounterDocumentWithTwoAdds()
@@ -2561,14 +2684,11 @@ type RepositoryContentCounterActorTests() =
                             try
                                 do! stall.Task.WaitAsync(cancellationToken)
 
-                                Interlocked.Increment(&completed.contents)
-                                |> ignore
+                                Interlocked.Increment(&completed.contents) |> ignore
 
                                 return true
-                            with
-                            | :? OperationCanceledException ->
-                                Interlocked.Increment(&cancelled.contents)
-                                |> ignore
+                            with :? OperationCanceledException ->
+                                Interlocked.Increment(&cancelled.contents) |> ignore
 
                                 return raise (OperationCanceledException(cancellationToken))
                         }
@@ -2586,11 +2706,9 @@ type RepositoryContentCounterActorTests() =
                         let text = $"{state}"
 
                         if text.Contains "at their limit" then
-                            Interlocked.Increment(&saturationWarnings.contents)
-                            |> ignore
+                            Interlocked.Increment(&saturationWarnings.contents) |> ignore
                         elif text.Contains "Advisory recent-result write for operation" then
-                            Interlocked.Increment(&failureReports.contents)
-                            |> ignore
+                            Interlocked.Increment(&failureReports.contents) |> ignore
                 }
 
             let loggerFactory =
@@ -2610,14 +2728,12 @@ type RepositoryContentCounterActorTests() =
                 |> Array.exists (fun result ->
                     not (isNull result.DeclaringType)
                     && result.DeclaringType.FullName = "Orleans.Runtime.Utilities.AsyncEnumerable`1")
-                && failure.InnerExceptions
-                   |> Seq.forall (fun ex -> ex :? ObjectDisposedException)
+                && failure.InnerExceptions |> Seq.forall (fun ex -> ex :? ObjectDisposedException)
 
             let onUnobserved =
-                EventHandler<UnobservedTaskExceptionEventArgs> (fun faulted args ->
+                EventHandler<UnobservedTaskExceptionEventArgs>(fun faulted args ->
                     if not (isStoppedSiloRead faulted args.Exception) then
-                        Interlocked.Increment(&unobserved.contents)
-                        |> ignore)
+                        Interlocked.Increment(&unobserved.contents) |> ignore)
 
             // One more add than removals, so a last removal after the stall still has a reference to release.
             let stored =
@@ -2657,7 +2773,12 @@ type RepositoryContentCounterActorTests() =
                                 let! removed =
                                     completesPromptly
                                         $"Removal {index}"
-                                        (counter.RemoveTrackedReference operationId repositoryId storagePoolId manifestAddress (metadata $"corr-remove-{index}"))
+                                        (counter.RemoveTrackedReference
+                                            operationId
+                                            repositoryId
+                                            storagePoolId
+                                            manifestAddress
+                                            (metadata $"corr-remove-{index}"))
 
                                 match removed with
                                 | Ok returnValue ->
@@ -2713,7 +2834,10 @@ type RepositoryContentCounterActorTests() =
 
                             // Writes start again once slots are free, without a new saturation warning.
                             stall.TrySetResult() |> ignore
-                            let! afterStall = counter.RemoveTrackedReference "op-after-stall" repositoryId storagePoolId manifestAddress (metadata "corr-after")
+
+                            let! afterStall =
+                                counter.RemoveTrackedReference "op-after-stall" repositoryId storagePoolId manifestAddress (metadata "corr-after")
+
                             Assert.That(Result.isOk afterStall, Is.True)
                             let! drainedAfter = writes.DrainAsync(TimeSpan.FromSeconds 10.0)
                             Assert.That(drainedAfter && writes.InFlight = 0, Is.True)
@@ -2740,9 +2864,7 @@ module private GrainReport =
 
     /// Use NUnit's own formatting for quoted arguments, booleans and named cases.
     let declaredCases (testMethod: MethodInfo) =
-        let cases =
-            testMethod.GetCustomAttributes<TestCaseAttribute>()
-            |> Seq.toArray
+        let cases = testMethod.GetCustomAttributes<TestCaseAttribute>() |> Seq.toArray
 
         if cases.Length = 0 then
             [| testMethod.Name |]
@@ -2752,8 +2874,7 @@ module private GrainReport =
             cases
             |> Array.map (fun attr ->
                 let test =
-                    (attr :> NUnit.Framework.Interfaces.ITestBuilder)
-                        .BuildFrom(method, null)
+                    (attr :> NUnit.Framework.Interfaces.ITestBuilder).BuildFrom(method, null)
                     |> Seq.exactlyOne
 
                 test.Name)
@@ -2792,10 +2913,7 @@ module private GrainReport =
         let remaining = ResizeArray<string>(names)
         let mutable passed = 0
 
-        for result in
-            root
-                .Element(tag "Results")
-                .Elements(tag "UnitTestResult") do
+        for result in root.Element(tag "Results").Elements(tag "UnitTestResult") do
             let name = attribute "testName" result
             Assert.That(remaining.Remove(name), Is.True, "Unexpected or repeated grain case.")
             let outcome = attribute "outcome" result
@@ -2810,11 +2928,7 @@ module private GrainReport =
                             result.Elements(tag "Output")
                             |> Seq.collect (fun output -> output.Elements(tag "StdOut"))
 
-                        placement (
-                            stdout
-                            |> Seq.map (fun text -> text.Value)
-                            |> String.concat "\n"
-                        )
+                        placement (stdout |> Seq.map (fun text -> text.Value) |> String.concat "\n")
                     else
                         ""
                 | "Failed"
@@ -2831,10 +2945,7 @@ module private GrainReport =
 
         Assert.That(exitCode, Is.Zero, "The grain test process failed.")
 
-        let counters =
-            root
-                .Element(tag "ResultSummary")
-                .Element(tag "Counters")
+        let counters = root.Element(tag "ResultSummary").Element(tag "Counters")
 
         let counter name =
             match Int32.TryParse(attribute name counters) with
@@ -2857,8 +2968,7 @@ module private GrainReport =
             let document =
                 try
                     XDocument.Load(path)
-                with
-                | _ ->
+                with _ ->
                     Assert.That(exitCode, Is.Zero, "The grain test process failed without a readable TRX.")
                     failwith "Could not read the grain test results."
 
@@ -2871,8 +2981,8 @@ module private GrainReport =
             if not (String.IsNullOrWhiteSpace summary) then
                 try
                     File.AppendAllText(summary, $"\n### Grain test results\n\n<pre>{Net.WebUtility.HtmlEncode(report)}</pre>\n\n")
-                with
-                | _ -> TestContext.Error.WriteLine("Could not append the grain results to the step summary.")
+                with _ ->
+                    TestContext.Error.WriteLine("Could not append the grain results to the step summary.")
 
 /// Exercises only the parent report, without starting the child or any silos.
 type GrainReportTests() =
@@ -2944,8 +3054,7 @@ private</StdOut><StdErr>private</StdErr></Output>
                 "127.0.0.1:5678@90", "192.0.2.1:5678@90"
                 "5678@90", "5678@90 private"
             ] do
-            reject 0 (sample.Replace(original, replacement))
-            |> ignore
+            reject 0 (sample.Replace(original, replacement)) |> ignore
 
 /// Runs the tests that drive real Grace grains in a child test process. `Grace.Actors.Context` and
 /// `Grace.Shared.AzureEnvironment` fix their settings for the life of a process, so those tests get a process of their
@@ -2956,7 +3065,7 @@ type InProcessGrainProcessTests() =
 
     /// Collect the declared cases, retaining one entry per TestCase attribute.
     let expectedGrainTests () =
-        typeof<InProcessGrainProcessTests>.Assembly.GetTypes ()
+        typeof<InProcessGrainProcessTests>.Assembly.GetTypes()
         |> Seq.collect (fun fixture -> fixture.GetMethods(BindingFlags.Instance ||| BindingFlags.Public))
         |> Seq.filter (fun testMethod ->
             testMethod.GetCustomAttributes<CategoryAttribute>()
@@ -2968,24 +3077,16 @@ type InProcessGrainProcessTests() =
     [<Test>]
     member _.GrainTestsPassInTheirOwnProcess() =
         task {
-            let assemblyPath =
-                typeof<InProcessGrainProcessTests>
-                    .Assembly
-                    .Location
+            let assemblyPath = typeof<InProcessGrainProcessTests>.Assembly.Location
 
             let resultsDirectory = Path.Combine(Path.GetTempPath(), $"grace-unit-grain-tests-{Guid.NewGuid():N}")
 
-            Directory.CreateDirectory resultsDirectory
-            |> ignore
+            Directory.CreateDirectory resultsDirectory |> ignore
 
             try
                 let dotnet =
                     match Environment.GetEnvironmentVariable "DOTNET_HOST_PATH" with
-                    | path when
-                        not (String.IsNullOrEmpty path)
-                        && File.Exists path
-                        ->
-                        path
+                    | path when not (String.IsNullOrEmpty path) && File.Exists path -> path
                     | _ -> "dotnet"
 
                 let startInfo =
@@ -3018,7 +3119,7 @@ type InProcessGrainProcessTests() =
                 |> List.iter (fun name -> startInfo.Environment.Remove name |> ignore)
 
                 ActorTestHarness.inProcessGrainEnvironment
-                |> List.iter (fun (name, value) -> startInfo.Environment[ name ] <- value)
+                |> List.iter (fun (name, value) -> startInfo.Environment[name] <- value)
 
                 use child = new Diagnostics.Process(StartInfo = startInfo)
                 child.Start() |> ignore
@@ -3028,8 +3129,7 @@ type InProcessGrainProcessTests() =
 
                 try
                     do! child.WaitForExitAsync(timeout.Token)
-                with
-                | :? OperationCanceledException ->
+                with :? OperationCanceledException ->
                     child.Kill(true)
                     Assert.Fail("The grain test process did not finish within ten minutes.")
 
@@ -3039,6 +3139,6 @@ type InProcessGrainProcessTests() =
             finally
                 try
                     Directory.Delete(resultsDirectory, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
         }

@@ -23,6 +23,15 @@ public partial class Program
     /// <summary>Scope, persisted state type and grain key for the primary store.</summary>
     internal static readonly string[] PrimaryPaths = ["/PartitionKey", "/PartitionKey2", "/PartitionKey3"];
 
+    /// <summary>Both Reminder sweep directions use the same timestamp and document id index.</summary>
+    internal static void AddReminderIndex(Microsoft.Azure.Cosmos.ContainerProperties properties)
+    {
+        properties.IndexingPolicy.CompositeIndexes.Add([
+            new() { Path = "/_ts", Order = Microsoft.Azure.Cosmos.CompositePathSortOrder.Ascending },
+            new() { Path = "/id", Order = Microsoft.Azure.Cosmos.CompositePathSortOrder.Ascending }
+        ]);
+    }
+
     /// <summary>Defines the fixed Library Cosmos containers and their ordered hierarchical partition-key paths.</summary>
     internal static readonly IReadOnlyDictionary<string, string[]> LibraryContainers =
         new Dictionary<string, string[]>(StringComparer.Ordinal)
@@ -47,15 +56,22 @@ public partial class Program
 
     internal sealed record AuthorizationBootstrapSettings(string? Users, string? Groups);
 
-    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs.</summary>
+    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs, in the per-user .grace
+    /// directory. Hosted tests replace that directory with a temporary one.</summary>
     internal static string LocalStateRoot =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
+        Path.Combine(Shared::Grace.Shared.Client.UserConfiguration.getUserGraceDirectory(), "aspire");
 
     /// <summary>Holds a folder of disposable state for each test run.</summary>
     internal static string TestRunsRoot => Path.Combine(LocalStateRoot, "test-runs");
 
     /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
     internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
+
+    /// <summary>Returns the host directory mounted as Azurite data for one test run.</summary>
+    internal static string GetTestRunAzuriteDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "azurite");
+
+    /// <summary>Holds the Cosmos emulator certificates under the selected Aspire profile.</summary>
+    internal static string CosmosCertificateDirectory => Path.Combine(LocalStateRoot, "cosmos-cert");
 
     /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
     internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
@@ -636,8 +652,8 @@ public partial class Program
                         context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();
                     });
                     var azuriteDataPath =
-                        testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
-                    var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
+                        testRunId is null ? Path.Combine(stateRoot, "azurite") : GetTestRunAzuriteDirectory(testRunId);
+                    var cosmosCertPath = CosmosCertificateDirectory;
 
                 Directory.CreateDirectory(azuriteDataPath);
                 Directory.CreateDirectory(cosmosCertPath);
@@ -702,7 +718,7 @@ public partial class Program
 #pragma warning restore ASPIRECOSMOSDB001
 
                     var cosmosDatabase = cosmos.AddCosmosDatabase(cosmosDatabaseName);
-                    _ = cosmosDatabase.AddContainer(cosmosDbContainerName, PrimaryPaths);
+                    AddReminderIndex(cosmosDatabase.AddContainer(cosmosDbContainerName, PrimaryPaths).Resource.ContainerProperties);
 
                     foreach (var libraryContainer in LibraryContainers)
                     {
@@ -738,6 +754,9 @@ public partial class Program
                         // setting of Grace.Server alone: the hosted harness adds it to Grace.Server itself, and an
                         // isolated stack's Grace.Server gets the one its launcher handed this process.
                         graceServer.WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, string.Empty);
+                        // Isolated launchers own only the run's event topic. Never inherit a shared retry subscription.
+                        graceServer.WithEnvironment(EnvironmentVariables.WebhookRetryTopic, string.Empty);
+                        graceServer.WithEnvironment(EnvironmentVariables.WebhookRetrySubscription, string.Empty);
                         AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusConnectionString, isolatedServiceBusConnectionString, null);
                         AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusTopic, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic), null);
                         AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusSubscription, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusSubscription), null);
@@ -749,6 +768,8 @@ public partial class Program
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.WebhookRetryTopic, ResolveSetting(configuration, EnvironmentVariables.WebhookRetryTopic), null);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.WebhookRetrySubscription, ResolveSetting(configuration, EnvironmentVariables.WebhookRetrySubscription), null);
                     }
                     Console.WriteLine("Grace.Server DebugLocal environment configured:");
                     var fixedPorts = HostPort(cosmosGatewayHostPort) is not null;
@@ -838,6 +859,8 @@ public partial class Program
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, serviceBusNamespace)
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, serviceBusTopic)
                         .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
+                        .WithEnvironment(EnvironmentVariables.WebhookRetryTopic, ResolveSetting(configuration, EnvironmentVariables.WebhookRetryTopic))
+                        .WithEnvironment(EnvironmentVariables.WebhookRetrySubscription, ResolveSetting(configuration, EnvironmentVariables.WebhookRetrySubscription))
                         .WithEnvironment(EnvironmentVariables.RedisHost, redisHost ?? "127.0.0.1")
                         .WithEnvironment(EnvironmentVariables.RedisPort, redisPort ?? "6379")
                         .WithEnvironment(EnvironmentVariables.RedisTls, redisTls)
@@ -866,7 +889,20 @@ public partial class Program
 
                 var cosmos = builder.AddAzureCosmosDB("cosmos");
                 var cosmosDatabase = cosmos.AddCosmosDatabase(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBDatabaseName)] ?? "grace-dev");
-                _ = cosmosDatabase.AddContainer(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events", PrimaryPaths);
+                var primaryName = configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events";
+                AddReminderIndex(cosmosDatabase.AddContainer(primaryName, PrimaryPaths).Resource.ContainerProperties);
+                cosmos.ConfigureInfrastructure(infrastructure =>
+                {
+                    var primary = infrastructure.GetProvisionableResources()
+                        .OfType<Azure.Provisioning.CosmosDB.CosmosDBSqlContainer>()
+                        .Single(container => container.Resource.ContainerName.Value == primaryName);
+                    primary.Resource.IndexingPolicy.IncludedPaths.Add(new Azure.Provisioning.CosmosDB.CosmosDBIncludedPath { Path = "/*" });
+                    Azure.Provisioning.BicepList<Azure.Provisioning.CosmosDB.CosmosDBCompositePath> paths = [
+                        new Azure.Provisioning.CosmosDB.CosmosDBCompositePath { Path = "/_ts", Order = Azure.Provisioning.CosmosDB.CompositePathSortOrder.Ascending },
+                        new Azure.Provisioning.CosmosDB.CosmosDBCompositePath { Path = "/id", Order = Azure.Provisioning.CosmosDB.CompositePathSortOrder.Ascending }
+                    ];
+                    primary.Resource.IndexingPolicy.CompositeIndexes.Add(paths);
+                });
 
                 foreach (var libraryContainer in LibraryContainers)
                 {
@@ -887,6 +923,10 @@ public partial class Program
                     ?? "grace-server";
                 _ = serviceBus.AddServiceBusTopic(GraceEventTopicResourceName, serviceBusTopicName)
                     .AddServiceBusSubscription(GraceEventSubscriptionResourceName, graceEventSubscriptionName);
+                const string retryTopic = "gracewebhookretries";
+                const string retrySubscription = "grace-server";
+                _ = serviceBus.AddServiceBusTopic("grace-webhook-retry-topic", retryTopic)
+                    .AddServiceBusSubscription("grace-webhook-retry-subscription", retrySubscription);
 
                 var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
                 var publishLogDirectory = configuration["grace:log_directory"] ?? "/tmp/grace-logs";

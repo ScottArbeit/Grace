@@ -22,12 +22,12 @@ pub struct LibraryTombstoneDto {
     pub delete_cursor: String,
     #[serde(rename = "LastNamespace")]
     pub last_namespace: Box<models::LibraryNamespaceDto>,
-    #[serde(rename = "LastContentVersionId")]
-    pub last_content_version_id: uuid::Uuid,
+    #[serde(rename = "LastContentVersionId", deserialize_with = "Option::deserialize")]
+    pub last_content_version_id: Option<uuid::Uuid>,
 }
 
 impl LibraryTombstoneDto {
-    pub fn new(deleted_at: chrono::DateTime<chrono::FixedOffset>, deleted_by: String, delete_cursor: String, last_namespace: models::LibraryNamespaceDto, last_content_version_id: uuid::Uuid) -> LibraryTombstoneDto {
+    pub fn new(deleted_at: chrono::DateTime<chrono::FixedOffset>, deleted_by: String, delete_cursor: String, last_namespace: models::LibraryNamespaceDto, last_content_version_id: Option<uuid::Uuid>) -> LibraryTombstoneDto {
         LibraryTombstoneDto {
             deleted_at,
             deleted_by,
