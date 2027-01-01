@@ -1351,7 +1351,7 @@ paths:
       tags:
         - Branches
       summary: Get a branch.
-      description: Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+      description: Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
       operationId: GetBranch
       requestBody:
         required: true
@@ -5110,6 +5110,10 @@ components:
               type: boolean
               description: Accepted for client compatibility; /branch/get and /branch/getParentBranch do not read it.
               example: false
+            IncludeSwitchSaveProtection:
+              type: boolean
+              default: false
+              description: Ask /branch/get to verify whether the latest Reference protects an unchanged Branch Switch root. Ignored by /branch/getParentBranch.
     SwitchParameters:
       description: Branch hash locator shape kept for client compatibility. Grace Server has no /branch/switch route, and no server route reads this schema.
       allOf:
