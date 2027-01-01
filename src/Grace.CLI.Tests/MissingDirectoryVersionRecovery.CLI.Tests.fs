@@ -1274,6 +1274,10 @@ module MissingDirectoryVersionRecoveryTests =
             listener.IgnoreWriteExceptions <- true
             let key = Constants.EnvironmentVariables.GraceServerUri
             let prior = Environment.GetEnvironmentVariable key
+            // An earlier CLI invocation may have installed the SDK token callback. Keep it from starting OIDC discovery.
+            let tokenKey = Constants.EnvironmentVariables.GraceToken
+            let priorToken = Environment.GetEnvironmentVariable tokenKey
+            let token = Grace.Types.PersonalAccessToken.formatToken "watch-loopback" (Guid.NewGuid()) (Array.zeroCreate 32)
             let count = first.Server.Store.Count
 
             /// Read the whole request before starting the simulated server work.
@@ -1298,6 +1302,7 @@ module MissingDirectoryVersionRecoveryTests =
                 }
 
             try
+                Environment.SetEnvironmentVariable(tokenKey, token)
                 Environment.SetEnvironmentVariable(key, uri)
 
                 let server =
@@ -1350,7 +1355,8 @@ module MissingDirectoryVersionRecoveryTests =
 
                 TestContext.Progress.WriteLine($"Watch timeout {timeout}, Save completed {elapsed.Elapsed}, {sent.Count} DirectoryVersions, one Reference.")
             finally
-                Environment.SetEnvironmentVariable(key, prior))
+                Environment.SetEnvironmentVariable(key, prior)
+                Environment.SetEnvironmentVariable(tokenKey, priorToken))
 #endif
 
     /// Checks every file through the Save's Reference, including files omitted from the message.
