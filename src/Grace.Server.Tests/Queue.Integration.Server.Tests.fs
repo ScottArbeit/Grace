@@ -6,7 +6,6 @@ open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open Grace.Types
 open Grace.Types.Common
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Queue
 open NUnit.Framework
@@ -254,7 +253,6 @@ type QueueApiIntegrationTests() =
             let! _ = Task.WhenAll [| enqueue first; enqueue second |]
             let! queue = QueueIntegrationTestHelpers.getQueueAsync repositoryId branchId
             Assert.That(queue.TargetBranchId, Is.EqualTo(branch.BranchId))
-            Assert.That(queue.PolicySnapshotId, Is.EqualTo(PolicySnapshotId ""))
             Assert.That(queue.PromotionSetIds, Is.EquivalentTo([ Guid.Parse first; Guid.Parse second ]))
 
             do!
@@ -267,7 +265,7 @@ type QueueApiIntegrationTests() =
                             events
                             |> Seq.choose (fun entry ->
                                 match entry.Event with
-                                | PromotionQueueEventType.Initialized(id, _) -> Some id
+                                | PromotionQueueEventType.Initialized id -> Some id
                                 | _ -> Option.None)
                             |> Seq.toList
 
@@ -293,7 +291,6 @@ type QueueApiIntegrationTests() =
             let! enqueued, enqueuedBody = QueueIntegrationTestHelpers.getQueueWithBodyAsync repositoryId branchId
             let lifecycleMessage = $"Enqueue body: {enqueueBody}{Environment.NewLine}Status body: {enqueuedBody}"
             Assert.That(enqueued.TargetBranchId, Is.EqualTo(branch.BranchId), lifecycleMessage)
-            Assert.That(enqueued.PolicySnapshotId, Is.EqualTo(PolicySnapshotId ""), lifecycleMessage)
             Assert.That(enqueued.State, Is.EqualTo(QueueState.Idle), lifecycleMessage)
             Assert.That(enqueued.PromotionSetIds, Does.Contain(Guid.Parse promotionSetId), lifecycleMessage)
 

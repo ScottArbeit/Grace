@@ -1,7 +1,6 @@
 namespace Grace.Shared
 
 open Grace.Shared.Utilities
-open Grace.Types.Policy
 open Grace.Types.Review
 open Grace.Types.Common
 open NodaTime
@@ -21,7 +20,7 @@ module ReviewNotes =
 
         if segments.Length = 0 then normalized else segments[0]
 
-    /// Computes the stable chapter id that groups review notes by promotion set, policy snapshot, and sequence.
+    /// Computes the stable chapter id from the sorted paths.
     let private computeChapterId (paths: RelativePath list) =
         let signature = paths |> List.sort |> String.concat "|"
         let bytes = Encoding.UTF8.GetBytes(signature)
@@ -55,16 +54,13 @@ module ReviewNotes =
         (organizationId: OrganizationId)
         (repositoryId: RepositoryId)
         (promotionSetId: PromotionSetId option)
-        (policySnapshotId: PolicySnapshotId)
         (riskProfile: DeterministicRiskProfile option)
         (evidenceSummary: EvidenceSetSummary option)
         (createdAt: Instant)
         =
         let paths =
             riskProfile
-            |> Option.map (fun profile ->
-                profile.ChangedPaths
-                |> List.map (fun path -> path.RelativePath))
+            |> Option.map (fun profile -> profile.ChangedPaths |> List.map (fun path -> path.RelativePath))
             |> Option.defaultValue []
 
         let evidence =
@@ -78,7 +74,6 @@ module ReviewNotes =
             OrganizationId = organizationId
             RepositoryId = repositoryId
             PromotionSetId = promotionSetId
-            PolicySnapshotId = policySnapshotId
             Chapters = buildChapters paths evidence
             EvidenceSetSummary = evidenceSummary
             CreatedAt = createdAt

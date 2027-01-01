@@ -253,7 +253,7 @@ type RetireOnFailedSaveSiloTests() =
         | "PromotionQueue" ->
             let grain = silo.GrainFactory.GetGrain<IPromotionQueueActor> id
 
-            eventActor silo grain (fun name -> grain.Handle (PromotionQueueCommand.Initialize(id, Sha256Hash String.Empty)) (metadata name)) (fun () ->
+            eventActor silo grain (fun name -> grain.Handle (PromotionQueueCommand.Initialize id) (metadata name)) (fun () ->
                 task {
                     let! events = grain.GetEvents "read"
 
@@ -289,7 +289,6 @@ type RetireOnFailedSaveSiloTests() =
                     ReviewCheckpointId = id
                     PromotionSetId = None
                     ReviewedUpToReferenceId = ReferenceId.Empty
-                    PolicySnapshotId = Sha256Hash String.Empty
                     Reviewer = UserId name
                     Timestamp = Constants.DefaultTimestamp
                 }

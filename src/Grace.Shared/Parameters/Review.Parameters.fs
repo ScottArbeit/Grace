@@ -42,7 +42,6 @@ module Review =
     type ReviewCheckpointParameters() =
         inherit ReviewParameters()
         member val public ReviewedUpToReferenceId = String.Empty with get, set
-        member val public PolicySnapshotId = String.Empty with get, set
 
     /// Parameters for /review/resolve.
     type ResolveFindingParameters() =
