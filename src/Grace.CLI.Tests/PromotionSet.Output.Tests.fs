@@ -12,7 +12,7 @@ open System.Net
 open System.Net.Http
 open System.Text.Json
 
-/// Tests the SDK response reader and CLI renderer without dispatching a command.
+/// Checks conflict resolution requests and the messages shown to the reviewer.
 [<NonParallelizable>]
 module PromotionSetOutputTests =
     /// The SDK must preserve the server's correlation and the CLI must print the literal rejected path.
@@ -62,3 +62,107 @@ module PromotionSetOutputTests =
                 output
 
         Assert.That(message, Does.Contain(path).And.Contain(string stepId).And.Contain("rejected"))
+
+    /// Run the CLI twice against a loopback server and inspect the decisions that actually crossed HTTP.
+    [<Test>]
+    let ResolveDecisionsFileOverLoopback () =
+        let root = Directory.CreateTempSubdirectory("review-")
+        let server, uri = ServerSelection.startListener ()
+        use listener = server
+        let id, step, artifact = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let owner, organization, repository = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let route = $"/promotion-set/{id}/resolve-conflicts"
+        let file = Path.Combine(root.FullName, "review.json")
+        let reason = ProposalRejected(step, "A.txt")
+        let acceptB = """{"FilePath":"B.txt","Accepted":true,"OverrideContentArtifactId":null}"""
+
+        /// Feed the previous blocked command ID to the next invocation. Never send the override bytes as JSON.
+        let submit blocked decision status body =
+            File.WriteAllText(file, $"[{decision},{acceptB}]")
+
+            let args =
+                [
+                    "promotion-set"
+                    "conflicts"
+                    "resolve"
+                    "--promotion-set"
+                    string id
+                    "--step"
+                    string step
+                    "--blocked-correlation-id"
+                    blocked
+                    "--decisions-file"
+                    file
+                    "--output"
+                    "Json"
+                    "--owner-id"
+                    string owner
+                    "--organization-id"
+                    string organization
+                    "--repository-id"
+                    string repository
+                ]
+
+            let info = ServerSelection.startInfo root.FullName uri args
+            info.Environment["NO_PROXY"] <- "127.0.0.1"
+            use child = Diagnostics.Process.Start info
+            let output = child.StandardOutput.ReadToEndAsync()
+            let errors = child.StandardError.ReadToEndAsync()
+
+            try
+                let request = listener.GetContextAsync()
+                let finished = child.WaitForExitAsync()
+                let first = Threading.Tasks.Task.WhenAny(request :> Threading.Tasks.Task, finished).WaitAsync(TimeSpan.FromSeconds 45.).GetAwaiter().GetResult()
+                Assert.That(first, Is.SameAs(request), "Expected a loopback POST before CLI exit.")
+                let context = request.Result
+                let method, path = context.Request.HttpMethod, context.Request.Url.AbsolutePath
+                use reader = new StreamReader(context.Request.InputStream)
+                let json = reader.ReadToEnd()
+                let payload = Text.Encoding.UTF8.GetBytes(body: string)
+                context.Response.StatusCode <- status
+                context.Response.ContentType <- "application/json"
+                context.Response.Close(payload, false)
+                Assert.That(child.WaitForExit(45000), Is.True)
+                Assert.That(method, Is.EqualTo "POST")
+                Assert.That(path, Is.EqualTo route)
+                let sent = Utilities.deserialize<Grace.Shared.Parameters.PromotionSet.ResolvePromotionSetConflictsParameters> json
+                Assert.That(sent.PromotionSetId, Is.EqualTo(string id))
+                Assert.That(sent.StepId, Is.EqualTo(string step))
+                Assert.That(sent.BlockedCorrelationId, Is.EqualTo blocked)
+                Assert.That(sent.Decisions.Length, Is.EqualTo 2)
+                let a, b = sent.Decisions[0], sent.Decisions[1]
+                Assert.That((b.FilePath, b.Accepted, b.OverrideContentArtifactId), Is.EqualTo(("B.txt", true, (Option.None: Guid option))))
+                Assert.That(a.FilePath, Is.EqualTo "A.txt")
+                Assert.That(a.Accepted, Is.EqualTo((status = 200)))
+                Assert.That(a.OverrideContentArtifactId, Is.EqualTo(if status = 200 then Some artifact else Option.None))
+                Assert.That((child.ExitCode = 0), Is.EqualTo((status = 200)))
+
+                if status = 400 then
+                    let error = Utilities.deserialize<GraceError> output.Result
+                    Assert.That(error.Error, Is.EqualTo reason.Message)
+                    Assert.That(error.CorrelationId, Is.EqualTo "review")
+                else
+                    use result = JsonDocument.Parse output.Result
+                    Assert.That(result.RootElement.GetProperty("ReturnValue").GetString(), Is.EqualTo "Resolved")
+            finally
+                if not child.HasExited then
+                    child.Kill(true)
+                    child.WaitForExit()
+
+                errors.GetAwaiter().GetResult() |> ignore
+
+        try
+            let config = root.CreateSubdirectory(Constants.GraceConfigDirectory)
+            let settings = {| OwnerId = owner; OrganizationId = organization; RepositoryId = repository; BranchId = Guid.NewGuid(); ServerUri = uri |}
+            File.WriteAllText(Path.Combine(config.FullName, Constants.GraceConfigFileName), Utilities.serialize settings)
+
+            submit
+                "initial"
+                """{"FilePath":"A.txt","Accepted":false,"OverrideContentArtifactId":null}"""
+                400
+                (Utilities.serialize (GraceError.Create reason.Message "review"))
+
+            let replace = $"""{{"FilePath":"A.txt","Accepted":true,"OverrideContentArtifactId":"{artifact}"}}"""
+            submit "review" replace 200 (Utilities.serialize (GraceReturnValue.Create "Resolved" "override"))
+        finally
+            root.Delete(true)
