@@ -90,7 +90,7 @@ type RecursiveSizeSelectionTests() =
             Assert.That(result |> Array.map _.DirectoryId, Is.Unique)
             Assert.That(inspected, Is.EqualTo(checks))
             Assert.That(queries, Is.EqualTo(if checks = 0 then 0 else 1))
-            Assert.That(expansions, Is.EqualTo(if hidden = 2 then 1 else 0))
+            Assert.That(expansions, Is.EqualTo(if hidden = 2 then 2 else 0))
             Assert.That(pages, Is.EqualTo(if full then 1 else 2))
         }
 
@@ -168,7 +168,7 @@ type RecursiveSizeSelectionTests() =
                     Assert.That(batch.Length, Is.InRange(1, 32))
         }
 
-    /// One ancestor lookup per group must still confirm every matching child in the shared listing.
+    /// One shared root probe per group must still confirm every matching child in the shared listing.
     [<TestCase(2, true)>]
     [<TestCase(33, true)>]
     [<TestCase(33, false)>]
@@ -223,8 +223,52 @@ type RecursiveSizeSelectionTests() =
             let groups = if count = 33 then 2 else 1
             Assert.That(result.Length, Is.EqualTo(if owned then count else 0))
             Assert.That(confirmed, Is.EquivalentTo(if owned then children |> Array.map _.DirectoryVersionId else [||]))
-            Assert.That(parentQueries, Is.EqualTo(if owned then groups else 2 * groups))
+            Assert.That(parentQueries, Is.EqualTo(if owned then count else count + groups))
             Assert.That(referenceQueries, Is.EqualTo(2 * groups))
+        }
+
+    /// An unowned sibling must not cause further reads of a confirmed candidate's other roots.
+    [<Test>]
+    member _.UnownedCandidateDoesNotExtendAnotherSearch() =
+        task {
+            let first = node "abc1" "def1" []
+            let second = node "abc2" "def2" []
+            let roots = Array.init 33 (fun i -> node $"1{i:D3}" $"2{i:D3}" [ first.DirectoryVersionId ])
+            let other = node "4321" "5678" [ second.DirectoryVersionId ]
+            let inspected = List<Guid>()
+
+            /// Both children match the prefix.
+            let scan _ _ (visit: DirectoryVersion array -> Task<bool>) =
+                task {
+                    let! _ = visit [| first; second |]
+                    return ()
+                }
+
+            /// Only the first child has parents with References on this Branch.
+            let parents ids =
+                Array.append roots [| other |]
+                |> Array.filter (fun root -> Array.exists root.Directories.Contains ids)
+                |> Array.map _.DirectoryVersionId
+                |> Task.FromResult
+
+            /// Offer every Reference on the requested roots.
+            let references ids visit =
+                roots
+                |> Array.choose (fun root ->
+                    if Array.contains root.DirectoryVersionId ids then
+                        Some { ReferenceDto.Default with DirectoryId = root.DirectoryVersionId }
+                    else
+                        None)
+                |> visit
+
+            /// Record every listing the selector requests.
+            let accept (dv: DirectoryVersion) (row: ReferenceDto) =
+                inspected.Add row.DirectoryId
+                Task.FromResult(dv.DirectoryVersionId = first.DirectoryVersionId)
+
+            let! result = nestedHashReferences "abc" "" scan parents references accept (DirectoryVersionReachabilityWork()) CancellationToken.None
+            Assert.That(result.Length, Is.EqualTo 1)
+            Assert.That(inspected, Is.EqualTo([| result[0].DirectoryId |]))
         }
 
     /// A partial result must never survive a failed or cancelled parent read.

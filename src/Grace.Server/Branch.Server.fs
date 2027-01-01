@@ -2349,22 +2349,42 @@ module Branch =
                     waiting.Clear()
                     do! probe (Array.ofSeq unresolved.Keys) unresolved true
 
-                    let seen = HashSet<DirectoryVersionId>()
-                    let pending = Queue<DirectoryVersionId>()
-                    let mutable batch = Array.ofSeq unresolved.Keys
+                    // The parent query returns IDs without child links. Only candidates with identical
+                    // immediate parents can safely share every subsequent ancestor and Reference probe.
+                    let paths = ResizeArray<DirectoryVersionId array * Grace.Types.Common.DirectoryVersion>()
 
-                    while unresolved.Count > 0 && batch.Length > 0 do
+                    for dv in unresolved.Values do
                         token.ThrowIfCancellationRequested()
-                        let! next = parents batch
+                        let! ids = parents [| dv.DirectoryVersionId |]
 
-                        for id in next do
-                            if seen.Add id then
-                                pending.Enqueue id
+                        if ids.Length > 0 then
+                            paths.Add((ids, dv))
 
-                        batch <- Array.init (min 32 pending.Count) (fun _ -> pending.Dequeue())
+                    for _, pathsWithSameParents in paths |> Seq.groupBy (fst >> Set.ofArray) do
+                        let group = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
 
-                        if batch.Length > 0 then
-                            do! probe batch unresolved false
+                        for _, dv in pathsWithSameParents do
+                            group.Add(dv.DirectoryVersionId, dv)
+
+                        let seen = HashSet<DirectoryVersionId>()
+                        let pending = Queue<DirectoryVersionId>()
+
+                        /// Visit each reachable ancestor once within this group.
+                        let enqueue ids =
+                            for id in ids do
+                                if seen.Add id then
+                                    pending.Enqueue id
+
+                        enqueue (Seq.head pathsWithSameParents |> fst)
+
+                        while group.Count > 0 && pending.Count > 0 do
+                            token.ThrowIfCancellationRequested()
+                            let batch = Array.init (min 32 pending.Count) (fun _ -> pending.Dequeue())
+                            do! probe batch group false
+
+                            if group.Count > 0 then
+                                let! next = parents batch
+                                enqueue next
                 }
 
             /// A full hash can stop after the first confirmed owner. Prefixes still need every distinct candidate.
