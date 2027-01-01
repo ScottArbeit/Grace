@@ -356,7 +356,6 @@ type Repository() =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.ReferenceIds <- [| ReferenceId.Empty |]
-            parameters.MaxCount <- 1
             let correlationId = generateCorrelationId ()
             parameters.CorrelationId <- correlationId
 
@@ -387,7 +386,6 @@ type Repository() =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.ReferenceIds <- [| Guid.NewGuid(); ReferenceId.Empty |]
-            parameters.MaxCount <- 2
             let correlationId = generateCorrelationId ()
             parameters.CorrelationId <- correlationId
 

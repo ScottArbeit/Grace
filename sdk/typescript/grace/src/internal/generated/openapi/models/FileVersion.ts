@@ -56,13 +56,13 @@ export interface FileVersion {
      * @type {boolean}
      * @memberof FileVersion
      */
-    IsBinary: boolean;
+    IsBinary?: boolean;
     /**
      *
      * @type {number}
      * @memberof FileVersion
      */
-    Size: number;
+    Size?: number;
     /**
      *
      * @type {Date}
@@ -91,8 +91,6 @@ export function instanceOfFileVersion(value: object): value is FileVersion {
     if (!('RelativePath' in value) || value['RelativePath'] === undefined) return false;
     if (!('Sha256Hash' in value) || value['Sha256Hash'] === undefined) return false;
     if (!('Blake3Hash' in value) || value['Blake3Hash'] === undefined) return false;
-    if (!('IsBinary' in value) || value['IsBinary'] === undefined) return false;
-    if (!('Size' in value) || value['Size'] === undefined) return false;
     if (!('CreatedAt' in value) || value['CreatedAt'] === undefined) return false;
     if (!('BlobUri' in value) || value['BlobUri'] === undefined) return false;
     if (!('ContentReference' in value) || value['ContentReference'] === undefined) return false;
@@ -113,8 +111,8 @@ export function FileVersionFromJSONTyped(json: any, ignoreDiscriminator: boolean
         'RelativePath': json['RelativePath'],
         'Sha256Hash': json['Sha256Hash'],
         'Blake3Hash': json['Blake3Hash'],
-        'IsBinary': json['IsBinary'],
-        'Size': json['Size'],
+        'IsBinary': json['IsBinary'] == null ? undefined : json['IsBinary'],
+        'Size': json['Size'] == null ? undefined : json['Size'],
         'CreatedAt': (new Date(json['CreatedAt'])),
         'BlobUri': json['BlobUri'],
         'ContentReference': FileContentReferenceFromJSON(json['ContentReference']),

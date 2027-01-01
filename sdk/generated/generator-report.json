@@ -4,7 +4,7 @@
   "generatorVersion": "0.1.0",
   "generatedClientBoundary": "internal-behind-facades",
   "sourceProjection": "src/OpenAPI/Grace.OpenAPI.3.1.2.yaml",
-  "sourceProjectionSha256": "d5ce6968550c22dca6fd9e461527f2e52906dc1e376110e680472a90a2f31df0",
+  "sourceProjectionSha256": "29906409b227f5932d4e7b1d1011c0edf6604e81c18be2a4c13f8c5916e7f5f5",
   "openApiVersion": "3.1.2",
   "apiContractVersion": "2023-10-01",
   "pathCount": 134,
@@ -111,6 +111,7 @@
         "src/lib.rs"
       ],
       "projectionTransforms": [
+        "BranchLookupResponseProperties: express string, boolean and null as oneOf",
         "TypedReferenceApiDto.oneOf: ReferenceDefaultSentinel before ReferenceApiDto"
       ]
     }

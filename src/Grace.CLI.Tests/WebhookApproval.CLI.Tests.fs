@@ -14,6 +14,9 @@ open NUnit.Framework
 open Spectre.Console
 open System
 open System.IO
+open System.Net
+open System.Net.Http
+open System.Text.Json
 open System.Threading.Tasks
 
 /// Groups webhook approval command coverage for the CLI test project.
@@ -57,7 +60,7 @@ module WebhookApprovalCommandTests =
             Console.SetOut(originalOut)
             setAnsiConsoleOutput originalOut
 
-    /// Verifies that pending approval output includes request policy status expiration and next command.
+    /// Checks that a serialized Apply error still gives the CLI enough information to render the approval command.
     [<Test>]
     let ``pending approval output includes request policy status expiration and next command`` () =
         let requestId = Guid.NewGuid()
@@ -81,14 +84,54 @@ module WebhookApprovalCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "promotion-set"
-                           "apply"
-                           "--promotion-set"
-                           summary.PromotionSetId.ToString() |]
+                withIds
+                    [|
+                        "promotion-set"
+                        "apply"
+                        "--promotion-set"
+                        summary.PromotionSetId.ToString()
+                    |]
             )
 
-        let output = captureOutput (fun () -> ApprovalCommand.renderPendingApproval parseResult summary)
+        let message = "Approval is required before apply can continue."
 
+        let error =
+            (GraceError.Create message "server-corr").enhance("ApprovalPolicyCount", 1)
+            |> Services.withApprovalSummary summary
+
+        use response = new HttpResponseMessage(HttpStatusCode.BadRequest)
+        response.Content <- new StringContent(serialize error, Text.Encoding.UTF8, "application/json")
+
+        let received =
+            match
+                Grace.SDK.Common.readPostResponse<string> "client-corr" "promotion-set/apply" Duration.Zero response
+                |> fun read -> read.GetAwaiter().GetResult()
+            with
+            | Ok _ -> failwith "Expected an Apply error."
+            | Error failure -> failure
+
+        received.Error |> should equal message
+        received.CorrelationId |> should equal "server-corr"
+
+        (received.Properties["ApprovalPolicyCount"] :?> JsonElement).GetString()
+        |> should equal "1"
+
+        (received.Properties["ApprovalSummary"] :?> JsonElement).ValueKind
+        |> should equal JsonValueKind.Object
+
+        let pending =
+            PromotionSetCommand.tryApprovalSummaryFromProperties received.Properties
+            |> Option.defaultWith (fun () -> failwith "Missing approval summary in the Apply error.")
+
+        pending.RequiredResponder |> should equal (Some "maintainer")
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 140
+                ApprovalCommand.renderPendingApproval parseResult pending)
+
+        output |> should contain "RequiredResponder"
+        output |> should contain "maintainer"
         output |> should contain (requestId.ToString())
         output |> should contain (policyId.ToString())
         output |> should contain "Pending"
@@ -96,8 +139,7 @@ module WebhookApprovalCommandTests =
         output |> should contain "ExpiresAt"
         output |> should contain (expiresAt.ToString())
 
-        output
-        |> should contain "grace approval request approve --request"
+        output |> should contain $"grace approval request approve --request {requestId}"
 
     /// Verifies that json output redacts webhook destination and signing secret version.
     [<Test>]
@@ -116,12 +158,15 @@ module WebhookApprovalCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "webhook"
-                           "show"
-                           "--webhook"
-                           rule.WebhookRuleId.ToString()
-                           "--output"
-                           "Json" |]
+                withIds
+                    [|
+                        "webhook"
+                        "show"
+                        "--webhook"
+                        rule.WebhookRuleId.ToString()
+                        "--output"
+                        "Json"
+                    |]
             )
 
         let output =
@@ -158,13 +203,16 @@ module WebhookApprovalCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "approval"
-                           "policy"
-                           "show"
-                           "--policy"
-                           policy.ApprovalPolicyId.ToString()
-                           "--output"
-                           "Json" |]
+                withIds
+                    [|
+                        "approval"
+                        "policy"
+                        "show"
+                        "--policy"
+                        policy.ApprovalPolicyId.ToString()
+                        "--output"
+                        "Json"
+                    |]
             )
 
         let output =
@@ -192,27 +240,31 @@ module WebhookApprovalCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "approval"
-                           "request"
-                           "wait"
-                           "--request"
-                           requestId.ToString()
-                           "--branch-id"
-                           branchId.ToString()
-                           "--wait-timeout-seconds"
-                           "1"
-                           "--poll-seconds"
-                           "1"
-                           "--output"
-                           "Silent" |]
+                withIds
+                    [|
+                        "approval"
+                        "request"
+                        "wait"
+                        "--request"
+                        requestId.ToString()
+                        "--branch-id"
+                        branchId.ToString()
+                        "--wait-timeout-seconds"
+                        "1"
+                        "--poll-seconds"
+                        "1"
+                        "--output"
+                        "Silent"
+                    |]
             )
 
         /// Builds show request test data used to exercise CLI webhook Approval behavior.
         let showRequest (_: Grace.Shared.Parameters.Approval.ShowApprovalRequestParameters) = Task.FromResult(Ok(GraceReturnValue.Create pending "corr"))
 
-        match ApprovalCommand.waitRequestWith showRequest parseResult
-              |> fun task -> task.GetAwaiter().GetResult()
-            with
+        match
+            ApprovalCommand.waitRequestWith showRequest parseResult
+            |> fun task -> task.GetAwaiter().GetResult()
+        with
         | Error error ->
             error.Error |> should contain "timed out"
             error.Error |> should contain "Pending"
@@ -226,23 +278,18 @@ module WebhookApprovalCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "promotion-set"
-                           "list"
-                           "--branch"
-                           branchId.ToString()
-                           "--output"
-                           "Silent" |]
+                withIds
+                    [|
+                        "promotion-set"
+                        "list"
+                        "--branch"
+                        branchId.ToString()
+                        "--output"
+                        "Silent"
+                    |]
             )
 
-        let queue =
-            { PromotionQueue.Default with
-                TargetBranchId = branchId
-                PromotionSetIds =
-                    [
-                        firstPromotionSetId
-                        secondPromotionSetId
-                    ]
-            }
+        let queue = { PromotionQueue.Default with TargetBranchId = branchId; PromotionSetIds = [ firstPromotionSetId; secondPromotionSetId ] }
 
         /// Gets queue status needed by the test scenario.
         let getQueueStatus (_: Grace.Shared.Parameters.Queue.QueueStatusParameters) = Task.FromResult(Ok(GraceReturnValue.Create queue "corr"))
@@ -256,15 +303,14 @@ module WebhookApprovalCommandTests =
             else
                 Task.FromResult(Error(GraceError.Create "stale promotion set id" "corr"))
 
-        match PromotionSetCommand.listPromotionSetsWith (fun _ -> failwith "unexpected Branch lookup") getQueueStatus getPromotionSet parseResult
-              |> fun task -> task.GetAwaiter().GetResult()
-            with
+        match
+            PromotionSetCommand.listPromotionSetsWith (fun _ -> failwith "unexpected Branch lookup") getQueueStatus getPromotionSet parseResult
+            |> fun task -> task.GetAwaiter().GetResult()
+        with
         | Error error ->
-            error.Error
-            |> should contain "promotion set fetch"
+            error.Error |> should contain "promotion set fetch"
 
-            serialize error.Properties
-            |> should contain "stale promotion set id"
+            serialize error.Properties |> should contain "stale promotion set id"
         | Ok _ -> Assert.Fail("Expected promotion-set list to fail when any child promotion set fetch fails.")
 
     /// Verifies that promotion set list output includes compact approval summary.
@@ -285,34 +331,17 @@ module WebhookApprovalCommandTests =
                 ApprovalPolicyId = Some(Guid.NewGuid())
             }
 
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "promotion-set"
-                           "list"
-                           "--branch"
-                           branchId.ToString() |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds [| "promotion-set"; "list"; "--branch"; branchId.ToString() |])
 
         let output = captureOutput (fun () -> PromotionSetCommand.renderPromotionSetList parseResult [ promotionSet, Some summary ])
 
         output
-        |> should
-            contain
-            (promotionSet
-                .PromotionSetId
-                .ToString()
-                .Substring(0, 12))
+        |> should contain (promotionSet.PromotionSetId.ToString().Substring(0, 12))
 
         output |> should contain "Pending"
 
         output
-        |> should
-            contain
-            (summary
-                .ApprovalRequestId
-                .Value
-                .ToString()
-                .Substring(0, 12))
+        |> should contain (summary.ApprovalRequestId.Value.ToString().Substring(0, 12))
 
     /// Verifies that webhook delivery output includes delivery identity retry status and redacted failure.
     [<Test>]
@@ -331,20 +360,21 @@ module WebhookApprovalCommandTests =
 
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "webhook"
-                           "delivery"
-                           "show"
-                           "--delivery"
-                           delivery.WebhookDeliveryId.ToString() |]
+                withIds
+                    [|
+                        "webhook"
+                        "delivery"
+                        "show"
+                        "--delivery"
+                        delivery.WebhookDeliveryId.ToString()
+                    |]
             )
 
         let output = captureOutput (fun () -> WebhookCommand.renderWebhookDelivery parseResult delivery)
 
-        output
-        |> should contain (delivery.WebhookDeliveryId.ToString())
+        output |> should contain (delivery.WebhookDeliveryId.ToString())
 
-        output
-        |> should contain (delivery.WebhookRuleId.ToString())
+        output |> should contain (delivery.WebhookRuleId.ToString())
 
         output |> should contain "promotion-set.applied"
         output |> should contain "2"

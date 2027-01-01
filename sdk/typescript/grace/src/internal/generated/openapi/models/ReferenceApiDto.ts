@@ -95,10 +95,10 @@ export interface ReferenceApiDto {
     ReferenceText: string;
     /**
      *
-     * @type {Array<string>}
+     * @type {Array<{ [key: string]: string; }>}
      * @memberof ReferenceApiDto
      */
-    Links: Array<string>;
+    Links: Array<{ [key: string]: string; }>;
     /**
      *
      * @type {Date}

@@ -2,7 +2,6 @@ namespace Grace.Types
 
 open Grace.Shared
 open Grace.Shared.Utilities
-open Grace.Types.Policy
 open Grace.Types.Common
 open NodaTime
 open Orleans
@@ -65,7 +64,6 @@ module Review =
     type DeterministicRiskProfile =
         {
             ReferenceId: ReferenceId
-            PolicySnapshotId: PolicySnapshotId
             ChangedPaths: PathChange list
             Churn: ChurnMetrics
             SensitivePathsTouched: RelativePath list
@@ -85,7 +83,6 @@ module Review =
         static member Default =
             {
                 ReferenceId = ReferenceId.Empty
-                PolicySnapshotId = PolicySnapshotId String.Empty
                 ChangedPaths = []
                 Churn = { LinesAdded = 0; LinesRemoved = 0; FilesChanged = 0; RenamedCount = 0 }
                 SensitivePathsTouched = []
@@ -149,7 +146,6 @@ module Review =
         {
             AnalysisReceiptId: AnalysisReceiptId
             Stage: EvidenceStage
-            PolicySnapshotId: PolicySnapshotId
             EvidenceHash: Sha256Hash
             EvidenceSummary: EvidenceSetSummary
             ModelId: string
@@ -165,7 +161,6 @@ module Review =
             {
                 AnalysisReceiptId = Guid.Empty
                 Stage = EvidenceStage.Triage
-                PolicySnapshotId = PolicySnapshotId String.Empty
                 EvidenceHash = Sha256Hash String.Empty
                 EvidenceSummary =
                     {
@@ -257,14 +252,7 @@ module Review =
     /// Deterministic chapter representation.
     [<GenerateSerializer>]
     type Chapter =
-        {
-            ChapterId: ChapterId
-            Title: string
-            Summary: string
-            Paths: RelativePath list
-            FindingIds: FindingId list
-            Evidence: EvidenceSliceSummary list
-        }
+        { ChapterId: ChapterId; Title: string; Summary: string; Paths: RelativePath list; FindingIds: FindingId list; Evidence: EvidenceSliceSummary list }
 
     /// Review checkpoint for incremental review tracking.
     [<GenerateSerializer>]
@@ -276,8 +264,6 @@ module Review =
             PromotionSetId: PromotionSetId option
             [<Id(2u)>]
             ReviewedUpToReferenceId: ReferenceId
-            [<Id(3u)>]
-            PolicySnapshotId: PolicySnapshotId
             [<Id(4u)>]
             Reviewer: UserId
             [<Id(5u)>]
@@ -298,7 +284,6 @@ module Review =
             OrganizationId: OrganizationId
             RepositoryId: RepositoryId
             PromotionSetId: PromotionSetId option
-            PolicySnapshotId: PolicySnapshotId
             Summary: string
             Chapters: Chapter list
             Findings: Finding list
@@ -319,7 +304,6 @@ module Review =
                 OrganizationId = OrganizationId.Empty
                 RepositoryId = RepositoryId.Empty
                 PromotionSetId = None
-                PolicySnapshotId = PolicySnapshotId String.Empty
                 Summary = String.Empty
                 Chapters = []
                 Findings = []

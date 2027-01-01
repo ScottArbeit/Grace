@@ -895,7 +895,7 @@ module Branch =
         }
 
     /// Builds the public Branch command result without mutating the aggregate a second time for exact Commit retries.
-    let private createBranchCommandReturnValue (branchDto: BranchDto) (branchEvent: BranchEvent) =
+    let internal createBranchCommandReturnValue (branchDto: BranchDto) (branchEvent: BranchEvent) =
         let returnValue = GraceReturnValue.Create "Branch command succeeded." branchEvent.Metadata.CorrelationId
 
         returnValue
@@ -907,11 +907,12 @@ module Branch =
 
         // A command that creates a Reference reports that Reference, not a Branch event type.
         match branchEvent.Event with
+        | BranchEventType.Committed(reference, _, _, _, _)
+        | BranchEventType.Checkpointed(reference, _, _, _, _)
+        | BranchEventType.Saved(reference, _, _, _, _) ->
+            returnValue.Properties.Add("ReferenceEventCursor", Grace.Shared.ReferenceCursor.encode reference.CreatedAt)
         | BranchEventType.Assigned _
         | BranchEventType.Promoted _
-        | BranchEventType.Committed _
-        | BranchEventType.Checkpointed _
-        | BranchEventType.Saved _
         | BranchEventType.Tagged _
         | BranchEventType.ExternalCreated _
         | BranchEventType.Rebased _ -> ()
