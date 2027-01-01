@@ -89,6 +89,8 @@ module Organization =
                                 |> ignore
 
                                 return! context |> CreatorScopeAdminGrant.postSuccessFailureResult failure
+                        | Error graceError when graceError.Error = QueryUnavailableMessage ->
+                            return! returnResult StatusCodes.Status503ServiceUnavailable graceError context
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
@@ -221,7 +223,10 @@ module Organization =
                             .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with ex ->
+            with
+            | :? QueryUnavailableException ->
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create QueryUnavailableMessage correlationId) context
+            | ex ->
                 let graceError =
                     (GraceError.Create $"{ExceptionResponse.Create ex}" correlationId)
                         .enhance(parameterDictionary)

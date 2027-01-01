@@ -1866,7 +1866,11 @@ module Branch =
                             .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with ex ->
+            with
+            | :? Grace.Actors.Services.QueryUnavailableException as ex ->
+                onFailure ()
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message correlationId) context
+            | ex ->
                 onFailure ()
 
                 log.LogError(

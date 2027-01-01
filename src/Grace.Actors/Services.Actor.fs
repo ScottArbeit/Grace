@@ -1668,6 +1668,14 @@ module Services =
     /// Organization and Repository store the fieldless Undeleted case as the string "undeleted".
     let private organizationOrRepositoryClause includeDeletedEntities = childVisibilityClause "e.Event = 'undeleted'" includeDeletedEntities
 
+    /// The actor and HTTP handler use the same retry message when a required query cannot finish.
+    [<Literal>]
+    let internal QueryUnavailableMessage = "Grace couldn't finish reading the requested data. Please try again."
+
+    /// Discard every page when a query cannot establish a complete answer.
+    type internal QueryUnavailableException(cause: exn) =
+        inherit Exception(QueryUnavailableMessage, cause)
+
     /// Gets a list of organizations for the specified owner.
     let getOrganizations (ownerId: OwnerId) (maxCount: int) includeDeleted =
         task {
@@ -1730,6 +1738,7 @@ module Services =
                     with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -1929,6 +1938,7 @@ module Services =
                     with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -4261,7 +4271,7 @@ module Services =
         |> Seq.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default
 
     /// Reports whether a repository has a branch that isn't deleted, reading at most one document from the repository's
-    /// partition. Unlike getBranches, a failed read raises instead of answering "none", so a caller that permits something
+    /// partition. A failed read raises so a caller that permits something
     /// only when there's no live branch fails closed (#1220).
     let repositoryHasLiveBranch (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) correlationId =
         task {
@@ -4354,8 +4364,8 @@ module Services =
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
                     with ex ->
-                        logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -4523,6 +4533,8 @@ module Services =
                             (queryDefinition.QueryText),
                             parameters.ToString()
                         )
+
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -4626,6 +4638,8 @@ module Services =
                             getCurrentInstantExtended (),
                             (serialize queryDefinition)
                         )
+
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -5132,7 +5146,7 @@ module Services =
                         workItemNumber
                     )
 
-                    return None
+                    return raise (QueryUnavailableException ex)
             | MongoDB -> return None
         }
 
