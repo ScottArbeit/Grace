@@ -3,6 +3,8 @@ namespace Grace.Server.Tests
 open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Utilities
+open Grace.Shared.Client.Configuration
+open System.Text
 open Grace.Types
 open Grace.Types.Common
 open Microsoft.Azure.Cosmos
@@ -687,6 +689,113 @@ module ReferenceCliTestHelpers =
 
 /// Covers saves and bounded Reference lists through the public Grace CLI, run as a separate process.
 type ReferenceCliServer() =
+
+    /// Exercise both public hash switches against the same 200 stored References in fresh working trees.
+    [<Test; NonParallelizable; Explicit("Disposable hosted inventory for Issue 2015")>]
+    member _.HashSwitchWith200References() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parent = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parent $"HashInventory{Guid.NewGuid():N}"
+            let branchId = string branch.BranchId
+            let payload = Encoding.UTF8.GetBytes("Grace 2015 positive switch")
+            let path = $"hash-{branch.BranchId:N}.txt"
+
+            let file =
+                FileVersion.CreateWithHashes
+                    (RelativePath path)
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let root = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId Constants.RootDirectoryPath file
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+
+            /// Request one extra row so an overfilled Branch fails the count check.
+            let inventory () =
+                task {
+                    use! response = BranchServerTestHelpers.postBranchReferencesRouteWithMaxCountAsync Client "/branch/getReferences" repositoryId branchId 201
+                    do! BranchServerTestHelpers.assertOk response
+                    let! result = deserializeContent<GraceReturnValue<Reference.ReferenceDto array>> response
+                    return result.ReturnValue
+                }
+
+            let! initial = inventory ()
+            Assert.That(initial.Length, Is.LessThanOrEqualTo(1))
+
+            for _ in 1 .. (200 - initial.Length) do
+                use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+                do! BranchServerTestHelpers.assertOk saved
+
+            let! rows = inventory ()
+            Assert.That(rows.Length, Is.EqualTo(200))
+            Assert.That((rows |> Array.distinctBy (fun r -> r.ReferenceId)).Length, Is.EqualTo(200))
+            let owners = rows |> Array.filter (fun r -> r.DirectoryId = root.DirectoryVersionId)
+            Assert.That(owners.Length, Is.EqualTo(200 - initial.Length))
+            let expected = owners |> Array.maxBy (fun r -> r.CreatedAt, r.ReferenceId)
+            let! created = ReferenceCliTestHelpers.createTokenRecordAsync ()
+            use _cleanup = ReferenceCliTestHelpers.revokeOnDispose created
+            let token = created.Token
+
+            for selector, sha, blake in
+                [
+                    "--sha256-hash", string root.Sha256Hash, ""
+                    "--blake3-hash", "", string root.Blake3Hash
+                ] do
+                do!
+                    BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                        task {
+                            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+                            Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some token })
+                            let config = Current()
+                            config.OwnerId <- Guid.Parse(ownerId)
+                            config.OrganizationId <- Guid.Parse(organizationId)
+                            config.RepositoryId <- Guid.Parse(repositoryId)
+                            config.BranchId <- branch.BranchId
+                            config.OwnerName <- String.Empty
+                            config.OrganizationName <- String.Empty
+                            config.RepositoryName <- String.Empty
+                            config.BranchName <- String.Empty
+                            config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                            saveConfigFile (Path.Combine(config.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) config
+                            let p = Parameters.Branch.GetBranchVersionParameters()
+                            p.OwnerId <- ownerId
+                            p.OrganizationId <- organizationId
+                            p.RepositoryId <- repositoryId
+                            p.BranchId <- branchId
+                            p.Sha256Hash <- sha
+                            p.Blake3Hash <- blake
+                            p.CorrelationId <- generateCorrelationId ()
+
+                            match! Grace.SDK.Branch.GetVersion p with
+                            | Error error -> Assert.Fail(error.Error)
+                            | Ok version ->
+                                Assert.That(Seq.head version.ReturnValue, Is.EqualTo(root.DirectoryVersionId))
+                                Assert.That(Guid.Parse(string version.Properties["ReferenceId"]), Is.EqualTo(expected.ReferenceId))
+
+                            let! emptyStatus = Grace.CLI.Services.createNewGraceStatusFile GraceStatus.Default Grace.CLI.Services.parseResult
+                            Assert.That(emptyStatus.RootDirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
+                            do! Grace.CLI.Services.writeGraceStatusFile emptyStatus
+                            let local = Path.Combine(config.RootDirectory, path)
+                            Assert.That(File.Exists(local), Is.False)
+
+                            let code, output =
+                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"; "switch"; selector; sha + blake; "--output"; "Json" |]
+
+                            Assert.That(code, Is.Zero, output)
+                            use json = System.Text.Json.JsonDocument.Parse(output)
+                            Assert.That(json.RootElement.GetProperty("DirectoryVersionId").GetGuid(), Is.EqualTo(root.DirectoryVersionId))
+                            Assert.That(File.ReadAllBytes(local), Is.EqualTo(payload))
+                            let! persisted = Grace.CLI.Services.readGraceStatusFile ()
+                            Assert.That(persisted.RootDirectoryId, Is.EqualTo(root.DirectoryVersionId))
+
+                            logToTestConsole
+                                $"2015 {selector} passed, 200 References, {owners.Length} matching, SDK and CLI root matched, file restored, SDK correlation {p.CorrelationId}"
+                        })
+        }
 
     /// Reads the parent Promotion and the child's Rebase back from the server after each CLI process exits.
     [<TestCase("Normal")>]
