@@ -616,6 +616,7 @@ module BranchCommandTests =
     /// GetVersion names the selected tree, whose first entry is its root, and `unreadableIds`; the recursive read leaves those out and still answers 200, as
     /// the server does for a directory it could not read.
     let private withSwitchResponses
+        (saveCursor: string option)
         (resolvedBoundary: ReferenceMaterializationBoundaryDto option)
         (downloadResponse: string -> int * byte array)
         (branchAtRead: int -> BranchDto)
@@ -821,7 +822,10 @@ module BranchCommandTests =
                                 200, "application/json", envelope "saved"
                             elif line.Contains("/branch/Save ") then
                                 let saved = GraceReturnValue.Create "saved-reference" correlationId
-                                saved.Properties.Add("ReferenceEventCursor", ReferenceCursor.encode (Instant.FromUtc(2025, 1, 3, 0, 0)))
+
+                                saveCursor
+                                |> Option.iter (fun cursor -> saved.Properties.Add("ReferenceEventCursor", cursor))
+
                                 200, "application/json", serialize saved |> Encoding.UTF8.GetBytes
                             elif
                                 line.Contains("/branch/ResolveReferenceEventBoundary ")
@@ -864,7 +868,7 @@ module BranchCommandTests =
 
     /// Serve the complete file in one response for ordinary Switch tests.
     let private withSwitchLoopback branchAtRead selectedReference directories unreadable edited (targetBytes: byte array) =
-        withSwitchResponses None (fun _ -> 200, targetBytes) branchAtRead selectedReference directories unreadable edited targetBytes.Length
+        withSwitchResponses None None (fun _ -> 200, targetBytes) branchAtRead selectedReference directories unreadable edited targetBytes.Length
 
     /// Save-enabled switches read the current Branch twice before resolving the selected Branch.
     let private withSaveSwitchLoopback currentBranch selectedBranch = withSwitchLoopback (fun read -> if read < 3 then currentBranch else selectedBranch)
@@ -2191,6 +2195,10 @@ module BranchCommandTests =
     [<TestCase("older cursor", true, true)>]
     [<TestCase("newer cursor", true, true)>]
     [<TestCase("expired Save", true, false)>]
+    [<TestCase("arrival cursor equal", true, false)>]
+    [<TestCase("arrival cursor older", true, false)>]
+    [<TestCase("arrival cursor missing", true, false)>]
+    [<TestCase("arrival cursor malformed", true, false)>]
     [<TestCase("wrong reply", true, true)>]
     [<TestCase("moved", true, false)>]
     [<TestCase("explicit", false, false)>]
@@ -2216,7 +2224,17 @@ module BranchCommandTests =
             let explicitSelection = scenario = "explicit"
             let needsResolution = List.contains scenario [ "missing"; "stale"; "older cursor"; "wrong reply" ]
             let wrongReply = scenario = "wrong reply"
-            let expired = scenario = "expired Save"
+            let rejectedCursor = scenario.StartsWith("arrival cursor", StringComparison.Ordinal)
+            let expired = scenario = "expired Save" || rejectedCursor
+
+            let saveCursor =
+                match scenario with
+                | "arrival cursor equal" -> Some(ReferenceCursor.encode (created + Duration.FromDays(1)))
+                | "arrival cursor older" -> Some(ReferenceCursor.encode created)
+                | "arrival cursor missing" -> None
+                | "arrival cursor malformed" -> Some "unrecognized"
+                | _ -> Some(ReferenceCursor.encode (created + Duration.FromDays(2)))
+
             let otherBytes = Encoding.UTF8.GetBytes("content on the other Branch")
 
             let otherRoot =
@@ -2351,7 +2369,10 @@ module BranchCommandTests =
                 for source, destination, skipBefore, skipAfter in
                     [
                         first, second, skipFirst, skipSecond
-                        if not (List.contains scenario [ "edit"; "moved"; "directory"; "wrong reply"; "same Branch"; "expired Save" ]) then
+                        if
+                            not expired
+                            && not (List.contains scenario [ "edit"; "moved"; "directory"; "wrong reply"; "same Branch" ])
+                        then
                             second, first, skipSecond, skipFirst
                     ] do
                     let branchAtRead read =
@@ -2382,6 +2403,7 @@ module BranchCommandTests =
                         }
 
                     withSwitchResponses
+                        saveCursor
                         (Some reply)
                         (fun _ -> 200, bytes)
                         branchAtRead
@@ -2412,7 +2434,7 @@ module BranchCommandTests =
                                         .GetAwaiter()
                                         .GetResult())
 
-                            if wrongReply then
+                            if wrongReply || rejectedCursor then
                                 Assert.That(code, Is.Not.Zero, output)
                             else
                                 Assert.That(code, Is.Zero, output)
@@ -2480,7 +2502,15 @@ module BranchCommandTests =
                         LocalStateDb.readRemoteReferenceBoundary config.GraceStatusFile repositoryId destination.BranchId
                         |> fun work -> work.GetAwaiter().GetResult()
 
-                    if wrongReply then
+                    if rejectedCursor then
+                        // The files have switched, but the server has not supplied a safe position for replay.
+                        actual.Value.DirectoryId |> should equal root.DirectoryVersionId
+                        actual.Value.Sha256Hash |> should equal root.Sha256Hash
+                        actual.Value.Blake3Hash |> should equal root.Blake3Hash
+
+                        actual.Value.EventCursor
+                        |> should equal (ReferenceCursor.encode (created + Duration.FromDays(1)))
+                    elif wrongReply then
                         Assert.That(actual.IsNone, Is.True)
                     else
                         let expectedCursor =
@@ -2518,11 +2548,15 @@ module BranchCommandTests =
                         Assert.That(check.GetProperty("Status").GetString(), Is.EqualTo("Ok"), report)
 
                     try
-                        let started =
+                        let start () =
                             Watch.recoverInitializedLocalStateBeforeWatchRuntimeForTests CancellationToken.None
                             |> fun work -> work.GetAwaiter().GetResult()
 
-                        started.RootDirectoryId |> should equal expectedRoot.DirectoryVersionId
+                        if rejectedCursor then
+                            let failure = Assert.Throws<InvalidOperationException>(fun () -> start () |> ignore)
+                            failure.Message |> should contain "matching initialized remote-event boundary"
+                        else
+                            (start ()).RootDirectoryId |> should equal expectedRoot.DirectoryVersionId
                     finally
                         File.Delete(Services.IpcFileName())
                         Services.releaseGraceWatchLock ()
@@ -4085,50 +4119,61 @@ module BranchCommandTests =
                         unpublished <- not (File.Exists file.FullObjectPath) && File.ReadAllBytes path = original
                         404, Array.empty
 
-            withSwitchResponses None response (fun _ -> branch) selected [| destination |] Array.empty Array.empty wire.Length ignore (fun uri requests _ _ ->
-                configuration.ServerUri <- uri
-                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
-                let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile).GetAwaiter().GetResult()
-                let before = revision ()
-                Assert.That(File.Exists file.FullObjectPath, Is.False)
+            withSwitchResponses
+                None
+                None
+                response
+                (fun _ -> branch)
+                selected
+                [| destination |]
+                Array.empty
+                Array.empty
+                wire.Length
+                ignore
+                (fun uri requests _ _ ->
+                    configuration.ServerUri <- uri
+                    saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+                    let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile).GetAwaiter().GetResult()
+                    let before = revision ()
+                    Assert.That(File.Exists file.FullObjectPath, Is.False)
 
-                match manifestFetch with
-                | Some fetch ->
-                    match fetch file with
-                    | Error error -> Assert.That(error, Does.Contain "sample block unavailable")
-                    | Ok() -> Assert.Fail "Expected the second block to be unavailable."
-                | None ->
+                    match manifestFetch with
+                    | Some fetch ->
+                        match fetch file with
+                        | Error error -> Assert.That(error, Does.Contain "sample block unavailable")
+                        | Ok() -> Assert.Fail "Expected the second block to be unavailable."
+                    | None ->
+                        let code, output = runDownloadSwitch configuration uri destination
+                        Assert.That(code, Is.Not.Zero, output)
+                        Assert.That(rangeRequests, Is.EqualTo 2, output)
+                        Assert.That(nextRange && unpublished, Is.True, output)
+
+                    Assert.That(File.ReadAllBytes path, Is.EqualTo original)
+                    Assert.That(File.Exists file.FullObjectPath, Is.False)
+                    Assert.That(revision (), Is.EqualTo before)
+                    retry <- true
+                    requests.Clear()
+
+                    match manifestFetch with
+                    | Some fetch ->
+                        match fetch file with
+                        | Ok() -> ()
+                        | Error error -> Assert.Fail error
+                    | None -> ()
+
                     let code, output = runDownloadSwitch configuration uri destination
-                    Assert.That(code, Is.Not.Zero, output)
-                    Assert.That(rangeRequests, Is.EqualTo 2, output)
-                    Assert.That(nextRange && unpublished, Is.True, output)
+                    Assert.That(code, Is.Zero, output)
 
-                Assert.That(File.ReadAllBytes path, Is.EqualTo original)
-                Assert.That(File.Exists file.FullObjectPath, Is.False)
-                Assert.That(revision (), Is.EqualTo before)
-                retry <- true
-                requests.Clear()
+                    let transfers =
+                        requests
+                        |> Seq.filter (fun line -> line.Contains("/fixture-container/"))
+                        |> Seq.length
 
-                match manifestFetch with
-                | Some fetch ->
-                    match fetch file with
-                    | Ok() -> ()
-                    | Error error -> Assert.Fail error
-                | None -> ()
-
-                let code, output = runDownloadSwitch configuration uri destination
-                Assert.That(code, Is.Zero, output)
-
-                let transfers =
-                    requests
-                    |> Seq.filter (fun line -> line.Contains("/fixture-container/"))
-                    |> Seq.length
-
-                Assert.That(transfers, Is.EqualTo(if manifestFetch.IsSome then 0 else 1))
-                Assert.That(File.ReadAllBytes file.FullObjectPath = payload, Is.True)
-                Assert.That(File.ReadAllBytes path = payload, Is.True)
-                let after = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
-                Assert.That(after.RootDirectoryId, Is.EqualTo destination.DirectoryVersionId)))
+                    Assert.That(transfers, Is.EqualTo(if manifestFetch.IsSome then 0 else 1))
+                    Assert.That(File.ReadAllBytes file.FullObjectPath = payload, Is.True)
+                    Assert.That(File.ReadAllBytes path = payload, Is.True)
+                    let after = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
+                    Assert.That(after.RootDirectoryId, Is.EqualTo destination.DirectoryVersionId)))
 
     /// Both the compressed text and the binary sample span two download ranges.
     [<TestCase("sample.txt")>]
