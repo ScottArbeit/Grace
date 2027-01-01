@@ -60,33 +60,43 @@ module LibraryUploadContent =
             | Error error -> return invalidOp $"Library manifest counter failed: {error.Error}"
             | Ok result ->
                 let counterState = result.ReturnValue.Counter
-                // A later holder shares the first increment. Starting another workflow would replace
-                // the identity the first DirectoryVersion needs if it retries before writing its link.
+                // Read after the add because it may have resumed a DirectoryVersion's first increment.
+                // Preserve that identity for a retry before the link is written. Library-owned workflows
+                // still advance to the tracked revision, even when another holder is already counted.
                 let furtherReference =
                     counterState.PendingTrackedAdd
                     |> Option.exists (fun change -> change.OperationId = counterOperationId && change.PreviousCount > 0L)
 
-                if not furtherReference then
-                    let revision =
-                        counterState.PendingTrackedAdd
-                        |> Option.map (fun change -> change.Revision)
-                        |> Option.defaultValue counterState.Revision
+                let! current =
+                    if furtherReference then
+                        workflow.Get metadata.CorrelationId
+                    else
+                        Task.FromResult ManifestContributionWorkflowDto.Default
 
-                    match!
-                        workflow.Start
-                            $"{counterOperationId}:fanout"
-                            repositoryId
-                            poolId
-                            addressId
-                            ManifestContributionDirection.Increment
-                            ranges
-                            revision
-                            metadata
-                    with
-                    | Error error -> invalidOp $"Library manifest workflow failed: {error.Error}"
-                    | Ok _ -> ()
+                let! persisted =
+                    task {
+                        match current.StartOperationId with
+                        | Some id when id.StartsWith("reference:", StringComparison.Ordinal) -> return current
+                        | _ ->
+                            let revision =
+                                counterState.PendingTrackedAdd
+                                |> Option.map (fun change -> change.Revision)
+                                |> Option.defaultValue counterState.Revision
 
-                let! persisted = workflow.Get metadata.CorrelationId
+                            match!
+                                workflow.Start
+                                    $"{counterOperationId}:fanout"
+                                    repositoryId
+                                    poolId
+                                    addressId
+                                    ManifestContributionDirection.Increment
+                                    ranges
+                                    revision
+                                    metadata
+                            with
+                            | Error error -> return invalidOp $"Library manifest workflow failed: {error.Error}"
+                            | Ok _ -> return! workflow.Get metadata.CorrelationId
+                    }
 
                 if
                     persisted.LifecycleState <> ManifestContributionWorkflowLifecycleState.Completed
