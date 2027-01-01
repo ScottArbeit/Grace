@@ -76,7 +76,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
         <PackageReference Include="Blake3" Version="3.0.2" />
         <PackageReference Include="DiffPlex" Version="1.9.0" />
         <PackageReference Include="FSharp.SystemTextJson" Version="1.4.36" />
@@ -92,7 +91,6 @@
         <PackageReference Include="Microsoft.Orleans.Serialization.FSharp" Version="10.4.2" />
         <PackageReference Include="Microsoft.Orleans.Serialization.SystemTextJson" Version="10.4.2" />
         <PackageReference Include="MimeTypeMapOfficial" Version="1.0.17" />
-        <PackageReference Include="MimeTypes" Version="2.5.2" />
         <PackageReference Include="Nanoid" Version="3.1.0" />
         <PackageReference Include="NodaTime" Version="3.3.7" />
         <PackageReference Include="NodaTime.Serialization.SystemTextJson" Version="1.4.0" />

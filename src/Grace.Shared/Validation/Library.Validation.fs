@@ -23,9 +23,6 @@ module Library =
     let MaximumPathBytes = 1024
 
     [<Literal>]
-    let MaximumOpaqueTokenBytes = 2048
-
-    [<Literal>]
     let MinimumPageSize = 1
 
     [<Literal>]
@@ -417,11 +414,6 @@ module Library =
         && value.Length = 64
         && value
            |> Seq.forall (fun character -> Char.IsAsciiHexDigit character && not (Char.IsUpper character))
-
-    /// Checks public opaque-token size without parsing its protected contents.
-    let opaqueTokenIsValid (value: string) =
-        not (String.IsNullOrEmpty value)
-        && Encoding.UTF8.GetByteCount value <= MaximumOpaqueTokenBytes
 
     /// Checks a public bootstrap or change page page size.
     let pageSizeIsValid pageSize = pageSize >= MinimumPageSize && pageSize <= MaximumPageSize
