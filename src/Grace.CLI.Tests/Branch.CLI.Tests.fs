@@ -633,6 +633,7 @@ module BranchCommandTests =
     /// GetVersion names the selected tree, whose first entry is its root, and `unreadableIds`; the recursive read leaves those out and still answers 200, as
     /// the server does for a directory it could not read.
     let private withSwitchResponses
+        (protectionScenario: string)
         (saveCursor: string option)
         (resolvedBoundary: ReferenceMaterializationBoundaryDto option)
         (downloadResponse: string -> int * byte array)
@@ -804,7 +805,30 @@ module BranchCommandTests =
                                 status, "application/octet-stream", bytes
                             elif line.Contains("/branch/Get ") then
                                 branchGetCount <- branchGetCount + 1
-                                200, "application/json", envelope (branchAtRead branchGetCount)
+                                let branch = branchAtRead branchGetCount
+                                let result = GraceReturnValue.Create branch correlationId
+                                let request = deserialize<GetBranchParameters>(Encoding.UTF8.GetString body)
+                                let latest = branch.LatestReference
+
+                                let observed =
+                                    match protectionScenario with
+                                    | "day old" -> latest.CreatedAt + Duration.FromDays(1)
+                                    | "future" -> latest.CreatedAt - Duration.FromSeconds(1L)
+                                    | _ -> latest.CreatedAt + Duration.FromHours(2)
+
+                                if
+                                    request.IncludeSwitchSaveProtection
+                                    && not (List.contains protectionScenario [ ""; "Save"; "Checkpoint"; "unconfirmed Commit" ])
+                                then
+                                    let id =
+                                        if protectionScenario = "wrong evidence" then
+                                            Guid.NewGuid()
+                                        else
+                                            latest.ReferenceId
+
+                                    result.Properties.Add("SwitchSaveProtectedReferenceId", string id)
+
+                                200, "application/json", serialize { result with EventTime = observed } |> Encoding.UTF8.GetBytes
                             elif line.Contains("/libraries/catalog/get ") then
                                 200, "application/json", envelope (LibraryCatalogDto.CreateInitial(repositoryId, getCurrentInstant (), "principal"))
                             elif line.Contains("/directory/GetDirectoryVersionsRecursive ") then
@@ -885,7 +909,7 @@ module BranchCommandTests =
 
     /// Serve the complete file in one response for ordinary Switch tests.
     let private withSwitchLoopback branchAtRead selectedReference directories unreadable edited (targetBytes: byte array) =
-        withSwitchResponses None None (fun _ -> 200, targetBytes) branchAtRead selectedReference directories unreadable edited targetBytes.Length
+        withSwitchResponses "" None None (fun _ -> 200, targetBytes) branchAtRead selectedReference directories unreadable edited targetBytes.Length
 
     /// Save-enabled switches read the current Branch twice before resolving the selected Branch.
     let private withSaveSwitchLoopback currentBranch selectedBranch = withSwitchLoopback (fun read -> if read < 3 then currentBranch else selectedBranch)
@@ -2222,13 +2246,19 @@ module BranchCommandTests =
     [<TestCase("edit", false, true)>]
     [<TestCase("Save", false, false)>]
     [<TestCase("Checkpoint", false, false)>]
+    [<TestCase("protected Save", true, true)>]
+    [<TestCase("protected Checkpoint", true, true)>]
+    [<TestCase("unconfirmed Commit", false, false)>]
+    [<TestCase("wrong evidence", false, false)>]
+    [<TestCase("day old", false, false)>]
+    [<TestCase("future", false, false)>]
     [<TestCase("Promotion", false, false)>]
     [<TestCase("Rebase", false, false)>]
     [<TestCase("deleted", false, false)>]
     [<TestCase("recompute", false, false)>]
     [<TestCase("sha", false, false)>]
     [<TestCase("directory", false, true)>]
-    let ``Switch skips only exact latest Commits on each Branch`` (scenario: string, skipFirst: bool, skipSecond: bool) =
+    let ``Switch skips only protected latest References on each Branch`` (scenario: string, skipFirst: bool, skipSecond: bool) =
         withTempBranchSwitchRepo (fun () ->
             let config = Current()
             config.OwnerId <- ownerId
@@ -2346,7 +2376,12 @@ module BranchCommandTests =
                         Blake3Hash = if mismatched then Blake3Hash(String.replicate 64 "a") else recorded.Blake3Hash
                         ReferenceType =
                             match scenario with
+                            | "protected Save"
+                            | "wrong evidence"
+                            | "day old"
+                            | "future"
                             | "Save" -> ReferenceType.Save
+                            | "protected Checkpoint"
                             | "Checkpoint" -> ReferenceType.Checkpoint
                             | "Promotion" -> ReferenceType.Promotion
                             | "Rebase" -> ReferenceType.Rebase
@@ -2420,6 +2455,7 @@ module BranchCommandTests =
                         }
 
                     withSwitchResponses
+                        scenario
                         saveCursor
                         (Some reply)
                         (fun _ -> 200, bytes)
@@ -2482,6 +2518,25 @@ module BranchCommandTests =
                                 ]
 
                             saves |> should equal expected
+
+                            let protectionRequests =
+                                requests
+                                |> Seq.indexed
+                                |> Seq.choose (fun (i, line) ->
+                                    if line.Contains("/branch/Get ") then
+                                        let request = deserialize<GetBranchParameters>(Encoding.UTF8.GetString bodies[i])
+                                        if request.IncludeSwitchSaveProtection then Some request.BranchId else None
+                                    else
+                                        None)
+                                |> Seq.toList
+
+                            protectionRequests
+                            |> should
+                                equal
+                                (if explicitSelection then
+                                     []
+                                 else
+                                     [ string source.BranchId; string destination.BranchId ])
 
                             let resolutions =
                                 requests
@@ -4137,6 +4192,7 @@ module BranchCommandTests =
                         404, Array.empty
 
             withSwitchResponses
+                ""
                 None
                 None
                 response

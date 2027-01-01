@@ -571,7 +571,32 @@ module Branch =
         else
             Ok()
 
-    /// A Commit protects the exact root indefinitely. An expiring Reference needs more evidence than its creation date.
+    /// Bind server evidence to this response's latest Reference and count time spent scanning or preparing the tree.
+    let private switchProtection started (response: GraceReturnValue<BranchDto>) =
+        let latest = response.ReturnValue.LatestReference
+
+        let confirmed =
+            not (isNull response.Properties)
+            && match response.Properties.TryGetValue "SwitchSaveProtectedReferenceId" with
+               | true, (:? string as id) -> id = string latest.ReferenceId
+               | true, (:? System.Text.Json.JsonElement as id) when id.ValueKind = System.Text.Json.JsonValueKind.String ->
+                   id.GetString() = string latest.ReferenceId
+               | _ -> false
+
+        fun (reference: ReferenceDto) ->
+            confirmed
+            && reference.ReferenceId = latest.ReferenceId
+            && match latest.ReferenceType with
+               | ReferenceType.Commit -> true
+               | ReferenceType.Save
+               | ReferenceType.Checkpoint ->
+                   let elapsed = NodaTime.Duration.FromTimeSpan(Diagnostics.Stopwatch.GetElapsedTime(started))
+
+                   latest.CreatedAt <= response.EventTime
+                   && response.EventTime - latest.CreatedAt + elapsed < NodaTime.Duration.FromDays(1)
+               | _ -> false
+
+    /// A protected Reference can replace a Save only for its exact Branch and complete root identity.
     let private switchRootProtected (configuration: GraceConfiguration) expectedBranchId (branch: BranchDto) (status: GraceStatus) =
         let latest = branch.LatestReference
 
@@ -594,7 +619,6 @@ module Branch =
         && latest.Sha256Hash = status.RootDirectorySha256Hash
         && not (String.IsNullOrWhiteSpace(string latest.Blake3Hash))
         && latest.Blake3Hash = status.RootDirectoryBlake3Hash
-        && latest.ReferenceType = ReferenceType.Commit
 
     /// Resolve before replacing files. Persist only after Switch installs the selected root, without rewinding replay.
     let private prepareSwitchBoundary (configuration: GraceConfiguration) (branch: BranchDto) (status: GraceStatus) correlationId cancellationToken =
@@ -4356,6 +4380,12 @@ module Branch =
                     /// The sealed Save admission that must survive target resolution and immutable preparation.
                     let mutable savedAcceptedPhase: WorkingDirectoryUpdateContracts.AcceptedBranchPhase option = None
 
+                    let isBranchSwitch =
+                        resolvedReferenceTarget
+                        |> Option.exists (fun selection -> selection.SelectedBranchId.IsSome)
+                    // The departure decision completes before the destination Branch is read.
+                    let mutable protectsLatest: ReferenceDto -> bool = fun _ -> false
+
                     let showOutput = parseResult |> hasOutput
 
                     if parseResult |> verbose then
@@ -4396,11 +4426,15 @@ module Branch =
                                     OrganizationId = $"{Current().OrganizationId}",
                                     RepositoryId = $"{Current().RepositoryId}",
                                     BranchId = $"{Current().BranchId}",
+                                    IncludeSwitchSaveProtection = isBranchSwitch,
                                     CorrelationId = getCorrelationId parseResult
                                 )
 
+                            let started = Diagnostics.Stopwatch.GetTimestamp()
+
                             match! Branch.Get(getParameters) with
                             | Ok returnValue ->
+                                protectsLatest <- switchProtection started returnValue
                                 t |> setProgressTaskValue showOutput 100.0
                                 let branchDto = returnValue.ReturnValue
                                 return Ok(showOutput, parseResult, parameters, branchDto)
@@ -4582,7 +4616,7 @@ module Branch =
                     /// Keep explicit Reference selection and the Save of any edits independent of Branch reuse.
                     let canSkipSave arriving (branch: BranchDto) status =
                         match resolvedReferenceTarget with
-                        | Some { SelectedBranchId = Some selected; ReferenceId = referenceId } ->
+                        | Some { SelectedBranchId = Some selected; ReferenceId = referenceId } when protectsLatest branch.LatestReference ->
                             if arriving then
                                 boundaryBeforeArrivalSave.IsNone
                                 && referenceId = branch.LatestReference.ReferenceId
@@ -4867,9 +4901,11 @@ module Branch =
                                         RepositoryId = graceIds.RepositoryIdString,
                                         RepositoryName = graceIds.RepositoryName,
                                         BranchId = $"{reference.BranchId}",
+                                        IncludeSwitchSaveProtection = isBranchSwitch,
                                         CorrelationId = graceIds.CorrelationId
                                     )
 
+                                let started = Diagnostics.Stopwatch.GetTimestamp()
                                 let! getNewBranchResult = Branch.Get(getNewBranchParameters)
 
                                 let getVersionParameters =
@@ -4890,6 +4926,7 @@ module Branch =
                                 match (getNewBranchResult, getVersionResult) with
                                 | Ok branchReturnValue, Ok versionReturnValue ->
                                     let newBranch = branchReturnValue.ReturnValue
+                                    protectsLatest <- switchProtection started branchReturnValue
 
                                     tryValidateReferenceSwitchBranch
                                         (Current().OwnerId)
