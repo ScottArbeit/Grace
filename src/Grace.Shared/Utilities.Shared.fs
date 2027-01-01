@@ -335,11 +335,14 @@ module Utilities =
             innerException: string
         }
 
-        /// Returns the display representation for this value.
+        /// Omit the inner label for both null and the string "null" stored by Create.
         override this.ToString() =
+            let outer = $"Exception: {this.``exception``}{Environment.NewLine}{Environment.NewLine}"
+
             match this.innerException with
-            | null -> $"Exception: {this.``exception``}{Environment.NewLine}{Environment.NewLine}"
-            | innerEx -> $"Exception: {this.``exception``}{Environment.NewLine}{Environment.NewLine}Inner exception: {this.innerException}{Environment.NewLine}"
+            | null
+            | "null" -> outer
+            | inner -> $"{outer}Inner exception: {inner}{Environment.NewLine}"
 
         /// Builds an ExceptionResponse instance from an Exception-based instance from the validated inputs used by this contract.
         static member Create(ex: Exception) =
