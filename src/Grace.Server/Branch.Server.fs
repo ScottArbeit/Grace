@@ -2302,44 +2302,36 @@ module Branch =
             // Group direct root probes for prefixes, but never defer an exact candidate to a later page.
             let waiting = ResizeArray<Grace.Types.Common.DirectoryVersion>()
 
-            /// Match direct owners by ID. Above a single nested candidate, any ancestor in the batch can own it.
-            let probe
-                (batch: DirectoryVersionId array)
-                (unresolved: Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>)
-                (ancestorOf: DirectoryVersionId option)
-                =
+            /// Direct References name their candidate. A parent query returns only IDs, so confirm
+            /// each unresolved candidate against the cached recursive listing of a visible ancestor.
+            let probe (batch: DirectoryVersionId array) (unresolved: Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>) direct =
                 task {
                     token.ThrowIfCancellationRequested()
                     work.DirectoryVersionsVisited <- work.DirectoryVersionsVisited + batch.Length
 
-                    /// Stop paging once every candidate in this query has an owner.
-                    let finished () =
-                        match ancestorOf with
-                        | None -> unresolved.Count = 0
-                        | Some id -> not (unresolved.ContainsKey id)
-
-                    /// Check each returned Reference at most once.
+                    /// One root can establish visibility for several distinct matches.
                     let visitRows (rows: Reference.ReferenceDto array) =
                         task {
                             let mutable index = 0
 
-                            while not (finished ()) && index < rows.Length do
+                            while unresolved.Count > 0 && index < rows.Length do
                                 token.ThrowIfCancellationRequested()
                                 let row = rows[index]
-                                let key = defaultArg ancestorOf row.DirectoryId
+                                let ids = if direct then [| row.DirectoryId |] else Array.ofSeq unresolved.Keys
 
-                                match unresolved.TryGetValue key with
-                                | true, dv ->
-                                    let! eligible = accept dv row
+                                for id in ids do
+                                    match unresolved.TryGetValue id with
+                                    | true, dv ->
+                                        let! eligible = accept dv row
 
-                                    if eligible then
-                                        owners.Add row
-                                        unresolved.Remove key |> ignore
-                                | _ -> ()
+                                        if eligible then
+                                            owners.Add row
+                                            unresolved.Remove id |> ignore
+                                    | _ -> ()
 
                                 index <- index + 1
 
-                            return finished ()
+                            return unresolved.Count = 0
                         }
 
                     let! _ = references batch visitRows
@@ -2355,26 +2347,24 @@ module Branch =
                         unresolved.Add(dv.DirectoryVersionId, dv)
 
                     waiting.Clear()
-                    do! probe (Array.ofSeq unresolved.Keys) unresolved None
+                    do! probe (Array.ofSeq unresolved.Keys) unresolved true
 
-                    for dv in Array.ofSeq unresolved.Values do
-                        let seen = HashSet<DirectoryVersionId>()
-                        let pending = Queue<DirectoryVersionId>()
-                        seen.Add dv.DirectoryVersionId |> ignore
-                        let mutable batch = [| dv.DirectoryVersionId |]
+                    let seen = HashSet<DirectoryVersionId>()
+                    let pending = Queue<DirectoryVersionId>()
+                    let mutable batch = Array.ofSeq unresolved.Keys
 
-                        while unresolved.ContainsKey dv.DirectoryVersionId && batch.Length > 0 do
-                            token.ThrowIfCancellationRequested()
-                            let! next = parents batch
+                    while unresolved.Count > 0 && batch.Length > 0 do
+                        token.ThrowIfCancellationRequested()
+                        let! next = parents batch
 
-                            for id in next do
-                                if seen.Add id then
-                                    pending.Enqueue id
+                        for id in next do
+                            if seen.Add id then
+                                pending.Enqueue id
 
-                            batch <- Array.init (min 32 pending.Count) (fun _ -> pending.Dequeue())
+                        batch <- Array.init (min 32 pending.Count) (fun _ -> pending.Dequeue())
 
-                            if batch.Length > 0 then
-                                do! probe batch unresolved (Some dv.DirectoryVersionId)
+                        if batch.Length > 0 then
+                            do! probe batch unresolved false
                 }
 
             /// A full hash can stop after the first confirmed owner. Prefixes still need every distinct candidate.

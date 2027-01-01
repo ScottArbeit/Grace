@@ -90,7 +90,7 @@ type RecursiveSizeSelectionTests() =
             Assert.That(result |> Array.map _.DirectoryId, Is.Unique)
             Assert.That(inspected, Is.EqualTo(checks))
             Assert.That(queries, Is.EqualTo(if checks = 0 then 0 else 1))
-            Assert.That(expansions, Is.EqualTo(if hidden = 2 then 2 else 0))
+            Assert.That(expansions, Is.EqualTo(if hidden = 2 then 1 else 0))
             Assert.That(pages, Is.EqualTo(if full then 1 else 2))
         }
 
@@ -166,6 +166,65 @@ type RecursiveSizeSelectionTests() =
 
                 for batch in reads do
                     Assert.That(batch.Length, Is.InRange(1, 32))
+        }
+
+    /// One ancestor lookup per group must still confirm every matching child in the shared listing.
+    [<TestCase(2, true)>]
+    [<TestCase(33, true)>]
+    [<TestCase(33, false)>]
+    member _.SharedAncestorPreservesEveryCandidate(count: int, owned: bool) =
+        task {
+            let children = Array.init count (fun i -> node $"abc{i:D3}" $"def{i:D3}" [])
+            let root = node "1234" "5678" (children |> Array.map _.DirectoryVersionId)
+            let owner = { ReferenceDto.Default with DirectoryId = root.DirectoryVersionId; ReferenceId = Guid.NewGuid() }
+            let confirmed = List<Guid>()
+            let mutable parentQueries = 0
+            let mutable referenceQueries = 0
+
+            /// Supply distinct prefix candidates in one page.
+            let scan _ _ (visit: DirectoryVersion array -> Task<bool>) =
+                task {
+                    let! stop = visit children
+                    Assert.That(stop, Is.False)
+                }
+
+            /// All matching children belong to the same root.
+            let parents ids =
+                parentQueries <- parentQueries + 1
+
+                Task.FromResult(
+                    if Array.exists root.Directories.Contains ids then
+                        [| root.DirectoryVersionId |]
+                    else
+                        [||]
+                )
+
+            /// Only the shared root can have a Reference.
+            let references ids visit =
+                referenceQueries <- referenceQueries + 1
+
+                visit (
+                    if owned && Array.contains root.DirectoryVersionId ids then
+                        [| owner |]
+                    else
+                        [||]
+                )
+
+            /// Check the actual child ID for each candidate.
+            let accept (dv: DirectoryVersion) (row: ReferenceDto) =
+                confirmed.Add dv.DirectoryVersionId
+
+                Task.FromResult(
+                    row.ReferenceId = owner.ReferenceId
+                    && root.Directories.Contains dv.DirectoryVersionId
+                )
+
+            let! result = nestedHashReferences "abc" "" scan parents references accept (DirectoryVersionReachabilityWork()) CancellationToken.None
+            let groups = if count = 33 then 2 else 1
+            Assert.That(result.Length, Is.EqualTo(if owned then count else 0))
+            Assert.That(confirmed, Is.EquivalentTo(if owned then children |> Array.map _.DirectoryVersionId else [||]))
+            Assert.That(parentQueries, Is.EqualTo(if owned then groups else 2 * groups))
+            Assert.That(referenceQueries, Is.EqualTo(2 * groups))
         }
 
     /// A partial result must never survive a failed or cancelled parent read.
