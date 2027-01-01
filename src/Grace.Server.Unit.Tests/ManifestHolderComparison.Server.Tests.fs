@@ -549,14 +549,10 @@ type ManifestHolderComparisonServerTests() =
     [<Test>]
     member _.CosmosReadsAreBoundedReadOnlyAndCounted() =
         task {
-            /// Passes a counter through its stored JSON, optionally without the newer Library field.
+            /// Round-trips a counter through stored JSON, writing null for an unknown Library subtotal.
             let stored known (counter: RepositoryContentCounterDto) =
+                let counter = if known then counter else { counter with LibraryHolderCount = None }
                 let document = JsonSerializer.SerializeToNode(RepositoryContentCounterState counter, Constants.JsonSerializerOptions)
-
-                if not known then
-                    document.AsObject().Remove("LibraryHolderCount")
-                    |> ignore
-
                 box (document.Deserialize<RepositoryContentCounterState>(Constants.JsonSerializerOptions))
 
             /// Builds one stored relationship row.

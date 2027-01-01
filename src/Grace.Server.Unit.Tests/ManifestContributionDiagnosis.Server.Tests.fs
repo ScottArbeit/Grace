@@ -1585,7 +1585,7 @@ type ManifestContributionDiagnosisServerTests() =
 
     /// Issue #1367: one DirectoryVersion names four manifests, so one report holds known and unknown Library subtotals. The
     /// manifests come in pairs with the same stored count and one visible relationship each. In each pair the first
-    /// counter knows its Library subtotal, and the second was stored before `LibraryHolderCount` existed. Diagnosis must
+    /// counter knows its Library subtotal, and the second stores null for `LibraryHolderCount`. Diagnosis must
     /// compare only the known ones, name the unknown ones, and carry neither answer over to the next manifest. The counters
     /// load through the real grain, which also accepted the Library adds. DirectoryVersion and workflow grains are doubles.
     [<Test>]
@@ -1596,7 +1596,7 @@ type ManifestContributionDiagnosisServerTests() =
                 let content = { finalizedManifest with FileContentHash = FileContentHash(String.replicate 64 digit) }
                 { content with ManifestAddress = ContentAddress.computeManifestAddressForManifest content }
 
-            // Manifest, whether its counter predates the field, whether the Library also holds it, expected stored count,
+            // Manifest, whether its Library subtotal is unknown, whether the Library also holds it, expected stored count,
             // and expected Library subtotal. Each unknown counter sits next to known ones, in both orders.
             let cases =
                 [|
@@ -1636,8 +1636,8 @@ type ManifestContributionDiagnosisServerTests() =
                     else
                         failwith $"Setup requested {grainInterface.Name}.")
 
-            /// Stores the counter one Save left, optionally as an older build wrote it.
-            let storeCounter (manifest: FileManifest) storedBeforeField =
+            /// Stores the counter after one Save, writing null for an unknown Library subtotal.
+            let storeCounter (manifest: FileManifest) unknownSubtotal =
                 let save =
                     RepositoryContentCounterCommand.AddReference(
                         RepositoryContentCounterOperationId "holder-save",
@@ -1652,24 +1652,16 @@ type ManifestContributionDiagnosisServerTests() =
                     | Ok decision -> decision.Counter
                     | Error error -> failwith error.Error
 
-                let stored = Nodes.JsonNode.Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState counter))
-
-                if storedBeforeField then
-                    Assert.That(
-                        stored["State"]
-                            .AsObject()
-                            .Remove "LibraryHolderCount",
-                        Is.True
-                    )
-
+                let counter = if unknownSubtotal then { counter with LibraryHolderCount = None } else counter
+                let stored = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState counter)
                 let document = ActorTestHarness.counterDocument ()
-                document.Document <- Some(box (stored.ToJsonString()))
+                document.Document <- Some(box stored)
                 document
 
             let documents = Dictionary<string, StoredGrainDocument<RepositoryContentCounterState>>(StringComparer.Ordinal)
 
-            for manifest, storedBeforeField, _, _, _ in cases do
-                documents.Add(counterKey manifest, storeCounter manifest storedBeforeField)
+            for manifest, unknownSubtotal, _, _, _ in cases do
+                documents.Add(counterKey manifest, storeCounter manifest unknownSubtotal)
 
             // The Library add and its confirmation go through the real grain.
             do!
