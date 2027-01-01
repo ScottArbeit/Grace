@@ -614,7 +614,7 @@ type StorageContentBlockSdkContract() =
             Assert.That(error.Error, Does.Contain("stable replay manifest address"))
             Assert.That(error.CorrelationId, Is.EqualTo("corr-tampered-replay"))
 
-    /// Stalled multi-block submissions must leave room for a burst of single-block reads.
+    /// Stalled early reads must leave room for required reads from both small and large submissions.
     [<Test; NonParallelizable>]
     member _.ClaimedMetadataReadsDrainInOrderAndLeaveRoomForAnotherUpload() =
         task {
@@ -659,14 +659,16 @@ type StorageContentBlockSdkContract() =
             let first = submit [ "first"; "later"; "first"; "unreachable" ]
             let beforeDuplicate = calls.ToArray()
             let second = submit [ for i in 1..20 -> string i ]
+            let large = submit [ for i in 21..40 -> string i ]
             let third = submit [ "a"; "b" ]
             let singles = [| for i in 1..4 -> submit [ $"single{i}" ] |]
             let admitted = calls.ToArray()
             pending.SetResult None
             let returnedBeforeDrain = first.IsCompleted
             later.SetException(IOException "dropped connection")
-            let! results = Task.WhenAll(Array.append [| first; second; third |] singles)
+            let! results = Task.WhenAll(Array.append [| first; second; large; third |] singles)
             Assert.That(beforeDuplicate, Is.EqualTo(box [| "first"; "later" |]))
+            Assert.That(admitted, Does.Contain "a", "A two-block submission must also get its required read.")
 
             for i in 1..4 do
                 Assert.That(admitted, Does.Contain $"single{i}")
