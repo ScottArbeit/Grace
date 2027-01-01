@@ -9070,7 +9070,7 @@ module Watch =
 
             let active = ResizeArray<string * Task<unit> * (Task<unit> -> unit)>()
             let deferred = HashSet<int64>()
-            let slots = if Option.isSome resyncAttempt then 1 else 8
+            let slots = 8
 
             /// Start eligible work and serialize completion handling in the timer loop.
             let startUpload (pendingFile: PendingFileWorkSnapshot) =
@@ -9220,22 +9220,26 @@ module Watch =
                     else
                         // If a write spans the next tick, admit another 50 without waiting for that write.
                         let canExtend =
-                            resyncAttempt.IsNone
-                            && next = pending.Length
+                            next = pending.Length
                             && active.Count < slots
-                            && not (isGraceWatchResyncPending ())
+                            && pendingFileBatchStatusApplicationStillTrusted resyncAttempt
 
                         let remaining = 1000L - interval.ElapsedMilliseconds
 
                         if canExtend && remaining <= 0L then
                             interval.Restart()
-                            processDueLocalObservationCandidates DateTime.UtcNow
 
-                            match takeLocalObservationConfidenceLoss () with
-                            | Some reason ->
-                                recordWatchBoundaryDiagnostic "local-observation-confidence-loss" reason
-                                requestGraceWatchExplicitResync reason
-                            | None ->
+                            // A resync can drain retained files, but only incremental Watch admits new filesystem observations.
+                            if resyncAttempt.IsNone then
+                                processDueLocalObservationCandidates DateTime.UtcNow
+
+                                match takeLocalObservationConfidenceLoss () with
+                                | Some reason ->
+                                    recordWatchBoundaryDiagnostic "local-observation-confidence-loss" reason
+                                    requestGraceWatchExplicitResync reason
+                                | None -> ()
+
+                            if pendingFileBatchStatusApplicationStillTrusted resyncAttempt then
                                 pending <- nextBatch ()
                                 next <- 0
                         else

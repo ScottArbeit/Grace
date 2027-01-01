@@ -6414,28 +6414,37 @@ module WatchTests =
         |> should equal 0
 
     /// Holds one write across a timer interval and checks that later files get independent requests before it finishes.
-    [<Test>]
-    let ``watch uploads past the first fifty while one file waits`` () =
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``watch uploads past the first fifty while one file waits`` (resync: bool) =
         withTempRepo (fun root ->
             let paths = [| for index in 1..55 -> Path.Combine(root, $"pending-{index:D2}.txt") |]
             let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
             let othersFinished = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
             let writes = ConcurrentDictionary<string, GetUploadMetadataForFilesParameters>()
 
-            Watch.setLocalObservationCandidateSchedulingForWatchTests true
+            let starts = ConcurrentQueue<string>()
+            Watch.setLocalObservationCandidateSchedulingForWatchTests (not resync)
 
-            for path in paths[..53] do
+            for path in (if resync then paths else paths[..53]) do
                 File.WriteAllText(path, Path.GetFileName(path))
                 Watch.OnChanged(changedEvent path)
+
+            if resync then
+                Watch.requestGraceWatchExplicitResyncForWatchTests "pending files retained for resync"
 
             /// Simulates authorized storage that accepts every file except the first immediately.
             let upload (stillAllowed: unit -> bool) parameters (filePath: FilePath) =
                 task {
                     let path = $"{filePath}"
 
+                    starts.Enqueue(path)
+
                     if path = paths[0] then
-                        File.WriteAllText(paths[54], "arrived during upload")
-                        Watch.OnChanged(changedEvent paths[54])
+                        if not resync then
+                            File.WriteAllText(paths[54], "arrived during upload")
+                            Watch.OnChanged(changedEvent paths[54])
+
                         do! release.Task
 
                     if stillAllowed () then
@@ -6454,7 +6463,7 @@ module WatchTests =
                     readStatus
                     upload
                     (fun status _ -> Task.FromResult(Some status))
-                    scannerHostileDifferenceDiscovery
+                    (if resync then scanForNoDifferences else scannerHostileDifferenceDiscovery)
                     (fun status _ _ -> Task.FromResult(Some status))
                     (fun _ _ _ -> Task.FromResult(()))
                     (fun _ _ -> Task.FromResult(()))
@@ -6466,6 +6475,7 @@ module WatchTests =
                 release.TrySetResult(()) |> ignore
                 pass.GetAwaiter().GetResult() |> ignore
 
+            starts.ToArray() |> Array.sort |> should equal paths
             writes.Count |> should equal paths.Length
             Object.ReferenceEquals(writes[paths[0]], writes[paths[1]]) |> should equal false
 
