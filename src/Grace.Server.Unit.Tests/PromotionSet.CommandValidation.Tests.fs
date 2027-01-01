@@ -18,6 +18,33 @@ open System.Threading.Tasks
 
 /// Exercise shutdown without a host, credentials, or Azure requests.
 type RecomputeCompletionTests() =
+    /// Releasing the last coordinator after cancellation must not write a receipt or reopen admission.
+    [<Test>]
+    member _.CancelledDrainStaysClosedWithoutWriting() =
+        task {
+            use cancel = new System.Threading.CancellationTokenSource()
+            let registry = RecomputeCompletion.Registry()
+            let active = registry.TryEnter().Value
+            let mutable writes = 0
+
+            let save _ =
+                writes <- writes + 1
+                Task.CompletedTask
+
+            let pending = registry.Complete(save, cancel.Token)
+            cancel.Cancel()
+
+            try
+                do! pending
+                Assert.Fail("Shutdown ignored cancellation.")
+            with :? OperationCanceledException ->
+                ()
+
+            active.Dispose()
+            Assert.That(writes, Is.Zero)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+        }
+
     /// Sealing is permanent even if the shutdown caller stops waiting.
     [<Test>]
     member _.DrainsAllAttemptsBeforeRecordingCompletion() =

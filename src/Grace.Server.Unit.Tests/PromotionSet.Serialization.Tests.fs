@@ -109,8 +109,68 @@ type IFirstBlockedRepositoryActor =
     inherit IRepositoryActor
     inherit IGrainBase
 
+/// Supplies Orleans identity for the synthetic notification recipient.
+type IStoppingPromotionSet =
+    inherit IPromotionSetActor
+    inherit IGrainBase
+
 /// Exercises the PromotionSet Get response from event replay through Orleans and API serialization.
 type PromotionSetSerializationTests() =
+
+    /// A remote silo can stop accepting work while this subscriber still processes deliveries.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.StoppingRecomputeLeavesDeliveryUnsettled() =
+        let id, repo = Guid.NewGuid(), Guid.NewGuid()
+        let mutable calls = 0
+
+        let actor =
+            ActorTestHarness.turnGated<IStoppingPromotionSet>
+                (SimulatedGrainTurns("stopping", TimeSpan.FromSeconds 5.))
+                (GrainId.Create("promotionset", string id))
+            <| ActorTestHarness.dispatchProxy<IPromotionSetActor>(fun methodInfo _ ->
+                match methodInfo.Name with
+                | "Exists" -> box (Task.FromResult true)
+                | "Recompute" ->
+                    calls <- calls + 1
+                    box (Task.FromResult<GraceResult<string>>(Error(GraceError.Create "Grace Server is stopping." "delivery")))
+                | name -> failwith name)
+
+        let factory = ActorTestHarness.grainFactory (fun _ _ -> box actor)
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let settlements = ResizeArray<string>()
+
+                let record name _ =
+                    settlements.Add name
+                    Task.CompletedTask
+
+                let dependencies: Grace.Server.Notification.Subscriber.GraceEventSettlementDependencies =
+                    {
+                        Parse =
+                            fun _ ->
+                                Ok(
+                                    Grace.Types.Events.GraceEvent.PromotionSetEvent
+                                        { Event = RecomputeStarted Guid.Empty; Metadata = EventMetadata.New "delivery" "tester" }
+                                )
+                        Handle = fun _ _ -> Grace.Server.Notification.Subscriber.triggerPromotionSetRecompute repo id "PromotionSet enqueued." "delivery"
+                        Complete = record "complete"
+                        Abandon = record "abandon"
+                        DeadLetter = fun _ _ -> record "dead letter"
+                    }
+
+                do!
+                    Grace.Server.Notification.Subscriber.processGraceEventWith
+                        dependencies
+                        { MessageId = "message"; CorrelationId = "delivery"; DeliveryCount = 1 }
+                        (BinaryData.FromString("{}"))
+                        CancellationToken.None
+
+                Assert.That(calls, Is.EqualTo 1)
+                Assert.That(settlements, Is.Empty, "A shutdown refusal must not consume the queued request.")
+            }
+            :> Task)
 
     /// A blocked event must identify the reviewed step and file after JSON serialization.
     [<Test>]
@@ -733,11 +793,13 @@ type PromotionSetSerializationTests() =
                             document.Document <- baseline
                             let! subject = activate ()
                             let mutable attempts = 0
+                            let mutable activeAtSave = 0
                             document.BeforeCommit <- fun _ -> attempts <- attempts + 1
 
                             document.AfterCommit <-
                                 fun events ->
                                     if events.Count = lostAt then
+                                        activeAtSave <- Grace.Actors.RecomputeCompletion.registry.ActiveCount
                                         raise (TimeoutException("lost reply"))
 
                             let! answer = subject.Handle retry (EventMetadata.New "uncertain" "tester")
@@ -745,6 +807,8 @@ type PromotionSetSerializationTests() =
                             document.AfterCommit <- ignore
                             Assert.That(Result.isError answer, Is.True)
                             Assert.That(attempts, Is.EqualTo(lostAt - 4))
+                            Assert.That(activeAtSave, Is.EqualTo 1, "The coordinator must stay registered through the save.")
+                            Assert.That(Grace.Actors.RecomputeCompletion.registry.ActiveCount, Is.Zero)
                             let saved = document.Activate().State
                             Assert.That(saved.Count, Is.EqualTo lostAt)
                             Assert.That(saved[lostAt - 1].Event, Is.EqualTo state[lostAt - 3].Event)

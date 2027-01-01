@@ -42,6 +42,10 @@ type RecomputeIdentity = { ProcessId: Guid; AttemptId: Guid }
 
 /// Track coordinator lifetimes independently of caller timeouts and Orleans activation lifetimes.
 module internal RecomputeCompletion =
+    /// The subscriber must leave this refusal unsettled for delivery after shutdown.
+    [<Literal>]
+    let Stopping = "Grace Server is stopping."
+
     /// Release one admission exactly once, after the coordinator's final save attempt.
     type Reservation(identity: RecomputeIdentity, release: unit -> unit) =
         let once = lazy (release ())
@@ -65,6 +69,9 @@ module internal RecomputeCompletion =
         let signal () =
             if closed && count = 0 then
                 drained.TrySetResult(()) |> ignore
+
+        /// A diagnostic snapshot only. An empty registry does not establish completion until closed.
+        member _.ActiveCount = lock gate (fun () -> count)
 
         /// Reserve before any RecomputeStarted write.
         member _.TryEnter() =
@@ -2611,7 +2618,7 @@ module PromotionSet =
             =
             task {
                 match RecomputeCompletion.registry.TryEnter() with
-                | Option.None -> return this.BuildError("Grace Server is stopping.", metadata.CorrelationId)
+                | Option.None -> return this.BuildError(RecomputeCompletion.Stopping, metadata.CorrelationId)
                 | Some reservation ->
                     use admission = reservation
                     return! this.RunRecompute(metadata, reason, manualResolution, admission.Identity)

@@ -134,14 +134,12 @@ module Program =
         }
         :> Task
 
-    /// Seal admission immediately on shutdown. Wait only within the host's shutdown budget.
-    type private CompletionService(configuration: IConfiguration, lifetime: IHostApplicationLifetime, logger: ILogger<CompletionService>) =
+    /// Stop after the subscriber drains and before Orleans stops. Wait only within the host's shutdown budget.
+    type private CompletionService(configuration: IConfiguration, logger: ILogger<CompletionService>) =
         let registry = Grace.Actors.RecomputeCompletion.registry
 
         interface IHostedService with
-            member _.StartAsync _ =
-                lifetime.ApplicationStopping.Register(fun () -> registry.Close()) |> ignore
-                Task.CompletedTask
+            member _.StartAsync _ = Task.CompletedTask
 
             member _.StopAsync token =
                 task {
@@ -623,11 +621,7 @@ module Program =
                 |> ignore)
             .ConfigureServices(fun services ->
                 services.AddHostedService<CompletionService>(fun provider ->
-                    CompletionService(
-                        configuration,
-                        provider.GetRequiredService<IHostApplicationLifetime>(),
-                        provider.GetRequiredService<ILogger<CompletionService>>()
-                    ))
+                    CompletionService(configuration, provider.GetRequiredService<ILogger<CompletionService>>()))
                 |> ignore)
             .ConfigureLogging(fun logConfig ->
                 logConfig.SetMinimumLevel(LogLevel.Debug).AddFilter("Orleans", LogLevel.Information).AddFilter("Orleans.Providers", LogLevel.Debug)
