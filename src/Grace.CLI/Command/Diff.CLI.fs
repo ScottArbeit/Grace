@@ -392,7 +392,7 @@ module Diff =
                     // A failed lookup leaves nothing to compare. JSON returns the first error after progress closes.
                     let firstError = ref None
 
-                    /// Record the failure for the exit code and print human-readable errors as they happen.
+                    /// Record the failure for the exit code and print human-readable errors as they happen. The logger escapes the message.
                     let reportError (error: GraceError) message =
                         if firstError.Value.IsNone then
                             firstError.Value <- Some error
@@ -605,7 +605,7 @@ module Diff =
                                                     let branchDto = returnValue.ReturnValue
                                                     promotions.Add(branchDto.BasedOn)
                                                 | Error error ->
-                                                    reportError error (Markup.Escape($"Error in Branch.Get: {error}"))
+                                                    reportError error $"Error in Branch.Get: {error}"
 
                                                     if parseResult |> verbose then
                                                         logToAnsiConsole Colors.Verbose (serialize error)
@@ -638,7 +638,7 @@ module Diff =
 
                                             selected
                                         | Error error ->
-                                            reportError error $"Error getting latest reference: {Markup.Escape(error.Error)}."
+                                            reportError error $"Error getting latest reference: {error.Error}."
                                             None
 
                                     t6.Value <- 100.0
@@ -669,8 +669,7 @@ module Diff =
                                         match getDiffResult with
                                         | Ok returnValue -> fetchedDiff.Value <- Some returnValue
                                         | Error error ->
-                                            let s = StringExtensions.EscapeMarkup($"{error.Error}")
-                                            reportError error $"Error submitting diff: {s}"
+                                            reportError error $"Error submitting diff: {error.Error}"
 
                                             if parseResult |> verbose then
                                                 logToAnsiConsole Colors.Verbose (serialize error)
