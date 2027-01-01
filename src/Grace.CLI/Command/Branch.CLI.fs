@@ -562,6 +562,31 @@ module Branch =
         else
             Ok()
 
+    /// A Commit protects the exact root indefinitely. An expiring Reference needs more evidence than its creation date.
+    let private switchRootProtected (configuration: GraceConfiguration) (branch: BranchDto) (status: GraceStatus) =
+        let latest = branch.LatestReference
+
+        branch.BranchId <> BranchId.Empty
+        && branch.BranchId = configuration.BranchId
+        && branch.RepositoryId = configuration.RepositoryId
+        && branch.OrganizationId = configuration.OrganizationId
+        && branch.OwnerId = configuration.OwnerId
+        && branch.DeletedAt.IsNone
+        && not branch.ShouldRecomputeLatestReferences
+        && latest.ReferenceId <> ReferenceId.Empty
+        && latest.BranchId = branch.BranchId
+        && latest.RepositoryId = branch.RepositoryId
+        && latest.OrganizationId = branch.OrganizationId
+        && latest.OwnerId = branch.OwnerId
+        && latest.DeletedAt.IsNone
+        && latest.DirectoryId <> DirectoryVersionId.Empty
+        && latest.DirectoryId = status.RootDirectoryId
+        && not (String.IsNullOrWhiteSpace(string latest.Sha256Hash))
+        && latest.Sha256Hash = status.RootDirectorySha256Hash
+        && not (String.IsNullOrWhiteSpace(string latest.Blake3Hash))
+        && latest.Blake3Hash = status.RootDirectoryBlake3Hash
+        && latest.ReferenceType = ReferenceType.Commit
+
     /// Holds the stable machine-readable result emitted by initial and resumed exact-Reference switching.
     type internal ReferenceSwitchOutput = { Outcome: string; Message: string; BranchId: BranchId; DirectoryVersionId: DirectoryVersionId }
 
@@ -4483,8 +4508,39 @@ module Branch =
                                 return Ok(showOutput, parseResult, parameters, currentBranch, $"Save created prior to branch switch.")
                         }
 
-                    // 6. Create a before save reference.
+                    /// Keep explicit Reference selection and the Save of any edits independent of Branch reuse.
+                    let canSkipSave arriving (branch: BranchDto) =
+                        task {
+                            match resolvedReferenceTarget with
+                            | Some { SelectedBranchId = Some selected; ReferenceId = referenceId } when
+                                switchRootProtected (Current()) branch newGraceStatus
+                                && (if arriving then
+                                        selected = branch.BranchId && referenceId = branch.LatestReference.ReferenceId
+                                    else
+                                        savedDifferences.Count = 0
+                                        && savedDirectoryVersions.Count = 0
+                                        && selected <> branch.BranchId)
+                                ->
+                                if not arriving then
+                                    return true
+                                else
+                                    // Never infer a Watch cursor from a Reference or move an existing cursor forward.
+                                    let! boundary =
+                                        Grace.CLI.LocalStateDb.readRemoteReferenceBoundary (Current().GraceStatusFile) branch.RepositoryId branch.BranchId
+
+                                    return
+                                        boundary
+                                        |> Option.exists (fun value ->
+                                            value.DirectoryId = rootDirectoryId
+                                            && value.Sha256Hash = newGraceStatus.RootDirectorySha256Hash
+                                            && value.Blake3Hash = newGraceStatus.RootDirectoryBlake3Hash
+                                            && not (String.IsNullOrWhiteSpace value.EventCursor))
+                            | _ -> return false
+                        }
+
+                    /// Record the current root unless the Branch already protects it.
                     let createSaveReference
+                        arriving
                         (t: ProgressTask)
                         (showOutput, parseResult: ParseResult, parameters: SwitchParameters, branchDto: BranchDto, message: string)
                         =
@@ -4496,7 +4552,13 @@ module Branch =
                                     Colors.Verbose
                                     $"In createSaveReference: BranchName: {branchDto.BranchName}; message: {message}; SaveEnabled = {branchDto.SaveEnabled}."
 
-                            if branchDto.SaveEnabled then
+                            let! skip =
+                                if branchDto.SaveEnabled then
+                                    canSkipSave arriving branchDto
+                                else
+                                    returnTask false
+
+                            if branchDto.SaveEnabled && not skip then
                                 match! createSaveReference newGraceStatus.Index[rootDirectoryId] message (getCorrelationId parseResult) with
                                 | Ok returnValue ->
                                     if parseResult |> verbose then
@@ -5319,12 +5381,12 @@ module Branch =
                                     >>=! getNewGraceStatusAndDirectoryVersions progressTasks[3]
                                     >>=! uploadChangedFilesToObjectStorage progressTasks[4]
                                     >>=! uploadNewDirectoryVersions progressTasks[5]
-                                    >>=! createSaveReference progressTasks[6]
+                                    >>=! createSaveReference false progressTasks[6]
                                     >>=! sealSaveAdmission progressTasks[6])
 
                             /// The selected Branch can have a different Save setting.
                             let saveSelected ((_, _, _, selected: BranchDto, _) as state) =
-                                runSwitchSave selected.SaveEnabled correlationId (fun () -> createSaveReference progressTasks[9] state)
+                                runSwitchSave selected.SaveEnabled correlationId (fun () -> createSaveReference true progressTasks[9] state)
 
                             let! result =
                                 saveCurrent state

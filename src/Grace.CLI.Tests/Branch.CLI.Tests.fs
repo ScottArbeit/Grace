@@ -2172,6 +2172,177 @@ module BranchCommandTests =
 
         File.WriteAllText(path, serialize snapshot)
 
+    /// Exercise both Save decisions through the command with cached content and initialized Watch cursors.
+    [<TestCase(true, true)>]
+    [<TestCase(false, true)>]
+    [<TestCase(true, false)>]
+    [<TestCase(false, false)>]
+    let ``Switch skips only exact latest Commits on each Branch`` (firstMatches: bool, secondMatches: bool) =
+        withTempBranchSwitchRepo (fun () ->
+            let config = Current()
+            config.OwnerId <- ownerId
+            config.OrganizationId <- organizationId
+            saveConfigFile (Path.Combine(config.ConfigurationDirectory, Constants.GraceConfigFileName)) config
+            let bytes = Encoding.UTF8.GetBytes("unchanged")
+            let root = switchFixtureDirectoryVersion config (DirectoryVersionId.NewGuid()) Constants.RootDirectoryPath Array.empty "file.bin" bytes
+            let index = GraceIndex()
+            index[root.DirectoryVersionId] <- root
+
+            let status =
+                { GraceStatus.Default with
+                    Index = index
+                    RootDirectoryId = root.DirectoryVersionId
+                    RootDirectorySha256Hash = root.Sha256Hash
+                    RootDirectoryBlake3Hash = root.Blake3Hash
+                }
+
+            for path in
+                [
+                    Path.Combine(config.RootDirectory, "file.bin")
+                    getLocalObjectCachePathForFileVersion root.Files[0].ToFileVersion
+                ] do
+                Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
+                File.WriteAllBytes(path, bytes)
+
+            LocalStateDb.replaceStatusSnapshot config.GraceStatusFile status
+            |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+            /// Give the two Branches independent history, even when their trees are identical.
+            let initialize id name exact =
+                let boundary =
+                    { ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = repositoryId
+                        BranchId = id
+                        DirectoryId = root.DirectoryVersionId
+                        Sha256Hash = root.Sha256Hash
+                        Blake3Hash = root.Blake3Hash
+                        EventCursor = $"cursor-{id}"
+                    }
+
+                LocalStateDb.establishRemoteReferenceBoundaryIfAbsent config.GraceStatusFile status boundary CancellationToken.None
+                |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+                let reference =
+                    { ReferenceDto.Default with
+                        OwnerId = ownerId
+                        OrganizationId = organizationId
+                        RepositoryId = repositoryId
+                        BranchId = id
+                        ReferenceId = ReferenceId.NewGuid()
+                        DirectoryId = root.DirectoryVersionId
+                        Sha256Hash = root.Sha256Hash
+                        Blake3Hash = if exact then root.Blake3Hash else Blake3Hash(String.replicate 64 "a")
+                        ReferenceType = ReferenceType.Commit
+                        CreatedAt = getCurrentInstant () - Duration.FromDays(400)
+                    }
+
+                { BranchDto.Default with
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = id
+                    BranchName = name
+                    SaveEnabled = true
+                    ShouldRecomputeLatestReferences = false
+                    LatestReference = reference
+                }
+
+            let first = initialize config.BranchId config.BranchName firstMatches
+            let second = initialize (BranchId.NewGuid()) "other" secondMatches
+            let variable = Constants.EnvironmentVariables.GraceServerUri
+            let original = Environment.GetEnvironmentVariable(variable)
+
+            try
+                for source, destination, skipBefore, skipAfter in
+                    [
+                        first, second, firstMatches, secondMatches
+                        second, first, secondMatches, firstMatches
+                    ] do
+                    let branchAtRead read = if read = 2 || read = 3 then source else destination
+                    writeSwitchWatchSnapshot status
+
+                    withSwitchLoopback
+                        branchAtRead
+                        destination.LatestReference
+                        [| root |]
+                        Array.empty
+                        Array.empty
+                        Array.empty
+                        ignore
+                        (fun uri requests _ bodies ->
+                            Current().ServerUri <- uri
+                            Environment.SetEnvironmentVariable(variable, uri)
+
+                            let code, output =
+                                captureOutput (fun () ->
+                                    (new Branch.Switch())
+                                        .InvokeAsync(parse [| "branch"; "switch"; "--to-branch-name"; destination.BranchName |], CancellationToken.None)
+                                        .GetAwaiter()
+                                        .GetResult())
+
+                            Assert.That(code, Is.Zero, output)
+
+                            let saves =
+                                requests
+                                |> Seq.indexed
+                                |> Seq.choose (fun (i, line) ->
+                                    if line.Contains("/branch/Save ") then
+                                        Some((deserialize<CreateReferenceParameters>(Encoding.UTF8.GetString bodies[i])).BranchId)
+                                    else
+                                        None)
+                                |> Seq.toList
+
+                            let expected =
+                                [
+                                    if not skipBefore then
+                                        string source.BranchId
+                                    if not skipAfter then
+                                        string destination.BranchId
+                                ]
+
+                            saves |> should equal expected
+
+                            requests
+                            |> Seq.filter ((<>) oidcDiscoveryRequest)
+                            |> Seq.length
+                            |> should equal (8 + expected.Length))
+
+                    Current().BranchId |> should equal destination.BranchId
+                    File.Delete(Services.IpcFileName())
+
+                    let doctorCode, report =
+                        captureOutput (fun () ->
+                            TestUserDirectory.runMain
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "doctor"
+                                    "--offline"
+                                    "--check"
+                                    "state.db.integrity-check,working-tree.scan"
+                                    "--select"
+                                    "Checks"
+                                |])
+
+                    Assert.That(doctorCode, Is.Zero, report)
+                    use checks = JsonDocument.Parse(report)
+                    checks.RootElement.GetArrayLength() |> should equal 2
+
+                    for check in checks.RootElement.EnumerateArray() do
+                        Assert.That(check.GetProperty("Status").GetString(), Is.EqualTo("Ok"), report)
+
+                    try
+                        let started =
+                            Watch.recoverInitializedLocalStateBeforeWatchRuntimeForTests CancellationToken.None
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                        started.RootDirectoryId |> should equal root.DirectoryVersionId
+                    finally
+                        File.Delete(Services.IpcFileName())
+                        Services.releaseGraceWatchLock ()
+            finally
+                Environment.SetEnvironmentVariable(variable, original))
+
     /// Checks both directions on disk and in SQLite. A switch that loses Save must protect edits just like a switch that started without Save.
     [<TestCase("--sha256-hash", false, false)>]
     [<TestCase("--blake3-hash", false, false)>]
