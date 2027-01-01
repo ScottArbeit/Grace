@@ -1146,3 +1146,315 @@ type WatchHostedWalkthroughTests() =
                             Grace.CLI.Command.Watch.resetSignalRSubscriptionRefreshForWatchTests ()
                     })
         }
+
+
+/// Exercise rejection through the stock CLI with a fresh child Branch for every case.
+module RebaseRefusal =
+    open BranchServerTestHelpers
+    open Grace.CLI.Tests
+    open System.Diagnostics
+
+    /// Capture working bytes and the persisted root independently of CLI output.
+    let private snapshot root =
+        task {
+            let db = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
+            let! revision = Grace.CLI.LocalStateDb.readLocalStatusRevisionReadOnly db
+
+            let! status =
+                Grace.CLI.LocalStateDb.readCompleteStatusSnapshotReadOnly db (Guid.Parse ownerId) (Guid.Parse organizationId) (Guid.Parse repositoryIds[0])
+
+            let saved = status |> Result.defaultWith failwith
+
+            let files =
+                Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+                |> Array.map (fun path -> Path.GetRelativePath(root, path).Replace('\\', '/'), path)
+                |> Array.filter (fun (name, _) -> not (name.StartsWith(Constants.GraceConfigDirectory + "/", StringComparison.OrdinalIgnoreCase)))
+                |> Array.map (fun (name, path) -> name, Convert.ToHexString(Security.Cryptography.SHA256.HashData(File.ReadAllBytes path)))
+                |> Map.ofArray
+
+            TestContext.Out.WriteLine(
+                $"Revision {revision} root {saved.RootDirectoryId} SHA256 {saved.RootDirectorySha256Hash} BLAKE3 {saved.RootDirectoryBlake3Hash} files {files}"
+            )
+
+            return files, revision, saved.RootDirectoryId, saved.RootDirectorySha256Hash, saved.RootDirectoryBlake3Hash
+        }
+
+    /// No child is killed on timeout. Keep the disposable copy if it might still be in use.
+    [<TestCase("both");
+      TestCase("parent-delete");
+      TestCase("child-delete");
+      TestCase("both-add");
+      TestCase("watch");
+      NonParallelizable;
+      Explicit("Disposable loopback Rebase acceptance only")>]
+    let ConflictPreservesCopy (scenario: string) =
+        task {
+            TestUserDirectory.requireRedirect ()
+
+            if
+                HostState.IsNone
+                || not (Uri(graceServerBaseAddress).IsLoopback)
+                || Environment.GetEnvironmentVariable("GRACE_1675_REFUSAL") <> "1"
+            then
+                invalidOp "Expected an explicitly selected disposable hosted run."
+
+            let repo = repositoryIds[0]
+            let automatic = scenario = "watch"
+            let added = automatic || scenario = "both-add"
+            let suffix = Guid.NewGuid().ToString("N")
+            let! main = getBranchAsync repo repositoryDefaultBranchIds[0]
+            let! original = uploadTextFileAsync repo "a.txt" $"original {suffix}"
+            let! common = uploadTextFileAsync repo "b.txt" $"common {suffix}"
+            let! local = uploadTextFileAsync repo "b.txt" $"local {suffix}"
+            let! incoming = uploadTextFileAsync repo "b.txt" $"incoming {suffix}"
+            let! changed = uploadTextFileAsync repo "a.txt" $"changed {suffix}"
+            let basis = if added then [ original ] else [ original; common ]
+            let! initial = saveRootWithFilesAsync repo basis
+            let! parent = createBranchAsync repo main $"Parent{suffix}"
+            do! enablePromotionAsync repo parent
+            do! enableAssignAsync repo parent
+            let! prior = createRootReferenceAsync repo "/branch/assign" parent initial
+            let! parent = getBranchAsync repo (string parent.BranchId)
+            let! child = createBranchAsync repo parent $"Child{suffix}"
+            Assert.That(child.BasedOn.ReferenceId, Is.EqualTo prior)
+            let childFiles = if scenario = "child-delete" then [ original ] else [ original; local ]
+            let! childRoot = saveRootWithFilesAsync repo childFiles
+            let! seed = createRootReferenceAsync repo "/branch/commit" child childRoot
+
+            let! input =
+                if automatic then
+                    task { let! source = createBasedPromotionAsync repo "Conflict" basis [ incoming ] in return Some source }
+                else
+                    Task.FromResult None
+
+            let request = Parameters.Auth.CreatePersonalAccessTokenParameters()
+            request.TokenName <- $"rebase-{suffix}"
+            use! response = Client.PostAsync("/authenticate/token/create", createJsonContent request)
+            response.EnsureSuccessStatusCode() |> ignore
+            let! issued = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> response
+
+            use _revoke =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() =
+                        ValueTask(
+                            task {
+                                let revoke = Parameters.Auth.RevokePersonalAccessTokenParameters()
+                                revoke.TokenId <- issued.ReturnValue.Summary.TokenId
+                                use! revoked = Client.PostAsync("/authenticate/token/revoke", createJsonContent revoke)
+                                revoked.EnsureSuccessStatusCode() |> ignore
+                            }
+                            :> Task
+                        )
+                }
+
+            let copy = Directory.CreateTempSubdirectory("grace-1675-")
+            let root = copy.FullName
+            let mutable retained = false
+
+            /// Launch only the built CLI in the redirected test profile.
+            let launch watch (args: string list) =
+                let info =
+                    ProcessStartInfo(
+                        "dotnet",
+                        WorkingDirectory = root,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        RedirectStandardInput = watch
+                    )
+
+                TestUserDirectory.addTo info
+                info.Environment[Constants.EnvironmentVariables.GraceToken] <- issued.ReturnValue.Token
+                info.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
+                info.Environment.Remove("GRACE_1648_CHILD") |> ignore
+
+                if watch then
+                    info.Environment["GRACE_1648_CHILD"] <- "watch"
+
+                info.ArgumentList.Add(
+                    Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
+                )
+
+                for arg in args do
+                    info.ArgumentList.Add arg
+
+                let proc = new Process(StartInfo = info)
+                let output = ConcurrentQueue<string>()
+
+                let collect (line: DataReceivedEventArgs) =
+                    if not (isNull line.Data) then
+                        output.Enqueue line.Data
+
+                proc.OutputDataReceived.Add collect
+                proc.ErrorDataReceived.Add collect
+                Assert.That(proc.Start(), Is.True)
+                retained <- true
+                proc.BeginOutputReadLine()
+                proc.BeginErrorReadLine()
+                proc, (fun () -> Text.RegularExpressions.Regex.Replace(String.Concat(output.ToArray()), @"\x1B\[[0-9;]*m|\s+", ""))
+
+            /// Wait for a normal exit and drain output before inspecting it.
+            let finish (proc: Process) =
+                if not (proc.WaitForExit 120000) then
+                    failwith $"Test-owned PID {proc.Id} did not exit. Copy retained."
+
+                proc.WaitForExit()
+                retained <- false
+                proc.ExitCode
+
+            /// Only report recognized reasons, never arbitrary output from an authenticated child.
+            let reason (text: string) =
+                [
+                    "InvalidConnectselection"
+                    "BranchchangedduringConnect"
+                    "Connectretrievalwascancelled"
+                    "Unauthorized"
+                    "Forbidden"
+                    "NotFound"
+                    "HttpRequestException"
+                    "IOException"
+                    "SignalRconnectionclosed"
+                    "Failedtoprocessautomationevent"
+                    "Unhandledexception"
+                ]
+                |> List.tryFind (fun phrase -> text.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+                |> Option.defaultValue "Unclassified CLI failure"
+
+            let run args =
+                let childProcess, output = launch false args
+                use proc = childProcess
+                let code = finish proc
+                code, output ()
+
+            try
+                let connected, connectText =
+                    run
+                        [
+                            "connect"
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                            "--repository-id"
+                            repo
+                            "--branch-id"
+                            string child.BranchId
+                            "--server-address"
+                            graceServerBaseAddress
+                            "--reference-id"
+                            string seed
+                        ]
+
+                Assert.That(connected, Is.Zero, $"Connect exit {connected}. {reason connectText}")
+
+                let refs () =
+                    task {
+                        let! values = getBranchReferencesAsync repo (string child.BranchId)
+                        return values |> Seq.map (fun item -> item.ReferenceId) |> Set.ofSeq
+                    }
+
+                let! beforeRefs = refs ()
+                Assert.That(beforeRefs.Contains seed, Is.True)
+                let! before = snapshot root
+                let paths, _, rootId, _, _ = before
+                Assert.That(paths.Count, Is.EqualTo childFiles.Length)
+                Assert.That(File.ReadAllText(Path.Combine(root, "a.txt")), Is.EqualTo $"original {suffix}")
+
+                if scenario = "child-delete" then
+                    Assert.That(File.Exists(Path.Combine(root, "b.txt")), Is.False)
+                else
+                    Assert.That(File.ReadAllText(Path.Combine(root, "b.txt")), Is.EqualTo $"local {suffix}")
+
+                Assert.That(rootId, Is.EqualTo childRoot.DirectoryVersionId)
+
+                let check (text: string) =
+                    Assert.That(text, Does.Contain "Rebaseconflictat'b.txt'")
+                    Assert.That(text, Does.Not.Contain "Rebasesucceeded")
+                    Assert.That(text, Does.Not.Contain "Unhandledexception")
+
+                match input with
+                | None ->
+                    let! next = saveRootWithFilesAsync repo (if scenario = "parent-delete" then [ changed ] else [ changed; incoming ])
+                    let! terminal = createRootReferenceAsync repo "/branch/assign" parent next
+                    let code, text = run [ "branch"; "rebase" ]
+                    Assert.That(code, Is.Not.Zero)
+                    check text
+                    TestContext.Out.WriteLine($"Manual conflict b.txt exit {code} Promotion {terminal}")
+                | Some source ->
+                    let started, output = launch true [ "watch"; "--output"; "Verbose" ]
+                    use watch = started
+
+                    let mutable failure: exn option = None
+
+                    let waitFor (text: string) =
+                        task {
+                            let clock = Stopwatch.StartNew()
+
+                            while not (output().Contains text) && clock.Elapsed < TimeSpan.FromSeconds 90. do
+                                Assert.That(watch.HasExited, Is.False, $"Watch exited before {text}. {reason (output ())}")
+                                do! Task.Delay 200
+
+                            Assert.That(output().Contains text, Is.True, $"Missing Watch evidence for {text}. {reason (output ())}")
+                        }
+
+                    try
+                        do! waitFor $"Listeningforchangesinparentbranch{parent.BranchName}({parent.BranchId})"
+                        do! waitFor "Startingtimer."
+                        let! ready = snapshot root
+                        let content (paths, _, rootId, sha, blake) = paths, rootId, sha, blake
+                        Assert.That(content ready, Is.EqualTo(content before))
+
+                        let! setId =
+                            WatchWalkthroughHelpers.applyPromotionSetAsync
+                                repo
+                                parent
+                                {
+                                    BranchId = source.Receiving.BranchId
+                                    ReferenceId = source.PromotionReferenceId
+                                    DirectoryVersionId = source.PromotedRoot.DirectoryVersionId
+                                }
+
+                        let! latest = getBranchAsync repo (string parent.BranchId)
+                        let terminal = latest.LatestPromotion.ReferenceId
+                        Assert.That(terminal, Is.Not.EqualTo prior)
+                        do! waitFor $"Parentbranch{parent.BranchId}receivedterminalpromotion{terminal}"
+                        do! waitFor "Automaticrebasefailed.Watchwillcontinuewithoutretryingthisnotification."
+                        check (output ())
+                        let! during = snapshot root
+                        Assert.That(during, Is.EqualTo ready)
+                        Assert.That(watch.HasExited, Is.False)
+                        TestContext.Out.WriteLine($"Watch PID {watch.Id} conflict b.txt PromotionSet {setId} terminal {terminal}")
+                    with error ->
+                        failure <- Some error
+
+                    try
+                        watch.StandardInput.Close()
+                        let exitCode = finish watch
+                        Assert.That(exitCode, Is.Zero, $"Watch PID {watch.Id} exit {exitCode}. {reason (output ())}")
+                    with cleanup ->
+                        match failure with
+                        | Some original -> raise (AggregateException("Watch test and cleanup both failed.", [| original; cleanup |]))
+                        | None -> System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanup).Throw()
+
+                    match failure with
+                    | Some original -> System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(original).Throw()
+                    | None -> ()
+
+                let! after = snapshot root
+                let afterFiles, _, afterId, afterSha, afterBlake = after
+                let _, _, _, sha, blake = before
+                Assert.That((afterFiles, afterId, afterSha, afterBlake), Is.EqualTo((paths, rootId, sha, blake)))
+
+                if not automatic then
+                    Assert.That(after, Is.EqualTo before)
+
+                let! afterRefs = refs ()
+                Assert.That(afterRefs, Is.EqualTo beforeRefs)
+                let! final = getBranchAsync repo (string child.BranchId)
+                Assert.That(final.BasedOn.ReferenceId, Is.EqualTo prior)
+                TestContext.Out.WriteLine($"Child {child.BranchId} seed {seed} BasedOn {prior} unchanged References {afterRefs}")
+            finally
+                if not retained then
+                    copy.Delete(true)
+        }
