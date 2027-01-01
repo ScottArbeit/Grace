@@ -431,7 +431,7 @@ module ApplicationContext =
                 let cosmosContainerName = resolveSetting configuration EnvironmentVariables.AzureCosmosDBContainerName
 
                 let cosmosClient =
-                    if useManagedIdentity then
+                    if AzureEnvironment.useManagedIdentityForCosmos then
                         let endpoint =
                             AzureEnvironment.tryGetCosmosEndpointUri ()
                             |> Option.defaultWith (fun () -> invalidOp "Azure Cosmos DB endpoint must be configured when using a managed identity.")
