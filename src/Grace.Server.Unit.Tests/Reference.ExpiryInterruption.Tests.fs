@@ -58,6 +58,8 @@ namespace Grace.Server.Unit.Tests
 // 27. The rewrite brings back a Reference that was already cleared.
 // 28. A delete loses to that rewrite, which adds no event. The activation that lost waits for a longer history forever, and
 //     no Reminder can finish.
+// 29. A command loses to that rewrite, and the next call answers from the event that was never saved. A Branch event's
+//     delivery then counts the Reference as restored, deleted or revealed, and nothing sends the command again.
 
 open Grace.Actors
 open Grace.Actors.Interfaces
@@ -74,6 +76,7 @@ open Grace.Types.Reference
 open Grace.Types.Reminder
 open Grace.Types.Repository
 open Grace.Types.RepositoryContentCounter
+open Grace.Types.Visibility
 open NUnit.Framework
 open Orleans
 open Orleans.Runtime
@@ -1129,6 +1132,54 @@ type ReferenceExpiryInterruptionTests() =
                 let! expired = host.DeliverExpiry()
                 Assert.That(Result.isOk expired, Is.True, $"The next delivery answered {expired}.")
                 assertFinished host
+            })
+
+    /// Failure 29: a reveal loses to another activation's rewrite. Until the reveal is saved, no call answers that the
+    /// Reference is Public, including the same reveal sent again and a call whose recovery read lags.
+    [<TestCase(0); TestCase(1)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RevealThatLosesToARewriteIsNotReportedAsSaved(staleReads: int) =
+        withOverdueReference ReferenceType.Save (fun host ->
+            task {
+                /// Sends the same reveal each time.
+                let reveal () =
+                    task {
+                        try
+                            let! answer = host.Reference.Handle (ReferenceCommand.Reveal("reveal", "test")) (EventMetadata.New "losing-reveal" "unit-test")
+                            return Result.isOk answer
+                        with _ ->
+                            return false
+                    }
+
+                /// Whether storage holds the reveal.
+                let isSaved () =
+                    BranchDeleteCascadeStorage.storedEvents<ReferenceEvent> host.ReferenceStorage
+                    |> List.exists (fun stored ->
+                        match stored.Event with
+                        | ReferenceEventType.Revealed _ -> true
+                        | _ -> false)
+
+                host.ReferenceStorage.EnforceEtag <- true
+                let! before = host.Reference.Get "activate"
+                Assert.That(before.Visibility, Is.EqualTo ResourceVisibility.Private)
+
+                let! elsewhere = host.ActivateReferenceElsewhere()
+                let! dismissed = elsewhere.ReceiveReminderAsync { host.ExpiryReminder.Value with ReminderId = Guid.NewGuid() }
+                Assert.That(Result.isOk dismissed, Is.True, $"The other activation answered {dismissed}.")
+
+                let! first = reveal ()
+                Assert.That(first, Is.False, "The reveal lost.")
+                host.ReferenceStorage.StaleReads <- staleReads
+                let mutable answered = false
+                let mutable attempts = 0
+
+                while not answered && attempts < 4 do
+                    attempts <- attempts + 1
+                    let! retried = reveal ()
+                    answered <- retried
+                    Assert.That(not answered || isSaved (), Is.True, "A reveal that answers Ok is saved.")
+
+                Assert.That(answered, Is.True, "A later retry saves the reveal.")
             })
 
     /// Failures 12 and 13: an expiry delivered while the Repository's delete is being written neither waits for that write

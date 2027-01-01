@@ -7465,6 +7465,80 @@ type BranchDeleteReferenceCascadeTests() =
             )
         }
 
+    /// #1401, 1401R1: the first delete's Reference reminder rewrites the events, and that write times out but is still on its
+    /// way. The Branch is undeleted, and the late rewrite lands just before the Reference's undelete, which storage then
+    /// refuses. The delivery must fail so Service Bus sends it again, even when the recovery read lags. Otherwise the
+    /// second delete's reminder would erase a Reference of a live Branch.
+    [<TestCase(0); TestCase(1)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARestoreThatLosesToARemindersRewriteIsRedelivered(staleReads: int) =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            document.EnforceEtag <- true
+            let branch = featureBranchDocument ()
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
+            let run = runSteps "1.00" [ featureBranchId, branch ] [ reference, document ] []
+
+            let! deletedTwice =
+                run
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-first")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-first")
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-second")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            Assert.That(deletedTwice.Answers, Is.All.EqualTo answeredOk)
+
+            // The rewrite times out before storage has it, and keeps the ETag it was sent with.
+            let delayed = document.Activate()
+            let mutable rewriteSent = false
+
+            document.BeforeCommit <-
+                fun _ ->
+                    document.BeforeCommit <- ignore
+                    rewriteSent <- true
+                    raise (TimeoutException "The rewrite timed out.")
+
+            let! reminded =
+                run
+                    [
+                        BranchDeleteCascadeStorage.RemindReference(
+                            reference.ReferenceId,
+                            referenceReminder deletedTwice.Reminders reference "branch-delete-first"
+                        )
+                    ]
+
+            Assert.That(rewriteSent, Is.True, "The first delete's reminder rewrote the events.")
+            Assert.That(Result.isError reminded.Answers[0], Is.True, "A rewrite without an answer keeps the reminder.")
+
+            // Storage takes the late rewrite first, and so refuses the undelete.
+            document.BeforeCommit <-
+                fun _ ->
+                    document.BeforeCommit <- ignore
+                    delayed.WriteStateAsync().GetAwaiter().GetResult()
+                    document.StaleReads <- staleReads
+                    raise (Orleans.Storage.InconsistentStateException "The late rewrite changed the ETag.")
+
+            let! lost =
+                run
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-second")
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                    ]
+
+            Assert.That(lost.Answers[0], Is.EqualTo answeredOk)
+            Assert.That(referenceDeletionHistory document |> List.last, Is.EqualTo(("deleted", "branch-delete-second")), "The undelete isn't saved.")
+            Assert.That(Result.isError lost.Answers[1], Is.True, "The delivery asks to be sent again.")
+
+            let! redelivered = run [ BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId ]
+            Assert.That(redelivered.Answers, Is.EqualTo([| answeredOk |]))
+            Assert.That(referenceDeletionHistory document |> List.last, Is.EqualTo(("undeleted", "branch-undelete-second")), "The Reference is restored.")
+        }
+
     /// #1405 race: an Undeleted delivery reads the Branch live and the Reference deleted by the undone delete, and plans
     /// to restore it. Before its undelete reaches the Reference, the Branch is deleted again and that delete's delivery
     /// deletes the Reference again. The stale undelete then arrives. The Reference must end deleted by the second

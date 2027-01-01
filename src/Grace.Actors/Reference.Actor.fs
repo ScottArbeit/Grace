@@ -474,7 +474,7 @@ module Reference =
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
                     this.correlationId <- reminder.CorrelationId
-                    do! this.EnsureStateResolvedAsync()
+                    do! this.ResolveStateAsync()
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
@@ -705,7 +705,7 @@ module Reference =
         /// When this activation's event lost to another activation's `RewriteStoredEventsAsync`, storage has a new ETag and no
         /// new event, and the longer history that `resolveAsync` waits for may never come. This activation is then dropped, so
         /// the next call starts from storage.
-        member private this.EnsureStateResolvedAsync() : Task =
+        member private this.ResolveStateAsync() : Task =
             task {
                 if stateWrite <> StateWriteOutcome.Known then
                     let! knowledge = StateWriteOutcome.resolveAsync state stateWrite
@@ -719,6 +719,18 @@ module Reference =
                     match knowledge with
                     | StateWriteOutcome.AwaitingRead originalEtag when state.RecordExists && state.Etag <> originalEtag -> this.DeactivateActorOnIdle()
                     | _ -> ()
+            }
+
+        /// Resolves the state for a command or query, and raises while the snapshot still holds an event that may not have been
+        /// saved. Answering from it could report a lost undelete or reveal as done, and its sender would not try again.
+        /// A missing record is not covered: what it means here is undecided (#1401, Decision 45A).
+        member private this.EnsureStateResolvedAsync() : Task =
+            task {
+                do! this.ResolveStateAsync()
+
+                match stateWrite with
+                | StateWriteOutcome.AwaitingRead _ when state.RecordExists -> invalidOp "Reference state is still being confirmed after a failed write; retry."
+                | _ -> ()
             }
 
         /// Saves this Reference's events unchanged under the ETag this activation holds, before a Reminder acts on them (#1401,
