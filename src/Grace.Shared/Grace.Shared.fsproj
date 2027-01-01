@@ -20,6 +20,7 @@
         <Compile Include="Resources\Text\en-US.fs" />
         <Compile Include="Resources\Utilities.Resources.fs" />
         <Compile Include="Utilities.Shared.fs" />
+    <Compile Include="JsonSchemas.Shared.fs" />
         <Compile Include="ContentAddress.Shared.fs" />
         <Compile Include="ArtifactGrant.Shared.fs" />
         <Compile Include="StorageKeys.Shared.fs" />
@@ -35,10 +36,10 @@
         <Compile Include="Evidence.Shared.fs" />
         <Compile Include="ReviewNotes.Shared.fs" />
         <Compile Include="AnnotationLineCore.Shared.fs" />
-        <Compile Include="BaselineDrift.Shared.fs" />
         <Compile Include="Client\Theme.Shared.fs" />
-        <Compile Include="Client\Configuration.Shared.fs" />
+        <Compile Include="Client\RepositorySearch.Shared.fs" />
         <Compile Include="Client\UserConfiguration.Shared.fs" />
+        <Compile Include="Client\Configuration.Shared.fs" />
         <Compile Include="Parameters\Common.Parameters.fs" />
         <Compile Include="Parameters\Cache.Parameters.fs" />
         <Compile Include="Parameters\Auth.Parameters.fs" />
@@ -56,7 +57,6 @@
         
         <Compile Include="Parameters\Reminder.Parameters.fs" />
         <Compile Include="Parameters\WorkItem.Parameters.fs" />
-        <Compile Include="Parameters\Policy.Parameters.fs" />
         <Compile Include="Parameters\PromotionSet.Parameters.fs" />
         <Compile Include="Parameters\Approval.Parameters.fs" />
         <Compile Include="Parameters\Webhook.Parameters.fs" />
@@ -104,6 +104,8 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="Grace.CLI.Tests" />
+        <InternalsVisibleTo Include="Grace.Actors" />
+        <InternalsVisibleTo Include="Grace.Server.Tests" />
     </ItemGroup>
 
     <ItemGroup>

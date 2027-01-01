@@ -100,6 +100,12 @@ export interface RepositoryDto {
      * @type {RepositoryVisibility}
      * @memberof RepositoryDto
      */
+    RepositoryType?: RepositoryVisibility;
+    /**
+     *
+     * @type {RepositoryVisibility}
+     * @memberof RepositoryDto
+     */
     RepositoryVisibility?: RepositoryVisibility;
     /**
      *
@@ -167,6 +173,7 @@ export function RepositoryDtoFromJSONTyped(json: any, ignoreDiscriminator: boole
         'StoragePoolId': json['StoragePoolId'] == null ? undefined : json['StoragePoolId'],
         'StorageAccountName': json['StorageAccountName'] == null ? undefined : json['StorageAccountName'],
         'StorageContainerName': json['StorageContainerName'] == null ? undefined : json['StorageContainerName'],
+        'RepositoryType': json['RepositoryType'] == null ? undefined : RepositoryVisibilityFromJSON(json['RepositoryType']),
         'RepositoryVisibility': json['RepositoryVisibility'] == null ? undefined : RepositoryVisibilityFromJSON(json['RepositoryVisibility']),
         'RepositoryStatus': json['RepositoryStatus'] == null ? undefined : RepositoryStatusFromJSON(json['RepositoryStatus']),
         'Branches': json['Branches'] == null ? undefined : json['Branches'],
@@ -197,6 +204,7 @@ export function RepositoryDtoToJSONTyped(value?: RepositoryDto | null, ignoreDis
         'StoragePoolId': value['StoragePoolId'],
         'StorageAccountName': value['StorageAccountName'],
         'StorageContainerName': value['StorageContainerName'],
+        'RepositoryType': RepositoryVisibilityToJSON(value['RepositoryType']),
         'RepositoryVisibility': RepositoryVisibilityToJSON(value['RepositoryVisibility']),
         'RepositoryStatus': RepositoryStatusToJSON(value['RepositoryStatus']),
         'Branches': value['Branches'],

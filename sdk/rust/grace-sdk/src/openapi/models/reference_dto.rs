@@ -32,8 +32,14 @@ pub struct ReferenceDto {
     pub reference_type: models::ReferenceType,
     #[serde(rename = "ReferenceText")]
     pub reference_text: String,
-    #[serde(rename = "CreatedBy", skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<String>,
+    #[serde(rename = "Links", skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<std::collections::HashMap<String, uuid::Uuid>>>,
+    #[serde(rename = "CreatedBy", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<Option<String>>,
+    #[serde(rename = "UpdatedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "DeletedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
     #[serde(rename = "CreatedAt")]
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
 }
@@ -50,7 +56,10 @@ impl ReferenceDto {
             blake3_hash,
             reference_type,
             reference_text,
+            links: None,
             created_by: None,
+            updated_at: None,
+            deleted_at: None,
             created_at,
         }
     }
