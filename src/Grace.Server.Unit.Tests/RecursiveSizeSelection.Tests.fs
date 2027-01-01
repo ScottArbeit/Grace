@@ -80,6 +80,71 @@ type RecursiveSizeSelectionTests() =
             Assert.That(work.DirectoryVersionsVisited, Is.EqualTo(visited.Count))
         }
 
+    /// Every Save on one Branch contains the same nested match, including the last partial batch.
+    [<TestCase(32, 2)>]
+    [<TestCase(33, 3)>]
+    [<TestCase(65, 4)>]
+    member _.SharedMatchAcrossRootBatches(rootCount: int, expectedQueries: int) =
+        task {
+            let branchId = Guid.NewGuid()
+            let child = node "abc1" "def1" []
+            let roots = Array.init rootCount (fun i -> node $"1{i:D3}" $"2{i:D3}" [ child.DirectoryVersionId ])
+
+            let owners =
+                roots
+                |> Array.map (fun root ->
+                    { ReferenceDto.Default with BranchId = branchId; ReferenceId = Guid.NewGuid(); DirectoryId = root.DirectoryVersionId })
+
+            let parentReads = List<Guid array>()
+            let referenceReads = List<Guid array>()
+            let mutable hashReads = 0
+            let work = DirectoryVersionReachabilityWork()
+
+            /// Only the shared child matches the SHA-256 prefix.
+            let scan (field: string) (prefix: string) (visit: DirectoryVersion array -> Task<bool>) =
+                task {
+                    hashReads <- hashReads + 1
+                    Assert.That(field, Is.EqualTo("Sha256Hash"))
+
+                    let! _ =
+                        Array.append roots [| child |]
+                        |> Array.filter (fun dv -> dv.Sha256Hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        |> visit
+
+                    return ()
+                }
+
+            /// Follow the child links and record each parent query.
+            let parents ids =
+                parentReads.Add ids
+
+                roots
+                |> Array.filter (fun root -> root.Directories |> Seq.exists (fun id -> Array.contains id ids))
+                |> Array.map _.DirectoryVersionId
+                |> Task.FromResult
+
+            /// Return the selected Branch's Saves for the requested roots.
+            let references ids =
+                referenceReads.Add ids
+
+                owners
+                |> Array.filter (fun row -> row.BranchId = branchId && Array.contains row.DirectoryId ids)
+                |> Task.FromResult
+
+            let! result = nestedHashReferences "abc" "" scan parents references work CancellationToken.None
+            Assert.That(result |> Array.map _.ReferenceId, Is.EquivalentTo(owners |> Array.map _.ReferenceId))
+            Assert.That(hashReads, Is.EqualTo(1))
+            Assert.That(work.DirectoryVersionsVisited, Is.EqualTo(rootCount + 1))
+            let expectedIds = Array.append [| child.DirectoryVersionId |] (roots |> Array.map _.DirectoryVersionId)
+
+            for reads in [ parentReads; referenceReads ] do
+                Assert.That(reads.Count, Is.EqualTo(expectedQueries))
+                Assert.That(reads |> Seq.collect id |> Seq.toArray, Is.EquivalentTo(expectedIds))
+
+                for batch in reads do
+                    Assert.That(batch.Length, Is.InRange(1, 32))
+        }
+
     /// A partial result must never survive a failed or cancelled parent read.
     [<TestCase(false)>]
     [<TestCase(true)>]
