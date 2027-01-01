@@ -136,7 +136,7 @@ Grace Server also needs one of these settings before it starts:
     grace connect demo/sandbox/hello
 
     # Initialize the repo with the contents of the current directory
-    grace repository init --directory .
+    grace repository init
     ```
 
     To see your current state:

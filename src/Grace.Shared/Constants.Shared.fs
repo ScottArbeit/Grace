@@ -1,20 +1,20 @@
 namespace Grace.Shared
 
+open DiffPlex.DiffBuilder.Model
 open NodaTime
 open MessagePack
 open MessagePack.FSharp
 open MessagePack.NodaTime
 open MessagePack.Resolvers
-open Microsoft.Extensions.Caching.Memory
 open Microsoft.FSharp.Reflection
 open NodaTime.Serialization.SystemTextJson
 open Polly
 open Polly.Contrib.WaitAndRetry
 open System
 open System.IO
-open System.Text.Encodings.Web
 open System.Text.Json
 open System.Text.Json.Serialization
+open System.Text.Json.Serialization.Metadata
 open System.Text.RegularExpressions
 open System.Collections.Generic
 open System.Threading.Tasks
@@ -41,8 +41,20 @@ module Constants =
             )
             .WithUnwrapOption(true)
 
+    /// Grace omits Unchanged on write. DiffPlex starts with Imaginary, so set the missing value
+    /// before the JSON reader applies any explicit Type, including Imaginary.
+    let private jsonTypeInfoResolver =
+        let resolver = DefaultJsonTypeInfoResolver()
+
+        resolver.Modifiers.Add(fun info ->
+            if info.Type = typeof<DiffPiece> then
+                info.CreateObject <- Func<obj>(fun () -> DiffPiece(Type = ChangeType.Unchanged)))
+
+        resolver
+
     /// The universal JSON serialization options for Grace.
     let public JsonSerializerOptions = JsonSerializerOptions()
+    JsonSerializerOptions.TypeInfoResolver <- jsonTypeInfoResolver
     JsonSerializerOptions.Converters.Add(JsonFSharpConverter(jsonFSharpOptions))
     JsonSerializerOptions.Converters.Add(JsonStringEnumConverter(JsonNamingPolicy.CamelCase))
     JsonSerializerOptions.AllowTrailingCommas <- true
@@ -449,6 +461,14 @@ module Constants =
         /// Azure Service Bus subscription name for Grace events.
         [<Literal>]
         let AzureServiceBusSubscription = "grace__azure_service_bus__subscription"
+
+        /// Dedicated Service Bus topic for scheduled webhook retries.
+        [<Literal>]
+        let WebhookRetryTopic = "grace__azure_service_bus__webhook_retry_topic"
+
+        /// Shared Grace Server subscription on the retry topic.
+        [<Literal>]
+        let WebhookRetrySubscription = "grace__azure_service_bus__webhook_retry_subscription"
 
         /// The environment variable that contains the debug environment flag.
         [<Literal>]

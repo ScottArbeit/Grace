@@ -91,14 +91,11 @@ module private WorkItemIntegrationHelpers =
 
         interface IDisposable with
             member _.Dispose() =
-                writers
-                |> Seq.iter (fun writer -> writer.Dispose())
+                writers |> Seq.iter (fun writer -> writer.Dispose())
 
-                readers
-                |> Seq.iter (fun reader -> reader.Dispose())
+                readers |> Seq.iter (fun reader -> reader.Dispose())
 
-                clients
-                |> Seq.iter (fun client -> client.Dispose())
+                clients |> Seq.iter (fun client -> client.Dispose())
 
                 AspireTestHost.releaseDescriptionClearPreAppendTestGate listener
 
@@ -162,7 +159,8 @@ module private WorkItemIntegrationHelpers =
                     | true, (:? JsonElement as state) ->
                         let persisted = JsonSerializer.Deserialize<List<ArtifactEvent>>(state.GetRawText(), Constants.JsonSerializerOptions)
 
-                        if not (isNull persisted) then events.AddRange(persisted)
+                        if not (isNull persisted) then
+                            events.AddRange(persisted)
                     | _ -> ()
 
             return events.ToArray()
@@ -218,7 +216,8 @@ module private WorkItemIntegrationHelpers =
                     | true, (:? JsonElement as state) ->
                         let persisted = JsonSerializer.Deserialize<List<WorkItemEvent>>(state.GetRawText(), Constants.JsonSerializerOptions)
 
-                        if not (isNull persisted) then events.AddRange(persisted)
+                        if not (isNull persisted) then
+                            events.AddRange(persisted)
                     | _ -> ()
 
             return events.ToArray()
@@ -252,13 +251,7 @@ module private WorkItemIntegrationHelpers =
             let metadata = response.Value.Details.Metadata
             Assert.That(metadata["grace_textcontent_format"], Is.EqualTo("1"))
 
-            Assert.That(
-                metadata["grace_utf8_byte_length"],
-                Is.EqualTo(
-                    (Encoding.UTF8.GetByteCount(text))
-                        .ToString(Globalization.CultureInfo.InvariantCulture)
-                )
-            )
+            Assert.That(metadata["grace_utf8_byte_length"], Is.EqualTo((Encoding.UTF8.GetByteCount(text)).ToString(Globalization.CultureInfo.InvariantCulture)))
 
             Assert.That(metadata["grace_blake3_hash"], Is.EqualTo(ContentAddress.computeBlake3Hex (Encoding.UTF8.GetBytes(text))))
             Assert.That(Grace.Server.TextContentStorage.verifyCompressedText Int32.MaxValue reference body, Is.EqualTo(Ok text: Result<string, string>))
@@ -301,9 +294,7 @@ module private WorkItemIntegrationHelpers =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-            return
-                (deserialize<GraceReturnValue<ReminderDto>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<ReminderDto>> body).ReturnValue
         }
 
     /// Requires every durable and physical cleanup source to be terminal before hosted proof can converge.
@@ -760,11 +751,14 @@ module private WorkItemIntegrationHelpers =
     let setLogicalDeleteDaysAsync (client: HttpClient) (repositoryId: string) (days: single) =
         task {
             let parameters =
-                dict [ "OwnerId", box ownerId
-                       "OrganizationId", box organizationId
-                       "RepositoryId", box repositoryId
-                       "LogicalDeleteDays", box days
-                       "CorrelationId", box (generateCorrelationId ()) ]
+                dict
+                    [
+                        "OwnerId", box ownerId
+                        "OrganizationId", box organizationId
+                        "RepositoryId", box repositoryId
+                        "LogicalDeleteDays", box days
+                        "CorrelationId", box (generateCorrelationId ())
+                    ]
 
             let! response = client.PostAsync("/repository/setLogicalDeleteDays", createJsonContent parameters)
             let! body = response.Content.ReadAsStringAsync()
@@ -793,9 +787,7 @@ module private WorkItemIntegrationHelpers =
             parameters.PromptMimeType <- if promptContent.IsSome then "text/markdown" else String.Empty
             parameters.PromptOrigin <- promptOrigin |> Option.defaultValue String.Empty
 
-            parameters.SummaryArtifactId <-
-                summaryArtifactIdOverride
-                |> Option.defaultValue String.Empty
+            parameters.SummaryArtifactId <- summaryArtifactIdOverride |> Option.defaultValue String.Empty
 
             parameters.CorrelationId <- correlationId
             use request = new HttpRequestMessage(HttpMethod.Post, "/work/add-summary")
@@ -845,10 +837,7 @@ module private WorkItemIntegrationHelpers =
             parameters.PromptContent <- "# Prompt\nPrivate source work"
             parameters.PromptMimeType <- "text/markdown"
 
-            parameters.PromotionSetId <-
-                promotionSetId
-                |> Option.map string
-                |> Option.defaultValue String.Empty
+            parameters.PromotionSetId <- promotionSetId |> Option.map string |> Option.defaultValue String.Empty
 
             parameters.CorrelationId <- correlationId
             use request = new HttpRequestMessage(HttpMethod.Post, "/work/add-summary")
@@ -936,10 +925,7 @@ module private WorkItemIntegrationHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
 
-            parameters.ArtifactId <-
-                artifactId
-                |> Option.map string
-                |> Option.defaultValue String.Empty
+            parameters.ArtifactId <- artifactId |> Option.map string |> Option.defaultValue String.Empty
 
             parameters.ArtifactType <- artifactType
             parameters.MimeType <- mimeType
@@ -1112,8 +1098,7 @@ module private WorkItemIntegrationHelpers =
             let previousDirectory = Environment.CurrentDirectory
 
             try
-                Directory.CreateDirectory(configurationDirectory)
-                |> ignore
+                Directory.CreateDirectory(configurationDirectory) |> ignore
 
                 let configuration = GraceConfiguration()
                 configuration.ServerUri <- graceServerBaseAddress
@@ -1133,8 +1118,8 @@ module private WorkItemIntegrationHelpers =
                 if Directory.Exists(root) then
                     try
                         Directory.Delete(root, true)
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
         }
 
     /// Defines configure SDK for server behavior for the surrounding tests used by the server integration work Item Integration scenario.
@@ -1169,9 +1154,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
             Assert.That(created.StatusCode, Is.EqualTo(HttpStatusCode.OK), createdBody)
 
             let createdReference =
-                (Grace.Server.TextContentStorage.createDescription (Guid.Parse repositoryId) (Guid.Parse workItemId) createCorrelation text)
-                    .TextContent
-                    .Value
+                (Grace.Server.TextContentStorage.createDescription (Guid.Parse repositoryId) (Guid.Parse workItemId) createCorrelation text).TextContent.Value
 
             let! createETag = WorkItemIntegrationHelpers.assertTextContentEvidenceAsync repositoryId createdReference text
 
@@ -1188,9 +1171,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
             Assert.That(setResult.StatusCode, Is.EqualTo(HttpStatusCode.OK), setResultBody)
 
             let setReference =
-                (Grace.Server.TextContentStorage.createDescription (Guid.Parse repositoryId) (Guid.Parse workItemId) setCorrelation text)
-                    .TextContent
-                    .Value
+                (Grace.Server.TextContentStorage.createDescription (Guid.Parse repositoryId) (Guid.Parse workItemId) setCorrelation text).TextContent.Value
 
             Assert.That(setReference.TextContentId, Is.Not.EqualTo(createdReference.TextContentId))
             let! setETag = WorkItemIntegrationHelpers.assertTextContentEvidenceAsync repositoryId setReference text
@@ -1225,9 +1206,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
             Assert.That(first.StatusCode, Is.EqualTo(HttpStatusCode.OK), firstBody)
 
             let reference =
-                (Grace.Server.TextContentStorage.createDescription (Guid.Parse repositoryId) (Guid.Parse workItemId) correlation text)
-                    .TextContent
-                    .Value
+                (Grace.Server.TextContentStorage.createDescription (Guid.Parse repositoryId) (Guid.Parse workItemId) correlation text).TextContent.Value
 
             let! _ = WorkItemIntegrationHelpers.assertTextContentEvidenceAsync repositoryId reference text
             let! blob = WorkItemIntegrationHelpers.getTextContentBlobAsync repositoryId reference.TextContentId
@@ -1261,9 +1240,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
             let text = "unacknowledged é😀"
 
             let reference =
-                (Grace.Server.TextContentStorage.createDescription (Guid.Parse repositoryId) (Guid.Parse workItemId) correlation text)
-                    .TextContent
-                    .Value
+                (Grace.Server.TextContentStorage.createDescription (Guid.Parse repositoryId) (Guid.Parse workItemId) correlation text).TextContent.Value
 
             let! beforeEvents = WorkItemIntegrationHelpers.getWorkItemEventsAsync repositoryId (Guid.Parse workItemId)
             let gatePort, listener = AspireTestHost.getDescriptionClearPreAppendTestGate ()
@@ -1290,8 +1267,8 @@ type WorkItemNumberAndLinksIntegrationTests() =
                     try
                         use! response = pending
                         return false
-                    with
-                    | :? OperationCanceledException -> return true
+                    with :? OperationCanceledException ->
+                        return true
                 }
 
             Assert.That(callerObservedCancellation, Is.True, "The caller must lose the response after the upload is inspected and before the gate releases.")
@@ -1421,8 +1398,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
 
             firstClear.EnsureSuccessStatusCode() |> ignore
 
-            exactClearRetry.EnsureSuccessStatusCode()
-            |> ignore
+            exactClearRetry.EnsureSuccessStatusCode() |> ignore
 
             secondClear.EnsureSuccessStatusCode() |> ignore
             finalSet.EnsureSuccessStatusCode() |> ignore
@@ -1555,7 +1531,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
             Assert.That(events, Has.Length.EqualTo(1))
 
             match events[0].Event with
-            | Created (_, _, _, _, _, _, None) -> ()
+            | Created(_, _, _, _, _, _, None) -> ()
             | _ -> Assert.Fail("An empty create must persist only a Created event without a Description reference.")
 
             Assert.That(textObjectExists, Is.False)
@@ -1683,8 +1659,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
 
             createResponse.EnsureSuccessStatusCode() |> ignore
 
-            exactCreateRetry.EnsureSuccessStatusCode()
-            |> ignore
+            exactCreateRetry.EnsureSuccessStatusCode() |> ignore
 
             setResponse.EnsureSuccessStatusCode() |> ignore
             exactSetRetry.EnsureSuccessStatusCode() |> ignore
@@ -1801,8 +1776,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
             do! gate.ReleaseAsync()
             let! creatorResponse = creatorRequest
 
-            creatorResponse.EnsureSuccessStatusCode()
-            |> ignore
+            creatorResponse.EnsureSuccessStatusCode() |> ignore
 
             let! events = WorkItemIntegrationHelpers.getWorkItemEventsAsync repositoryId workItemGuid
             let! objectRetained = WorkItemIntegrationHelpers.textContentObjectExistsAsync repositoryId textContentId
@@ -1919,6 +1893,86 @@ type WorkItemNumberAndLinksIntegrationTests() =
             Assert.That(numbers |> Array.forall (fun value -> value > 0L), Is.True)
         }
 
+    /// Updates by number must change the WorkItem read back by GUID.
+    [<Test>]
+    member _.UpdateByNumberChangesTitleReadByGuid() =
+        task {
+            let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-number-update"
+            let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "original title"
+            let! created = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+            use! response = WorkItemIntegrationHelpers.updateWorkItemResponseAsync Client repositoryId (created.WorkItemNumber.ToString())
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+
+            let! updated = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+            Assert.That(updated.Title, Does.StartWith("Updated "))
+        }
+
+    /// Links added and removed by number must be visible through the same WorkItem's GUID.
+    [<Test>]
+    member _.LinkAndUnlinkByNumberRoundTripByGuid() =
+        task {
+            let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-number-links"
+            let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "numeric links"
+            let! created = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+            let number = created.WorkItemNumber.ToString()
+            let referenceId = Guid.NewGuid()
+            let! promotionSetId = WorkItemIntegrationHelpers.createPromotionSetAsync repositoryId
+            let! summaryId = WorkItemIntegrationHelpers.createArtifactAsync repositoryId "AgentSummary"
+            let! promptId = WorkItemIntegrationHelpers.createArtifactAsync repositoryId "Prompt"
+
+            do! WorkItemIntegrationHelpers.linkReferenceAsync repositoryId number referenceId
+            do! WorkItemIntegrationHelpers.linkPromotionSetAsync repositoryId number promotionSetId
+            do! WorkItemIntegrationHelpers.linkArtifactAsync repositoryId number summaryId
+            do! WorkItemIntegrationHelpers.linkArtifactAsync repositoryId number promptId
+
+            let! linked = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+            Assert.That(linked.ReferenceIds, Has.Member(referenceId))
+            Assert.That(linked.PromotionSetIds, Has.Member(promotionSetId))
+            Assert.That(linked.ArtifactIds, Is.EquivalentTo([| summaryId; promptId |]))
+
+            use! reference = WorkItemIntegrationHelpers.removeReferenceLinkAsync Client repositoryId number referenceId
+            reference.EnsureSuccessStatusCode() |> ignore
+            use! promotionSet = WorkItemIntegrationHelpers.removePromotionSetLinkAsync Client repositoryId number promotionSetId
+            promotionSet.EnsureSuccessStatusCode() |> ignore
+            use! summary = WorkItemIntegrationHelpers.removeArtifactLinkAsync Client repositoryId number summaryId
+            summary.EnsureSuccessStatusCode() |> ignore
+
+            let! remaining = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+            Assert.That(remaining.ReferenceIds, Is.Empty)
+            Assert.That(remaining.PromotionSetIds, Is.Empty)
+            Assert.That(remaining.ArtifactIds, Is.EquivalentTo([| promptId |]))
+
+            use! prompt = WorkItemIntegrationHelpers.removeArtifactTypeLinksAsync Client repositoryId number "prompt"
+            prompt.EnsureSuccessStatusCode() |> ignore
+            let! unlinked = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+            Assert.That(unlinked.ArtifactIds, Is.Empty)
+        }
+
+    /// Deleting and restoring by number changes the GUID listing and restores download access to the same summary.
+    [<Test>]
+    member _.AttachmentDeleteUndeleteAndDownloadByNumber() =
+        task {
+            let! repositoryId = WorkItemIntegrationHelpers.createRepositoryAsync "wi-number-attachment"
+            let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "numeric attachment"
+            let! created = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
+            let number = created.WorkItemNumber.ToString()
+            let! added = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "summary" None None (generateCorrelationId ())
+            let artifactId = Guid.Parse added.SummaryArtifactId
+
+            do! WorkItemIntegrationHelpers.setLogicalDeleteDaysAsync Client repositoryId 1.0f
+            let! _ = WorkItemIntegrationHelpers.deleteWorkItemAttachmentAsync Client repositoryId number artifactId "superseded"
+            let! hidden = WorkItemIntegrationHelpers.listWorkItemAttachmentsAsync Client repositoryId workItemId
+            Assert.That(hidden.Attachments, Is.Empty)
+
+            do! WorkItemIntegrationHelpers.undeleteWorkItemAttachmentAsync Client repositoryId number artifactId
+            let! restored = WorkItemIntegrationHelpers.listWorkItemAttachmentsAsync Client repositoryId workItemId
+            Assert.That(restored.Attachments |> Seq.map (fun attachment -> attachment.ArtifactId), Is.EquivalentTo([| added.SummaryArtifactId |]))
+
+            let! download = WorkItemIntegrationHelpers.downloadWorkItemAttachmentAsync Client repositoryId number artifactId
+            Assert.That(download.ArtifactId, Is.EqualTo(added.SummaryArtifactId))
+            Assert.That(String.IsNullOrWhiteSpace(download.DownloadUri), Is.False)
+        }
+
     /// Verifies the work item links lifecycle round trips across reference promotion set and artifacts scenario.
     [<Test>]
     member _.WorkItemLinksLifecycleRoundTripsAcrossReferencePromotionSetAndArtifacts() =
@@ -1946,18 +2000,15 @@ type WorkItemNumberAndLinksIntegrationTests() =
 
             let! removedReference = WorkItemIntegrationHelpers.removeReferenceLinkAsync Client repositoryId workItemId referenceId
 
-            removedReference.EnsureSuccessStatusCode()
-            |> ignore
+            removedReference.EnsureSuccessStatusCode() |> ignore
 
             let! removedPromotionSet = WorkItemIntegrationHelpers.removePromotionSetLinkAsync Client repositoryId workItemId promotionSetId
 
-            removedPromotionSet.EnsureSuccessStatusCode()
-            |> ignore
+            removedPromotionSet.EnsureSuccessStatusCode() |> ignore
 
             let! removedArtifact = WorkItemIntegrationHelpers.removeArtifactLinkAsync Client repositoryId workItemId summaryArtifactId
 
-            removedArtifact.EnsureSuccessStatusCode()
-            |> ignore
+            removedArtifact.EnsureSuccessStatusCode() |> ignore
 
             let! removedSummary = WorkItemIntegrationHelpers.removeArtifactTypeLinksAsync Client repositoryId workItemId "summary"
             removedSummary.EnsureSuccessStatusCode() |> ignore
@@ -1970,13 +2021,11 @@ type WorkItemNumberAndLinksIntegrationTests() =
 
             let! removedPromptArtifact = WorkItemIntegrationHelpers.removeArtifactLinkAsync Client repositoryId workItemId promptArtifactId
 
-            removedPromptArtifact.EnsureSuccessStatusCode()
-            |> ignore
+            removedPromptArtifact.EnsureSuccessStatusCode() |> ignore
 
             let! removedNotesArtifact = WorkItemIntegrationHelpers.removeArtifactLinkAsync Client repositoryId workItemId notesArtifactId
 
-            removedNotesArtifact.EnsureSuccessStatusCode()
-            |> ignore
+            removedNotesArtifact.EnsureSuccessStatusCode() |> ignore
 
             let! afterRemoval = WorkItemIntegrationHelpers.getWorkItemLinksAsync Client repositoryId workItemId
 
@@ -2002,20 +2051,11 @@ type WorkItemAddSummaryIntegrationTests() =
             let! first = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "abcde" (Some "prompt") None correlationId
             let! before = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
 
-            for summary, prompt in
-                [
-                    "123456789", "prompt"
-                    "ABCDE", "prompt"
-                    "abcde", "PROMPT"
-                ] do
+            for summary, prompt in [ "123456789", "prompt"; "ABCDE", "prompt"; "abcde", "PROMPT" ] do
                 use! response = WorkItemIntegrationHelpers.addSummaryResponseAsync Client repositoryId workItemId summary (Some prompt) None None correlationId
                 Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
 
-            for id, expected in
-                [
-                    first.SummaryArtifactId, "abcde"
-                    first.PromptArtifactId, "prompt"
-                ] do
+            for id, expected in [ first.SummaryArtifactId, "abcde"; first.PromptArtifactId, "prompt" ] do
                 let! uri = WorkItemIntegrationHelpers.getArtifactDownloadUriAsync Client repositoryId (Guid.Parse id)
                 let! stored = (BlobClient uri).DownloadContentAsync()
                 Assert.That(stored.Value.Content.ToArray(), Is.EqualTo(Encoding.UTF8.GetBytes expected))
@@ -2025,15 +2065,7 @@ type WorkItemAddSummaryIntegrationTests() =
             Assert.That(retry.PromptArtifactId, Is.EqualTo(first.PromptArtifactId))
             let! after = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
 
-            Assert.That(
-                after.ArtifactIds,
-                Is.EquivalentTo(
-                    [
-                        Guid.Parse first.SummaryArtifactId
-                        Guid.Parse first.PromptArtifactId
-                    ]
-                )
-            )
+            Assert.That(after.ArtifactIds, Is.EquivalentTo([ Guid.Parse first.SummaryArtifactId; Guid.Parse first.PromptArtifactId ]))
 
             Assert.That(after.UpdatedAt, Is.EqualTo(before.UpdatedAt))
         }
@@ -2169,9 +2201,7 @@ type WorkItemAddSummaryIntegrationTests() =
                 let! artifactStateExists = WorkItemIntegrationHelpers.artifactActorHasDurableEventsAsync repositoryId artifactId
                 let! reminder = WorkItemIntegrationHelpers.getReminderAsync Client repositoryId secondDeletion.ReturnValue.DeletionGeneration
 
-                let linkPresent =
-                    currentWorkItem.ArtifactIds
-                    |> List.contains artifactId
+                let linkPresent = currentWorkItem.ArtifactIds |> List.contains artifactId
 
                 let reminderStatePresent = reminder.ReminderId <> ReminderId.Empty
 
@@ -2183,7 +2213,8 @@ type WorkItemAddSummaryIntegrationTests() =
                 cleanupConverged <-
                     WorkItemIntegrationHelpers.terminalAttachmentCleanupObserved linkPresent blobExists.Value artifactStateExists reminderStatePresent
 
-                if not cleanupConverged then do! Task.Delay(TimeSpan.FromSeconds(1.0))
+                if not cleanupConverged then
+                    do! Task.Delay(TimeSpan.FromSeconds(1.0))
 
                 attempts <- attempts + 1
 
@@ -2745,11 +2776,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             Assert.That(missingDeleteStatus, Is.EqualTo(HttpStatusCode.BadRequest))
             Assert.That(missingUndeleteStatus, Is.EqualTo(HttpStatusCode.BadRequest))
 
-            for artifactId, name in
-                [
-                    privateSummaryId, "summary"
-                    privatePromptId, "prompt"
-                ] do
+            for artifactId, name in [ privateSummaryId, "summary"; privatePromptId, "prompt" ] do
                 let! eventsBefore = countEventsAsync artifactId
                 Assert.That(eventsBefore, Is.GreaterThan(0), $"The private {name} must have a persisted Artifact event baseline.")
                 let! response = WorkItemIntegrationHelpers.deleteWorkItemAttachmentResponseAsync outsiderClient repositoryId workItemId artifactId "outsider"
@@ -2873,38 +2900,20 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                     let! page = iterator.ReadNextAsync()
                     let mutable json = (Seq.exactlyOne page.Resource).GetRawText()
 
-                    for previous, replacement in
-                        [
-                            Guid.Parse workItemId, newWorkItem
-                            template, newArtifact
-                        ] do
-                        json <-
-                            json
-                                .Replace($"{previous:N}", $"{replacement:N}")
-                                .Replace(string previous, string replacement)
+                    for previous, replacement in [ Guid.Parse workItemId, newWorkItem; template, newArtifact ] do
+                        json <- json.Replace($"{previous:N}", $"{replacement:N}").Replace(string previous, string replacement)
 
                     let copy = Nodes.JsonNode.Parse(json).AsObject()
 
-                    for key in
-                        [
-                            "_rid"
-                            "_self"
-                            "_etag"
-                            "_attachments"
-                            "_ts"
-                        ] do
+                    for key in [ "_rid"; "_self"; "_etag"; "_attachments"; "_ts" ] do
                         copy.Remove key |> ignore
 
                     if grain = "Artifact" then
-                        let created = copy[ "State" ].AsArray()[0]
+                        let created = copy["State"].AsArray()[0]
                         let properties = (created["Metadata"]["Properties"]).AsObject()
                         properties["PromotionSetId"] <- Nodes.JsonValue.Create stamp
                     elif grain = "PromotionSet" then
-                        copy["id"] <- Nodes.JsonValue.Create(
-                            copy["id"]
-                                .GetValue<string>()
-                                .Replace($"{original:N}", $"{Guid.Parse stamp:N}")
-                        )
+                        copy["id"] <- Nodes.JsonValue.Create(copy["id"].GetValue<string>().Replace($"{original:N}", $"{Guid.Parse stamp:N}"))
 
                         copy["PartitionKey3"] <- Nodes.JsonValue.Create($"{Guid.Parse stamp:N}")
 
@@ -2913,12 +2922,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                         else
                             copy["State"] <- Nodes.JsonArray()
 
-                    let key =
-                        PartitionKeyBuilder()
-                            .Add(repositoryId)
-                            .Add(grain)
-                            .Add(copy[ "PartitionKey3" ].GetValue<string>())
-                            .Build()
+                    let key = PartitionKeyBuilder().Add(repositoryId).Add(grain).Add(copy["PartitionKey3"].GetValue<string>()).Build()
 
                     let! _ = container.CreateItemAsync(copy, key)
                     return ()
@@ -2927,14 +2931,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             let unreadable = string (Guid.NewGuid())
             let absent = string (Guid.NewGuid())
 
-            for stamp in
-                [
-                    "malformed"
-                    string Guid.Empty
-                    unreadable
-                    corrupt
-                    absent
-                ] do
+            for stamp in [ "malformed"; string Guid.Empty; unreadable; corrupt; absent ] do
                 let item, artifact = Guid.NewGuid(), Guid.NewGuid()
 
                 if stamp = unreadable || stamp = corrupt then
@@ -3069,9 +3066,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                         |> Array.map (fun (requestSource, status, body) ->
                             Assert.That(status, Is.EqualTo(HttpStatusCode.OK), $"{scenario}: {body}")
 
-                            let result =
-                                (deserialize<GraceReturnValue<Parameters.WorkItem.AddSummaryResult>> body)
-                                    .ReturnValue
+                            let result = (deserialize<GraceReturnValue<Parameters.WorkItem.AddSummaryResult>> body).ReturnValue
 
                             requestSource, result)
 
@@ -3414,21 +3409,11 @@ type WorkItemSdkSmokeIntegrationTests() =
                                 Assert.Fail($"Expected SDK ListAttachments success but got error: {error.Error}")
                                 Array.empty
 
-                        Assert.That(
-                            attachments
-                            |> Array.map (fun attachment -> attachment.ArtifactId),
-                            Has.Member(firstSummary.SummaryArtifactId)
-                        )
+                        Assert.That(attachments |> Array.map (fun attachment -> attachment.ArtifactId), Has.Member(firstSummary.SummaryArtifactId))
 
-                        Assert.That(
-                            attachments
-                            |> Array.map (fun attachment -> attachment.ArtifactId),
-                            Has.Member(secondSummary.SummaryArtifactId)
-                        )
+                        Assert.That(attachments |> Array.map (fun attachment -> attachment.ArtifactId), Has.Member(secondSummary.SummaryArtifactId))
 
-                        let orderedAttachmentIds =
-                            attachments
-                            |> Array.map (fun attachment -> attachment.ArtifactId)
+                        let orderedAttachmentIds = attachments |> Array.map (fun attachment -> attachment.ArtifactId)
 
                         Assert.That(orderedAttachmentIds.Length, Is.GreaterThanOrEqualTo(1))
 

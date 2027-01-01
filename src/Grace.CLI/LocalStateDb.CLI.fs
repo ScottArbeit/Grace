@@ -4289,8 +4289,58 @@ module LocalStateDb =
     /// Raised inside a conditional status transaction when the committed revision is not the one the caller read.
     exception private LocalStatusRevisionMovedException of expected: int64 * actual: int64
 
+    /// Advance the cursor only on an initialized Branch that still names the pre-Save root.
+    let private updateSavedBoundaryRoot (connection: SqliteConnection) (repositoryId: RepositoryId, branchId: BranchId, cursor: string) (status: GraceStatus) =
+        use command = connection.CreateCommand()
+
+        let matchingRoot =
+            """
+             WHERE repository_id = $repository AND branch_id = $branch
+               AND (root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash) =
+                   (SELECT root_directory_version_id, root_directory_sha256_hash, root_directory_blake3_hash FROM status_meta WHERE id = 1);
+            """
+
+        command.Parameters.AddWithValue("$repository", repositoryId.ToString())
+        |> ignore
+
+        command.Parameters.AddWithValue("$branch", branchId.ToString()) |> ignore
+
+        command.Parameters.AddWithValue("$id", status.RootDirectoryId.ToString())
+        |> ignore
+
+        command.Parameters.AddWithValue("$sha", status.RootDirectorySha256Hash)
+        |> ignore
+
+        command.Parameters.AddWithValue("$blake", getRootDirectoryBlake3Hash status)
+        |> ignore
+
+        // BEGIN IMMEDIATE keeps the matched row stable through the status write.
+        command.CommandText <-
+            "SELECT event_cursor, root_directory_version_id = $id AND root_directory_sha256_hash = $sha AND root_directory_blake3_hash = $blake FROM remote_reference_boundaries"
+            + matchingRoot
+
+        let advance =
+            use reader = command.ExecuteReader()
+
+            if reader.Read() then
+                match Grace.Shared.ReferenceCursor.parse (reader.GetString 0), Grace.Shared.ReferenceCursor.parse cursor with
+                | Ok previous, Ok saved when saved > previous -> true
+                | Ok _, Ok _ when reader.GetBoolean 1 -> false
+                | _ -> invalidOp "The Reference was created, but its replay cursor could not advance the local boundary. Local status was left unchanged."
+            else
+                false
+
+        if advance then
+            command.CommandText <-
+                "UPDATE remote_reference_boundaries SET root_directory_version_id = $id, root_directory_sha256_hash = $sha, root_directory_blake3_hash = $blake, event_cursor = $cursor"
+                + matchingRoot
+
+            command.Parameters.AddWithValue("$cursor", cursor) |> ignore
+            command.ExecuteNonQuery() |> ignore
+
     /// Applies an incremental status mutation, first checking the committed revision when one is expected.
     let private applyStatusIncrementalCore
+        savedBranch
         (dbPath: string)
         (expectedRevision: int64 option)
         (recovery: RebaseRecovery option)
@@ -4317,6 +4367,9 @@ module LocalStateDb =
                                     if actual <> expected then
                                         raise (LocalStatusRevisionMovedException(expected, actual))
                                 | None -> ()
+
+                                savedBranch
+                                |> Option.iter (fun scope -> updateSavedBoundaryRoot connection scope newGraceStatus)
 
                                 setStatusMeta connection newGraceStatus
 
@@ -4438,6 +4491,15 @@ module LocalStateDb =
                                     if (readRecovery connection).IsSome then
                                         invalidOp "Another Rebase is unfinished."
 
+                                    // A later Promotion can return to a root applied by an earlier Rebase.
+                                    // Its operation ID repeats, but the completed update no longer describes
+                                    // the accepted files. Retire only that receipt as the new plan is saved.
+                                    if pending.Accepted.RootDirectoryId <> pending.Merged.RootDirectoryId then
+                                        executeNonQueryWithParams
+                                            connection
+                                            "DELETE FROM working_directory_update_completions WHERE operation_value = $operation_value AND finalization_state = 'Terminal';"
+                                            (fun parameters -> parameters.AddWithValue("$operation_value", pending.OperationId) |> ignore)
+
                                     writeRecovery connection { pending with Revision = committedRevision }
                                 | None -> ()
 
@@ -4451,9 +4513,19 @@ module LocalStateDb =
                     })
         }
 
+    /// Commit a stopped-Watch Reference only if the original status revision still holds.
+    let internal applySavedStatusIfRevision dbPath repositoryId branchId expectedRevision cursor status directories differences =
+        task {
+            try
+                let! _ = applyStatusIncrementalCore (Some(repositoryId, branchId, cursor)) dbPath (Some expectedRevision) None status directories differences
+                return ()
+            with LocalStatusRevisionMovedException _ ->
+                invalidOp "The Reference was created, but local status changed during the operation. The newer status was preserved."
+        }
+
     /// Persist the saved child status and the exact plan before WorkingDirectoryUpdate can touch a file.
     let internal beginRebase dbPath (recovery: RebaseRecovery) directories differences =
-        applyStatusIncrementalCore dbPath (Some recovery.Revision) (Some recovery) recovery.Accepted directories differences
+        applyStatusIncrementalCore None dbPath (Some recovery.Revision) (Some recovery) recovery.Accepted directories differences
 
     /// Applies an incremental local status mutation and returns the revision it committed.
     let applyStatusIncrementalWithRevision
@@ -4462,7 +4534,7 @@ module LocalStateDb =
         (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
         (differences: IEnumerable<FileSystemDifference>)
         =
-        applyStatusIncrementalCore dbPath None None newGraceStatus newDirectoryVersions differences
+        applyStatusIncrementalCore None dbPath None None newGraceStatus newDirectoryVersions differences
 
     /// Applies an incremental local status mutation only if the committed revision is still `expectedRevision`, in the
     /// same transaction as the write. Returns the committed revision, or Error with the revision another writer committed.
@@ -4475,7 +4547,7 @@ module LocalStateDb =
         =
         task {
             try
-                let! committed = applyStatusIncrementalCore dbPath (Some expectedRevision) None newGraceStatus newDirectoryVersions differences
+                let! committed = applyStatusIncrementalCore None dbPath (Some expectedRevision) None newGraceStatus newDirectoryVersions differences
                 return Ok committed
             with LocalStatusRevisionMovedException(_, actual) ->
                 return Error actual
@@ -4984,7 +5056,7 @@ module LocalStateDb =
             return result
         }
 
-    /// Verifies that a status snapshot is one complete rooted graph whose hashes cover every descendant.
+    /// Verifies one rooted graph with unique Repository sibling paths and hashes covering every descendant.
     let validateCompleteStatusTree (status: GraceStatus) =
         try
             if isNull status.Index then
@@ -5038,6 +5110,11 @@ module LocalStateDb =
                                     Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
                         }
                         |> Seq.toArray
+
+                    if entries.Length > 1 then
+                        match Grace.Shared.Services.tryFindRepositoryPathCollision (entries |> Seq.map (fun entry -> entry.RelativePath)) with
+                        | Some error -> invalidOp error
+                        | None -> ()
 
                     let expectedSha256 = Grace.Shared.Services.computeSha256ForDirectoryEntries directory.RelativePath entries
                     let expectedBlake3 = Grace.Shared.Services.computeBlake3ForDirectory directory.RelativePath entries

@@ -1,7 +1,9 @@
 namespace Grace.Actors
 
 open Azure
+open Azure.Storage.Blobs
 open Azure.Storage.Blobs.Models
+open Azure.Storage.Blobs.Specialized
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Services
 open Grace.Shared
@@ -27,7 +29,7 @@ module internal NormalFileMaterialization =
     /// Use the Orleans exception codec so the missing-source distinction survives a remote actor call.
     let missingZipSource () =
         let error = FileNotFoundException("Cannot build the directory ZIP because a source file is missing from storage.")
-        error.Data[ missingSourceKey ] <- true
+        error.Data[missingSourceKey] <- true
         error
 
     /// Do not suppress other filesystem or provider failures during Commit warmup.
@@ -132,10 +134,7 @@ module internal NormalFileMaterialization =
         let addresses = ResizeArray<ContentBlockAddress>()
         let seen = HashSet<ContentBlockAddress>()
 
-        if
-            not (isNull (box manifest))
-            && not (isNull manifest.Blocks)
-        then
+        if not (isNull (box manifest)) && not (isNull manifest.Blocks) then
             let mutable index = 0
 
             while index < manifest.Blocks.Count do
@@ -152,10 +151,7 @@ module internal NormalFileMaterialization =
     let private manifestBlocksByAddress (manifest: FileManifest) =
         let blocks = Dictionary<ContentBlockAddress, ResizeArray<ContentBlock>>()
 
-        if
-            not (isNull (box manifest))
-            && not (isNull manifest.Blocks)
-        then
+        if not (isNull (box manifest)) && not (isNull manifest.Blocks) then
             let mutable index = 0
 
             while index < manifest.Blocks.Count do
@@ -194,9 +190,7 @@ module internal NormalFileMaterialization =
             let mutable error = false
             let mutable index = 0
 
-            while index < ranges.Length
-                  && not error
-                  && coveredLength < expectedLength do
+            while index < ranges.Length && not error && coveredLength < expectedLength do
                 let range = ranges[index]
 
                 if range.OrdinalStart <> expectedOrdinal then
@@ -205,7 +199,8 @@ module internal NormalFileMaterialization =
                     coveredLength <- coveredLength + range.PhysicalLength
                     expectedOrdinal <- expectedOrdinal + range.OrdinalCount
 
-                    if coveredLength > expectedLength then error <- true
+                    if coveredLength > expectedLength then
+                        error <- true
 
                 index <- index + 1
 
@@ -277,7 +272,103 @@ module internal NormalFileMaterialization =
             | Error readError -> return Error readError
         }
 
-    /// Implements manifest payloads for the server request pipeline.
+    // Manifest readers share one process-wide limit, including ZIP and single-block requests.
+    // Leave room for another request even when the first read of a large file stalls.
+    let private readLimit = Grace.Shared.Constants.ServerStorageParallelOptions.MaxDegreeOfParallelism
+    let private readSlots = new SemaphoreSlim(readLimit, readLimit)
+    let private readsPerFile = max 1 (readLimit - 1)
+
+    /// A cache miss can create a container. Only overlap reads using the same storage location.
+    let private sameContainer (left: ContentBlockStoragePlacement) (right: ContentBlockStoragePlacement) =
+        left.StorageAccountName = right.StorageAccountName
+        && left.StorageContainerName = right.StorageContainerName
+
+    /// Capture synchronous provider throws as tasks and return the acquired permit as soon as this read finishes.
+    let private readInSlot (readPayload: ContentBlockPlacementPayloadReader) placement address correlationId (cancellationToken: CancellationToken) =
+        task {
+            try
+                cancellationToken.ThrowIfCancellationRequested()
+                return! readPayload placement address correlationId cancellationToken
+            finally
+                readSlots.Release() |> ignore
+        }
+
+    /// Wait for one slot per file. Additional reads may use free slots but never queue ahead of another request.
+    let private readManifestBlocks
+        (fileVersion: FileVersion)
+        (addresses: ContentBlockAddress array)
+        (placements: Dictionary<ContentBlockAddress, ContentBlockStoragePlacement>)
+        (readPayload: ContentBlockPlacementPayloadReader)
+        correlationId
+        (cancellationToken: CancellationToken)
+        =
+        task {
+            let payloads = Array.zeroCreate<ManifestValidation.ManifestBlockPayload> addresses.Length
+            let pending = ResizeArray<Task<Result<byte array, GraceError>>>(min addresses.Length readsPerFile)
+            let mutable readError = None
+            let mutable index = 0
+
+            /// Do not issue further reads once a failure has been observed, even if an earlier read is still pending.
+            let failed (operation: Task<Result<byte array, GraceError>>) =
+                operation.IsCompleted
+                && (not operation.IsCompletedSuccessfully || Result.isError operation.Result)
+
+            while index < addresses.Length && readError.IsNone do
+                let address = addresses[index]
+
+                match placements.TryGetValue address with
+                | false, _ ->
+                    readError <-
+                        Some(
+                            error
+                                correlationId
+                                $"Normal file download target '{fileVersion.RelativePath}' has no finalized StoragePool placement evidence for FileManifest block {address}."
+                        )
+                | true, first ->
+                    do! readSlots.WaitAsync(cancellationToken)
+                    pending.Clear()
+                    pending.Add(readInSlot readPayload first address correlationId cancellationToken)
+                    let mutable more = true
+
+                    while more && pending.Count < readsPerFile && index + pending.Count < addresses.Length do
+                        let next = addresses[index + pending.Count]
+
+                        match placements.TryGetValue next with
+                        | true, placement when
+                            sameContainer first placement
+                            && not cancellationToken.IsCancellationRequested
+                            && not (pending.Exists failed)
+                            && readSlots.Wait(0)
+                            ->
+                            pending.Add(readInSlot readPayload placement next correlationId cancellationToken)
+                        | _ -> more <- false
+
+                    if pending.Count > 1 then
+                        // Observe every started task. A later exception must not override an earlier Result.Error.
+                        let drain = Task.WhenAll(pending) :> Task
+
+                        do!
+                            drain.ConfigureAwait(
+                                ConfigureAwaitOptions.SuppressThrowing
+                                ||| ConfigureAwaitOptions.ContinueOnCapturedContext
+                            )
+
+                    for operation in pending do
+                        if readError.IsNone then
+                            match! operation with
+                            | Error err -> readError <- Some err
+                            | Ok bytes ->
+                                payloads[index] <- ManifestValidation.createBlockPayload addresses[index] bytes
+                                index <- index + 1
+
+            match readError with
+            | Some err -> return Error err
+            | None ->
+                cancellationToken.ThrowIfCancellationRequested()
+                return Ok payloads
+        }
+
+    /// Validate all supplied metadata before issuing a read, retaining the finalized placement for each address.
     let private manifestPayloads
         (fileVersion: FileVersion)
         (manifest: FileManifest)
@@ -293,12 +384,11 @@ module internal NormalFileMaterialization =
             match! resolveContentBlockMetadata manifest blockAddresses correlationId cancellationToken with
             | Error metadataError -> return Error metadataError
             | Ok metadataRecords ->
-                let metadataByAddress = Dictionary<ContentBlockAddress, ContentBlockMetadata>()
+                let placements = Dictionary<ContentBlockAddress, ContentBlockStoragePlacement>()
                 let mutable metadataError = None
                 let mutable metadataIndex = 0
 
-                while metadataIndex < metadataRecords.Length
-                      && Option.isNone metadataError do
+                while metadataIndex < metadataRecords.Length && Option.isNone metadataError do
                     let metadata = metadataRecords[metadataIndex]
 
                     if isNull (box metadata) then
@@ -307,42 +397,24 @@ module internal NormalFileMaterialization =
                     else
                         match validateManifestBlockMetadata fileVersion manifest blocksByAddress metadata correlationId with
                         | Error validationError -> metadataError <- Some validationError
-                        | Ok _ -> metadataByAddress[metadata.ContentBlockAddress] <- metadata
+                        | Ok placement -> placements[metadata.ContentBlockAddress] <- placement
 
                     metadataIndex <- metadataIndex + 1
 
                 match metadataError with
                 | Some validationError -> return Error validationError
-                | None ->
-                    let payloads = ResizeArray<ManifestValidation.ManifestBlockPayload>()
-                    let mutable readError = None
-                    let mutable blockIndex = 0
+                | None when blockAddresses.Length = 1 && placements.ContainsKey blockAddresses[0] ->
+                    // A single distinct block still shares the limit, but needs no batch or drain.
+                    let address = blockAddresses[0]
+                    let placement = placements[address]
+                    do! readSlots.WaitAsync(cancellationToken)
 
-                    while blockIndex < blockAddresses.Length
-                          && Option.isNone readError do
-                        let address = blockAddresses[blockIndex]
-
-                        match metadataByAddress.TryGetValue address with
-                        | false, _ ->
-                            readError <-
-                                Some(
-                                    error
-                                        correlationId
-                                        $"Normal file download target '{fileVersion.RelativePath}' has no finalized StoragePool placement evidence for FileManifest block {address}."
-                                )
-                        | true, metadata ->
-                            match validateManifestBlockMetadata fileVersion manifest blocksByAddress metadata correlationId with
-                            | Error validationError -> readError <- Some validationError
-                            | Ok placement ->
-                                match! readContentBlockPayload placement address correlationId cancellationToken with
-                                | Ok payload -> payloads.Add(ManifestValidation.createBlockPayload address payload)
-                                | Error payloadError -> readError <- Some payloadError
-
-                        blockIndex <- blockIndex + 1
-
-                    match readError with
-                    | Some error -> return Error error
-                    | None -> return Ok(payloads.ToArray())
+                    match! readInSlot readContentBlockPayload placement address correlationId cancellationToken with
+                    | Error readError -> return Error readError
+                    | Ok bytes ->
+                        cancellationToken.ThrowIfCancellationRequested()
+                        return Ok [| ManifestValidation.createBlockPayload address bytes |]
+                | None -> return! readManifestBlocks fileVersion blockAddresses placements readContentBlockPayload correlationId cancellationToken
         }
 
     /// Implements materialize manifest bytes for the server request pipeline.
@@ -370,12 +442,18 @@ module internal NormalFileMaterialization =
             else
                 match validateManifestStoragePool fileVersion manifest correlationId with
                 | Error validationError -> return Error validationError
-                | Ok () ->
+                | Ok() ->
                     match! manifestPayloads fileVersion manifest resolveContentBlockMetadata readContentBlockPayload correlationId cancellationToken with
                     | Error readError -> return Error readError
                     | Ok payloads ->
                         match ManifestValidation.validate RabinChunking.SuiteName manifest payloads with
-                        | Ok bytes -> return validateExactFileBytes fileVersion bytes correlationId
+                        | Ok bytes ->
+                            let verified = validateExactFileBytes fileVersion bytes correlationId
+
+                            if Result.isOk verified then
+                                cancellationToken.ThrowIfCancellationRequested()
+
+                            return verified
                         | Error validationError ->
                             return
                                 Error(
@@ -398,7 +476,7 @@ module internal NormalFileMaterialization =
         task {
             match validateFileVersionShape fileVersion correlationId with
             | Error validationError -> return Error validationError
-            | Ok () ->
+            | Ok() ->
                 match fileVersion.ContentReference.ReferenceType with
                 | FileContentReferenceType.WholeFileContent ->
                     return! materializeWholeFileBytes fileVersion objectKey readWholeFileObjectPayload correlationId cancellationToken
@@ -444,13 +522,15 @@ module internal NormalFileMaterialization =
                     objectKey
                     correlationId
                     cancellationToken
-                with
+            with
             | Error materializationError -> return Error materializationError
             | Ok bytes ->
                 match fileVersion.ContentReference.ReferenceType with
                 | FileContentReferenceType.WholeFileContent -> return Ok()
                 | FileContentReferenceType.FileManifest ->
-                    return! writeWholeFileObjectPayload objectKey (storagePayload fileVersion bytes) correlationId cancellationToken
+                    let payload = storagePayload fileVersion bytes
+                    cancellationToken.ThrowIfCancellationRequested()
+                    return! writeWholeFileObjectPayload objectKey payload correlationId cancellationToken
                 | unsupported ->
                     return
                         Error(
@@ -469,8 +549,7 @@ module internal NormalFileMaterialization =
                     let! blobClient = getAzureBlobClient repositoryDto objectKey correlationId
                     let! download = blobClient.DownloadContentAsync(cancellationToken)
                     return Ok(download.Value.Content.ToArray())
-                with
-                | :? RequestFailedException as ex ->
+                with :? RequestFailedException as ex ->
                     return Error(error correlationId $"Normal file content object '{objectKey}' could not be read from object storage: {ex.Message}")
             | AWSS3 -> return Error(error correlationId "Normal file content materialization is not implemented for AWS S3 object storage.")
             | GoogleCloudStorage -> return Error(error correlationId "Normal file content materialization is not implemented for Google Cloud Storage.")
@@ -489,8 +568,7 @@ module internal NormalFileMaterialization =
                     let uploadOptions = BlobUploadOptions()
                     let! _ = blobClient.UploadAsync(payloadStream, uploadOptions, cancellationToken)
                     return Ok()
-                with
-                | :? RequestFailedException as ex ->
+                with :? RequestFailedException as ex ->
                     return Error(error correlationId $"Normal file content object '{objectKey}' could not be written to object storage: {ex.Message}")
             | AWSS3 -> return Error(error correlationId "Normal file content materialization is not implemented for AWS S3 object storage.")
             | GoogleCloudStorage -> return Error(error correlationId "Normal file content materialization is not implemented for Google Cloud Storage.")
@@ -498,35 +576,53 @@ module internal NormalFileMaterialization =
                 return Error(error correlationId "Normal file content materialization cannot use an unknown object storage provider.")
         }
 
-    /// Read from the finalized placement, leaving provider failures intact for the caller.
-    let private readPlacedBlock placement _ correlationId (cancellationToken: CancellationToken) =
-        task {
-            match! getAzureContentBlockClientForPlacement placement correlationId with
-            | Error error -> return Error error
-            | Ok blobClient ->
-                let! download = blobClient.DownloadContentAsync(cancellationToken)
-                return Ok(download.Value.Content.ToArray())
-        }
+    /// One reader per request. The dispatch loop calls it in order, before awaiting any downloads.
+    /// Share the in-flight container lookup so a cold cache cannot race multiple CreateIfNotExists calls.
+    let private readPlacedBlock () : ContentBlockPlacementPayloadReader =
+        let mutable current = None
+
+        fun placement _ correlationId cancellationToken ->
+            task {
+                let container =
+                    match current with
+                    | Some(previous, client) when sameContainer previous placement -> client
+                    | _ ->
+                        let shard: StoragePoolRouting.StorageShard =
+                            {
+                                StorageAccountName = placement.StorageAccountName
+                                StorageContainerName = placement.StorageContainerName
+                                ObjectKeyPrefix = String.Empty
+                            }
+
+                        let client = getCasContainerClient shard correlationId
+                        current <- Some(placement, client)
+                        client
+
+                match! container with
+                | Error error -> return Error error
+                | Ok client ->
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let blobClient = client.GetBlockBlobClient placement.ObjectKey
+                    let! download = blobClient.DownloadContentAsync(cancellationToken)
+                    return Ok(download.Value.Content.ToArray())
+            }
 
     /// Preserve the existing error response for single-file downloads.
-    let private azureContentBlockPlacementPayloadReader
-        (placement: ContentBlockStoragePlacement)
-        (contentBlockAddress: ContentBlockAddress)
-        correlationId
-        (cancellationToken: CancellationToken)
-        =
-        task {
-            try
-                return! readPlacedBlock placement contentBlockAddress correlationId cancellationToken
-            with
-            | :? RequestFailedException as ex ->
-                return
-                    Error(
-                        error
-                            correlationId
-                            $"Normal file ContentBlock payload '{contentBlockAddress}' could not be read from stored CAS placement: {ex.Message}"
-                    )
-        }
+    let private azureContentBlockPlacementPayloadReader () : ContentBlockPlacementPayloadReader =
+        let read = readPlacedBlock ()
+
+        fun placement contentBlockAddress correlationId cancellationToken ->
+            task {
+                try
+                    return! read placement contentBlockAddress correlationId cancellationToken
+                with :? RequestFailedException as ex ->
+                    return
+                        Error(
+                            error
+                                correlationId
+                                $"Normal file ContentBlock payload '{contentBlockAddress}' could not be read from stored CAS placement: {ex.Message}"
+                        )
+            }
 
     /// Implements finalized manifest metadata resolver for the server request pipeline.
     let private finalizedManifestMetadataResolver
@@ -580,14 +676,14 @@ module internal NormalFileMaterialization =
                     task {
                         try
                             return! read placement address correlation token
-                        with
-                        | :? RequestFailedException as ex when ex.Status = 404 && ex.ErrorCode = "BlobNotFound" -> return raise (missingZipSource ())
+                        with :? RequestFailedException as ex when ex.Status = 404 && ex.ErrorCode = "BlobNotFound" ->
+                            return raise (missingZipSource ())
                     }
 
                 let unverifiable () = IOException("Cannot build the directory ZIP because source content could not be verified.")
 
                 match validateFileVersionShape file correlationId, file.ContentReference.ReferenceType, file.ContentReference.Manifest with
-                | Ok (), FileContentReferenceType.FileManifest, Some manifest ->
+                | Ok(), FileContentReferenceType.FileManifest, Some manifest ->
                     match! materializeManifestBytes file manifest resolve readBlock correlationId CancellationToken.None with
                     | Ok bytes -> return Some(new MemoryStream(storagePayload file bytes, writable = false) :> Stream)
                     | Error _ -> return raise (unverifiable ())
@@ -597,7 +693,7 @@ module internal NormalFileMaterialization =
     /// Resolve the same Repository, path and manifest scope as the single-file download.
     let openZipSource repository openWhole correlationId (file: FileVersion) =
         let resolve = finalizedManifestMetadataResolver repository file.RelativePath
-        openZipSourceWithReaders openWhole resolve readPlacedBlock correlationId file
+        openZipSourceWithReaders openWhole resolve (readPlacedBlock ()) correlationId file
 
     /// Implements materialize for download for the server request pipeline.
     let materializeForDownload (repositoryDto: RepositoryDto) (authorizedScope: string) (fileVersion: FileVersion) objectKey correlationId cancellationToken =
@@ -609,7 +705,7 @@ module internal NormalFileMaterialization =
             (azureObjectPayloadReader repositoryDto)
             (azureObjectPayloadWriter repositoryDto)
             metadataResolver
-            azureContentBlockPlacementPayloadReader
+            (azureContentBlockPlacementPayloadReader ())
             fileVersion
             objectKey
             correlationId
@@ -624,7 +720,7 @@ module internal NormalFileMaterialization =
         materializeBytesWithReaders
             (azureObjectPayloadReader repositoryDto)
             metadataResolver
-            azureContentBlockPlacementPayloadReader
+            (azureContentBlockPlacementPayloadReader ())
             fileVersion
             $"synchronized/{fileVersion.Blake3Hash}"
             correlationId

@@ -65,7 +65,6 @@ module Orleans =
                             | StateName.Organization -> StateName.Organization
                             | StateName.Owner -> StateName.Owner
                             | StateName.PersonalAccessToken -> grainId.Key.ToString()
-                            | StateName.Policy -> repositoryId ()
                             | StateName.PromotionSet -> repositoryId ()
                             | StateName.PromotionQueue -> repositoryId ()
                             | StateName.RepositoryContentCounter -> firstGrainKeySegment ()

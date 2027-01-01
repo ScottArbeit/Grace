@@ -28,6 +28,7 @@ module Synthetic =
     let v1 = tag "v1" 1L
     let v2 = tag "v2" 2L
     let previousV1 = tag "V1" 0L
+    let currentTag = { (tag "current" (-1L)) with DirectoryId = rootId }
     let mutable jsonOutput = false
     let mutable watchRunning = true
     let recordedRootId = Guid.NewGuid()
@@ -65,6 +66,7 @@ module Synthetic =
         match request with
         | _ when rejectDiff -> Task.FromResult(Error(GraceError.Create "comparison rejected" "selectors"))
         | ById(left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
+        | BySha(left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
         | _ ->
             let diff =
                 { DiffDto.Default with
@@ -98,7 +100,7 @@ module Branch =
         tagRequests.Add((p.TagName, p.MaxCount))
 
         let tags =
-            [| v2; v1; previousV1 |]
+            [| v2; v1; previousV1; currentTag |]
             |> Array.filter (fun tag ->
                 isNull p.TagName
                 || String.Equals(tag.ReferenceText, p.TagName, StringComparison.OrdinalIgnoreCase))
@@ -143,9 +145,9 @@ module Branch =
 /// Record synthetic DirectoryVersion uploads.
 module DirectoryVersion =
     /// Accept the rebuilt root in memory.
-    let SaveDirectoryVersions _ : Task<GraceResult<unit>> =
+    let SaveDirectoryVersions _ : Task<GraceResult<string>> =
         requests.Add UploadDirectories
-        Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+        Task.FromResult(Ok(GraceReturnValue.Create "saved" "selectors"))
 
 namespace Grace.Shared.Client
 
@@ -235,39 +237,43 @@ module Services =
     /// Rebuild only the root containing the edit.
     let getNewGraceStatusAndDirectoryVersions status changed =
         if changed then
-            Task.FromResult({ status with RootDirectoryId = rootId }, List [ DirectoryVersion(DirectoryVersionId = rootId) ])
+            Task.FromResult({ status with RootDirectoryId = rootId }, List [ LocalDirectoryVersion(DirectoryVersionId = rootId) ])
         else
-            Task.FromResult(status, List<DirectoryVersion>())
+            Task.FromResult(status, List<LocalDirectoryVersion>())
 
     /// Record only uploads with a payload.
-    let uploadFilesToObjectStorage (parameters: Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters) : Task<GraceResult<unit>> =
+    let uploadFilesToObjectStorage (parameters: Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters) : Task<GraceResult<FileVersion array>> =
         if parameters.FileVersions.Length > 0 then
             requests.Add UploadFiles
 
-        Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+        Task.FromResult(Ok(GraceReturnValue.Create parameters.FileVersions "selectors"))
 
     /// Prepare the in-memory batch.
     let directoryWriteParameters _ _ = SaveDirectoryVersionsParameters()
     /// The stand-in needs no previously uploaded files.
-    let getSavedDirectoryVersionsForSave _ _ _ _ : Task<GraceResult<unit>> = Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+    let getSavedDirectoryVersionsForSave _ _ _ _ : Task<Result<DirectoryVersion array, GraceError>> = Task.FromResult(Ok Array.empty)
     /// The selector stand-in stores only root identities.
     let retainSavedReferences _ _ = ()
+
     /// Preserve the rebuilt root.
-    let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ versions = versions
+    let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ (versions: List<LocalDirectoryVersion>) =
+        versions.ConvertAll(fun version -> version.ToDirectoryVersion)
+
     /// The test compares roots by ID.
     let syncGraceStatusRootDirectoryHash status = status
     /// Pass the actual selected root to the Save.
-    let getRootDirectoryVersion (status: GraceStatus) = status.RootDirectoryId
+    let getRootDirectoryVersion (status: GraceStatus) = LocalDirectoryVersion(DirectoryVersionId = status.RootDirectoryId)
 
     /// Make a successful Save immediately visible to the next lookup.
-    let createSaveReference id _ _ : Task<GraceResult<unit>> =
+    let createSaveReference (root: LocalDirectoryVersion) _ _ : Task<GraceResult<string>> =
+        let id = root.DirectoryVersionId
         requests.Add(CreateSave id)
 
         if rejectSave then
             Task.FromResult(Error(GraceError.Create "Save refused" "selectors"))
         else
             latestSave <- Some id
-            Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+            Task.FromResult(Ok(GraceReturnValue.Create "saved" "selectors"))
 
     /// A second scan now sees the same working files and recorded root.
     let applyGraceStatusIncremental (status: GraceStatus) _ _ =
@@ -275,8 +281,17 @@ module Services =
         editPending <- Some false
         Task.FromResult()
 
-/// Limit the test to valid selectors in Normal or JSON output.
+/// Supply the global options used by the linked Diff handlers without loading the CLI.
 module Common =
+    let private output = new Option<string>("--output", Recursive = true)
+    let private select = new Option<string>("--select", Recursive = true)
+
+    /// Register the two options normally inherited from the root command.
+    let addOutputOptions (command: Command) =
+        command.Options.Add output
+        command.Options.Add select
+        command
+
     /// Register each option on its subcommand.
     let addOption (option: Option) (command: Command) =
         command.Options.Add option
@@ -299,10 +314,14 @@ module Common =
 
     /// Omit verbose diagnostics.
     let verbose _ = false
-    /// Select JSON independently of the real CLI configuration.
-    let json _ = jsonOutput
-    /// Only Normal output uses the human-readable diff.
-    let hasOutput _ = not jsonOutput
+    /// A projection requests JSON independently of the explicit output mode.
+    let json (parsed: ParseResult) = jsonOutput || not (isNull (parsed.GetResult select))
+    /// Minimal prints the comparison without progress.
+    let minimal (parsed: ParseResult) = parsed.GetValue(output) = "Minimal"
+    /// Silent reports only the exit code.
+    let silent (parsed: ParseResult) = parsed.GetValue(output) = "Silent"
+    /// Only Normal uses the visible progress display in these tests.
+    let hasOutput parsed = not (jsonOutput || minimal parsed || silent parsed)
     /// No verbose parse report is expected.
     let printParseResult _ = failwith "Unexpected verbose output."
     /// These comparisons need no wall clock.
@@ -319,15 +338,15 @@ module Common =
     let logToAnsiConsole _ (message: string) = AnsiConsole.WriteLine message
 
     /// Record the envelope handed to the JSON renderer without loading the CLI.
-    let renderOutput _ (result: GraceResult<'T>) =
+    let renderOutput parsed (result: GraceResult<'T>) =
         match result with
         | Ok value ->
-            if not jsonOutput then
+            if not (json parsed) then
                 failwith "Unexpected structured output."
 
             AnsiConsole.WriteLine(Grace.Shared.Utilities.serialize value)
             0
-        | Error error when not jsonOutput ->
+        | Error error when not (json parsed) ->
             AnsiConsole.WriteLine error.Error
             -1
         | Error error ->

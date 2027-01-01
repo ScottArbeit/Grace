@@ -7,7 +7,6 @@ open FSharp.Control
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
-open Grace.Server.DerivedComputation
 open Grace.Server.Security
 open Grace.Shared
 open Grace.Shared.Authorization
@@ -1217,6 +1216,13 @@ module Notification =
                     return ()
             }
 
+        /// Prepare only consecutive Saves. GetDiff computes Commit and Checkpoint comparisons on first request.
+        let internal prepareSaveDiff (compareVersions: DirectoryVersionId -> DirectoryVersionId -> Task<unit>) (saves: ReferenceDto array) =
+            if saves.Length = 2 then
+                compareVersions saves[0].DirectoryId saves[1].DirectoryId
+            else
+                Task.FromResult(())
+
         /// An Apply can give every step the same timestamp. Only this Promotion's BasedOn link identifies its predecessor.
         /// The initial Promotion and Assign have no BasedOn link, even when Assign follows another Promotion.
         /// Skip preparation for both. GetDiff computes the requested comparison on first access.
@@ -1290,7 +1296,45 @@ module Notification =
                     )
             }
 
-        /// Implements trigger queued promotion set recompute for the server request pipeline.
+        /// Handles one queued PromotionSet after its receiving Branch advances, and reports whether the set is still waiting to
+        /// be applied. Recompute only removes an already applied set from the queue. A missing or deleted set gets nothing. A
+        /// set that can't be read isn't known to be waiting, so it doesn't stop the sets behind it.
+        let private recomputeQueuedPromotionSet repositoryId promotionSetId reason (correlationId: CorrelationId) =
+            task {
+                try
+                    let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
+                    // Get waits for an Apply that is still running, so the outcome includes it.
+                    let! promotionSet = promotionSetActorProxy.Get correlationId
+                    // An old notification may have replaced the Succeeded status. The outcome comes from the Applied event.
+                    let! outcome = promotionSetActorProxy.GetOutcome correlationId
+
+                    let isApplied = outcome |> Option.exists (fun value -> value.AppliedReferenceId.IsSome)
+
+                    let isPresent =
+                        promotionSet.PromotionSetId <> PromotionSetId.Empty
+                        && promotionSet.DeletedAt.IsNone
+
+                    if isPresent || isApplied then
+                        do! triggerPromotionSetRecompute repositoryId promotionSetId reason correlationId
+
+                    return isPresent && outcome.IsSome && not isApplied
+                with ex ->
+                    log.LogError(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while reading queued PromotionSetId {PromotionSetId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        correlationId,
+                        promotionSetId
+                    )
+
+                    return false
+            }
+
+        /// Recomputes the first waiting PromotionSet after its receiving Branch advances, and removes applied sets that are
+        /// still queued ahead of it. A blocked set counts as waiting. The sets behind it stay out of date until a later
+        /// advance finds them first or Apply recomputes them. The whole queue is still read, but the recompute and storage
+        /// work of one advance stays the same however many sets are waiting.
         let triggerQueuedPromotionSetRecompute (repositoryId: RepositoryId) (targetBranchId: BranchId) (reason: string) (correlationId: CorrelationId) =
             task {
                 try
@@ -1304,9 +1348,11 @@ module Notification =
                         let queuedPromotionSetIds = queue.PromotionSetIds |> Seq.distinct |> Seq.toArray
 
                         let mutable index = 0
+                        let mutable foundWaiting = false
 
-                        while index < queuedPromotionSetIds.Length do
-                            do! triggerPromotionSetRecompute repositoryId queuedPromotionSetIds[index] reason correlationId
+                        while not foundWaiting && index < queuedPromotionSetIds.Length do
+                            let! isWaiting = recomputeQueuedPromotionSet repositoryId queuedPromotionSetIds[index] reason correlationId
+                            foundWaiting <- isWaiting
                             index <- index + 1
                 with ex ->
                     log.LogError(
@@ -1589,7 +1635,6 @@ module Notification =
                 | OwnerEvent _
                 | ReferenceEvent _
                 | RepositoryEvent _
-                | PolicyEvent _
                 | ApprovalRequestEvent _
                 | LibraryContentAvailableEvent _ -> NotPubliclyProjected
 
@@ -1602,7 +1647,6 @@ module Notification =
             | OwnerEvent event -> Some event.Metadata
             | ReferenceEvent event -> Some event.Metadata
             | RepositoryEvent event -> Some event.Metadata
-            | PolicyEvent event -> Some event.Metadata
             | QueueEvent event -> Some event.Metadata
             | PromotionSetEvent event -> Some event.Metadata
             | ReviewEvent event -> Some event.Metadata
@@ -1725,7 +1769,57 @@ module Notification =
                 | _ -> return None
             }
 
-        /// Implements emit validation requested events for the server request pipeline.
+        /// Request work for matching rules. Only a caller reporting the outcome can satisfy a required validation.
+        let internal requestValidations
+            (read: RepositoryId -> (ValidationSetDto -> bool) -> CorrelationId -> Task<ValidationSetDto list>)
+            (emit: AutomationEventEnvelope -> Task<unit>)
+            (sourceEnvelope: AutomationEventEnvelope)
+            (repositoryId, branchId: BranchId, branchName, promotionSetId: PromotionSetId option, stepsComputationAttempt: int option)
+            =
+            task {
+                let correlationId = sourceEnvelope.CorrelationId
+
+                /// Select rules matching both the event and the Branch before retaining a set.
+                let eligible (validationSet: ValidationSetDto) =
+                    validationSet.Rules
+                    |> List.exists (fun rule ->
+                        rule.EventTypes |> List.contains sourceEnvelope.EventType
+                        && matchesBranchGlob branchName rule.BranchNameGlob)
+
+                let! matchingValidationSets = read repositoryId eligible correlationId
+
+                for validationSet in matchingValidationSets do
+                    for validation in validationSet.Validations do
+                        match validation.ExecutionMode with
+                        | ValidationExecutionMode.AsyncCallback ->
+                            let payload =
+                                {|
+                                    validationSetId = validationSet.ValidationSetId
+                                    promotionSetId = promotionSetId
+                                    stepsComputationAttempt = stepsComputationAttempt
+                                    targetBranchId = branchId
+                                    targetBranchName = branchName
+                                    validationName = validation.Name
+                                    validationVersion = validation.Version
+                                    sourceEventType = sourceEnvelope.EventType
+                                |}
+
+                            let validationRequestedEnvelope =
+                                AutomationEventEnvelope.Create
+                                    AutomationEventType.ValidationRequested
+                                    (getCurrentInstant ())
+                                    correlationId
+                                    validationSet.OwnerId
+                                    validationSet.OrganizationId
+                                    validationSet.RepositoryId
+                                    $"{validationSet.ValidationSetId}"
+                                    (serialize payload)
+
+                            do! emit validationRequestedEnvelope
+
+            }
+
+        /// Resolve the Branch before requesting its validations.
         let private emitValidationRequestedEvents
             (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
             (sourceEnvelope: AutomationEventEnvelope)
@@ -1738,84 +1832,7 @@ module Notification =
 
                 match context with
                 | None -> ()
-                | Some(repositoryId, branchId, branchName, promotionSetId, stepsComputationAttempt) ->
-                    /// Select rules matching both the event and the Branch before retaining a set.
-                    let eligible (validationSet: ValidationSetDto) =
-                        validationSet.Rules
-                        |> List.exists (fun rule ->
-                            rule.EventTypes |> List.contains sourceEnvelope.EventType
-                            && matchesBranchGlob branchName rule.BranchNameGlob)
-
-                    let! matchingValidationSets = getValidationSets repositoryId eligible correlationId
-
-                    for validationSet in matchingValidationSets do
-                        for validation in validationSet.Validations do
-                            match validation.ExecutionMode with
-                            | ValidationExecutionMode.AsyncCallback ->
-                                let payload =
-                                    {|
-                                        validationSetId = validationSet.ValidationSetId
-                                        promotionSetId = promotionSetId
-                                        stepsComputationAttempt = stepsComputationAttempt
-                                        targetBranchId = branchId
-                                        targetBranchName = branchName
-                                        validationName = validation.Name
-                                        validationVersion = validation.Version
-                                        sourceEventType = sourceEnvelope.EventType
-                                    |}
-
-                                let validationRequestedEnvelope =
-                                    AutomationEventEnvelope.Create
-                                        AutomationEventType.ValidationRequested
-                                        (getCurrentInstant ())
-                                        correlationId
-                                        validationSet.OwnerId
-                                        validationSet.OrganizationId
-                                        validationSet.RepositoryId
-                                        $"{validationSet.ValidationSetId}"
-                                        (serialize payload)
-
-                                do! emitAutomationEvent hubContext validationRequestedEnvelope
-                            | ValidationExecutionMode.Synchronous ->
-                                let validationResultId = Guid.NewGuid()
-                                let validationResultActorProxy = ValidationResult.CreateActorProxy validationResultId repositoryId correlationId
-                                let metadata = EventMetadata.New correlationId GraceSystemUser
-                                metadata.Properties[nameof RepositoryId] <- $"{repositoryId}"
-                                metadata.Properties["ActorId"] <- $"{validationResultId}"
-
-                                let validationResultDto =
-                                    { ValidationResultDto.Default with
-                                        ValidationResultId = validationResultId
-                                        OwnerId = validationSet.OwnerId
-                                        OrganizationId = validationSet.OrganizationId
-                                        RepositoryId = repositoryId
-                                        ValidationSetId = Some validationSet.ValidationSetId
-                                        PromotionSetId = promotionSetId
-                                        StepsComputationAttempt = stepsComputationAttempt
-                                        ValidationName = validation.Name
-                                        ValidationVersion = validation.Version
-                                        Output =
-                                            {
-                                                Status = ValidationStatus.Pass
-                                                Summary = $"Synchronous validation '{validation.Name}' recorded automatically from {sourceEnvelope.EventType}."
-                                                ArtifactIds = []
-                                            }
-                                        OnBehalfOf = [ UserId GraceSystemUser ]
-                                        CreatedAt = getCurrentInstant ()
-                                    }
-
-                                match! validationResultActorProxy.Handle (ValidationResultCommand.Record validationResultDto) metadata with
-                                | Ok _ -> ()
-                                | Error graceError ->
-                                    log.LogWarning(
-                                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed recording synchronous validation result for ValidationSetId {ValidationSetId}. Error: {GraceError}",
-                                        getCurrentInstantExtended (),
-                                        getMachineName,
-                                        correlationId,
-                                        validationSet.ValidationSetId,
-                                        graceError
-                                    )
-
+                | Some branch -> do! requestValidations getValidationSets (emitAutomationEvent hubContext) sourceEnvelope branch
             }
 
         /// Reads a property the Branch recorded on one of its events.
@@ -2349,29 +2366,9 @@ module Notification =
                         | ReferenceType.Save ->
                             let! branchDto = getBranchDto branchId repositoryId correlationId
 
-                            // Create the diff between the new save and the previous save.
                             let! latestTwoSaves = getSaves branchDto.RepositoryId branchId 2 correlationId
 
-                            if latestTwoSaves.Length = 2 then
-                                do! diffTwoDirectoryVersions latestTwoSaves[0].DirectoryId latestTwoSaves[1].DirectoryId branchDto.RepositoryId correlationId
-
-                            // Create the diff between the new save and the most recent commit.
-                            let mutable latestCommit = Reference.ReferenceDto.Default
-
-                            match! getLatestCommit branchDto.RepositoryId branchDto.BranchId with
-                            | Some latest ->
-                                latestCommit <- latest
-
-                                do! diffTwoDirectoryVersions latestCommit.DirectoryId directoryId branchDto.RepositoryId correlationId
-                            | None -> ()
-
-                            // Create the diff between the new save and the most recent checkpoint,
-                            //   if the checkpoint is newer than the most recent commit.
-                            match! getLatestCheckpoint branchDto.RepositoryId branchDto.BranchId with
-                            | Some latestCheckpoint ->
-                                if latestCheckpoint.CreatedAt > latestCommit.CreatedAt then
-                                    do! diffTwoDirectoryVersions latestCheckpoint.DirectoryId directoryId branchDto.RepositoryId correlationId
-                            | None -> ()
+                            do! prepareSaveDiff (fun first second -> diffTwoDirectoryVersions first second branchDto.RepositoryId correlationId) latestTwoSaves
 
                             do! emitCurrentBranchReference branchDto
 
@@ -2398,17 +2395,6 @@ module Notification =
 
                     logToConsole
                         $"Received RepositoryEvent: {getDiscriminatedUnionFullName repositoryEvent.Event} {Environment.NewLine}{repositoryEvent.Metadata}"
-                | PolicyEvent policyEvent ->
-                    let correlationId = policyEvent.Metadata.CorrelationId
-
-                    log.LogInformation(
-                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Received PolicyEvent notification.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        correlationId
-                    )
-
-                    do! DerivedComputation.handlePolicyEvent policyEvent
                 | WorkItemEvent workItemEvent ->
                     let correlationId = workItemEvent.Metadata.CorrelationId
 
@@ -2517,6 +2503,7 @@ module Notification =
 
                     let! _ =
                         WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                            (serviceProvider.GetRequiredService<WebhookDispatch.RetryTopicConnection>().Retries)
                             log
                             configuration
                             hostEnvironment

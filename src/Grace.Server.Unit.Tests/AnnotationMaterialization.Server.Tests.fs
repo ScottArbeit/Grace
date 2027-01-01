@@ -1,6 +1,8 @@
 namespace Grace.Server.Tests
 
 open Grace.Server
+open Grace.Shared.AnnotationLineCore
+open Grace.Types.Annotation
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.ContentBlockMetadata
@@ -134,9 +136,7 @@ type AnnotationMaterializationServerTests() =
                 FileContentHash(ContentAddress.computeBlake3Hex bytes),
                 int64 bytes.Length,
                 storagePoolId,
-                [
-                    ContentBlock.Create(block.Address, 0L, int64 bytes.Length)
-                ]
+                [ ContentBlock.Create(block.Address, 0L, int64 bytes.Length) ]
             )
 
         { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
@@ -171,6 +171,48 @@ type AnnotationMaterializationServerTests() =
     let materializeManifest metadata objects readPlacements fileVersion =
         materializeWithReaders failingWholeFileReader (metadataResolverFrom metadata) (contentBlockReaderFrom objects readPlacements) fileVersion
 
+    /// Build a valid manifest with the supplied encoder, including repeated addresses.
+    let blockFileUsing (encode: byte array -> ContentBlockFormat.EncodedContentBlock) (parts: byte array list) =
+        let bytes = Array.concat parts
+        let payloads = Dictionary<ContentBlockAddress, byte array>()
+        let mutable offset = 0L
+
+        let blocks =
+            parts
+            |> List.map (fun part ->
+                let encoded = encode part
+                payloads[encoded.Address] <- encoded.Payload
+                let block = ContentBlock.Create(encoded.Address, offset, part.LongLength)
+                offset <- offset + part.LongLength
+                block)
+
+        let manifest =
+            FileManifest.Create(
+                ManifestAddress "",
+                RabinChunking.SuiteName,
+                FileContentHash(ContentAddress.computeBlake3Hex bytes),
+                bytes.LongLength,
+                StoragePoolId "pool-annotation",
+                blocks
+            )
+
+        let file = fileVersion "/src/File.fs" false bytes
+        file.ContentReference <- FileContentReference.FileManifest { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
+        file, bytes, payloads
+
+    /// Encode a single chunk in each block.
+    let blockFile parts = blockFileUsing encodeBlock parts
+
+    /// Share the request state used by AnnotationPathReader with fabricated storage.
+    let loadVersion request scope resolve read file =
+        AnnotationMaterialization.materializeWithPayloads request scope failingWholeFileReader resolve read file correlationId CancellationToken.None
+        |> fun pending -> pending.GetAwaiter().GetResult()
+
+    /// Supply current placement evidence for the requested block of this manifest.
+    let resolveBlock (manifest: FileManifest) address =
+        let block = manifest.Blocks |> Seq.find (fun block -> block.Address = address)
+        metadataFor manifest.StoragePoolId block (placementFor manifest.StoragePoolId address)
+
     /// Verifies that whole File Content Materializes Exact Utf8 Text.
     [<Test>]
     member _.WholeFileContentMaterializesExactUtf8Text() =
@@ -180,9 +222,7 @@ type AnnotationMaterializationServerTests() =
         let objects = Dictionary<string, byte array>()
         objects[objectKey] <- bytes
 
-        let result =
-            materializeWholeFile (wholeFileReaderFrom objects) target
-            |> expectOk
+        let result = materializeWholeFile (wholeFileReaderFrom objects) target |> expectOk
 
         Assert.That(result.Text, Is.EqualTo("line one\nline two\n"))
         Assert.That(result.Bytes = bytes, Is.True)
@@ -196,9 +236,7 @@ type AnnotationMaterializationServerTests() =
         let objects = Dictionary<string, byte array>()
         objects[objectKey] <- gzipBytes bytes
 
-        let result =
-            materializeWholeFile (wholeFileReaderFrom objects) target
-            |> expectOk
+        let result = materializeWholeFile (wholeFileReaderFrom objects) target |> expectOk
 
         Assert.That(result.Text, Is.EqualTo("gzip line one\ngzip line two\n"))
         Assert.That(result.Bytes = bytes, Is.True)
@@ -220,9 +258,7 @@ type AnnotationMaterializationServerTests() =
         objects[otherPlacement.ObjectKey] <- textBytes "same address in another pool must not be read"
         let readPlacements = ResizeArray<ContentBlockAddress * ContentBlockStoragePlacement>()
 
-        let result =
-            materializeManifest metadata objects readPlacements target
-            |> expectOk
+        let result = materializeManifest metadata objects readPlacements target |> expectOk
 
         Assert.That(result.Text, Is.EqualTo("manifest line one\nmanifest line two\n"))
         Assert.That(result.Bytes = bytes, Is.True)
@@ -367,8 +403,7 @@ type AnnotationMaterializationServerTests() =
         let target = fileVersion "/src/Binary.dat" true bytes
         let reader _ _ _ = task { return Error(GraceError.Create "reader should not be called" correlationId) }
 
-        materializeWholeFile reader target
-        |> expectErrorContains "is binary"
+        materializeWholeFile reader target |> expectErrorContains "is binary"
 
     /// Verifies that undecodable Utf8 Target Is Rejected.
     [<Test>]
@@ -391,13 +426,11 @@ type AnnotationMaterializationServerTests() =
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 String.Empty
                 false
-                (AnnotationMaterialization.MaxMaterializedTextBytes
-                 + 1L)
+                (AnnotationMaterialization.MaxMaterializedTextBytes + 1L)
 
         let reader _ _ _ = task { return Error(GraceError.Create "reader should not be called" correlationId) }
 
-        materializeWholeFile reader target
-        |> expectErrorContains "too large"
+        materializeWholeFile reader target |> expectErrorContains "too large"
 
     /// Verifies that missing Or Unreadable Content Is Returned As Materialization Error.
     [<Test>]
@@ -425,3 +458,417 @@ type AnnotationMaterializationServerTests() =
 
         materializeManifest metadata objects readPlacements target
         |> expectErrorContains "Invalid manifest reconstruction"
+
+    /// Compare independent materializations with one request. Run each case alone for test host memory context, including input construction.
+    [<TestCase("shared", false)>]
+    [<TestCase("shared", true)>]
+    [<TestCase("distinct", false)>]
+    [<TestCase("distinct", true)>]
+    [<TestCase("alternating", false)>]
+    [<TestCase("alternating", true)>]
+    [<NonParallelizable>]
+    member _.ManifestHistoryReadsAndReconstructsEachVersion(workload: string, reuse: bool) =
+        let request = AnnotationMaterialization.RequestPayloads()
+        let mutable peak = 0L
+        let mutable resolutions = 0
+        let mutable reads = 0
+        let mutable transferred = 0L
+        let distinct = HashSet<ContentBlockAddress>()
+        let mutable expectedBytes = 0L
+        let elapsed = System.Diagnostics.Stopwatch()
+        let versions = if workload = "alternating" then 3 else 10
+        let size = if workload = "alternating" then 2 * 1024 * 1024 else 16384
+
+        for version in 0 .. versions - 1 do
+            let group =
+                match workload with
+                | "shared" -> 0
+                | "alternating" -> version % 2
+                | _ -> version
+
+            let file, bytes, payloads =
+                blockFile
+                    [
+                        for i in 0..3 -> Array.create size (byte (if i = 3 then 97 + version else 33 + group * 3 + i))
+                    ]
+
+            expectedBytes <-
+                expectedBytes
+                + (if reuse && workload = "shared" && version > 0 then
+                       (Seq.head payloads.Values).LongLength
+                   else
+                       payloads.Values |> Seq.sumBy (fun payload -> payload.LongLength))
+
+            let resolve manifest address _ _ =
+                resolutions <- resolutions + 1
+                Task.FromResult(Ok(resolveBlock manifest address))
+
+            let read placement address _ _ =
+                reads <- reads + 1
+                Assert.That(placementFor (StoragePoolId "pool-annotation") address = placement, Is.True)
+                distinct.Add address |> ignore
+                transferred <- transferred + payloads[address].LongLength
+                Task.FromResult(Ok payloads[address])
+
+            elapsed.Start()
+            let state = if reuse then request else AnnotationMaterialization.RequestPayloads()
+            let content = loadVersion state "/src/File.fs" resolve read file |> expectOk
+            peak <- max peak request.RetainedBytes
+            elapsed.Stop()
+            Assert.That(content.Bytes = bytes, Is.True)
+            Assert.That(content.Text, Is.EqualTo(Encoding.UTF8.GetString bytes))
+
+        use testHost = System.Diagnostics.Process.GetCurrentProcess()
+
+        TestContext.Out.WriteLine(
+            $"{workload} reuse={reuse} retainedPeak={peak} files={versions} metadata={resolutions} reads={reads} bytes={transferred} elapsedMs={elapsed.Elapsed.TotalMilliseconds} testHostLifetimePeakBytes={testHost.PeakWorkingSet64}"
+        )
+
+        let expectedDistinct =
+            match workload with
+            | "shared" -> 13
+            | "alternating" -> 9
+            | _ -> 40
+
+        Assert.That(distinct.Count, Is.EqualTo(expectedDistinct))
+        Assert.That(resolutions, Is.EqualTo(versions * 4))
+        Assert.That(reads, Is.EqualTo(if reuse && workload = "shared" then 13 else versions * 4))
+        Assert.That(peak, Is.LessThanOrEqualTo(11L * 1024L * 1024L))
+
+        if reuse then
+            Assert.That(peak, Is.EqualTo(expectedBytes / (if workload = "shared" then 13L else int64 versions * 4L) * 4L))
+
+        Assert.That(transferred, Is.EqualTo(expectedBytes))
+
+    /// Repeated blocks contribute bytes at each offset. Stop at the first failed read before resolving later blocks.
+    [<Test>]
+    member _.ManifestReadsDistinctBlocksInOrderAndRetriesAfterFailure() =
+        let first = textBytes "first\n"
+        let second = textBytes "second\n"
+        let last = textBytes "last\n"
+        let file, bytes, payloads = blockFile [ first; second; first; last ]
+        let addresses = [ first; second; last ] |> List.map (fun part -> (encodeBlock part).Address)
+        let calls = ResizeArray<string * ContentBlockAddress>()
+
+        let expected =
+            addresses
+            |> List.collect (fun address -> [ ("resolve", address); ("read", address) ])
+
+        let resolve manifest address _ _ =
+            calls.Add("resolve", address)
+            Task.FromResult(Ok(resolveBlock manifest address))
+
+        let read _ address _ _ =
+            calls.Add("read", address)
+
+            if address = addresses[1] then
+                Task.FromResult(Error(GraceError.Create "second unavailable" correlationId))
+            else
+                Task.FromResult(Ok payloads[address])
+
+        materializeWithReaders failingWholeFileReader resolve read file
+        |> expectErrorContains "second unavailable"
+
+        Assert.That(List.ofSeq calls = expected[..3], Is.True)
+        calls.Clear()
+
+        let content =
+            materializeWithReaders
+                failingWholeFileReader
+                resolve
+                (fun _ address _ _ ->
+                    calls.Add("read", address)
+                    Task.FromResult(Ok payloads[address]))
+                file
+            |> expectOk
+
+        Assert.That(List.ofSeq calls = expected, Is.True)
+        Assert.That(content.Bytes = bytes, Is.True)
+
+    /// A legal 10 MiB file can exceed the retention limit once chunk records are counted.
+    [<Test; NonParallelizable>]
+    member _.EncodedBytesLimitRetentionEvenWhenTheFileFits() =
+        let tiny = Array.create 25000 65uy
+        let large = Array.create (10 * 1024 * 1024 - tiny.Length) 66uy
+
+        let encode part =
+            if obj.ReferenceEquals(part, tiny) then
+                match
+                    ContentBlockFormat.encode (
+                        tiny
+                        |> Seq.mapi (fun i value -> ContentBlockFormat.createChunk (int64 i) [| value |])
+                    )
+                with
+                | Ok block -> block
+                | Error error -> failwithf "%A" error
+            else
+                encodeBlock part
+
+        let file, bytes, payloads = blockFileUsing encode [ large; tiny ]
+        let request = AnnotationMaterialization.RequestPayloads()
+        let resolve manifest address _ _ = Task.FromResult(Ok(resolveBlock manifest address))
+        let mutable reads = 0
+
+        let read _ address _ _ =
+            reads <- reads + 1
+            Task.FromResult(Ok payloads[address])
+
+        for _ in 1..2 do
+            let content = loadVersion request "path" resolve read file |> expectOk
+            Assert.That(content.Bytes = bytes, Is.True)
+            Assert.That(request.RetainedBytes, Is.LessThanOrEqualTo(11L * 1024L * 1024L))
+
+        Assert.That(reads, Is.EqualTo 3)
+
+    /// No version evidence means a fresh read even if both placements omit the ETag.
+    [<Test>]
+    member _.UnversionedPlacementsAreNeverReused() =
+        let request = AnnotationMaterialization.RequestPayloads()
+        let file, _, payloads = blockFile [ textBytes "no etag" ]
+
+        let resolve manifest address _ _ =
+            let m = resolveBlock manifest address
+            Task.FromResult(Ok { m with StoragePlacement = { m.StoragePlacement with ETag = None } })
+
+        loadVersion request "path" resolve (fun _ address _ _ -> Task.FromResult(Ok payloads[address])) file
+        |> expectOk
+        |> ignore
+
+        loadVersion request "path" resolve (fun _ _ _ _ -> Task.FromResult(Error(GraceError.Create "missing" correlationId))) file
+        |> expectErrorContains "missing"
+
+    /// Only an identical versioned placement with current evidence can avoid a failing read.
+    [<Test>]
+    member _.ReuseRequiresCurrentEvidenceAndExactPlacement() =
+        let request = AnnotationMaterialization.RequestPayloads()
+        let common = textBytes "shared\n"
+        let shared = (encodeBlock common).Address
+        let first, _, initial = blockFile [ common; textBytes "first" ]
+        let older, bytes, payloads = blockFile [ common; textBytes "older" ]
+        let resolve manifest address _ _ = Task.FromResult(Ok(resolveBlock manifest address))
+
+        loadVersion request "path" resolve (fun _ address _ _ -> Task.FromResult(Ok initial[address])) first
+        |> expectOk
+        |> ignore
+
+        let unavailable _ address _ _ =
+            if address = shared then
+                Task.FromResult(Error(GraceError.Create "unavailable" correlationId))
+            else
+                Task.FromResult(Ok payloads[address])
+
+        let load scope change =
+            let lookup manifest address _ _ =
+                let metadata = resolveBlock manifest address
+                Task.FromResult(Ok(if address = shared then change metadata else metadata))
+
+            loadVersion request scope lookup unavailable older
+
+        load "other" id |> expectErrorContains "unavailable"
+
+        load "path" (fun m -> { m with BlockFormatVersion = 2s })
+        |> expectErrorContains "unavailable"
+
+        load "path" (fun m -> { m with BlockFormatVersion = 0s })
+        |> expectErrorContains "BlockFormatVersion"
+
+        load "path" (fun m -> { m with StoragePoolId = StoragePoolId "other" })
+        |> expectErrorContains "StoragePoolId"
+
+        for change in
+            [
+                (fun (p: ContentBlockStoragePlacement) -> { p with ETag = None })
+                (fun p -> { p with ETag = Some "changed" })
+                (fun p -> { p with ObjectKey = "another" })
+                (fun p -> { p with StorageAccountName = "other" })
+                (fun p -> { p with StorageContainerName = StorageContainerName "other" })
+            ] do
+            load "path" (fun m -> { m with StoragePlacement = change m.StoragePlacement })
+            |> expectErrorContains "unavailable"
+
+        let denied _ _ _ _ = Task.FromResult(Error(GraceError.Create "no evidence" correlationId))
+
+        loadVersion request "path" denied unavailable older
+        |> expectErrorContains "no evidence"
+
+        use source = new CancellationTokenSource()
+
+        let cancel manifest address id token =
+            source.Cancel()
+            resolve manifest address id token
+
+        let pending =
+            AnnotationMaterialization.materializeWithPayloads request "path" failingWholeFileReader cancel unavailable older correlationId source.Token
+
+        Assert.Catch<OperationCanceledException>(fun () -> pending.GetAwaiter().GetResult() |> ignore)
+        |> ignore
+
+        Assert.That((load "path" id |> expectOk).Bytes = bytes, Is.True)
+
+        loadVersion (AnnotationMaterialization.RequestPayloads()) "path" resolve unavailable older
+        |> expectErrorContains "unavailable"
+
+    /// Failed reconstruction or text decoding must leave no reusable bytes.
+    [<Test>]
+    member _.FailedManifestDoesNotSeedReuse() =
+        let request = AnnotationMaterialization.RequestPayloads()
+        let resolve manifest address _ _ = Task.FromResult(Ok(resolveBlock manifest address))
+
+        for tail in [ [| 0xffuy |]; textBytes "ok" ] do
+            let file, _, payloads = blockFile [ textBytes "same"; tail ]
+
+            if tail[0] <> 0xffuy then
+                file.Sha256Hash <- Sha256Hash "wrong"
+
+            loadVersion request "path" resolve (fun _ address _ _ -> Task.FromResult(Ok payloads[address])) file
+            |> expectErrorContains (if tail[0] = 0xffuy then "UTF-8" else "Sha256Hash")
+
+            Assert.That(request.RetainedBytes, Is.Zero)
+
+    /// Compare complete attribution and boundaries for restored, edited and unchanged text.
+    [<Test>]
+    member _.ReusePreservesAttributionAcrossEditsAndRestores() =
+        let ids = Array.init 4 (fun _ -> Guid.NewGuid())
+        let versions = [| "original"; "edit"; "original"; "original" |]
+        let resolve manifest address _ _ = Task.FromResult(Ok(resolveBlock manifest address))
+
+        let annotate reuse boundary =
+            let request = AnnotationMaterialization.RequestPayloads()
+
+            let history =
+                [|
+                    for i in 3..-1..0 do
+                        let file, _, payloads = blockFile [ textBytes "fixed\n"; textBytes versions[i] ]
+                        let state = if reuse then request else AnnotationMaterialization.RequestPayloads()
+
+                        let content =
+                            loadVersion state "path" resolve (fun _ address _ _ -> Task.FromResult(Ok payloads[address])) file
+                            |> expectOk
+
+                        let reference =
+                            { AnnotationSourceReference.Default with
+                                ReferenceId = ids[i]
+                                SourceReferenceId = string ids[i]
+                                ReferenceType = "Commit"
+                                DirectoryVersionId = ids[i]
+                            }
+
+                        yield
+                            {
+                                Document = { SourceReference = reference; Path = "path"; Content = content.Bytes }
+                                BasedOnReferenceId = if i = 0 then None else Some ids[i - 1]
+                                IsAuthorized = true
+                                BoundaryKind = if i = 0 then boundary else None
+                            }
+                |]
+
+            let traversal = traverseEffectiveBranchHistory ids[3] DefaultMaxReferences history
+
+            match
+                buildAnnotationFromEffectiveHistoryTraversal (
+                    { StartLine = 1; EndLine = 2 },
+                    ids[3],
+                    "path",
+                    [| ReferenceType.Commit |],
+                    DefaultMaxReferences,
+                    true,
+                    traversal
+                )
+            with
+            | Ok annotation -> annotation
+            | Error errors -> failwithf "%A" errors
+
+        for boundary in [ None; Some Grace.Server.Branch.unreadableAncestorBoundaryKind ] do
+            let expected = annotate false boundary
+            Assert.That(annotate true boundary = expected, Is.True)
+
+            if boundary.IsNone then
+                Assert.That(expected.SourceRows |> Array.map (fun row -> row.SourceReferenceId), Is.EqualTo([| string ids[0]; string ids[2] |]))
+
+    /// Exercise independent calls with the same block address and different read outcomes.
+    [<Test>]
+    member _.ManifestSharedBlockObservesLaterFailures() =
+        let common = textBytes "same\n"
+        let first, _, payloads = blockFile [ common; textBytes "new\n" ]
+        let older, olderBytes, olderPayloads = blockFile [ common; textBytes "old\n" ]
+        let resolve manifest address _ _ = Task.FromResult(Ok(resolveBlock manifest address))
+
+        materializeWithReaders failingWholeFileReader resolve (fun _ address _ _ -> Task.FromResult(Ok payloads[address])) first
+        |> expectOk
+        |> ignore
+
+        let shared = (encodeBlock common).Address
+
+        let unavailable _ address _ _ =
+            if address = shared then
+                Task.FromResult(Error(GraceError.Create "no longer readable" correlationId))
+            else
+                Task.FromResult(Ok olderPayloads[address])
+
+        materializeWithReaders failingWholeFileReader resolve unavailable older
+        |> expectErrorContains "no longer readable"
+
+        let corrupt _ address _ _ =
+            let bytes = Array.copy olderPayloads[address]
+
+            if address = shared then
+                bytes[0] <- bytes[0] ^^^ 0xffuy
+
+            Task.FromResult(Ok bytes)
+
+        materializeWithReaders failingWholeFileReader resolve corrupt older
+        |> expectErrorContains "Invalid manifest reconstruction"
+
+        let recovered =
+            materializeWithReaders failingWholeFileReader resolve (fun _ address _ _ -> Task.FromResult(Ok olderPayloads[address])) older
+            |> expectOk
+
+        Assert.That(recovered.Bytes = olderBytes, Is.True)
+
+        let invalid manifest address _ _ =
+            let metadata = resolveBlock manifest address
+            Task.FromResult(Ok(if address = shared then { metadata with BlockFormatVersion = 0s } else metadata))
+
+        materializeWithReaders failingWholeFileReader invalid unavailable older
+        |> expectErrorContains "BlockFormatVersion"
+
+        use source = new CancellationTokenSource()
+
+        let cancel manifest address id token =
+            if address = shared then
+                source.Cancel()
+
+            resolve manifest address id token
+
+        let read _ (address: ContentBlockAddress) _ (token: CancellationToken) =
+            Assert.That(address, Is.EqualTo(shared))
+            token.ThrowIfCancellationRequested()
+            Task.FromResult(Error(GraceError.Create "missed cancellation" correlationId))
+
+        let pending = AnnotationMaterialization.materializeTextWithReaders failingWholeFileReader cancel read older correlationId source.Token
+
+        Assert.Catch<OperationCanceledException>(fun () -> pending.GetAwaiter().GetResult() |> ignore)
+        |> ignore
+
+    /// Reject inconsistent size before storage, then check the hash and UTF-8 after reconstruction.
+    [<Test>]
+    member _.ManifestValidBlocksStillRequireExactSizeHashAndUtf8() =
+        let check parts change expected (expectedReads: int) =
+            let mutable reads = 0
+            let file, _, payloads = blockFile parts
+            change file
+            let resolve manifest address _ _ = Task.FromResult(Ok(resolveBlock manifest address))
+
+            let read _ address _ _ =
+                reads <- reads + 1
+                Task.FromResult(Ok payloads[address])
+
+            materializeWithReaders failingWholeFileReader resolve read file
+            |> expectErrorContains expected
+
+            Assert.That(reads, Is.EqualTo(expectedReads))
+
+        let parts = [ textBytes "a"; textBytes "b" ]
+        check parts (fun file -> file.Size <- file.Size + 1L) "FileManifest.Size" 0
+        check parts (fun file -> file.Sha256Hash <- Sha256Hash "incorrect") "FileVersion.Sha256Hash" 2
+        check [ textBytes "a"; [| 0xffuy |] ] ignore "not valid UTF-8" 2

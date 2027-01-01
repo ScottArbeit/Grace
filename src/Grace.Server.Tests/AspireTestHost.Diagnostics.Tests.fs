@@ -14,6 +14,63 @@ open System.IO
 open System.Linq
 open System.Threading.Tasks
 
+/// Exercise startup deadlines without running Aspire or Docker.
+[<TestFixture>]
+type StartupDeadlineTests() =
+    /// A late start must finish before disposal, even after the caller has received the failure.
+    [<Test>]
+    member _.LateStart() =
+        task {
+            let lifetime = AspireTestHost.StartupLifetime()
+            let starting = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let disposed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let start = lifetime.StartAsync(starting.Task, TimeSpan.Zero)
+            Assert.That(start.IsFaulted, Is.True)
+            let failure = start.Exception.InnerException
+            Assert.That(failure.Message, Does.Contain("Aspire AppHost StartAsync"))
+
+            let cleanup () =
+                disposed.SetResult()
+                Task.FromException<int>(failure)
+
+            let result = lifetime.FailAsync(cleanup, TimeSpan.Zero, failure)
+            Assert.That(result.IsFaulted, Is.True)
+            Assert.That(result.Exception.InnerException, Is.SameAs(failure))
+            Assert.That(disposed.Task.IsCompleted, Is.False)
+            starting.SetResult()
+            do! disposed.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+        }
+
+    /// A stuck cleanup must prevent the caller from treating a startup failure as retryable.
+    [<Test>]
+    member _.StalledCleanup() =
+        task {
+            let lifetime = AspireTestHost.StartupLifetime()
+            let cleanup = TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let failure = InvalidOperationException("start failed")
+            let result = lifetime.FailAsync((fun () -> cleanup.Task), TimeSpan.Zero, failure)
+            Assert.That(result.IsFaulted, Is.True)
+            Assert.That(result.Exception.InnerException.Message, Does.Contain("cleanup"))
+            Assert.That(result.Exception.InnerException.InnerException, Is.SameAs(failure))
+            cleanup.SetResult(0)
+            do! lifetime.Cleanup.WaitAsync(TimeSpan.FromSeconds 5.)
+        }
+
+    /// A completed start wins even when the timer is due.
+    [<Test>]
+    member _.CompletedStart() = AspireTestHost.StartupLifetime().StartAsync(Task.CompletedTask, TimeSpan.Zero)
+
+    /// A diagnostic reader can outlive the start and must release the app before disposal.
+    [<Test>]
+    member _.LateDiagnostics() =
+        task {
+            let reader = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let start = AspireTestHost.finishStartAsync Task.CompletedTask reader.Task
+            Assert.That(start.IsCompleted, Is.False)
+            reader.SetException(InvalidOperationException("diagnostics unavailable"))
+            do! start.WaitAsync(TimeSpan.FromSeconds 5.)
+        }
+
 /// What a hosted test run's silo should advertise, read from Grace.Server's launch settings the way Grace.Server reads
 /// them.
 module OrleansPortExpectations =
@@ -422,7 +479,14 @@ type UnfinishedStartReportTests() =
 
     /// Starts a synthetic application whose start is `start`, and returns every line it reported. SQL Server has one
     /// failed health report, and `readLogs` supplies each resource's log.
-    let startWithAsync (health: HealthReportSnapshot) readLogs reportAfter (runDocker: string -> Task<AspireTestHost.ProcessResult>) (start: unit -> Task) =
+    let startWithAsync
+        onReport
+        (health: HealthReportSnapshot)
+        readLogs
+        reportAfter
+        (runDocker: string -> Task<AspireTestHost.ProcessResult>)
+        (start: unit -> Task)
+        =
         task {
             let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
 
@@ -479,7 +543,16 @@ type UnfinishedStartReportTests() =
                 }
 
             let started =
-                AspireTestHost.startApplicationAsync operations (fun _ name -> readLogs name) run serviceBusConnection reportAfter reported.Enqueue app
+                AspireTestHost.startApplicationAsync
+                    operations
+                    (fun _ name -> readLogs name)
+                    run
+                    serviceBusConnection
+                    reportAfter
+                    (fun line ->
+                        onReport line
+                        reported.Enqueue line)
+                    app
 
             let! finished = Task.WhenAny(started, Task.Delay(TimeSpan.FromSeconds 30.0))
             Assert.That(obj.ReferenceEquals(finished, started), Is.True, "The start did not finish.")
@@ -489,6 +562,7 @@ type UnfinishedStartReportTests() =
     /// Starts a synthetic application with a plain failed health check and a log that repeats two secrets.
     let startAsync reportAfter runDocker start =
         startWithAsync
+            ignore
             (HealthReportSnapshot("sql", Nullable(), "not ready", null))
             // Aspire reads a container's log through its orchestrator, so the log is supplied.
             (fun _ -> Task.FromResult [ $"SQL Server is recovering. {sqlPassword} {serviceBusKey}" ])
@@ -505,7 +579,8 @@ type UnfinishedStartReportTests() =
                 release.SetResult()
                 Task.FromResult result
 
-            let! started, report = startWithAsync health (fun _ -> Task.FromResult [ log ]) (TimeSpan.FromMilliseconds 50.0) runDocker (fun () -> release.Task)
+            let! started, report =
+                startWithAsync ignore health (fun _ -> Task.FromResult [ log ]) (TimeSpan.FromMilliseconds 50.0) runDocker (fun () -> release.Task)
 
             do! started
             return report
@@ -524,6 +599,25 @@ type UnfinishedStartReportTests() =
                 Error = None
             }
         )
+
+    /// A closed output stream must not release the application while startup is still pending.
+    [<Test>]
+    member _.ClosedProgressStream() =
+        task {
+            let release = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let closed _ = raise (IOException("closed"))
+
+            let runDocker arguments =
+                release.SetResult()
+                docker arguments
+
+            try
+                let! started, _ = startWithAsync closed healthy (fun _ -> Task.FromResult []) TimeSpan.Zero runDocker (fun () -> release.Task)
+                do! started
+                Assert.That(release.Task.IsCompleted, Is.True)
+            finally
+                release.TrySetResult() |> ignore
+        }
 
     /// A start that is still waiting names each resource's state, this run's containers and the log lines that say why,
     /// without a secret. It is only reported: a start that finishes afterwards still succeeds. A start that blocks its

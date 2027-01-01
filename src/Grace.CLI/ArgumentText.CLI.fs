@@ -10,14 +10,21 @@ module internal ArgumentText =
     [<Literal>]
     let Separator = "--"
 
-    /// Checks whether a global option takes the next argument as its value.
+    /// Checks whether a global option takes the next argument as its value. As in the parser, a name that ends with `=` or `:`
+    /// takes it too.
     let isOptionWithValue (comparison: StringComparison) (token: string) =
-        token.Equals(OptionName.Output, comparison)
-        || token.Equals("-o", comparison)
-        || token.Equals(OptionName.CorrelationId, comparison)
-        || token.Equals("-c", comparison)
-        || token.Equals(OptionName.Source, comparison)
-        || token.Equals(OptionName.Select, comparison)
+        let name =
+            if token.EndsWith('=') || token.EndsWith(':') then
+                token.Substring(0, token.Length - 1)
+            else
+                token
+
+        name.Equals(OptionName.Output, comparison)
+        || name.Equals("-o", comparison)
+        || name.Equals(OptionName.CorrelationId, comparison)
+        || name.Equals("-c", comparison)
+        || name.Equals(OptionName.Source, comparison)
+        || name.Equals(OptionName.Select, comparison)
 
     /// Counts the arguments before the first standalone `--`.
     let private optionTokenCount (args: string array) =
@@ -32,8 +39,7 @@ module internal ArgumentText =
     let mapBeforeSeparator (change: string -> string) (args: string array) =
         let count = optionTokenCount args
 
-        args
-        |> Array.mapi (fun index arg -> if index < count then change arg else arg)
+        args |> Array.mapi (fun index arg -> if index < count then change arg else arg)
 
     /// Replaces each option name with the spelling the command declares, and leaves its value alone.
     ///
@@ -96,21 +102,19 @@ module internal ArgumentText =
                     token.Equals(OptionName.Output, StringComparison.OrdinalIgnoreCase)
                     || token.Equals("-o", StringComparison.OrdinalIgnoreCase)
                 then
-                    if index + 1 < tokens.Length
-                       && isJson tokens[index + 1] then
+                    if index + 1 < tokens.Length && isJson tokens[index + 1] then
                         true
-                    elif index + 1 < tokens.Length
-                         && tokens[index + 1]
-                             .StartsWith("-", StringComparison.Ordinal) then
+                    elif
+                        index + 1 < tokens.Length
+                        && tokens[index + 1].StartsWith("-", StringComparison.Ordinal)
+                    then
                         loop (index + 1)
                     else
                         loop (index + 2)
                 elif token |> hasValueAfter OptionName.Output then
-                    isJson (attachedValue OptionName.Output.Length token)
-                    || loop (index + 1)
+                    isJson (attachedValue OptionName.Output.Length token) || loop (index + 1)
                 elif token.StartsWith("-o", StringComparison.OrdinalIgnoreCase) then
-                    isJson (attachedValue "-o".Length token)
-                    || loop (index + 1)
+                    isJson (attachedValue "-o".Length token) || loop (index + 1)
                 else
                     token.Equals(OptionName.Select, StringComparison.OrdinalIgnoreCase)
                     || token |> hasValueAfter OptionName.Select

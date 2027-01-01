@@ -15,7 +15,6 @@ module Queue =
         member val public RepositoryId = String.Empty with get, set
         member val public RepositoryName = String.Empty with get, set
         member val public TargetBranchId = String.Empty with get, set
-        member val public PolicySnapshotId = String.Empty with get, set
         member val public WorkItemId = String.Empty with get, set
 
     /// Parameters for /queue/status.

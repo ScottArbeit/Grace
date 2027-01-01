@@ -2,7 +2,6 @@ namespace Grace.Server
 
 open Grace.Shared.Parameters.Review
 open Grace.Types.Review
-open Grace.Types.Policy
 open Microsoft.Extensions.Configuration
 open System
 open System.Collections.Generic
@@ -11,10 +10,10 @@ open System.Threading.Tasks
 /// Contains Grace Server review models behavior and supporting helpers.
 module ReviewModels =
     /// Represents triage request used by Grace Server APIs and background services.
-    type TriageRequest = { PolicySnapshot: PolicySnapshot; RiskProfile: DeterministicRiskProfile; Evidence: EvidenceSet }
+    type TriageRequest = { RiskProfile: DeterministicRiskProfile; Evidence: EvidenceSet }
 
     /// Represents deep review request used by Grace Server APIs and background services.
-    type DeepReviewRequest = { PolicySnapshot: PolicySnapshot; RiskProfile: DeterministicRiskProfile; Evidence: EvidenceSet; WorkItemContext: string option }
+    type DeepReviewRequest = { RiskProfile: DeterministicRiskProfile; Evidence: EvidenceSet; WorkItemContext: string option }
 
     /// Represents triage result used by Grace Server APIs and background services.
     type TriageResult = { Summary: string; RiskLabel: string; Confidence: float; Categories: string list; DeepAnalysisRecommended: bool; Reasons: string list }
@@ -44,8 +43,7 @@ module ReviewModels =
         let normalizedCandidateId = normalizeCandidateId candidateId
         let isCandidateIdGuid, parsedCandidateId = Guid.TryParse normalizedCandidateId
 
-        if not isCandidateIdGuid
-           || parsedCandidateId = Guid.Empty then
+        if not isCandidateIdGuid || parsedCandidateId = Guid.Empty then
             Error normalizedCandidateId
         else
             let canonicalCandidateId = parsedCandidateId.ToString()

@@ -72,19 +72,14 @@ export interface GetReferencesByReferenceIdParameters {
      * @type {Array<string>}
      * @memberof GetReferencesByReferenceIdParameters
      */
-    ReferenceIds?: Array<string>;
-    /**
-     *
-     * @type {number}
-     * @memberof GetReferencesByReferenceIdParameters
-     */
-    MaxCount?: number;
+    ReferenceIds: Array<string>;
 }
 
 /**
  * Check if a given object implements the GetReferencesByReferenceIdParameters interface.
  */
 export function instanceOfGetReferencesByReferenceIdParameters(value: object): value is GetReferencesByReferenceIdParameters {
+    if (!('ReferenceIds' in value) || value['ReferenceIds'] === undefined) return false;
     return true;
 }
 
@@ -106,8 +101,7 @@ export function GetReferencesByReferenceIdParametersFromJSONTyped(json: any, ign
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
-        'ReferenceIds': json['ReferenceIds'] == null ? undefined : json['ReferenceIds'],
-        'MaxCount': json['MaxCount'] == null ? undefined : json['MaxCount'],
+        'ReferenceIds': json['ReferenceIds'],
     };
 }
 
@@ -131,6 +125,5 @@ export function GetReferencesByReferenceIdParametersToJSONTyped(value?: GetRefer
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
         'ReferenceIds': value['ReferenceIds'],
-        'MaxCount': value['MaxCount'],
     };
 }

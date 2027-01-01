@@ -142,6 +142,7 @@
           format: date-time
         HashesValidated:
           type: boolean
+          default: false
       required:
         - Class
         - DirectoryVersionId
@@ -155,7 +156,6 @@
         - Files
         - Size
         - CreatedAt
-        - HashesValidated
     DirectoryCommandReturnValue:
       description: Grace response envelope returned by directory command endpoints.
       type: object
