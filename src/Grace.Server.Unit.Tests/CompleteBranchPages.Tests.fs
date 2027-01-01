@@ -10,7 +10,7 @@ open System.Threading.Tasks
 /// Reads Branches from two scripted Cosmos pages with an in-process Branch actor for each ID.
 [<NonParallelizable>]
 type BranchPageTests() =
-    /// Page two contains the older Branch. Both Branches must appear in UpdatedAt order.
+    /// Keep the page IDs fixed and swap the timestamps so dictionary order cannot stand in for UpdatedAt.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.CompleteBranchPages() =
         let repositoryId = Guid.NewGuid()
@@ -29,7 +29,7 @@ type BranchPageTests() =
 
         let newer = branch 200L
         let older = branch 100L
-        let branches = Map [ newer.BranchId, newer; older.BranchId, older ]
+        let mutable branches = Map [ newer.BranchId, newer; older.BranchId, older ]
 
         let container =
             RecordingCosmosContainer(fun _ ->
@@ -58,6 +58,18 @@ type BranchPageTests() =
                     Assert.That(container.Received.Count, Is.EqualTo 1)
                     Assert.That(container.PagesRead, Is.EqualTo 2)
                     Assert.That(result |> Array.map (fun item -> item.BranchId), Is.EqualTo [| older.BranchId; newer.BranchId |])
+
+                    branches <-
+                        Map
+                            [
+                                newer.BranchId, { newer with UpdatedAt = older.UpdatedAt }
+                                older.BranchId, { older with UpdatedAt = newer.UpdatedAt }
+                            ]
+
+                    let! reversed = Grace.Actors.Services.getBranches ownerId organizationId repositoryId Int32.MaxValue false "swapped-times"
+                    Assert.That(container.Received.Count, Is.EqualTo 2)
+                    Assert.That(container.PagesRead, Is.EqualTo 4)
+                    Assert.That(reversed |> Array.map (fun item -> item.BranchId), Is.EqualTo [| newer.BranchId; older.BranchId |])
                 finally
                     Grace.Actors.Context.setActorStateStorageProvider provider
                     Grace.Actors.Context.setCosmosContainer previous

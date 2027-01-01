@@ -8,7 +8,7 @@ Windows host and the Aspire emulators, which are Linux containers, so they run h
 Desktop in Linux-container mode.
 
 The script resolves the commit (a pull request's head, or a SHA), builds it in a fresh worktree so no earlier build's
-binaries are reused, runs the LibrarySynchronizationWindowsServerTests fixture, prints the SHA, every test name, and
+binaries are reused, runs LibrarySynchronizationWindowsServerTests by default, prints the SHA, every test name, and
 the counts, and posts a windows-hosted status on that SHA. Any failed or skipped test, or no tests at all, posts
 failure. The worktree, which also holds the tests' temp files, is removed afterward, unless the tests kept their user
 directory in it, the script can't tell, or Ctrl+C interrupted the tests. The TRX file is kept and its path printed.
@@ -17,6 +17,8 @@ Before starting Git or any other program, the script checks both run paths and g
 temporary directory under the results directory. It removes that home, including NuGet's package copies, even with
 -KeepWorktree. It warns and leaves the home alone if it finds a link or can't verify ownership. The test launcher
 still selects the test process's own Grace profile in the worktree.
+
+Use -WatchBranchSwitch only for the approved Watch-only scope. Both locked and unlocked cases must pass.
 
 .EXAMPLE
 pwsh ./scripts/validate-windows-hosted.ps1 -PullRequest 1170
@@ -32,6 +34,8 @@ param(
     [Parameter(Mandatory, ParameterSetName = "Sha")]
     [string]$Sha,
 
+    [switch]$WatchBranchSwitch,
+
     # Keeps the worktree for diagnosis instead of removing it.
     [switch]$KeepWorktree
 )
@@ -44,6 +48,9 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $statusContext = "windows-hosted"
 $testFilter = "FullyQualifiedName~Grace.Server.Tests.LibrarySynchronizationWindowsServerTests"
+if ($WatchBranchSwitch) {
+    $testFilter = 'FullyQualifiedName~Grace.Server.Tests.WatchBranchSwitchTests.WatchSavesOnlyOnTheSelectedBranch'
+}
 
 function Invoke-Native([string]$Label, [scriptblock]$Command) {
     # A previous program may have replaced a directory. This also covers posting a failure after a refusal.
@@ -255,11 +262,12 @@ try {
 
         Write-Host ""
         Write-Host ("== Results for {0} ==" -f $commitSha)
-        $summary = & (Join-Path $PSScriptRoot "test-results.ps1") -TrxPath $trxPath -ListTests
+        $summary = & (Join-Path $PSScriptRoot "test-results.ps1") -TrxPath $trxPath -ListTests -WatchBranchSwitch:$WatchBranchSwitch
         Write-Host ("Results file: {0}" -f $trxPath)
         Write-Host ("Elapsed: {0:hh\:mm\:ss}" -f ((Get-Date) - $startTime))
 
         $counts = "{0} passed, {1} failed, {2} skipped" -f $summary.Passed, $summary.Failed, $summary.Skipped
+        if ($WatchBranchSwitch) { $counts = "Watch Branch switch only (both required): $counts" }
         if ($testExit -eq 0 -and $summary.Ok) {
             Set-CommitStatus $repository $commitSha "success" "$counts on Windows."
         } elseif ($summary.Skipped -gt 0) {

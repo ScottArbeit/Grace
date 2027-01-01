@@ -595,7 +595,7 @@ module ReferenceCliTestHelpers =
         }
 
     /// Creates a personal access token for the CLI processes of one test.
-    let createTokenAsync () =
+    let createTokenRecordAsync () =
         task {
             let tokenParameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
             tokenParameters.TokenName <- $"reference-cli-{Guid.NewGuid():N}"
@@ -604,7 +604,29 @@ module ReferenceCliTestHelpers =
             Assert.That(tokenResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /authenticate/token/create")
             let! tokenBody = tokenResponse.Content.ReadAsStringAsync()
 
-            return (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> tokenBody).ReturnValue.Token
+            return (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> tokenBody).ReturnValue
+        }
+
+    /// Preserves the token-only result for existing callers.
+    let createTokenAsync () =
+        task {
+            let! created = createTokenRecordAsync ()
+            return created.Token
+        }
+
+    /// Revokes only the token created by this case, including when a CLI assertion fails.
+    let revokeOnDispose (created: PersonalAccessToken.PersonalAccessTokenCreated) =
+        { new IAsyncDisposable with
+            member _.DisposeAsync() =
+                ValueTask(
+                    task {
+                        let parameters = Parameters.Auth.RevokePersonalAccessTokenParameters()
+                        parameters.TokenId <- created.Summary.TokenId
+                        parameters.CorrelationId <- generateCorrelationId ()
+                        use! response = Client.PostAsync("/authenticate/token/revoke", createJsonContent parameters)
+                        response.EnsureSuccessStatusCode() |> ignore
+                    }
+                )
         }
 
     /// Saves an empty root directory on the branch, so `grace connect` has a Reference to start a working copy from.
@@ -660,6 +682,102 @@ module ReferenceCliTestHelpers =
 
 /// Covers saves and bounded Reference lists through the public Grace CLI, run as a separate process.
 type ReferenceCliServer() =
+
+    /// Reads the parent Promotion and the child's Rebase back from the server after each CLI process exits.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Json")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    member _.CliPromotePersistsParentPromotionAndChildRebase(format: string) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = ReferenceServerTestHelpers.createBranchAsync repositoryId main
+            let! _ = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId parent
+            let! seeded = BranchServerTestHelpers.getBranchAsync repositoryId $"{parent.BranchId}"
+            let! receiving = BranchServerTestHelpers.assignLatestSaveAsync repositoryId seeded
+            let! child, seed = ReferenceServerTestHelpers.createBranchWithRebaseReferenceIdAsync repositoryId receiving
+            Assert.That(child.BasedOn.ReferenceId, Is.EqualTo(receiving.LatestPromotion.ReferenceId))
+
+            let! created = ReferenceCliTestHelpers.createTokenRecordAsync ()
+            use _cleanup = ReferenceCliTestHelpers.revokeOnDispose created
+            let token = created.Token
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                do! ReferenceCliTestHelpers.connectAsync token copy repositoryId child seed
+                let run = ReferenceCliTestHelpers.requireGraceAsync token copy
+                let promotionId = Guid.NewGuid()
+                File.WriteAllText(Path.Combine(copy, "promote.txt"), $"{format} {promotionId}")
+                let! _ = run "commit" [| "branch"; "commit"; "--message"; "Prepare Promote"; "--output"; "Json" |]
+                let! source = BranchServerTestHelpers.getBranchAsync repositoryId $"{child.BranchId}"
+                let root = source.LatestCommit.DirectoryId
+                Assert.That(root, Is.Not.EqualTo(DirectoryVersionId.Empty))
+                Assert.That(root, Is.Not.EqualTo(receiving.LatestPromotion.DirectoryId))
+
+                let! result =
+                    run
+                        $"promote {format}"
+                        [|
+                            "branch"
+                            "promote"
+                            "-m"
+                            "text"
+                            "--reference-id"
+                            $"{promotionId}"
+                            "--output"
+                            format
+                        |]
+
+                let output = result.StandardOutput
+
+                match format with
+                | "Json" ->
+                    use document = JsonDocument.Parse(output)
+                    let json = document.RootElement
+                    Assert.That(json.GetProperty("ReturnValue").GetString(), Is.EqualTo("Branch command succeeded."))
+
+                    let returned =
+                        json.GetProperty("Properties").EnumerateArray()
+                        |> Seq.filter (fun property -> property.GetProperty("Key").GetString() = "ReferenceId")
+                        |> Seq.exactlyOne
+
+                    Assert.That(returned.GetProperty("Value").GetGuid(), Is.EqualTo(promotionId))
+                | "Minimal"
+                | "Silent" -> Assert.That(output, Is.Empty)
+                | "Normal" ->
+                    Assert.That(output, Does.Contain("Exit code: 0."))
+                    Assert.That(output, Does.Not.Contain("Finished:"))
+                    Assert.That(output, Does.Not.Contain("Properties:"))
+                | "Verbose" ->
+                    Assert.That(output, Does.Contain("Exit code: 0. Finished:"))
+                    Assert.That(output, Does.Contain("EventTime:"))
+                    Assert.That(output, Does.Contain("CorrelationId:"))
+                    Assert.That(output, Does.Contain("Properties:"))
+                    Assert.That(output, Does.Contain($"\"ReferenceId\": \"{promotionId}\""))
+                | _ -> Assert.Fail($"Unexpected output mode {format}.")
+
+                let! updatedParent = BranchServerTestHelpers.getBranchAsync repositoryId $"{parent.BranchId}"
+                let! promotion = BranchServerTestHelpers.getReferenceAsync repositoryId parent.BranchId promotionId
+                Assert.That(updatedParent.LatestPromotion.ReferenceId, Is.EqualTo(promotionId))
+                Assert.That(promotion.ReferenceId, Is.EqualTo(promotionId))
+                Assert.That(promotion.BranchId, Is.EqualTo(parent.BranchId))
+                Assert.That(promotion.ReferenceType, Is.EqualTo(ReferenceType.Promotion))
+                Assert.That(promotion.DirectoryId, Is.EqualTo(root))
+
+                let rebaseId = Grace.CLI.Command.Branch.buildPromotionRebaseReferenceId promotionId
+                let! updatedChild = BranchServerTestHelpers.getBranchAsync repositoryId $"{child.BranchId}"
+                let! rebase = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId rebaseId
+                Assert.That(updatedChild.BasedOn.ReferenceId, Is.EqualTo(promotionId))
+                Assert.That(rebase.ReferenceId, Is.EqualTo(rebaseId))
+                Assert.That(rebase.BranchId, Is.EqualTo(child.BranchId))
+                Assert.That(rebase.ReferenceType, Is.EqualTo(ReferenceType.Rebase))
+                Assert.That(rebase.DirectoryId, Is.EqualTo(root))
+                Assert.That(rebase.Links |> Seq.contains (ReferenceLinkType.BasedOn promotionId), Is.True)
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
+        }
 
     /// Verifies `grace branch get-references` and `grace branch get-saves` with --max-count return the newest References,
     /// oldest first, for References created in sequence by real `grace branch save` and `grace branch checkpoint` commands.
@@ -833,4 +951,39 @@ type ReferenceCliServer() =
             finally
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
                 ReferenceCliTestHelpers.deleteWorkingCopy received
+        }
+
+    /// Issue #1747: the text of a commit is stored as typed, even when it starts with `--` or follows a colon.
+    [<Test>]
+    member _.CliCommitStoresTheMessageAsTyped() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
+            let! seededReferenceId = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId branch
+            let! token = ReferenceCliTestHelpers.createTokenAsync ()
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                do! ReferenceCliTestHelpers.connectAsync token copy repositoryId branch seededReferenceId
+
+                for message, arguments in
+                    [
+                        "--Force now works on Windows", [| "-m"; "--Force now works on Windows" |]
+                        "Fix Login", [| "--message:Fix Login" |]
+                        "Fix=Login", [| "--message:Fix=Login" |]
+                        // Windows also accepts the option name in any case.
+                        if OperatingSystem.IsWindows() then
+                            "Hello", [| "--Message=Hello" |]
+                    ] do
+                    let referenceId = Guid.NewGuid()
+                    File.WriteAllText(Path.Combine(copy, "file.txt"), message)
+
+                    let! _ = ReferenceCliTestHelpers.requireGraceAsync token copy message [| "commit"; yield! arguments; "--reference-id"; $"{referenceId}" |]
+
+                    let! stored = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId referenceId
+                    TestContext.Out.WriteLine($"[case] typed '{message}', stored '{stored.ReferenceText}'")
+                    Assert.That($"{stored.ReferenceText}", Is.EqualTo(message))
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
         }

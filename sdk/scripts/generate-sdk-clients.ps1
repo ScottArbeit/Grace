@@ -84,6 +84,13 @@ $RustGeneratedSourceEntries = @('src/apis', 'src/models', 'src/lib.rs')
 # first. oneOf order carries no meaning in the contract; this only makes an empty latest slot decode as the sentinel
 # variant instead of a Reference.
 $RustProjectionTransforms = @(
+    # Generator 7.22 emits an empty Rust struct for this type array. The three JSON types are disjoint,
+    # so oneOf describes the same values and lets serde decode them as an untagged enum.
+    [pscustomobject]@{
+        name = 'BranchLookupResponseProperties: express string, boolean and null as oneOf'
+        find = "      additionalProperties:`n        type:`n          - string`n          - boolean`n          - 'null'`n    BranchVersionReturnValue:`n"
+        replace = "      additionalProperties:`n        oneOf:`n          - type: string`n          - type: boolean`n          - type: 'null'`n    BranchVersionReturnValue:`n"
+    }
     [pscustomobject]@{
         name = 'TypedReferenceApiDto.oneOf: ReferenceDefaultSentinel before ReferenceApiDto'
         find = "    TypedReferenceApiDto:`n      description: A complete real Reference or the canonical absence sentinel for one type-specific latest slot.`n      oneOf:`n        - `$ref: '#/components/schemas/ReferenceApiDto'`n        - `$ref: '#/components/schemas/ReferenceDefaultSentinel'`n"
@@ -396,6 +403,15 @@ function Invoke-RustClientGeneration {
 
             $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
             $text = $text -creplace '\bcrate::', "crate::$($RustGeneratedModuleName)::"
+            if ($relative -ceq 'models/branch_lookup_response_properties_value.rs') {
+                # Generator 7.22 folds the null alternative into nullable metadata that Rust map values lose.
+                # Restore it as a unit variant so serde reads and writes JSON null for an echoed parameter.
+                $enum = "#[serde(untagged)]`npub enum BranchLookupResponsePropertiesValue {`n    String(String),`n    Boolean(bool),`n}"
+                if ([regex]::Matches($text, [regex]::Escape($enum)).Count -ne 1) {
+                    throw 'Expected one string and boolean enum for Branch lookup properties.'
+                }
+                $text = $text.Replace($enum, $enum.Replace("}", "    Null,`n}"))
+            }
             if ($relative -ceq 'apis/mod.rs') {
                 # Generator 7.22.0 compares response media types case-sensitively. Fold only the type and subtype,
                 # keeping the original header for diagnostics and the response body untouched.

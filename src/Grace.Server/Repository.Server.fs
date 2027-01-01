@@ -32,9 +32,7 @@ open NodaTime
 open System
 open System.Collections.Generic
 open System.Globalization
-open System.Linq
 open System.Threading.Tasks
-open System.Text
 open System.Text.Json
 
 /// Contains Grace Server repository behavior and supporting helpers.
@@ -51,18 +49,15 @@ module Repository =
             let visibleBranches = List<BranchDto>()
             use enumerator = branches.GetEnumerator()
 
-            let mutable keepScanning =
-                visibleBranches.Count < maxCount
-                && enumerator.MoveNext()
+            let mutable keepScanning = visibleBranches.Count < maxCount && enumerator.MoveNext()
 
             while keepScanning do
                 let! isObservable = BranchAudience.canObserveBranch context enumerator.Current
 
-                if isObservable then visibleBranches.Add enumerator.Current
+                if isObservable then
+                    visibleBranches.Add enumerator.Current
 
-                keepScanning <-
-                    visibleBranches.Count < maxCount
-                    && enumerator.MoveNext()
+                keepScanning <- visibleBranches.Count < maxCount && enumerator.MoveNext()
 
             return visibleBranches.ToArray()
         }
@@ -102,11 +97,11 @@ module Repository =
                                 .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                 .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
                             match! postSuccess () with
-                            | Ok () -> return! context |> result200Ok graceReturnValue
+                            | Ok() -> return! context |> result200Ok graceReturnValue
                             | Error failure ->
                                 let graceError = failure.GraceError
 
@@ -116,12 +111,10 @@ module Repository =
                                     .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                     .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                     .enhance("Command", commandName)
-                                    .enhance ("Path", context.Request.Path.Value)
+                                    .enhance("Path", context.Request.Path.Value)
                                 |> ignore
 
-                                return!
-                                    context
-                                    |> CreatorScopeAdminGrant.postSuccessFailureResult failure
+                                return! context |> CreatorScopeAdminGrant.postSuccessFailureResult failure
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
@@ -129,7 +122,7 @@ module Repository =
                                 .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                 .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
                             log.LogDebug(
@@ -190,10 +183,12 @@ module Repository =
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
                             .enhance("Command", commandName)
                             .enhance("Path", context.Request.Path.Value)
-                            .enhance ("Error", errorMessage)
+                            .enhance("Error", errorMessage)
 
                     return! context |> result400BadRequest graceError
             with
+            | :? QueryUnavailableException as ex ->
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message (getCorrelationId context)) context
             | ex ->
                 log.LogError(
                     ex,
@@ -209,7 +204,7 @@ module Repository =
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return!
                     context
@@ -251,7 +246,7 @@ module Repository =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result200Ok graceReturnValue
                 else
@@ -263,10 +258,12 @@ module Repository =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
             with
+            | :? QueryUnavailableException as ex ->
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message correlationId) context
             | ex ->
                 log.LogError(
                     ex,
@@ -282,7 +279,7 @@ module Repository =
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return!
                     context
@@ -332,7 +329,7 @@ module Repository =
                             CreatorScopeAdminGrant.ensureCreatorAdminForCreatedScope
                                 context
                                 (Grace.Types.Authorization.Scope.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId))
-                            with
+                        with
                         | Ok _ -> return Ok()
                         | Error error -> return Error error
                     }
@@ -353,12 +350,7 @@ module Repository =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetRepositoryVisibilityParameters) =
-                    SetRepositoryType(
-                        discriminatedUnionFromString<RepositoryType>(
-                            parameters.Visibility
-                        )
-                            .Value
-                    )
+                    SetRepositoryType(discriminatedUnionFromString<RepositoryType>(parameters.Visibility).Value)
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetRepositoryType)
@@ -377,9 +369,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetLogicalDeleteDaysParameters) =
-                    SetLogicalDeleteDays(parameters.LogicalDeleteDays)
-                    |> returnValueTask
+                let command (parameters: SetLogicalDeleteDaysParameters) = SetLogicalDeleteDays(parameters.LogicalDeleteDays) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetLogicalDeleteDays)
                 return! processCommand context validations command
@@ -397,9 +387,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetSaveDaysParameters) =
-                    SetSaveDays(parameters.SaveDays)
-                    |> returnValueTask
+                let command (parameters: SetSaveDaysParameters) = SetSaveDays(parameters.SaveDays) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetSaveDays)
                 return! processCommand context validations command
@@ -417,9 +405,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetCheckpointDaysParameters) =
-                    SetCheckpointDays(parameters.CheckpointDays)
-                    |> returnValueTask
+                let command (parameters: SetCheckpointDaysParameters) = SetCheckpointDays(parameters.CheckpointDays) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetCheckpointDays)
                 return! processCommand context validations command
@@ -437,9 +423,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetDiffCacheDaysParameters) =
-                    SetDiffCacheDays(parameters.DiffCacheDays)
-                    |> returnValueTask
+                let command (parameters: SetDiffCacheDaysParameters) = SetDiffCacheDays(parameters.DiffCacheDays) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetDiffCacheDays)
                 return! processCommand context validations command
@@ -479,12 +463,7 @@ module Repository =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetRepositoryStatusParameters) =
-                    SetRepositoryStatus(
-                        discriminatedUnionFromString<RepositoryStatus>(
-                            parameters.Status
-                        )
-                            .Value
-                    )
+                    SetRepositoryStatus(discriminatedUnionFromString<RepositoryStatus>(parameters.Status).Value)
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetRepositoryStatus)
@@ -502,9 +481,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetAllowsLargeFilesParameters) =
-                    SetAllowsLargeFiles(parameters.AllowsLargeFiles)
-                    |> returnValueTask
+                let command (parameters: SetAllowsLargeFilesParameters) = SetAllowsLargeFiles(parameters.AllowsLargeFiles) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetAllowsLargeFiles)
                 return! processCommand context validations command
@@ -521,9 +498,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetAnonymousAccessParameters) =
-                    SetAnonymousAccess(parameters.AnonymousAccess)
-                    |> returnValueTask
+                let command (parameters: SetAnonymousAccessParameters) = SetAnonymousAccess(parameters.AnonymousAccess) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetAnonymousAccess)
                 return! processCommand context validations command
@@ -585,9 +560,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: RecordSavesParameters) =
-                    SetRecordSaves(parameters.RecordSaves)
-                    |> returnValueTask
+                let command (parameters: RecordSavesParameters) = SetRecordSaves(parameters.RecordSaves) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetRecordSaves)
                 return! processCommand context validations command
@@ -606,9 +579,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetRepositoryDescriptionParameters) =
-                    SetDescription(parameters.Description)
-                    |> returnValueTask
+                let command (parameters: SetRepositoryDescriptionParameters) = SetDescription(parameters.Description) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetDescription)
                 return! processCommand context validations command
@@ -652,9 +623,7 @@ module Repository =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: DeleteRepositoryParameters) =
-                    DeleteLogical(parameters.Force, parameters.DeleteReason)
-                    |> returnValueTask
+                let command (parameters: DeleteRepositoryParameters) = DeleteLogical(parameters.Force, parameters.DeleteReason) |> returnValueTask
 
                 context.Items.Add("Command", nameof DeleteLogical)
                 return! processCommand context validations command
@@ -708,8 +677,7 @@ module Repository =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -761,8 +729,7 @@ module Repository =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -850,8 +817,7 @@ module Repository =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -881,10 +847,7 @@ module Repository =
 
                 try
                     /// Implements validations for the server request pipeline.
-                    let validations (parameters: GetBranchesParameters) =
-                        [|
-                            Number.isWithinRange parameters.MaxCount 1 1000 InvalidMaxCountValue
-                        |]
+                    let validations (parameters: GetBranchesParameters) = [| Number.isWithinRange parameters.MaxCount 1 1000 InvalidMaxCountValue |]
 
                     /// Implements query for the server request pipeline.
                     let query (context: HttpContext) (maxCount: int) (actorProxy: IRepositoryActor) =
@@ -921,8 +884,7 @@ module Repository =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -943,6 +905,29 @@ module Repository =
                             (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
+    /// Count repeated IDs before any query deduplicates them. Read one extra entry to distinguish an oversized list from a full one.
+    let internal validateLookupIds (ids: Guid seq) (emptyError: RepositoryError) =
+        let limit = 1000
+        let listed = if isNull ids then [||] else ids |> Seq.truncate (limit + 1) |> Seq.toArray
+
+        if listed.Length = 0 then Error(RepositoryError.getErrorMessage emptyError)
+        elif listed.Length > limit then Error $"Provide at most {limit} IDs per lookup."
+        else Ok listed
+
+    /// Preserve the request metadata that processQuery adds when validation fails before a lookup.
+    let private lookupBadRequest<'T when 'T :> RepositoryParameters> (context: HttpContext) (parameters: 'T) message =
+        let graceIds = getGraceIds context
+
+        let graceError =
+            (GraceError.Create message (getCorrelationId context))
+                .enhance(getParametersAsDictionary parameters)
+                .enhance(nameof OwnerId, graceIds.OwnerId)
+                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                .enhance("Path", context.Request.Path.Value)
+
+        context |> result400BadRequest graceError
+
     /// Looks up References in the resolved Repository. Startup requires RepositoryRead once for the batch.
     let GetReferencesByReferenceId: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -951,37 +936,23 @@ module Repository =
                 let graceIds = getGraceIds context
 
                 try
-                    /// Implements validations for the server request pipeline.
-                    let validations (parameters: GetReferencesByReferenceIdParameters) =
-                        [|
-                            Input.listIsNonEmpty parameters.ReferenceIds ReferenceIdsAreRequired
-                            Number.isWithinRange parameters.MaxCount 1 1000 InvalidMaxCountValue
-                        |]
+                    let! parameters = context |> parse<GetReferencesByReferenceIdParameters>
 
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) (maxCount: int) (actorProxy: IRepositoryActor) =
-                        task {
-                            let referenceIds = context.Items["ReferenceIds"] :?> IEnumerable<ReferenceId>
-
-                            log.LogDebug("In Repository.Server.GetReferencesByReferenceId: ReferenceIds: {referenceIds}", serialize referenceIds)
-
-                            return! getReferencesByReferenceId graceIds.RepositoryId referenceIds maxCount (getCorrelationId context)
-                        }
-
-                    let! parameters =
-                        context
-                        |> parse<GetReferencesByReferenceIdParameters>
-
-                    if parameters.ReferenceIds
-                       |> Seq.exists (fun referenceId -> referenceId = ReferenceId.Empty) then
+                    match validateLookupIds parameters.ReferenceIds ReferenceIdsAreRequired with
+                    | Error message -> return! lookupBadRequest context parameters message
+                    | Ok referenceIds when Array.contains ReferenceId.Empty referenceIds ->
                         return!
                             context
                             |> result400BadRequest (
                                 GraceError.Create (ReferenceError.getErrorMessage ReferenceError.InvalidReferenceId) (getCorrelationId context)
                             )
-                    else
-                        context.Items.Add("ReferenceIds", parameters.ReferenceIds)
-                        let! result = processQuery context parameters validations parameters.MaxCount query
+                    | Ok referenceIds ->
+                        /// Query the validated IDs in the order the caller supplied them.
+                        let query (context: HttpContext) maxCount (_: IRepositoryActor) =
+                            log.LogDebug("In Repository.Server.GetReferencesByReferenceId: ReferenceIds: {referenceIds}", serialize referenceIds)
+                            getReferencesByReferenceId graceIds.RepositoryId referenceIds maxCount (getCorrelationId context)
+
+                        let! result = processQuery context parameters (fun _ -> [||]) referenceIds.Length query
 
                         let duration_ms = getDurationRightAligned_ms startTime
 
@@ -996,8 +967,7 @@ module Repository =
                         )
 
                         return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -1026,41 +996,20 @@ module Repository =
                 let graceIds = context.Items[nameof GraceIds] :?> GraceIds
 
                 try
-                    /// Implements validations for the server request pipeline.
-                    let validations (parameters: GetBranchesByBranchIdParameters) =
-                        [|
-                            Input.listIsNonEmpty parameters.BranchIds BranchIdsAreRequired
-                            Number.isWithinRange parameters.MaxCount 1 1000 InvalidMaxCountValue
-                        |]
-
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) (maxCount: int) (actorProxy: IRepositoryActor) =
-                        task {
-                            let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
-                            let branchIdsFromContext = (context.Items["BranchIds"] :?> string)
-
-                            let branchIds =
-                                branchIdsFromContext
-                                    .Split(',', StringSplitOptions.TrimEntries)
-                                    .Select(fun branchId -> Guid.Parse(branchId))
-
-                            let includeDeleted = context.Items["IncludeDeleted"] :?> bool
-                            let! branches = getBranchesByBranchId repositoryId branchIds maxCount includeDeleted (getCorrelationId context)
-                            return! filterObservableBranches context maxCount branches
-                        }
-
                     let! parameters = context |> parse<GetBranchesByBranchIdParameters>
 
-                    let branchIdList = parameters.BranchIds.ToList() // We need .Count below, so may as well materialize it once here.
-                    let sb = stringBuilderPool.Get()
+                    match validateLookupIds parameters.BranchIds BranchIdsAreRequired with
+                    | Error message -> return! lookupBadRequest context parameters message
+                    | Ok branchIds ->
+                        /// Apply the existing Branch visibility check to the matching Branches.
+                        let query (context: HttpContext) maxCount (_: IRepositoryActor) =
+                            task {
+                                let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
+                                let! branches = getBranchesByBranchId repositoryId branchIds maxCount parameters.IncludeDeleted (getCorrelationId context)
+                                return! filterObservableBranches context maxCount branches
+                            }
 
-                    try
-                        let branchIds = branchIdList.Aggregate(sb, (fun sb branchId -> sb.Append($"{branchId},")))
-
-                        context.Items.Add("BranchIds", (branchIds.ToString())[0..^1])
-                        context.Items.Add("IncludeDeleted", parameters.IncludeDeleted)
-
-                        let! result = processQuery context parameters validations (branchIdList.Count) query
+                        let! result = processQuery context parameters (fun _ -> [||]) branchIds.Length query
 
                         let duration_ms = getDurationRightAligned_ms startTime
 
@@ -1075,10 +1024,7 @@ module Repository =
                         )
 
                         return result
-                    finally
-                        stringBuilderPool.Return(sb)
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
