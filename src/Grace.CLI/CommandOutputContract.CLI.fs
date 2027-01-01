@@ -621,7 +621,6 @@ module CommandOutputContract =
             "promotion-set.create", typeof<string>
             "promotion-set.delete", typeof<string>
             "promotion-set.recompute", typeof<string>
-            "promotion-set.request-approval", typeof<string>
             "promotion-set.update-input-promotions", typeof<string>
             "promotion-set.conflicts.show", cliLocalResultType "Grace.CLI.Command.PromotionSetCommand+ConflictShowResult"
             "promotion-set.get", typeof<Grace.Types.PromotionSet.PromotionSetDto>
