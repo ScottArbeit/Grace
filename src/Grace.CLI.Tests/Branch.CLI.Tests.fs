@@ -820,7 +820,9 @@ module BranchCommandTests =
                             elif line.Contains("/directory/SaveDirectoryVersions ") then
                                 200, "application/json", envelope "saved"
                             elif line.Contains("/branch/Save ") then
-                                200, "application/json", envelope "saved-reference"
+                                let saved = GraceReturnValue.Create "saved-reference" correlationId
+                                saved.Properties.Add("ReferenceEventCursor", ReferenceCursor.encode (Instant.FromUtc(2025, 1, 3, 0, 0)))
+                                200, "application/json", serialize saved |> Encoding.UTF8.GetBytes
                             elif
                                 line.Contains("/branch/ResolveReferenceEventBoundary ")
                                 && resolvedBoundary.IsSome
@@ -2188,6 +2190,7 @@ module BranchCommandTests =
     [<TestCase("stale", true, true)>]
     [<TestCase("older cursor", true, true)>]
     [<TestCase("newer cursor", true, true)>]
+    [<TestCase("expired Save", true, false)>]
     [<TestCase("wrong reply", true, true)>]
     [<TestCase("moved", true, false)>]
     [<TestCase("explicit", false, false)>]
@@ -2213,6 +2216,21 @@ module BranchCommandTests =
             let explicitSelection = scenario = "explicit"
             let needsResolution = List.contains scenario [ "missing"; "stale"; "older cursor"; "wrong reply" ]
             let wrongReply = scenario = "wrong reply"
+            let expired = scenario = "expired Save"
+            let otherBytes = Encoding.UTF8.GetBytes("content on the other Branch")
+
+            let otherRoot =
+                if expired || wrongReply || scenario = "missing" || scenario = "stale" then
+                    let directory =
+                        switchFixtureDirectoryVersion config (DirectoryVersionId.NewGuid()) Constants.RootDirectoryPath Array.empty "tracked.bin" otherBytes
+
+                    let path = getLocalObjectCachePathForFileVersion directory.Files[0].ToFileVersion
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
+                    File.WriteAllBytes(path, otherBytes)
+                    directory
+                else
+                    root
+
             let index = GraceIndex()
             index[root.DirectoryVersionId] <- root
 
@@ -2253,7 +2271,7 @@ module BranchCommandTests =
                     LocalStateDb.establishRemoteReferenceBoundaryIfAbsent config.GraceStatusFile status boundary CancellationToken.None
                     |> fun work -> work.GetAwaiter().GetResult() |> ignore
 
-                    if other && (needsResolution || scenario = "newer cursor") then
+                    if other && (needsResolution || scenario = "newer cursor" || expired) then
                         let prior =
                             { boundary with
                                 DirectoryId =
@@ -2261,11 +2279,17 @@ module BranchCommandTests =
                                         DirectoryVersionId.NewGuid()
                                     else
                                         root.DirectoryVersionId
-                                EventCursor = ReferenceCursor.encode (created + Duration.FromDays(if scenario = "newer cursor" then 1 else -1))
+                                EventCursor =
+                                    ReferenceCursor.encode (
+                                        created
+                                        + Duration.FromDays(if scenario = "newer cursor" || expired then 1 else -1)
+                                    )
                             }
 
                         LocalStateDb.advanceRemoteReferenceBoundaryCursor config.GraceStatusFile boundary prior CancellationToken.None
                         |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+                let recorded = if other then otherRoot else root
 
                 let reference =
                     { ReferenceDto.Default with
@@ -2278,13 +2302,13 @@ module BranchCommandTests =
                             if scenario = "directory" && not other then
                                 DirectoryVersionId.NewGuid()
                             else
-                                root.DirectoryVersionId
+                                recorded.DirectoryVersionId
                         Sha256Hash =
                             if scenario = "sha" then
                                 Sha256Hash(String.replicate 64 "b")
                             else
-                                root.Sha256Hash
-                        Blake3Hash = if mismatched then Blake3Hash(String.replicate 64 "a") else root.Blake3Hash
+                                recorded.Sha256Hash
+                        Blake3Hash = if mismatched then Blake3Hash(String.replicate 64 "a") else recorded.Blake3Hash
                         ReferenceType =
                             match scenario with
                             | "Save" -> ReferenceType.Save
@@ -2327,7 +2351,7 @@ module BranchCommandTests =
                 for source, destination, skipBefore, skipAfter in
                     [
                         first, second, skipFirst, skipSecond
-                        if not (List.contains scenario [ "edit"; "moved"; "directory"; "wrong reply"; "same Branch" ]) then
+                        if not (List.contains scenario [ "edit"; "moved"; "directory"; "wrong reply"; "same Branch"; "expired Save" ]) then
                             second, first, skipSecond, skipFirst
                     ] do
                     let branchAtRead read =
@@ -2341,14 +2365,19 @@ module BranchCommandTests =
                             destination
 
                     let resolve = needsResolution && destination.BranchId = second.BranchId
+                    let selected = if destination.BranchId = second.BranchId then otherRoot else root
+
+                    let before =
+                        LocalStateDb.readStatusSnapshot config.GraceStatusFile
+                        |> fun work -> work.GetAwaiter().GetResult()
 
                     let reply =
                         { ReferenceMaterializationBoundaryDto.Default with
                             RepositoryId = repositoryId
                             BranchId = if wrongReply then source.BranchId else destination.BranchId
-                            DirectoryId = root.DirectoryVersionId
-                            Sha256Hash = root.Sha256Hash
-                            Blake3Hash = root.Blake3Hash
+                            DirectoryId = selected.DirectoryVersionId
+                            Sha256Hash = selected.Sha256Hash
+                            Blake3Hash = selected.Blake3Hash
                             EventCursor = ReferenceCursor.encode created
                         }
 
@@ -2357,7 +2386,7 @@ module BranchCommandTests =
                         (fun _ -> 200, bytes)
                         branchAtRead
                         destination.LatestReference
-                        [| root |]
+                        [| selected |]
                         Array.empty
                         edited
                         bytes.Length
@@ -2367,7 +2396,7 @@ module BranchCommandTests =
                             Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
                             // A refused Switch leaves the saved configuration untouched. Watch must see the same loopback settings.
                             saveConfigFile (Path.Combine(config.ConfigurationDirectory, Constants.GraceConfigFileName)) (Current())
-                            writeSwitchWatchSnapshot status
+                            writeSwitchWatchSnapshot before
                             Environment.SetEnvironmentVariable(variable, uri)
 
                             let selector, value =
@@ -2431,6 +2460,22 @@ module BranchCommandTests =
                     Current().BranchId
                     |> should equal (if wrongReply then source.BranchId else destination.BranchId)
 
+                    let expectedRoot = if wrongReply then root else selected
+
+                    let installed =
+                        LocalStateDb.readStatusSnapshot config.GraceStatusFile
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                    installed.RootDirectoryId |> should equal expectedRoot.DirectoryVersionId
+
+                    File.ReadAllBytes(Path.Combine(config.RootDirectory, "tracked.bin"))
+                    |> should
+                        equal
+                        (if expectedRoot.DirectoryVersionId = root.DirectoryVersionId then
+                             bytes
+                         else
+                             otherBytes)
+
                     let actual =
                         LocalStateDb.readRemoteReferenceBoundary config.GraceStatusFile repositoryId destination.BranchId
                         |> fun work -> work.GetAwaiter().GetResult()
@@ -2439,12 +2484,15 @@ module BranchCommandTests =
                         Assert.That(actual.IsNone, Is.True)
                     else
                         let expectedCursor =
-                            if scenario = "newer cursor" && destination.BranchId = second.BranchId then
+                            if expired then
+                                created + Duration.FromDays(2)
+                            elif scenario = "newer cursor" && destination.BranchId = second.BranchId then
                                 created + Duration.FromDays(1)
                             else
                                 created
 
                         actual.Value.EventCursor |> should equal (ReferenceCursor.encode expectedCursor)
+                        actual.Value.DirectoryId |> should equal expectedRoot.DirectoryVersionId
 
                     File.Delete(Services.IpcFileName())
 
@@ -2474,7 +2522,7 @@ module BranchCommandTests =
                             Watch.recoverInitializedLocalStateBeforeWatchRuntimeForTests CancellationToken.None
                             |> fun work -> work.GetAwaiter().GetResult()
 
-                        started.RootDirectoryId |> should equal root.DirectoryVersionId
+                        started.RootDirectoryId |> should equal expectedRoot.DirectoryVersionId
                     finally
                         File.Delete(Services.IpcFileName())
                         Services.releaseGraceWatchLock ()

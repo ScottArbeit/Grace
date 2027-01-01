@@ -607,9 +607,10 @@ module Branch =
                 |> Option.bind (fun value -> ReferenceCursor.parse value.EventCursor |> Result.toOption)
 
             match previous, position with
-            | Some current, Some cursor when cursor >= created && matches current -> return fun () -> Task.FromResult(())
+            | Some current, Some cursor when cursor >= created && matches current -> return None, (fun () -> Task.FromResult(()))
             | Some _, _ when position |> Option.forall (fun cursor -> cursor >= created) ->
-                return raise (ReferenceSwitchValidationFailure "Switch cannot safely advance the existing Watch cursor for the selected Branch.")
+                // An expired Save may have left a cursor newer than the surviving Commit. Keep the arrival Save.
+                return previous, (fun () -> Task.FromResult(()))
             | _ ->
                 let parameters =
                     ResolveReferenceEventBoundaryParameters(
@@ -629,6 +630,7 @@ module Branch =
                     && ReferenceCursor.parse response.ReturnValue.EventCursor = Ok created
                     ->
                     return
+                        None,
                         fun () ->
                             task {
                                 let! _ =
@@ -1633,13 +1635,16 @@ module Branch =
             newDirectoryVersions
             uploadedFileVersions
 
+    /// Read the server-issued cursor from an in-process or deserialized Reference response.
+    let private savedReferenceCursor (response: GraceReturnValue<string>) =
+        match response.Properties.TryGetValue "ReferenceEventCursor" with
+        | true, (:? string as value) -> value
+        | true, (:? System.Text.Json.JsonElement as value) when value.ValueKind = System.Text.Json.JsonValueKind.String -> value.GetString()
+        | _ -> String.Empty
+
     /// Keep the saved root and its opaque replay position together, including after an exact command retry.
     let internal applyStoppedReferenceStatus path repositoryId branchId revision (response: GraceReturnValue<string>) status directories differences =
-        let cursor =
-            match response.Properties.TryGetValue "ReferenceEventCursor" with
-            | true, (:? string as value) -> value
-            | true, (:? System.Text.Json.JsonElement as value) when value.ValueKind = System.Text.Json.JsonValueKind.String -> value.GetString()
-            | _ -> String.Empty
+        let cursor = savedReferenceCursor response
 
         if String.IsNullOrWhiteSpace cursor then
             invalidOp "The Reference was created, but the server returned no replay cursor. Local status was left unchanged."
@@ -4562,12 +4567,16 @@ module Branch =
                                 return Ok(showOutput, parseResult, parameters, currentBranch, $"Save created prior to branch switch.")
                         }
 
+                    /// A superseded root needs the new arrival Save's cursor instead of the older Commit's position.
+                    let mutable boundaryBeforeArrivalSave: ReferenceMaterializationBoundaryDto option = None
+
                     /// Keep explicit Reference selection and the Save of any edits independent of Branch reuse.
                     let canSkipSave arriving (branch: BranchDto) status =
                         match resolvedReferenceTarget with
                         | Some { SelectedBranchId = Some selected; ReferenceId = referenceId } ->
                             if arriving then
-                                referenceId = branch.LatestReference.ReferenceId
+                                boundaryBeforeArrivalSave.IsNone
+                                && referenceId = branch.LatestReference.ReferenceId
                                 && switchRootProtected (Current()) selected branch status
                             else
                                 savedDifferences.Count = 0
@@ -4592,6 +4601,33 @@ module Branch =
                             if branchDto.SaveEnabled && not (canSkipSave arriving branchDto newGraceStatus) then
                                 match! createSaveReference newGraceStatus.Index[rootDirectoryId] message (getCorrelationId parseResult) with
                                 | Ok returnValue ->
+                                    match boundaryBeforeArrivalSave with
+                                    | Some prior when arriving ->
+                                        let cursor = savedReferenceCursor returnValue
+
+                                        match ReferenceCursor.parse prior.EventCursor, ReferenceCursor.parse cursor with
+                                        | Ok previous, Ok saved when saved <= previous ->
+                                            invalidOp "The arrival Save did not advance the Watch cursor. Run grace doctor --repair-local-state."
+                                        | _, Ok _ ->
+                                            let savedBoundary =
+                                                { prior with
+                                                    DirectoryId = rootDirectoryId
+                                                    Sha256Hash = newGraceStatus.RootDirectorySha256Hash
+                                                    Blake3Hash = newGraceStatus.RootDirectoryBlake3Hash
+                                                    EventCursor = cursor
+                                                }
+
+                                            let! _ =
+                                                Grace.CLI.LocalStateDb.advanceSwitchedBranchBoundary
+                                                    (Current().GraceStatusFile)
+                                                    prior
+                                                    savedBoundary
+                                                    cancellationToken
+
+                                            ()
+                                        | _ -> invalidOp "The arrival Save returned no valid Watch cursor. Run grace doctor --repair-local-state."
+                                    | _ -> ()
+
                                     if parseResult |> verbose then
                                         logToAnsiConsole
                                             Colors.Verbose
@@ -5195,7 +5231,7 @@ module Branch =
 
                                                             use _libraryPolicy = beginLibraryPolicy libraries
 
-                                                            let! recordBoundary =
+                                                            let! prior, recordBoundary =
                                                                 if newBranch.SaveEnabled && canSkipSave true newBranch targetStatus then
                                                                     prepareSwitchBoundary
                                                                         configuration
@@ -5204,7 +5240,7 @@ module Branch =
                                                                         (getCorrelationId parseResult)
                                                                         cancellationToken
                                                                 else
-                                                                    Task.FromResult(fun () -> Task.FromResult(()))
+                                                                    Task.FromResult((None, fun () -> Task.FromResult(())))
 
                                                             let! runOutcome =
                                                                 WorkingDirectoryUpdate.run
@@ -5221,6 +5257,7 @@ module Branch =
                                                             | WorkingDirectoryUpdateContracts.Outcome.Updated _
                                                             | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ ->
                                                                 do! recordBoundary ()
+                                                                boundaryBeforeArrivalSave <- prior
                                                                 newGraceStatus <- targetStatus
                                                                 rootDirectoryId <- targetStatus.RootDirectoryId
                                                                 rootDirectorySha256Hash <- targetStatus.RootDirectorySha256Hash
