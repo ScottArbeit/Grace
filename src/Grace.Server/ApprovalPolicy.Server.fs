@@ -466,6 +466,9 @@ module ApprovalPolicy =
         task {
             if String.IsNullOrWhiteSpace parameters.RequiredResponder then
                 return Error "RequiredResponder is required."
+            elif parameters.TimeoutSeconds.HasValue
+                 && parameters.TimeoutSeconds.Value <= 0 then
+                return Error "TimeoutSeconds must be greater than zero."
             else
                 match validateNotificationUrl context parameters with
                 | Error message -> return Error message

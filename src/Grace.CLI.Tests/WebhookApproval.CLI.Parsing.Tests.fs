@@ -135,6 +135,49 @@ module WebhookApprovalCommandParsingTests =
 
         assertParses args
 
+    /// Parses a complete policy write so only the timeout can cause a refusal.
+    let private parsePolicyTimeout (verb: string) (seconds: string) =
+        let args =
+            [|
+                "approval"
+                "policy"
+                verb
+                if verb = "update" then
+                    "--policy"
+                    Guid.NewGuid().ToString()
+                "--name"
+                "release"
+                "--subject"
+                Guid.NewGuid().ToString()
+                "--required-responder"
+                "maintainer"
+                "--timeout-seconds"
+                seconds
+            |]
+
+        GraceCommand.fullRootCommand.Value.Parse(withIds args)
+
+    /// Rejects an explicit nonpositive timeout before the command can call the SDK.
+    [<TestCase("create", "0")>]
+    [<TestCase("create", "-5")>]
+    [<TestCase("update", "0")>]
+    [<TestCase("update", "-5")>]
+    let ``approval policy rejects a nonpositive timeout`` verb seconds =
+        let result = parsePolicyTimeout verb seconds
+
+        Assert.That(
+            result.Errors
+            |> Seq.map (fun error -> error.Message),
+            Has.Some.Contains("--timeout-seconds")
+        )
+
+    /// One second is the shortest valid approval timeout.
+    [<TestCase("create")>]
+    [<TestCase("update")>]
+    let ``approval policy accepts a one second timeout`` verb =
+        let result = parsePolicyTimeout verb "1"
+        Assert.That(result.Errors, Is.Empty)
+
     /// Verifies that approval request command parses required verbs.
     [<TestCase("list")>]
     [<TestCase("show")>]

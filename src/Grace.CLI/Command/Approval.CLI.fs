@@ -82,13 +82,20 @@ module ApprovalCommand =
             )
 
         let timeoutSeconds =
-            new Option<int>(
+            new Option<Nullable<int>>(
                 "--timeout-seconds",
                 Required = false,
-                Description = "Optional approval timeout in seconds.",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> 0)
+                Description = "Approval timeout in seconds. Supply a positive integer or omit for no time limit.",
+                Arity = ArgumentArity.ExactlyOne
             )
+
+        timeoutSeconds.CustomParser <-
+            Func<ArgumentResult, Nullable<int>> (fun result ->
+                match Int32.TryParse(result.Tokens[0].Value, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture) with
+                | true, seconds when seconds > 0 -> Nullable seconds
+                | _ ->
+                    result.AddError("--timeout-seconds must be a positive integer.")
+                    Nullable())
 
         let onTimeout =
             new Option<ApprovalTimeoutAction>(
@@ -216,9 +223,6 @@ module ApprovalCommand =
             OutboundUrlSafety.LocalUnsafeDevOnly
         else
             OutboundUrlSafety.PublicHttps
-
-    /// Coordinates nullable timeout behavior for this CLI command path.
-    let private nullableTimeout seconds = if seconds <= 0 then Nullable<int>() else Nullable<int>(seconds)
 
     /// Adds options or child commands to a command definition.
     let private addPolicyScope (parameters: #Grace.Shared.Parameters.Approval.ApprovalPolicyParameters) (graceIds: GraceIds) (parseResult: ParseResult) =
@@ -485,7 +489,7 @@ module ApprovalCommand =
 
         parameters.NotificationUrlSafety <- urlSafety allowUnsafe
         parameters.AcknowledgeUnsafeLocalDevelopment <- allowUnsafe
-        parameters.TimeoutSeconds <- nullableTimeout (parseResult.GetValue(Options.timeoutSeconds))
+        parameters.TimeoutSeconds <- parseResult.GetValue(Options.timeoutSeconds)
         parameters.OnTimeout <- parseResult.GetValue(Options.onTimeout)
         parameters
 
@@ -506,7 +510,7 @@ module ApprovalCommand =
 
         parameters.NotificationUrlSafety <- urlSafety allowUnsafe
         parameters.AcknowledgeUnsafeLocalDevelopment <- allowUnsafe
-        parameters.TimeoutSeconds <- nullableTimeout (parseResult.GetValue(Options.timeoutSeconds))
+        parameters.TimeoutSeconds <- parseResult.GetValue(Options.timeoutSeconds)
         parameters.OnTimeout <- parseResult.GetValue(Options.onTimeout)
         parameters
 
