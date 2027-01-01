@@ -1241,7 +1241,7 @@ $secretNamePattern = '(?i)(token|pat\b|secret|password|key|connectionstring|cred
 # What the CLI would load, derived from its source alone: GraceConfiguration's members (Configuration.Shared.fs:23-71),
 # less the JsonIgnore ones, the ones the loader derives from the file's location (populateConfigurationPaths), the
 # empty Guid ids Grace's serializer never writes (WhenWritingDefault), and the default themes. Each kept member's JSON
-# kind and value come from its initializer.
+# kind and value come from its initializer except for the ID assigned by saveConfigFile.
 $classStart = $configurationSource.IndexOf('type GraceConfiguration() =')
 $classText = $configurationSource.Substring($classStart, $configurationSource.IndexOf('override this.ToString() = serialize this', $classStart) - $classStart)
 $members = [ordered]@{}
@@ -1254,6 +1254,7 @@ $derived = @([regex]::Matches($populateText, 'graceConfiguration\.(\w+) <-') | F
 $configurationVersion = [regex]::Match($constantsSource, 'let CurrentConfigurationVersion = "([^"]*)"').Groups[1].Value
 <# The expected JSON for one initializer, as Grace's serializer writes it, as kind and compact JSON. #>
 function Get-ExpectedConfigValue([string] $Name, [string] $Initializer, [string] $Directory, [string] $ServerUri) {
+  if ($Name -ceq 'ConfigurationVersionId' -and $Initializer -ceq 'Guid.Empty') { return 'String', $null }
   switch -CaseSensitive -Regex ($Initializer) {
     '^(\w+ )?String\.Empty$' { return 'String', '""' }
     '^\[\| String\.Empty \|\]$' { return 'Array', '[""]' }
@@ -1295,7 +1296,12 @@ function Compare-ConfigJson([string] $Json, [string] $Directory, [string] $Serve
     $value = $actual[$name]
     $kind = if ($null -eq $value) { 'Null' } else { [string] $value.GetValueKind() }
     $json = if ($null -eq $value) { 'null' } else { $value.ToJsonString() }
-    if ($kind -cne $expected[$name].Kind -or $json -cne $expected[$name].Json) { $wrong.Add("$name ($kind $json)") }
+    if ($name -ceq 'ConfigurationVersionId') {
+      $id = [guid]::Empty
+      if ($kind -cne 'String' -or -not [guid]::TryParseExact($value.GetValue[string](), 'D', [ref] $id) -or $id -eq [guid]::Empty) {
+        $wrong.Add("$name ($kind $json)")
+      }
+    } elseif ($kind -cne $expected[$name].Kind -or $json -cne $expected[$name].Json) { $wrong.Add("$name ($kind $json)") }
   }
   return , $wrong.ToArray()
 }
@@ -1351,9 +1357,10 @@ Assert-Holds '15a: the source fixture found GraceConfiguration''s members, its d
   $constantsSource.Contains('.WithUnionTagNamingPolicy(JsonNamingPolicy.CamelCase)') -and $constantsSource.Contains('||| JsonUnionEncoding.UnwrapFieldlessTags') -and
   $constantsSource.Contains('//JsonSerializerOptions.PropertyNamingPolicy <- JsonNamingPolicy.CamelCase')
 }
-Assert-Holds '15a: every expected member maps from its initializer to a JSON kind and value' {
+Assert-Holds '15a: every expected member maps to its saved JSON kind and value' {
   $expected = Get-ExpectedConfig 'C:\scratch\x' $stackUri
-  $expected.Count -eq 12 -and @($expected.Values | Where-Object { $_.Kind -ceq '<unmapped>' }).Count -eq 0 -and
+  $expected.Count -eq 13 -and $expected['ConfigurationVersionId'].Kind -ceq 'String' -and
+  @($expected.Values | Where-Object { $_.Kind -ceq '<unmapped>' }).Count -eq 0 -and
   $expected['Prefetch'].Kind -ceq 'Array' -and $expected['Prefetch'].Json -ceq '[""]' -and $expected['ObjectStorageProvider'].Json -ceq '"unknown"'
 }
 
@@ -1381,6 +1388,10 @@ $wrongConfigs = [ordered]@{
   'ObjectStorageProvider as Unknown'   = Edit-WrittenConfig 'ObjectStorageProvider' '"Unknown"'
   'ServerUri for another stack'        = Edit-WrittenConfig 'ServerUri' '"http://127.0.0.1:5000"'
   'no ConfigurationVersion'            = Edit-WrittenConfig 'ConfigurationVersion' $null
+  'no ConfigurationVersionId'          = Edit-WrittenConfig 'ConfigurationVersionId' $null
+  'an empty ConfigurationVersionId'    = Edit-WrittenConfig 'ConfigurationVersionId' '"00000000-0000-0000-0000-000000000000"'
+  'a malformed ConfigurationVersionId' = Edit-WrittenConfig 'ConfigurationVersionId' '"invalid"'
+  'a numeric ConfigurationVersionId'   = Edit-WrittenConfig 'ConfigurationVersionId' '1'
   'an extra OwnerId'                   = Edit-WrittenConfig 'OwnerId' '"00000000-0000-0000-0000-000000000000"'
   'a derived RootDirectory'            = Edit-WrittenConfig 'RootDirectory' '"C:\\scratch"'
   'an array, not an object'            = '[]'
@@ -1399,13 +1410,15 @@ Assert-Holds '15b: the configuration names no secret field and holds no PAT or k
 
 # What the writer does to the disk: in a sandbox, the only change under the parent is the one configuration file.
 Assert-Holds '15c: in a sandbox, the writer adds only <scratch>/.grace/graceconfig.json; siblings and parent files are unchanged' { Test-OnlyConfigAdded $written }
-Assert-Holds '15c: a later run in the same folder changes only that file, now pointed at the stack''s current endpoint' {
+Assert-Holds '15c: a later run changes only that file, with a fresh version ID and the current endpoint' {
   $before = Get-TreeSnapshot $written.Box.Parent
   Start-Sleep -Milliseconds 20
   $null = Initialize-GateCliConfig -Directory $written.Box.Work -ServerUri 'http://127.0.0.1:55222'
   $changes = Compare-TreeSnapshot $before (Get-TreeSnapshot $written.Box.Parent)
+  $updatedJson = [IO.File]::ReadAllText($written.Box.Config)
   ($changes -join "`n") -ceq "changed $($written.Box.Config)" -and
-  (Compare-ConfigJson ([IO.File]::ReadAllText($written.Box.Config)) $written.Box.Work 'http://127.0.0.1:55222').Count -eq 0
+  (Compare-ConfigJson $updatedJson $written.Box.Work 'http://127.0.0.1:55222').Count -eq 0 -and
+  [guid]($updatedJson | ConvertFrom-Json).ConfigurationVersionId -ne [guid]($writtenJson | ConvertFrom-Json).ConfigurationVersionId
 }
 # Writers that would also touch the disk elsewhere, each in its own sandbox, each caught by the same sandbox check
 # with its own stray change seen. Change names that change, relative to the sandbox's parent.

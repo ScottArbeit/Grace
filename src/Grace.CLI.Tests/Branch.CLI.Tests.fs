@@ -345,6 +345,23 @@ module BranchCommandTests =
         current.OrganizationName <- "organization"
         current
 
+    /// Parse both recovery forms without running the normal Rebase or contacting a server.
+    [<Test>]
+    let ``explicit abandon selects recovery and rejects a supplied ReferenceId`` () =
+        withTempBranchSwitchRepo (fun () ->
+            rebaseConfiguration () |> ignore
+            let code, output, calls = runRebaseAction [| "--abandon" |]
+            Assert.That(calls, Is.Empty)
+            Assert.That(code, Is.EqualTo(-1))
+
+            Assert.That(output, Does.Contain("Cannot abandon Rebase").Or.Contain("No unfinished Rebase"))
+
+            let invalid, error, invoked = runRebaseAction [| "--abandon"; "--reference-id"; string (Guid.NewGuid()) |]
+
+            Assert.That(invoked, Is.Empty)
+            Assert.That(invalid, Is.EqualTo(-1))
+            Assert.That(error, Does.Contain("Use --abandon without --reference-id")))
+
     /// A refused Rebase must leave even an existing Watch marker alone.
     [<TestCase("id")>]
     [<TestCase("name")>]
@@ -2148,7 +2165,7 @@ module BranchCommandTests =
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
     /// Publish the clean tree Watch last observed for the Branch and saved configuration in effect now.
-    let private writeSwitchWatchSnapshot (status: GraceStatus) =
+    let internal writeSwitchWatchSnapshot (status: GraceStatus) =
         let current = Current()
 
         let snapshot =
@@ -3946,6 +3963,169 @@ module BranchCommandTests =
 
         Branch.formatListContentsVersionHash displayMode directoryBlake3Hash directorySha256Hash
         |> should equal $"{directoryBlake3Hash} (SHA-256 {directorySha256Hash})"
+
+    /// Exercise parent selection through Create without switching or contacting a server.
+    [<TestCase("current")>]
+    [<TestCase("parent")>]
+    [<TestCase("name")>]
+    [<TestCase("id")>]
+    [<TestCase("both")>]
+    [<TestCase("unreadable")>]
+    [<TestCase("root")>]
+    [<TestCase("empty")>]
+    [<TestCase("missing-parent")>]
+    [<TestCase("disabled-parent")>]
+    let ``branch create resolves its parent before sending Create`` scenario =
+        withTempBranchSwitchRepo (fun () ->
+            let parentId = Guid.NewGuid()
+            let newId = Guid.NewGuid()
+
+            let options =
+                match scenario with
+                | "name" -> [| "--parent-branch-name"; "Release" |]
+                | "id" -> [| "--parent-branch-id"; string parentId |]
+                | "both" -> [| "--parent-branch-name"; "main"; "--parent-branch-id"; string parentId |]
+                | "parent" -> [| "--branch-id"; string newId |]
+                | _ -> [||]
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(Array.append [| "branch"; "create"; "-b"; "dev"; "--do-not-switch"; "--output"; "Normal" |] options)
+
+            Assert.That(parsed.Errors, Is.Empty)
+            let reads = ResizeArray<string>()
+            let creates = ResizeArray<CreateBranchParameters>()
+
+            let current =
+                { BranchDto.Default with
+                    BranchId = branchId
+                    BranchName = "topic"
+                    PromotionEnabled = scenario = "current"
+                    ParentBranchId =
+                        match scenario with
+                        | "root" -> Constants.DefaultParentBranchId
+                        | "empty" -> Guid.Empty
+                        | _ -> parentId
+                }
+
+            let parent = { BranchDto.Default with BranchId = parentId; BranchName = "main"; PromotionEnabled = scenario <> "disabled-parent" }
+
+            /// Return only the two Branches in this synthetic Repository.
+            let getBranch (request: GetBranchParameters) =
+                reads.Add request.BranchId
+
+                match request.BranchId with
+                | id when id = string branchId && scenario <> "unreadable" -> Ok(GraceReturnValue.Create current correlationId)
+                | id when id = string parentId && scenario <> "missing-parent" -> Ok(GraceReturnValue.Create parent correlationId)
+                | _ -> Error(GraceError.Create "Branch unavailable" correlationId)
+                |> Task.FromResult
+
+            /// Record every attempted Create, including any sent after a failed read.
+            let createBranch request =
+                creates.Add request
+                Task.FromResult(Ok(GraceReturnValue.Create "created" correlationId))
+
+            let action = Branch.Create(getBranch, createBranch)
+            let code, output = captureOutput (fun () -> action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+
+            match scenario with
+            | "current"
+            | "parent"
+            | "name"
+            | "both"
+            | "id" ->
+                Assert.That(code, Is.Zero, output)
+                let request = Seq.exactlyOne creates
+
+                let expectedId, expectedName, label, expectedReads =
+                    match scenario with
+                    | "current" -> string branchId, "", "topic", [ string branchId ]
+                    | "parent" -> string parentId, "", "main", [ string branchId; string parentId ]
+                    | "name" -> "", "Release", "Release", []
+                    | "both" -> string parentId, "main", string parentId, []
+                    | _ -> string parentId, "", string parentId, []
+
+                Assert.That(request.ParentBranchId, Is.EqualTo expectedId)
+                Assert.That(request.ParentBranchName, Is.EqualTo expectedName)
+                Assert.That(List.ofSeq reads, Is.EqualTo expectedReads)
+                Assert.That(output, Does.Contain label)
+
+                if scenario = "parent" then
+                    Assert.That(request.BranchId, Is.EqualTo(string newId))
+            | _ ->
+                Assert.That(creates, Is.Empty)
+                Assert.That(code, Is.Not.Zero)
+                Assert.That(output, Does.Contain("Branch")))
+
+    /// The same Branch name identifies different Branches in the configured and selected Repositories.
+    [<TestCase(false, true)>]
+    [<TestCase(true, true)>]
+    [<TestCase(false, false)>]
+    [<TestCase(true, false)>]
+    let ``branch create resolves the default name in the selected Repository`` (byId: bool, acceptsPromotions: bool) =
+        withTempBranchSwitchRepo (fun () ->
+            let configured = Current()
+            let otherId = Guid.NewGuid()
+            let parent = { BranchDto.Default with RepositoryId = otherId; BranchId = Guid.NewGuid(); BranchName = "main"; PromotionEnabled = true }
+
+            let named =
+                { BranchDto.Default with
+                    RepositoryId = otherId
+                    BranchId = Guid.NewGuid()
+                    BranchName = configured.BranchName
+                    PromotionEnabled = acceptsPromotions
+                    ParentBranchId = parent.BranchId
+                }
+
+            let selector =
+                if byId then
+                    [| "--repository-id"; string otherId |]
+                else
+                    [| "--repository-name"; "other" |]
+
+            let parsed = GraceCommand.fullRootCommand.Value.Parse(Array.append [| "branch"; "create"; "-b"; "dev"; "--output"; "Normal" |] selector)
+            Assert.That(parsed.Errors, Is.Empty)
+            let reads = ResizeArray<GetBranchParameters>()
+            let creates = ResizeArray<CreateBranchParameters>()
+
+            /// Supply the selected Repository's same-named Branch and its immediate parent.
+            let getBranch (request: GetBranchParameters) =
+                reads.Add request
+                let reply = if request.BranchId = string parent.BranchId then parent else named
+                Task.FromResult(Ok(GraceReturnValue.Create reply correlationId))
+
+            /// Capture the selected Repository and parent without switching the working copy.
+            let createBranch request =
+                creates.Add request
+                Task.FromResult(Ok(GraceReturnValue.Create "created" correlationId))
+
+            let action = Branch.Create(getBranch, createBranch)
+            let code, output = captureOutput (fun () -> action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+            Assert.That(code, Is.Zero, output)
+            let request = Seq.exactlyOne creates
+            let expected = if acceptsPromotions then named else parent
+            Assert.That(reads.Count, Is.EqualTo(if acceptsPromotions then 1 else 2))
+            Assert.That(reads[0].BranchId, Is.Empty)
+            Assert.That(reads[0].BranchName, Is.EqualTo named.BranchName)
+
+            if not acceptsPromotions then
+                Assert.That(reads[1].BranchId, Is.EqualTo(string parent.BranchId))
+                Assert.That(reads[1].BranchName, Is.Empty)
+
+            for read in reads do
+                Assert.That(read.RepositoryId, Is.EqualTo request.RepositoryId)
+                Assert.That(read.RepositoryName, Is.EqualTo request.RepositoryName)
+
+            if byId then
+                Assert.That(request.RepositoryId, Is.EqualTo(string otherId))
+            else
+                Assert.That(request.RepositoryName, Is.EqualTo "other")
+                Assert.That(request.RepositoryId, Is.Empty)
+
+            Assert.That(request.ParentBranchId, Is.EqualTo(string expected.BranchId))
+            Assert.That(request.ParentBranchName, Is.Empty)
+            Assert.That(output, Does.Contain expected.BranchName)
+            Assert.That(Current().RepositoryId, Is.EqualTo repositoryId)
+            Assert.That(Current().BranchId, Is.EqualTo branchId))
 
     /// Check Create's output, cached configuration and saved bytes against a synthetic reply.
     [<TestCase("other", "Normal")>]

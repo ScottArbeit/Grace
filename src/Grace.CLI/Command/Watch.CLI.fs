@@ -8707,14 +8707,15 @@ module Watch =
 
             String.Join(Environment.NewLine, Array.append (Array.take listed lines) [| moreFiles (lines.Length - listed) |])
 
-    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history through `clients`.
-    let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
+    /// Publish only after the complete set of DirectoryVersions has been built.
+    let private saveBuiltStatus
+        (clients: WatchSaveClients)
+        graceStatus
+        (differences: List<FileSystemDifference>)
+        correlationId
+        (newGraceStatus: GraceStatus, newDirectoryVersions: List<LocalDirectoryVersion>)
+        =
         task {
-            printDifferences differences
-
-            // Get an updated Grace Index, and any new DirectoryVersions that were needed to build it.
-            let! (newGraceStatus, newDirectoryVersions) = clients.BuildUpdatedGraceStatus graceStatus differences
-
             // Log the changes.
             for dv in newDirectoryVersions do
                 logToAnsiConsole
@@ -8869,6 +8870,29 @@ module Watch =
                     else
                         failLocalReferenceIntent ()
                         return None
+        }
+
+    /// A listed Add may still be locked. Queue its normal upload retry and discard the incomplete build.
+    let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
+        task {
+            printDifferences differences
+
+            let! built =
+                task {
+                    try
+                        let! result = clients.BuildUpdatedGraceStatus graceStatus differences
+                        return Some result
+                    with :? WorkingFileReadException as ex ->
+                        if statusSideEffectStillAllowed "working-file retry queueing" then
+                            enqueueFileUpload ex.FilePath |> ignore
+                            logToAnsiConsole Colors.Important ex.Message
+
+                        return None
+                }
+
+            match built with
+            | None -> return None
+            | Some result -> return! saveBuiltStatus clients graceStatus differences correlationId result
         }
 
     /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
@@ -10396,6 +10420,16 @@ module Watch =
         /// Runs the asynchronous watch action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) =
             task {
+                let childCancellation = Grace.CLI.WatchSession.cancellationForTests
+
+                use linked =
+                    if childCancellation.CanBeCanceled then
+                        CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, childCancellation)
+                    else
+                        null
+
+                let cancellationToken = if isNull linked then cancellationToken else linked.Token
+
                 use localObservationCandidateLifetime =
                     { new IDisposable with
                         member _.Dispose() = retireLocalObservationCandidateScheduler ()

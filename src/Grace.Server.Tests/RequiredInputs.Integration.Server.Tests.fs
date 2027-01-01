@@ -38,11 +38,35 @@ type RequiredInputRoutes() =
     static member RequiredIds =
         let cases =
             [
+                "/validation-set/create", "TargetBranchId", getErrorMessage ValidationSetError.InvalidTargetBranchId
                 "/validation-set/get", "ValidationSetId", getErrorMessage ValidationSetError.InvalidValidationSetId
+                "/validation-set/update", "ValidationSetId", getErrorMessage ValidationSetError.InvalidValidationSetId
+                "/validation-set/update", "TargetBranchId", getErrorMessage ValidationSetError.InvalidTargetBranchId
+                "/validation-set/delete", "ValidationSetId", getErrorMessage ValidationSetError.InvalidValidationSetId
+                "/promotion-set/create", "TargetBranchId", getErrorMessage QueueError.InvalidTargetBranchId
                 "/promotion-set/get", "PromotionSetId", getErrorMessage QueueError.InvalidPromotionSetId
                 "/promotion-set/get-events", "PromotionSetId", getErrorMessage QueueError.InvalidPromotionSetId
+                "/promotion-set/update-input-promotions", "PromotionSetId", getErrorMessage QueueError.InvalidPromotionSetId
+                "/promotion-set/recompute", "PromotionSetId", getErrorMessage QueueError.InvalidPromotionSetId
+                "/promotion-set/apply", "PromotionSetId", getErrorMessage QueueError.InvalidPromotionSetId
+                "/promotion-set/delete", "PromotionSetId", getErrorMessage QueueError.InvalidPromotionSetId
                 "/queue/status", "TargetBranchId", getErrorMessage QueueError.InvalidTargetBranchId
+                "/queue/pause", "TargetBranchId", getErrorMessage QueueError.InvalidTargetBranchId
+                "/queue/resume", "TargetBranchId", getErrorMessage QueueError.InvalidTargetBranchId
+                "/queue/enqueue", "TargetBranchId", getErrorMessage QueueError.InvalidTargetBranchId
+                "/queue/enqueue", "PromotionSetId", getErrorMessage QueueError.InvalidPromotionSetId
+                "/queue/dequeue", "TargetBranchId", getErrorMessage QueueError.InvalidTargetBranchId
+                "/queue/dequeue", "PromotionSetId", getErrorMessage QueueError.InvalidPromotionSetId
+                "/work/create", "WorkItemId", getErrorMessage WorkItemError.InvalidWorkItemId
+                "/work/link/reference", "ReferenceId", getErrorMessage WorkItemError.InvalidReferenceId
+                "/work/links/remove/reference", "ReferenceId", getErrorMessage WorkItemError.InvalidReferenceId
+                "/work/link/promotion-set", "PromotionSetId", getErrorMessage WorkItemError.InvalidPromotionSetId
+                "/work/links/remove/promotion-set", "PromotionSetId", getErrorMessage WorkItemError.InvalidPromotionSetId
+                "/work/link/artifact", "ArtifactId", getErrorMessage WorkItemError.InvalidArtifactId
+                "/work/links/remove/artifact", "ArtifactId", getErrorMessage WorkItemError.InvalidArtifactId
                 "/directory/get", "DirectoryVersionId", getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId
+                "/directory/getDirectoryVersionsRecursive", "DirectoryVersionId", getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId
+                "/directory/getZipFile", "DirectoryVersionId", getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId
                 "/branch/getReference", "ReferenceId", getErrorMessage BranchError.InvalidReferenceId
             ]
 
@@ -53,23 +77,42 @@ type RequiredInputRoutes() =
                     yield TestCaseData(route, field, expected, mode).SetName($"{name}_{field}_{mode}")
         }
 
-    /// Select an existing Branch for the Reference lookup.
+    /// Supply companion IDs so each case reaches the check for the named field.
     [<TestCaseSource("RequiredIds")>]
     member _.RequiredId(route: string, field: string, expected: string, mode: string) =
         let body = request ()
         let branchId = repositoryDefaultBranchIds[0]
 
-        if route = "/branch/getReference" then
-            body["BranchId"] <- JsonValue.Create(branchId)
+        match route with
+        | "/validation-set/update" when field = "TargetBranchId" -> body["ValidationSetId"] <- JsonValue.Create(Guid.NewGuid())
+        | "/validation-set/update" -> body["TargetBranchId"] <- JsonValue.Create(branchId)
+        | "/queue/enqueue"
+        | "/queue/dequeue" ->
+            if field = "PromotionSetId" then
+                body["TargetBranchId"] <- JsonValue.Create(branchId)
+            else
+                body["PromotionSetId"] <- JsonValue.Create(Guid.NewGuid())
+        | "/promotion-set/update-input-promotions" ->
+            // The route validates the pointer fields before the PromotionSet ID.
+            let pointer = JsonObject()
+            pointer["BranchId"] <- JsonValue.Create(branchId)
+            pointer["ReferenceId"] <- JsonValue.Create(Guid.NewGuid())
+            pointer["DirectoryVersionId"] <- JsonValue.Create(Guid.NewGuid())
+            body["PromotionPointers"] <- JsonArray(pointer)
+        | "/branch/getReference" -> body["BranchId"] <- JsonValue.Create(branchId)
+        | "/work/create" -> body["Title"] <- JsonValue.Create("Required WorkItem ID")
+        | path when path.StartsWith("/work/", StringComparison.Ordinal) -> body["WorkItemId"] <- JsonValue.Create(Guid.NewGuid())
+        | _ -> ()
 
         if mode = "Blank" then
             body[field] <- JsonValue.Create(String.Empty)
 
         assertFieldError route body expected
 
-    /// Explicit JSON nulls must produce the required-list error before enumeration.
+    /// Explicit nulls must reach the required-list and required-description checks.
     [<TestCase("/repository/getReferencesByReferenceId", "ReferenceIds")>]
     [<TestCase("/repository/getBranchesByBranchId", "BranchIds")>]
+    [<TestCase("/repository/setDescription", "Description")>]
     member _.NullRepositoryField(route: string, field: string) =
         let body = request ()
         body[field] <- null
@@ -78,9 +121,21 @@ type RequiredInputRoutes() =
             match field with
             | "ReferenceIds" -> RepositoryError.ReferenceIdsAreRequired
             | "BranchIds" -> RepositoryError.BranchIdsAreRequired
+            | "Description" -> RepositoryError.DescriptionIsRequired
             | _ -> invalidArg (nameof field) field
 
         assertFieldError route body (getErrorMessage expected)
+
+    /// A missing attempt is a second, later error so the request cannot record a result even if null is accepted.
+    [<Test>]
+    member _.NullArtifactIdsPrecedeMissingAttempt() =
+        let body = request ()
+        body["PromotionSetId"] <- JsonValue.Create(Guid.NewGuid())
+        body["ValidationName"] <- JsonValue.Create("Artifact list validation")
+        body["ValidationVersion"] <- JsonValue.Create("1")
+        body["Status"] <- JsonValue.Create("Pass")
+        body["ArtifactIds"] <- null
+        assertFieldError "/validation-result/record" body (getErrorMessage ValidationResultError.InvalidArtifactId)
 
     /// With no ReferenceId or hash, all three reads should select the latest Save on this Branch.
     [<Test>]

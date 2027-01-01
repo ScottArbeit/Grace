@@ -422,8 +422,8 @@ function Hide-GateSecrets {
 }
 
 # The members of the CLI's GraceConfiguration (Configuration.Shared.fs:23-71) a gate configuration writes, each with the
-# value `grace config write` gives it (Config.CLI.fs:198-205): its member initializer, written by Grace's serializer
-# (Configuration.Shared.fs:96-98; Constants.Shared.fs:44-63). The loader fills every member a file leaves out from the
+# value `grace config write` gives it. New-GateCliConfigJson assigns ConfigurationVersionId on each write,
+# just as saveConfigFile does. The loader fills every member a file leaves out from the
 # same initializers (Configuration.Shared.fs:20-21, 143-158), and rewrites RootDirectory, GraceDirectory,
 # ObjectDirectory, GraceStatusFile, GraceObjectCacheFile, DirectoryVersionCache, and ConfigurationDirectory from the
 # file's own location on every load (Configuration.Shared.fs:190-205), so this file leaves those out. The OwnerId,
@@ -463,6 +463,7 @@ function New-GateCliConfigJson {
     $configuration[$entry.Key] = $entry.Value
     if ($entry.Key -ceq 'ObjectStorageProvider') { $configuration['ServerUri'] = $ServerUri }
   }
+  $configuration['ConfigurationVersionId'] = [guid]::NewGuid()
   return ($configuration | ConvertTo-Json -Depth 3)
 }
 
