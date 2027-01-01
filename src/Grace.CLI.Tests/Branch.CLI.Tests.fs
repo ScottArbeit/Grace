@@ -4502,6 +4502,24 @@ module BranchCommandTests =
 
         output |> should contain "Message: Status failed [id] [/]"
 
+    /// Both switch failure paths show the original message and include details only in Verbose mode.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``switch prints bracketed errors without changing the exit code`` (mode: string) =
+        let parseResult = parse [| "--output"; mode; "branch"; "switch"; "--to-branch-name"; "main" |]
+
+        let error = GraceError.Create "Cannot switch to [id] [/] my%20file." correlationId
+
+        let output = captureWideText (fun () -> Branch.reportSwitchError parseResult error |> should equal -1)
+
+        if mode = "Verbose" then
+            output |> should contain "Error: Cannot switch to [id] [/] my%20file."
+
+            output |> should contain $"CorrelationId: {correlationId}"
+        else
+            output.TrimEnd() |> should equal "Cannot switch to [id] [/] my%20file."
+
     /// Verifies that list-contents prints brackets in a RelativePath and a file name as typed.
     [<Test>]
     let ``list contents prints square brackets in paths and file names`` () =
