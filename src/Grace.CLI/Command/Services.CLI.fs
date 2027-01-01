@@ -1281,12 +1281,10 @@ module Services =
         /// The working file Watch should queue for upload. When several files failed, this is the first, and later passes find the rest.
         member _.FilePath = path
 
-    /// Reads an eligible file. A failed read must never produce a partial DirectoryVersion.
-    let private readRequiredFileVersion (fileInfo: FileInfo) =
+    /// Hash a required file using the path from the caller's working tree. A failed read stops the scan.
+    let private readRequiredFileVersionAt (relativePath: RelativePath) (fileInfo: FileInfo) =
         task {
             try
-                let relativePath = Path.GetRelativePath(Current().RootDirectory, fileInfo.FullName)
-
                 // Open makes FileInfo read the write time again, and by then the file at this path can be a newer one than the one hashed.
                 let lastWriteTimeUtc = fileInfo.LastWriteTimeUtc
                 use stream = fileInfo.Open(fileStreamOptionsRead)
@@ -1316,6 +1314,10 @@ module Services =
             | :? UnauthorizedAccessException as ex -> return raise (WorkingFileReadException(fileInfo.FullName, ex))
             | ex -> return raise (IOException($"Error reading {fileInfo.FullName}: {ex.Message}", ex))
         }
+
+    /// Ordinary commands resolve the file relative to the active working tree.
+    let private readRequiredFileVersion (fileInfo: FileInfo) =
+        readRequiredFileVersionAt (Path.GetRelativePath(Current().RootDirectory, fileInfo.FullName)) fileInfo
 
     /// Watch can defer a file that is missing or busy and try it again on a later pass.
     let createLocalFileVersion (fileInfo: FileInfo) =
@@ -1358,41 +1360,6 @@ module Services =
             FileIgnoreEntries = scanInput.FileIgnoreEntries
             Libraries = scanInput.Libraries
             PathComparison = pathComparison
-        }
-
-    /// Converts a scanned file into the local file-version record stored in the index.
-    let private createLocalFileVersionForScan (scanInput: WorkingTreeScanInput) (fileInfo: FileInfo) =
-        task {
-            if fileInfo.Exists then
-                // Open makes FileInfo read the write time again, and by then the file at this path can be a newer one than the one hashed.
-                let lastWriteTimeUtc = fileInfo.LastWriteTimeUtc
-                use stream = fileInfo.Open(fileStreamOptionsRead)
-
-                let! isBinary = isBinaryFile stream
-
-                stream.Position <- 0
-                let relativePath = normalizeFilePath (Path.GetRelativePath(scanInput.RootDirectory, fileInfo.FullName))
-                let! sha256Hash = computeSha256ForFile stream relativePath
-
-                stream.Position <- 0
-                let! fileContentHash = computeBlake3ForFile stream
-                let blake3Hash = Blake3Hash $"{fileContentHash}"
-                let hashedLength = stream.Position
-
-                return
-                    Some(
-                        LocalFileVersion.CreateWithHashes
-                            relativePath
-                            sha256Hash
-                            blake3Hash
-                            isBinary
-                            hashedLength
-                            (Instant.FromDateTimeUtc(lastWriteTimeUtc))
-                            true
-                            lastWriteTimeUtc
-                    )
-            else
-                return None
         }
 
     /// Lists one eligible directory and returns its eligible files and all of its subdirectories. The listing already says which entries are
@@ -1466,6 +1433,18 @@ module Services =
         || (existingBlake3Hash <> Blake3Hash String.Empty
             && newFileVersion.Blake3Hash <> existingBlake3Hash)
 
+    /// Let a test change disk after enumeration without racing another scan or changing its listing.
+    let private afterCopiedScanListing = AsyncLocal<Action>()
+
+    /// Restore the previous callback when the caller finishes its Watch or Rebase operation.
+    let internal afterCopiedScanListingForTests (callback: unit -> unit) =
+        let previous = afterCopiedScanListing.Value
+        afterCopiedScanListing.Value <- Action(callback)
+
+        { new IDisposable with
+            member _.Dispose() = afterCopiedScanListing.Value <- previous
+        }
+
     /// Scans a copied working-tree snapshot using the caller's repository path-identity comparison.
     let scanWorkingTreeForDifferencesReadOnlyWithComparison pathComparison (scanInput: WorkingTreeScanInput) (previousGraceStatus: GraceStatus) =
         task {
@@ -1486,6 +1465,11 @@ module Services =
                         |> ignore
 
                 let localWriteTimes = getWorkingDirectoryWriteTimesForScan pathComparison scanInput
+                let afterListing = afterCopiedScanListing.Value
+
+                if not (isNull afterListing) then
+                    afterListing.Invoke()
+
                 let differences = List<FileSystemDifference>()
 
                 for kvp in localWriteTimes do
@@ -1498,12 +1482,11 @@ module Services =
 
                         if mustHashFile scanInput.RootDirectory relativePath kvp.Value knownLastWriteTimeUtc knownSize then
                             let fileInfo = FileInfo(Path.Combine(scanInput.RootDirectory, relativePath))
-                            let! newFileVersion = createLocalFileVersionForScan scanInput fileInfo
+                            // The deletion pass still sees this path in the listing. Never skip a failed read here.
+                            let! fileVersion = readRequiredFileVersionAt relativePath fileInfo
 
-                            match newFileVersion with
-                            | Some fileVersion when hasFileContentChanged existingSha256Hash existingBlake3Hash fileVersion ->
+                            if hasFileContentChanged existingSha256Hash existingBlake3Hash fileVersion then
                                 differences.Add(FileSystemDifference.Create Change fileSystemEntryType relativePath)
-                            | _ -> ()
 
                 for kvp in lookupCache do
                     let fileSystemEntryType, relativePath = kvp.Key
