@@ -1136,8 +1136,12 @@ module Branch =
                     ))
 
     /// Routes the list contents command from parsed options through validation, the SDK call, and result rendering.
-    let private listContentsImpl (parseResult: ParseResult) : Tasks.Task<int> =
-        if parseResult |> verbose then
+    let private listContentsImpl
+        (send: ListContentsParameters -> Task<GraceResult<IEnumerable<DirectoryVersionDto>>>)
+        (parseResult: ParseResult)
+        : Tasks.Task<int>
+        =
+        if verbose parseResult && not (hasSelect parseResult) then
             printParseResult parseResult
 
         let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -1181,22 +1185,22 @@ module Branch =
 
             task {
                 let! result =
-                    if parseResult |> hasOutput then
+                    if hasOutput parseResult && not (hasSelect parseResult) then
                         progress
                             .Columns(progressColumns)
                             .StartAsync(fun progressContext ->
                                 task {
                                     let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                    let! response = Branch.ListContents(sdkParameters)
+                                    let! response = send sdkParameters
                                     t0.Value <- 100.0
                                     return response
                                 })
                     else
-                        Branch.ListContents(sdkParameters)
+                        send sdkParameters
 
                 match result with
-                | Ok returnValue ->
+                | Ok returnValue when not (json parseResult || silent parseResult) ->
                     let directoryVersions =
                         returnValue.ReturnValue
                             .Select(fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
@@ -1227,20 +1231,23 @@ module Branch =
                         printContents parseResult directoryVersions
                     else
                         AnsiConsole.MarkupLine($"[{Colors.Verbose}]No directory entries were returned.[/]")
-                | Error _ -> ()
+                | _ -> ()
 
                 return result |> renderOutput parseResult
             }
 
     /// Executes the list contents command by binding ParseResult values to the SDK request and CLI output contract.
-    type ListContents() =
+    type ListContents internal (send: ListContentsParameters -> Task<GraceResult<IEnumerable<DirectoryVersionDto>>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Use the SDK for command-line invocations.
+        new() = ListContents(Branch.ListContents)
 
         /// Runs the asynchronous list contents action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) =
             task {
                 try
-                    return! listContentsImpl parseResult
+                    return! listContentsImpl send parseResult
                 with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
@@ -2920,14 +2927,21 @@ module Branch =
 
     // Get subcommand
     /// Executes the get command by binding ParseResult values to the SDK request and CLI output contract.
-    type Get() =
+    type Get
+        internal
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>, getEvents: GetBranchVersionParameters -> Task<GraceResult<IEnumerable<string>>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Use the SDK for both the Branch and optional event requests.
+        new() = Get(Branch.Get, Branch.GetEvents)
 
         /// Runs the asynchronous get action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then
+                    let humanOutput = not (json parseResult || silent parseResult)
+
+                    if verbose parseResult && humanOutput then
                         printParseResult parseResult
 
                     let showEvents = parseResult.GetValue(Options.showEvents)
@@ -2951,25 +2965,25 @@ module Branch =
                             )
 
                         let! result =
-                            if parseResult |> hasOutput then
+                            if humanOutput && hasOutput parseResult then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! response = Branch.Get(branchParameters)
+                                            let! response = getBranch branchParameters
                                             t0.Increment(100.0)
                                             return response
                                         })
                             else
-                                Branch.Get(branchParameters)
+                                getBranch branchParameters
 
                         match result with
                         | Ok graceReturnValue ->
-                            let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
-                            AnsiConsole.Write(jsonText)
-                            AnsiConsole.WriteLine()
+                            if humanOutput then
+                                AnsiConsole.Write(JsonText(serialize graceReturnValue.ReturnValue))
+                                AnsiConsole.WriteLine()
 
                             if showEvents then
                                 let eventsParameters =
@@ -2986,30 +3000,32 @@ module Branch =
                                     )
 
                                 let! eventsResult =
-                                    if parseResult |> hasOutput then
+                                    if humanOutput && hasOutput parseResult then
                                         progress
                                             .Columns(progressColumns)
                                             .StartAsync(fun progressContext ->
                                                 task {
                                                     let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                                    let! response = Branch.GetEvents(eventsParameters)
+                                                    let! response = getEvents eventsParameters
                                                     t0.Increment(100.0)
                                                     return response
                                                 })
                                     else
-                                        Branch.GetEvents(eventsParameters)
+                                        getEvents eventsParameters
 
                                 match eventsResult with
                                 | Ok eventsValue ->
-                                    for line in eventsValue.ReturnValue do
-                                        AnsiConsole.MarkupLine $"[{Colors.Verbose}]{Markup.Escape(line)}[/]"
+                                    if humanOutput then
+                                        for line in eventsValue.ReturnValue do
+                                            AnsiConsole.MarkupLine $"[{Colors.Verbose}]{Markup.Escape(line)}[/]"
 
-                                    AnsiConsole.WriteLine()
-                                    return 0
+                                        AnsiConsole.WriteLine()
+
+                                    return if humanOutput then 0 else renderOutput parseResult result
                                 | Error graceError -> return renderOutput parseResult (GraceResult.Error graceError)
                             else
-                                return 0
+                                return if humanOutput then 0 else renderOutput parseResult result
                         | Error graceError -> return renderOutput parseResult (GraceResult.Error graceError)
                     | Error graceError -> return renderOutput parseResult (GraceResult.Error graceError)
                 with ex ->
