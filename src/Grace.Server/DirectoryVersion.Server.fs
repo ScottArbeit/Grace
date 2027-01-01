@@ -1398,6 +1398,62 @@ module DirectoryVersion =
             finally
                 stringBuilderPool.Return(sb)
 
+    /// Compare every field persisted by Created except the actor-owned validation flag.
+    /// FileVersion equality includes both hashes, the content reference and its manifest.
+    let private matchesSavedEntry (item: DirectoryVersion) (current: DirectoryVersionDto) =
+        let saved = current.DirectoryVersion
+        let requested = normalizeDirectoryVersionForSaveBoundary item
+
+        current.DeletedAt.IsNone
+        && saved.Class = requested.Class
+        && saved.DirectoryVersionId = requested.DirectoryVersionId
+        && saved.OwnerId = requested.OwnerId
+        && saved.OrganizationId = requested.OrganizationId
+        && saved.RepositoryId = requested.RepositoryId
+        && saved.RelativePath = requested.RelativePath
+        && saved.Sha256Hash = requested.Sha256Hash
+        && saved.Blake3Hash = requested.Blake3Hash
+        && saved.Size = requested.Size
+        && saved.CreatedAt = requested.CreatedAt
+        && System.Linq.Enumerable.SequenceEqual(saved.Directories, requested.Directories)
+        && System.Linq.Enumerable.SequenceEqual(saved.Files, requested.Files)
+
+    /// Apply the batch route's existence check, validation and create to one entry.
+    let internal saveEntry
+        (correlationId: CorrelationId)
+        (directoryVersion: DirectoryVersion)
+        (exists: unit -> Task<bool>)
+        (create: unit -> Task<GraceResult<string>>)
+        (read: unit -> Task<DirectoryVersionDto>)
+        (results: ConcurrentQueue<DirectoryVersion option * GraceResult<string>>)
+        =
+        task {
+            let! exists = exists ()
+
+            if not exists then
+                if String.IsNullOrWhiteSpace $"{directoryVersion.Blake3Hash}" then
+                    results.Enqueue(
+                        None,
+                        Error(
+                            GraceError.Create
+                                $"DirectoryVersion '{directoryVersion.RelativePath}' must include DirectoryVersion.Blake3Hash before Save."
+                                correlationId
+                        )
+                    )
+                else
+                    let! createResult = create ()
+
+                    // A competing save may have won between Exists and Create. Treat a confirmed
+                    // match like an existing ID. Keep the original refusal for every other outcome.
+                    match createResult with
+                    | Error error when error.Error = DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryAlreadyExists ->
+                        let! winner = read ()
+
+                        if not (matchesSavedEntry directoryVersion winner) then
+                            results.Enqueue(Some directoryVersion, createResult)
+                    | _ -> results.Enqueue(Some directoryVersion, createResult)
+        }
+
     /// Save a list of directory versions.
     let SaveDirectoryVersions: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -1485,28 +1541,11 @@ module DirectoryVersion =
                         for directoryVersion in orderedDirectoryVersions do
                             if libraryPath.IsNone then
                                 try
-                                    // Check if the directory version exists. If it doesn't, create it.
-                                    let directoryVersionActor = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
-
-                                    let! exists = directoryVersionActor.Exists parameters.CorrelationId
-                                    //logToConsole $"In SaveDirectoryVersions: {dv.DirectoryId} exists: {exists}"
-                                    if not <| exists then
-                                        if String.IsNullOrWhiteSpace $"{directoryVersion.Blake3Hash}" then
-                                            results.Enqueue(
-                                                None,
-                                                Error(
-                                                    GraceError.Create
-                                                        $"DirectoryVersion '{directoryVersion.RelativePath}' must include DirectoryVersion.Blake3Hash before Save."
-                                                        correlationId
-                                                )
-                                            )
-                                        else
-                                            let! createResult =
-                                                directoryVersionActor.Handle
-                                                    (DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
-                                                    (createMetadata context)
-
-                                            results.Enqueue(Some directoryVersion, createResult)
+                                    let actor = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
+                                    let exists () = actor.Exists parameters.CorrelationId
+                                    let read () = actor.Get parameters.CorrelationId
+                                    let create () = actor.Handle (DirectoryVersionCommand.Create(directoryVersion, repositoryDto)) (createMetadata context)
+                                    do! saveEntry correlationId directoryVersion exists create read results
                                 with ex ->
                                     let exceptionResponse = Utilities.ExceptionResponse.Create ex
 
