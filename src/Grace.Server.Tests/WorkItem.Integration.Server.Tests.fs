@@ -1953,7 +1953,7 @@ type WorkItemNumberAndLinksIntegrationTests() =
             let! workItemId = WorkItemIntegrationHelpers.createWorkItemAsync repositoryId "numeric attachment"
             let! created = WorkItemIntegrationHelpers.getWorkItemDtoAsync Client repositoryId workItemId
             let number = created.WorkItemNumber.ToString()
-            let! added = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "summary" None None (generateCorrelationId ())
+            let! added = WorkItemIntegrationHelpers.addSummaryAsync Client repositoryId workItemId "summary" None (generateCorrelationId ())
             let artifactId = Guid.Parse added.SummaryArtifactId
 
             do! WorkItemIntegrationHelpers.setLogicalDeleteDaysAsync Client repositoryId 1.0f
