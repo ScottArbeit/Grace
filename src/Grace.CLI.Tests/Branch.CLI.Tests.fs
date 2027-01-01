@@ -345,6 +345,23 @@ module BranchCommandTests =
         current.OrganizationName <- "organization"
         current
 
+    /// Parse both recovery forms without running the normal Rebase or contacting a server.
+    [<Test>]
+    let ``explicit abandon selects recovery and rejects a supplied ReferenceId`` () =
+        withTempBranchSwitchRepo (fun () ->
+            rebaseConfiguration () |> ignore
+            let code, output, calls = runRebaseAction [| "--abandon" |]
+            Assert.That(calls, Is.Empty)
+            Assert.That(code, Is.EqualTo(-1))
+
+            Assert.That(output, Does.Contain("Cannot abandon Rebase").Or.Contain("No unfinished Rebase"))
+
+            let invalid, error, invoked = runRebaseAction [| "--abandon"; "--reference-id"; string (Guid.NewGuid()) |]
+
+            Assert.That(invoked, Is.Empty)
+            Assert.That(invalid, Is.EqualTo(-1))
+            Assert.That(error, Does.Contain("Use --abandon without --reference-id")))
+
     /// A refused Rebase must leave even an existing Watch marker alone.
     [<TestCase("id")>]
     [<TestCase("name")>]
