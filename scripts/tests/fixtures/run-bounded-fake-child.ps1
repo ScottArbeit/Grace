@@ -48,6 +48,17 @@ function Start-Grandchildren {
         Start-Sleep -Milliseconds 100
     }
 
+    # Both started markers are visible. Leave the other modes and the existing output alone.
+    if ($Mode -eq 'spawn' -and $StateDirectory -cmatch '\\(grace-run-bounded-[0-9a-f]{32})\\spawn-state\z') {
+        $ready = [Diagnostics.Stopwatch]::GetTimestamp()
+        try {
+            $map = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Local\$($Matches[1])", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Write)
+            try {
+                $view = $map.CreateViewAccessor(0, 8, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Write)
+                try { $view.Write(0, $ready) } finally { $view.Dispose() }
+            } finally { $map.Dispose() }
+        } catch { } # Leave a missing sample rather than failing the child.
+    }
     Write-FakeOut "Spawned 2 grandchildren."
 }
 
@@ -153,14 +164,14 @@ switch ($Mode) {
         exit 1
     }
     "flood-forever" {
-        # Writes as fast as the reader allows, on both streams, until it is stopped. Every 2,000 lines it records how
+        # Writes as fast as the reader allows, on both streams, until it is stopped. Every 128 pairs of lines it records how
         # many it has written in flood.progress, so the test can see that output is still flowing.
         $line = "noise: " + ("y" * 200)
         $progress = Join-Path $StateDirectory "flood.progress"
         for ($written = 1L; ; $written++) {
             [Console]::Out.WriteLine($line)
             [Console]::Error.WriteLine($line)
-            if ($written % 2000 -eq 0) {
+            if ($written % 128 -eq 0) {
                 try { [IO.File]::WriteAllText($progress, "$written") } catch [IO.IOException] { }
             }
         }
