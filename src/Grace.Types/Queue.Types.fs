@@ -1,8 +1,6 @@
 namespace Grace.Types
 
-open Grace.Shared
 open Grace.Shared.Utilities
-open Grace.Types.Policy
 open Grace.Types.Common
 open NodaTime
 open Orleans
@@ -30,7 +28,6 @@ module Queue =
             PromotionSetIds: PromotionSetId list
             RunningPromotionSetId: PromotionSetId option
             State: QueueState
-            PolicySnapshotId: PolicySnapshotId
             UpdatedAt: Instant option
         }
 
@@ -42,21 +39,19 @@ module Queue =
                 PromotionSetIds = []
                 RunningPromotionSetId = None
                 State = QueueState.Idle
-                PolicySnapshotId = PolicySnapshotId ""
                 UpdatedAt = None
             }
 
     /// Defines the commands for the PromotionQueue actor.
     [<KnownType("GetKnownTypes")>]
     type PromotionQueueCommand =
-        | Initialize of targetBranchId: BranchId * policySnapshotId: PolicySnapshotId
+        | Initialize of targetBranchId: BranchId
         | Enqueue of promotionSetId: PromotionSetId
         | Dequeue of promotionSetId: PromotionSetId
         | SetRunning of promotionSetId: PromotionSetId option
         | Pause
         | Resume
         | SetDegraded
-        | UpdatePolicySnapshot of policySnapshotId: PolicySnapshotId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionQueueCommand>()
@@ -64,14 +59,13 @@ module Queue =
     /// Defines the events for the PromotionQueue actor.
     [<KnownType("GetKnownTypes")>]
     type PromotionQueueEventType =
-        | Initialized of targetBranchId: BranchId * policySnapshotId: PolicySnapshotId
+        | Initialized of targetBranchId: BranchId
         | PromotionSetEnqueued of promotionSetId: PromotionSetId
         | PromotionSetDequeued of promotionSetId: PromotionSetId
         | RunningPromotionSetSet of promotionSetId: PromotionSetId option
         | Paused
         | Resumed
         | Degraded
-        | PolicySnapshotUpdated of policySnapshotId: PolicySnapshotId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionQueueEventType>()
@@ -91,8 +85,7 @@ module Queue =
         let UpdateDto (promotionQueueEvent: PromotionQueueEvent) (currentQueue: PromotionQueue) =
             let newQueue =
                 match promotionQueueEvent.Event with
-                | Initialized (targetBranchId, policySnapshotId) ->
-                    { PromotionQueue.Default with TargetBranchId = targetBranchId; PolicySnapshotId = policySnapshotId }
+                | Initialized targetBranchId -> { PromotionQueue.Default with TargetBranchId = targetBranchId }
                 | PromotionSetEnqueued promotionSetId -> { currentQueue with PromotionSetIds = currentQueue.PromotionSetIds @ [ promotionSetId ] }
                 | PromotionSetDequeued promotionSetId ->
                     { currentQueue with
@@ -110,6 +103,5 @@ module Queue =
 
                     { currentQueue with State = newState }
                 | Degraded -> { currentQueue with State = QueueState.Degraded }
-                | PolicySnapshotUpdated policySnapshotId -> { currentQueue with PolicySnapshotId = policySnapshotId }
 
             { newQueue with UpdatedAt = Some promotionQueueEvent.Metadata.Timestamp }

@@ -42,7 +42,6 @@ module Review =
     type ReviewCheckpointParameters() =
         inherit ReviewParameters()
         member val public ReviewedUpToReferenceId = String.Empty with get, set
-        member val public PolicySnapshotId = String.Empty with get, set
 
     /// Parameters for /review/resolve.
     type ResolveFindingParameters() =
@@ -50,11 +49,6 @@ module Review =
         member val public FindingId = String.Empty with get, set
         member val public ResolutionState = String.Empty with get, set
         member val public Note = String.Empty with get, set
-
-    /// Parameters for /review/deepen.
-    type DeepenReviewParameters() =
-        inherit ReviewParameters()
-        member val public ChapterId = String.Empty with get, set
 
     /// Base parameters for candidate projection endpoints.
     type CandidateProjectionParameters() =

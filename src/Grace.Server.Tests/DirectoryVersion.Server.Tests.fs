@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open Grace.Server.Tests.Services
 open Grace.Shared
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Services
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
@@ -12,6 +13,7 @@ open Microsoft.Azure.Cosmos
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.IO
 open System.Net
 open System.Net.Http
 open System.Text.Json.Nodes
@@ -227,18 +229,21 @@ module DirectoryVersionServerTestHelpers =
     let getZipFileResponseAsync (client: HttpClient) repositoryId directoryVersionId =
         client.PostAsync("/directory/getZipFile", createJsonContent (getZipFileParameters repositoryId directoryVersionId))
 
-    /// Builds a deterministic same SHA256 prefix directory pair for integration setup fixture for the server integration directory Version assertions.
-    let createSameSha256PrefixDirectoryPair repositoryId pathPrefix =
+    /// Returns the first pair of DirectoryVersions for each shared two-character SHA-256 prefix.
+    let sameSha256PrefixDirectoryPairs repositoryId pathPrefix =
         let candidates =
             [|
                 for index in 0..512 -> createDirectoryVersion (Guid.NewGuid()) repositoryId (RelativePath $"/{pathPrefix}/{index}/") []
             |]
 
         candidates
-        |> Array.groupBy (fun directoryVersion ->
-            (string directoryVersion.Sha256Hash)
-                .Substring(0, 2))
-        |> Array.tryPick (fun (sharedPrefix, matches) -> if matches.Length >= 2 then Some(matches[0], matches[1], sharedPrefix) else None)
+        |> Array.groupBy (fun directoryVersion -> (string directoryVersion.Sha256Hash).Substring(0, 2))
+        |> Array.choose (fun (sharedPrefix, matches) -> if matches.Length >= 2 then Some(matches[0], matches[1], sharedPrefix) else None)
+
+    /// The ambiguity test needs only the first pair.
+    let createSameSha256PrefixDirectoryPair repositoryId pathPrefix =
+        sameSha256PrefixDirectoryPairs repositoryId pathPrefix
+        |> Array.tryHead
         |> function
             | Some pair -> pair
             | None -> failwith "Could not generate same-prefix SHA-256 directory versions for directory route tests."
@@ -391,7 +396,256 @@ module PrivateDirectorySave =
 [<Parallelizable(ParallelScope.Self)>]
 type DirectoryVersionServer() =
 
-    /// Verifies the create get get by SHA and recursive routes preserve directory DTO shape and identity scenario.
+    /// Read the stored Save and Promotion by ID so a path lookup cannot hide repeated FileVersions.
+    [<Test; NonParallelizable>]
+    member _.RebaseAfterFirstPromotionKeepsEachFileOnceOnChildAndMain() =
+        /// Release the CLI's SQLite handles before each temporary working copy is deleted on Windows.
+        let withWorkingCopy (action: unit -> System.Threading.Tasks.Task<'T>) =
+            BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                task {
+                    try
+                        return! action ()
+                    finally
+                        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                })
+
+        withWorkingCopy (fun () ->
+            task {
+                let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+                let repositoryId = string (Guid.NewGuid())
+                let repositoryName = $"FirstPromotion{Guid.NewGuid():N}"
+
+                let files =
+                    [|
+                        "a.txt", System.Text.Encoding.UTF8.GetBytes "alpha"
+                        "b.txt", System.Text.Encoding.UTF8.GetBytes "beta"
+                    |]
+
+                /// Run the public CLI against the disposable working copy and the test server.
+                let runOutput args =
+                    let code, output = BranchServerTestHelpers.runGraceCommandWithCapturedStdout (Array.append args [| "--output"; "Json" |])
+                    Assert.That(code, Is.Zero, String.concat " " args + Environment.NewLine + output)
+                    resetConfiguration ()
+                    output
+
+                /// Require success for commands whose stored effects are checked separately.
+                let run args = runOutput args |> ignore
+
+                /// Both working copies start with the same two untracked files.
+                let writeFiles () =
+                    for name, data in files do
+                        File.WriteAllBytes(name, data)
+
+                /// Select a Branch created through the server without switching away from the existing files.
+                let configure (branch: Branch.BranchDto) =
+                    let config = Current()
+                    config.OwnerId <- Guid.Parse ownerId
+                    config.OrganizationId <- Guid.Parse organizationId
+                    config.RepositoryId <- Guid.Parse repositoryId
+                    config.RepositoryName <- repositoryName
+                    config.BranchId <- branch.BranchId
+                    config.BranchName <- branch.BranchName
+                    config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                    saveConfigFile (Path.Combine(config.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) config
+                    resetConfiguration ()
+
+                /// Compare the full list with the original bytes, including multiplicity.
+                let checkFiles (reference: Reference.ReferenceDto) =
+                    task {
+                        use! response = DirectoryVersionServerTestHelpers.getDirectoryVersionsRecursiveResponseAsync Client repositoryId reference.DirectoryId
+                        do! DirectoryVersionServerTestHelpers.assertOk response
+                        let! result = deserializeContent<GraceReturnValue<DirectoryVersionDto array>> response
+                        let root = (Array.exactlyOne result.ReturnValue).DirectoryVersion
+                        Assert.That(root.DirectoryVersionId, Is.EqualTo reference.DirectoryId)
+                        Assert.That(root.Sha256Hash, Is.EqualTo reference.Sha256Hash)
+                        Assert.That(root.Blake3Hash, Is.EqualTo reference.Blake3Hash)
+
+                        let entries =
+                            root.Files
+                            |> Seq.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+                            |> Seq.toArray
+
+                        let expected =
+                            files
+                            |> Array.map (fun (path, data) -> path, BranchServerTestHelpers.sha256Hex data, BranchServerTestHelpers.blake3Hex data)
+
+                        Assert.That(entries, Has.Length.EqualTo 2)
+                        Assert.That(entries, Is.EquivalentTo expected)
+                    }
+
+                writeFiles ()
+
+                let create =
+                    Parameters.Repository.CreateRepositoryParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        RepositoryName = repositoryName
+                    )
+
+                use! created = Client.PostAsync("/repository/create", createJsonContent create)
+                do! BranchServerTestHelpers.assertOk created
+                let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+                let main = Array.exactlyOne branches
+                Assert.That(main.BranchName, Is.EqualTo Constants.InitialBranchName)
+                // Keep the files in local status while the new Branch still has no Save of its own.
+                configure main
+                run [| "repository"; "init" |]
+                let! initialized = Grace.CLI.Services.readGraceStatusFile ()
+                Assert.That((Grace.CLI.Services.getRootDirectoryVersion initialized).Files, Has.Count.EqualTo 2)
+                let! child = BranchServerTestHelpers.createBranchAsync repositoryId main "young"
+                configure child
+                Assert.That(child.LatestSave.ReferenceId, Is.EqualTo Guid.Empty)
+                Assert.That(child.BasedOn.ReferenceId, Is.EqualTo main.LatestPromotion.ReferenceId)
+                let! seed = BranchServerTestHelpers.createBranchAsync repositoryId main "seed"
+
+                do!
+                    withWorkingCopy (fun () ->
+                        task {
+                            configure seed
+                            writeFiles ()
+                            run [| "branch"; "commit"; "-m"; "Initial files" |]
+                            run [| "branch"; "promote"; "-m"; "First promotion" |]
+                        })
+
+                let! first = BranchServerTestHelpers.getBranchAsync repositoryId (string main.BranchId)
+                Assert.That(first.LatestPromotion.ReferenceId, Is.Not.EqualTo child.BasedOn.ReferenceId)
+                do! checkFiles first.LatestPromotion
+                run [| "branch"; "rebase" |]
+                let! rebased = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo first.LatestPromotion.ReferenceId)
+                Assert.That(rebased.LatestSave.ReferenceId, Is.Not.EqualTo Guid.Empty)
+                Assert.That(rebased.LatestSave.ReferenceText, Does.StartWith "Save after rebase from")
+                Assert.That(rebased.LatestSave.DirectoryId, Is.EqualTo first.LatestPromotion.DirectoryId)
+                do! checkFiles rebased.LatestSave
+                run [| "branch"; "commit"; "-m"; "Rebased files" |]
+                run [| "branch"; "promote"; "-m"; "Promote young" |]
+                let! promoted = BranchServerTestHelpers.getBranchAsync repositoryId (string main.BranchId)
+                Assert.That(promoted.LatestPromotion.ReferenceId, Is.Not.EqualTo first.LatestPromotion.ReferenceId)
+                Assert.That(promoted.LatestPromotion.DirectoryId, Is.EqualTo rebased.LatestSave.DirectoryId)
+                do! checkFiles promoted.LatestPromotion
+
+                // Start a clean Branch at the exact tree already on disk. A sibling adds two nested files.
+                let! clean = BranchServerTestHelpers.createBranchAsync repositoryId promoted "clean"
+                configure clean
+                let! before = Grace.CLI.Services.readGraceStatusFile ()
+                Assert.That(before.RootDirectoryId, Is.EqualTo clean.BasedOn.DirectoryId)
+                let! publisher = BranchServerTestHelpers.createBranchAsync repositoryId promoted "publisher"
+
+                /// Keep the intermediate Save as a distinct, unambiguous input for Diff.
+                let! baseline =
+                    withWorkingCopy (fun () ->
+                        task {
+                            configure publisher
+                            writeFiles ()
+                            Directory.CreateDirectory("notes/deep") |> ignore
+                            File.WriteAllText("notes/deep/one.txt", "one")
+                            run [| "branch"; "save"; "-m"; "First nested file" |]
+                            let! saved = BranchServerTestHelpers.getBranchAsync repositoryId (string publisher.BranchId)
+                            File.WriteAllText("notes/deep/two.txt", "two")
+                            run [| "branch"; "commit"; "-m"; "Both nested files" |]
+                            run [| "branch"; "promote"; "-m"; "Publish nested files" |]
+                            return saved.LatestSave
+                        })
+
+                let! updated = BranchServerTestHelpers.getBranchAsync repositoryId (string main.BranchId)
+                let parent = updated.LatestPromotion
+                Assert.That(parent.Blake3Hash, Has.Length.EqualTo 64)
+                Assert.That(parent.Blake3Hash, Is.Not.EqualTo baseline.Blake3Hash)
+                use! response = DirectoryVersionServerTestHelpers.getDirectoryVersionsRecursiveResponseAsync Client repositoryId parent.DirectoryId
+                do! DirectoryVersionServerTestHelpers.assertOk response
+                let! stored = deserializeContent<GraceReturnValue<DirectoryVersionDto array>> response
+
+                let expected =
+                    stored.ReturnValue
+                    |> Array.map (fun dto -> dto.DirectoryVersion.RelativePath, dto.DirectoryVersion.DirectoryVersionId)
+
+                Assert.That(expected |> Array.map fst, Is.EquivalentTo [| "."; "notes"; "notes/deep" |])
+
+                run [| "branch"; "rebase" |]
+                let! current = BranchServerTestHelpers.getBranchAsync repositoryId (string clean.BranchId)
+                Assert.That(current.BasedOn.ReferenceId, Is.EqualTo parent.ReferenceId)
+                Assert.That(current.LatestSave.DirectoryId, Is.EqualTo parent.DirectoryId)
+                let! references = BranchServerTestHelpers.getBranchReferencesAsync repositoryId (string clean.BranchId)
+                let owners = references |> Array.filter (fun r -> r.DirectoryId = parent.DirectoryId)
+                Assert.That(owners |> Array.map (fun r -> r.ReferenceType), Is.EquivalentTo [| ReferenceType.Save; ReferenceType.Rebase |])
+                let! status = Grace.CLI.Services.readGraceStatusFile ()
+
+                Assert.That(
+                    status.Index.Values
+                    |> Seq.map (fun dv -> dv.RelativePath, dv.DirectoryVersionId),
+                    Is.EquivalentTo expected
+                )
+
+                Assert.That(File.ReadAllText("notes/deep/two.txt"), Is.EqualTo "two")
+
+                /// List-contents can print a human-readable listing before the JSON envelope.
+                let readResult args =
+                    let output = runOutput args
+                    use document = System.Text.Json.JsonDocument.Parse(output.Substring(output.IndexOf('{')))
+                    document.RootElement.GetProperty("ReturnValue").GetRawText()
+
+                let hash = parent.Blake3Hash
+
+                let listing =
+                    readResult [| "branch"; "list-contents"; "--blake3-hash"; hash |]
+                    |> deserialize<DirectoryVersionDto array>
+
+                Assert.That(
+                    listing
+                    |> Array.map (fun dto -> dto.DirectoryVersion.RelativePath, dto.DirectoryVersion.DirectoryVersionId),
+                    Is.EquivalentTo expected
+                )
+
+                let size =
+                    readResult [| "branch"; "get-recursive-size"; "--blake3-hash"; hash |]
+                    |> deserialize<int64>
+
+                Assert.That(size, Is.EqualTo 15L)
+
+                let diff =
+                    readResult
+                        [|
+                            "diff"
+                            "blake3"
+                            "--blake3-hash-1"
+                            baseline.Blake3Hash
+                            "--blake3-hash-2"
+                            hash
+                        |]
+                    |> deserialize<Diff.DiffDto>
+
+                Assert.That([| diff.DirectoryVersionId1; diff.DirectoryVersionId2 |], Is.EquivalentTo [| baseline.DirectoryId; parent.DirectoryId |])
+                Assert.That(diff.Differences |> Seq.map (fun change -> change.RelativePath), Does.Contain "notes/deep/two.txt")
+
+                // A child-only edit must survive the next Promotion and require a different merged root.
+                File.WriteAllText("local.txt", "local")
+                run [| "branch"; "save"; "-m"; "Keep a child edit" |]
+                let! next = BranchServerTestHelpers.createBranchAsync repositoryId updated "next"
+
+                do!
+                    withWorkingCopy (fun () ->
+                        task {
+                            configure next
+                            writeFiles ()
+                            Directory.CreateDirectory("notes/deep") |> ignore
+                            File.WriteAllText("notes/deep/one.txt", "one")
+                            File.WriteAllText("notes/deep/two.txt", "changed")
+                            run [| "branch"; "commit"; "-m"; "Edit the nested file" |]
+                            run [| "branch"; "promote"; "-m"; "Publish the edit" |]
+                        })
+
+                let! latest = BranchServerTestHelpers.getBranchAsync repositoryId (string main.BranchId)
+                run [| "branch"; "rebase" |]
+                let! merged = BranchServerTestHelpers.getBranchAsync repositoryId (string clean.BranchId)
+                Assert.That(merged.BasedOn.ReferenceId, Is.EqualTo latest.LatestPromotion.ReferenceId)
+                Assert.That(merged.LatestSave.DirectoryId, Is.Not.EqualTo latest.LatestPromotion.DirectoryId)
+                Assert.That(File.ReadAllText("local.txt"), Is.EqualTo "local")
+                Assert.That(File.ReadAllText("notes/deep/two.txt"), Is.EqualTo "changed")
+            })
+
+    /// Checks DirectoryVersion identity across single, hash, recursive and batch reads.
     [<Test>]
     member _.CreateGetGetByShaAndRecursiveRoutesPreserveDirectoryDtoShapeAndIdentity() =
         task {
@@ -456,6 +710,28 @@ type DirectoryVersionServer() =
                 |> Array.exists (fun directoryVersion -> directoryVersion.DirectoryVersionId = childId),
                 Is.True
             )
+
+            // Omit DirectoryVersionId from the JSON entirely. The batch needs only DirectoryIds.
+            let requestedIds = [| childId; rootId; childId |]
+
+            let batch =
+                {|
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    CorrelationId = generateCorrelationId ()
+                    DirectoryIds = requestedIds
+                |}
+
+            use! batchResponse = Client.PostAsync("/directory/getByDirectoryIds", createJsonContent batch)
+            do! DirectoryVersionServerTestHelpers.assertOk batchResponse
+            let! result = deserializeContent<GraceReturnValue<DirectoryVersionDto array>> batchResponse
+
+            let returnedIds =
+                result.ReturnValue
+                |> Array.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
+
+            Assert.That(returnedIds, Is.EqualTo(requestedIds), "The batch must preserve request order and duplicates.")
         }
 
     /// Verifies the get by SHA returns Grace's normal not-found error when no directory version matches.
@@ -564,6 +840,78 @@ type DirectoryVersionServer() =
                 DirectoryVersionServerTestHelpers.assertBadRequestGraceError
                     (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
                     missingResponse
+        }
+
+    /// A save reads every new whole file from object storage. It is refused while the content is missing or is not the
+    /// declared content, and nothing is stored, so the same DirectoryVersion saves once the right content is there.
+    [<Test>]
+    member _.SaveDirectoryVersionsRefusesMissingOrWrongFileContentUntilItIsCorrect() =
+        task {
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DirectorySaveContent"
+
+            // Random bytes stay larger than one 64 KB read after gzip.
+            let content = Array.zeroCreate<byte> 200000
+            Random.Shared.NextBytes content
+            let wrongContent = Array.copy content
+            wrongContent[wrongContent.Length - 1] <- wrongContent[wrongContent.Length - 1] ^^^ 1uy
+
+            use contentStream = new MemoryStream(content)
+            let! sha256Hash, blake3Hash = Services.computeHashesForFile contentStream "/content.txt"
+            let file = FileVersion.CreateWithHashes "/content.txt" sha256Hash blake3Hash String.Empty false (int64 content.Length)
+            let rootSha256Hash, rootBlake3Hash = Grace.Actors.DirectoryVersion.computeDirectoryVersionHashesFromChildren "/" [] [ file ]
+
+            let root =
+                DirectoryVersionServerTestHelpers.DirectoryVersionModel.CreateWithHashes
+                    (Guid.NewGuid())
+                    (Guid.Parse ownerId)
+                    (Guid.Parse organizationId)
+                    (Guid.Parse repositoryId)
+                    "/"
+                    rootSha256Hash
+                    rootBlake3Hash
+                    (List<DirectoryVersionId>())
+                    (List<FileVersion>([ file ]))
+                    (int64 content.Length)
+
+            let! blobClient = BranchServerTestHelpers.getFileObjectAzuriteBlockBlobClientAsync repositoryId file
+
+            /// Puts these bytes where the server reads this file, replacing what is there.
+            let store (bytes: byte array) =
+                task {
+                    use compressed = new MemoryStream(BranchServerTestHelpers.gzipBytes bytes, writable = false)
+                    let options = Azure.Storage.Blobs.Models.BlobUploadOptions()
+                    options.HttpHeaders <- Azure.Storage.Blobs.Models.BlobHttpHeaders(ContentEncoding = "gzip")
+                    let! _ = blobClient.UploadAsync(compressed, options)
+                    return ()
+                }
+
+            /// Sends the same save and returns its answer.
+            let save () =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters (string branch.BranchId) repositoryId [ root ])
+                )
+
+            /// Requires the save to be refused for this reason.
+            let assertRefused (error: DirectoryVersionError) =
+                task {
+                    use! response = save ()
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+                    Assert.That((deserialize<GraceError> body).Error, Does.Contain(DirectoryVersionError.getErrorMessage error))
+                }
+
+            do! assertRefused DirectoryVersionError.FileNotFoundInObjectStorage
+            do! store wrongContent
+            do! assertRefused DirectoryVersionError.FileSha256HashDoesNotMatch
+            do! store content
+            use! saved = save ()
+            do! DirectoryVersionServerTestHelpers.assertOk saved
+
+            let! referenceResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            do! BranchServerTestHelpers.assertOk referenceResponse
+            let! fetched = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId root.DirectoryVersionId
+            Assert.That(fetched.DirectoryVersion.Files[0].Sha256Hash, Is.EqualTo sha256Hash)
         }
 
     /// Verifies the save directory versions orders dot root after direct children when input is root first scenario.
@@ -686,11 +1034,11 @@ type DirectoryVersionServer() =
                 let event = first["Event"]
                 event["created"]
 
-            let storedJson = storedDocuments[ 0 ].ToJsonString()
+            let storedJson = storedDocuments[0].ToJsonString()
             let storedCreated = createdEventOf storedDocuments[0]
 
             Assert.That(storedCreated.AsObject().ContainsKey("Size"), Is.True, storedJson)
-            Assert.That(storedCreated[ "Size" ].GetValue<int64>(), Is.EqualTo(0L), storedJson)
+            Assert.That(storedCreated["Size"].GetValue<int64>(), Is.EqualTo(0L), storedJson)
 
             /// Copies the server-written grain document to a never-activated DirectoryVersionId, so the next read
             /// activates that grain from Cosmos storage rather than from memory.
@@ -706,26 +1054,17 @@ type DirectoryVersionServer() =
                         |> Seq.toArray do
                         copy.Remove(systemProperty) |> ignore
 
-                    copy["id"] <- JsonValue.Create(
-                        copy["id"]
-                            .GetValue<string>()
-                            .Replace($"{childId}", $"{copyId}")
-                            .Replace($"{childId:N}", $"{copyId:N}")
-                    )
+                    copy["id"] <- JsonValue.Create(copy["id"].GetValue<string>().Replace($"{childId}", $"{copyId}").Replace($"{childId:N}", $"{copyId:N}"))
 
                     let created = (createdEventOf copy).AsObject()
                     created["DirectoryVersionId"] <- JsonValue.Create($"{copyId}")
 
-                    if removeSize then created.Remove("Size") |> ignore
+                    if removeSize then
+                        created.Remove("Size") |> ignore
 
                     copy["PartitionKey3"] <- JsonValue.Create($"{copyId:N}")
 
-                    let partitionKey =
-                        PartitionKeyBuilder()
-                            .Add(repositoryId)
-                            .Add(Grace.Actors.Constants.StateName.DirectoryVersion)
-                            .Add($"{copyId:N}")
-                            .Build()
+                    let partitionKey = PartitionKeyBuilder().Add(repositoryId).Add(Grace.Actors.Constants.StateName.DirectoryVersion).Add($"{copyId:N}").Build()
 
                     let! _ = container.UpsertItemAsync<JsonNode>(copy, partitionKey)
                     return copyId
@@ -835,9 +1174,7 @@ type DirectoryVersionServer() =
                     let! body = response.Content.ReadAsStringAsync()
 
                     if response.IsSuccessStatusCode then
-                        return
-                            (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
-                                .ReturnValue
+                        return (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body).ReturnValue
                     else
                         return Array.empty
                 }
@@ -858,10 +1195,7 @@ type DirectoryVersionServer() =
                     let! body = response.Content.ReadAsStringAsync()
                     Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-                    return
-                        (deserialize<GraceReturnValue<Reference.ReferenceDto>> body)
-                            .ReturnValue
-                            .ReferenceId
+                    return (deserialize<GraceReturnValue<Reference.ReferenceDto>> body).ReturnValue.ReferenceId
                 }
 
             /// Status and body of a response, with the correlation ID removed, so a hidden answer can be compared with
@@ -1001,11 +1335,7 @@ type DirectoryVersionServer() =
 
             // Deleting the Branch hides its content from everyone at once, whatever their role; /branch/get keeps
             // returning the deleted Branch, as it does for any caller who could see it.
-            for who, client in
-                [
-                    "creator", creatorClient
-                    "reviewer", reviewerClient
-                ] do
+            for who, client in [ "creator", creatorClient; "reviewer", reviewerClient ] do
                 let! seen = observeAsync client
                 Assert.That(seen.Listed, Is.False, $"{who} after the Branch is deleted: /repository/getBranches")
                 Assert.That(seen.Directory, Is.EqualTo(seen.MissingDirectory), $"{who} after the Branch is deleted: /directory/get")
@@ -1111,14 +1441,7 @@ type DirectoryVersionServer() =
                     use! blake3 = DirectoryVersionServerTestHelpers.getByBlake3HashResponseAsync client repositoryId directoryVersion.Blake3Hash
 
                     let! answers =
-                        [
-                            get
-                            recursive
-                            batch
-                            zip
-                            sha256
-                            blake3
-                        ]
+                        [ get; recursive; batch; zip; sha256; blake3 ]
                         |> List.map answerOf
                         |> System.Threading.Tasks.Task.WhenAll
 
@@ -1141,8 +1464,7 @@ type DirectoryVersionServer() =
 
                     for route, (status, error) in List.zip routes (List.ofArray answers) do
                         // Direct ZIP serves only root DirectoryVersions; any other is missing there for everyone.
-                        if route = "getZipFile"
-                           && directoryVersion.RelativePath <> "/" then
+                        if route = "getZipFile" && directoryVersion.RelativePath <> "/" then
                             Assert.That((status, error), Is.EqualTo((HttpStatusCode.BadRequest, missingMessage)), $"{who}: /directory/{route}")
                         else
                             Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{who}: /directory/{route} {directoryVersion.RelativePath} {error}")
@@ -1186,10 +1508,7 @@ type DirectoryVersionServer() =
                 DirectoryVersionServerTestHelpers.getByDirectoryIdsResponseAsync
                     outsiderClient
                     repositoryId
-                    [
-                        leaf.DirectoryVersionId
-                        privateRoot.DirectoryVersionId
-                    ]
+                    [ leaf.DirectoryVersionId; privateRoot.DirectoryVersionId ]
 
             do! DirectoryVersionServerTestHelpers.assertBadRequestGraceError missingMessage mixedBatch
 
@@ -1321,15 +1640,34 @@ type DirectoryVersionServer() =
             let! hiddenBranchReturnValue = deserializeContent<GraceReturnValue<Branch.BranchDto>> hiddenBranchResponse
             let hiddenBranch = hiddenBranchReturnValue.ReturnValue
 
-            let visibleRoot, hiddenRoot, sharedShaPrefix =
-                DirectoryVersionServerTestHelpers.createSameSha256PrefixDirectoryPair repositoryId $"visible-hidden-sha/{Guid.NewGuid():N}"
-
-            let visibleReferenceRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visibleRoot ]
-
-            let hiddenReferenceRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ hiddenRoot ]
-
             let _visibleBlakeChild, _visibleBlakeRoot, hiddenBlakeChild, hiddenBlakeRoot, _hiddenBlakePrefix =
-                BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"hidden-blake-only/{Guid.NewGuid():N}"
+                BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId "hidden-blake-only"
+
+            // Use fixed RelativePaths so the same children share a prefix on every run.
+            // Exclude the initial Promotion's empty root and every other DirectoryVersion saved below.
+            let emptyRootHash = computeSha256ForDirectoryEntries Constants.RootDirectoryPath Seq.empty
+
+            let visibleRoot, hiddenRoot, visibleReferenceRoot, hiddenReferenceRoot, sharedShaPrefix =
+                DirectoryVersionServerTestHelpers.sameSha256PrefixDirectoryPairs repositoryId "visible-hidden-sha"
+                |> Array.tryPick (fun (visible, hidden, prefix) ->
+                    let publicRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visible ]
+                    let privateRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ hidden ]
+
+                    let hasOtherMatch =
+                        [
+                            emptyRootHash
+                            publicRoot.Sha256Hash
+                            privateRoot.Sha256Hash
+                            hiddenBlakeChild.Sha256Hash
+                            hiddenBlakeRoot.Sha256Hash
+                        ]
+                        |> List.exists (fun hash -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+
+                    if visible.Sha256Hash = hidden.Sha256Hash || hasOtherMatch then
+                        None
+                    else
+                        Some(visible, hidden, publicRoot, privateRoot, prefix))
+                |> Option.defaultWith (fun () -> failwith "Could not isolate a SHA-256 prefix shared only by the visible and hidden children.")
 
             do!
                 BranchServerTestHelpers.saveDirectoryVersionsAsync

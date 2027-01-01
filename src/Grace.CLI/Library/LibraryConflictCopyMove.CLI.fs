@@ -1,7 +1,6 @@
 namespace Grace.CLI
 
 open System
-open System.Globalization
 open Grace.Shared.Validation.Library
 open Grace.Types
 open Grace.Types.Library
@@ -17,12 +16,6 @@ open Grace.CLI.LibraryOperation
 ///
 /// Everything here is a pure decision. Sync supplies what's on disk and makes the effects.
 module internal LibraryConflictCopyMove =
-
-    /// One reading of a conflict-copy name: the name it may have been made from, the operation id prefix it carries and
-    /// the attempt number. The name keeps only the first nine hex digits of the operation id (see conflictName), so a
-    /// prefix identifies the operation only among this copy's own operations, and only together with the exact name
-    /// check in conflictCopyNameOf.
-    type ConflictCopyName = { OriginalName: string; OperationIdPrefix: string; Attempt: int }
 
     /// The ".conflict-" marker plus the nine hex digits conflictName keeps.
     [<Literal>]
@@ -41,149 +34,6 @@ module internal LibraryConflictCopyMove =
     /// Whether a name carries this operation's conflict-copy suffix. The stored receipt's exact name is the authority
     /// for where a copy goes; this only checks that the name was made for this operation.
     let carriesOperationId (operationId: Guid) (name: string) = name.Contains(suffixOf operationId, StringComparison.Ordinal)
-
-    /// Every way a name can be read as a conflict copy, or none when it isn't one. A name can read more than one way:
-    /// "bundle.conflict-<id>.001" is attempt 0 of "bundle.001", and "log.conflict-<id>.123" is attempt 0 of "log.123"
-    /// and attempt 123 of "log". conflictCopyNameOf keeps only the readings the shared rule actually produces.
-    let conflictCopyNameReadings (name: string) =
-        let isHex (text: string) = text |> Seq.forall Char.IsAsciiHexDigitLower
-        let extensionLike (text: string) = text = "" || text.StartsWith('.')
-
-        [
-            let mutable index = name.IndexOf(Marker, StringComparison.Ordinal)
-
-            while index >= 0 do
-                let digitsAt = index + Marker.Length
-
-                if
-                    digitsAt + PrefixLength <= name.Length
-                    && isHex (name.Substring(digitsAt, PrefixLength))
-                then
-                    let before = name.Substring(0, index)
-                    let prefix = name.Substring(digitsAt, PrefixLength)
-                    let rest = name.Substring(digitsAt + PrefixLength)
-
-                    if extensionLike rest then
-                        yield { OriginalName = before + rest; OperationIdPrefix = prefix; Attempt = 0 }
-
-                    // A later attempt is ".<number>", written without leading zeros, before the extension.
-                    if rest.StartsWith('.') then
-                        let digits =
-                            rest.Substring(1)
-                            |> Seq.takeWhile Char.IsAsciiDigit
-                            |> Seq.toArray
-                            |> String
-
-                        let extension = rest.Substring(1 + digits.Length)
-
-                        match Int32.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture) with
-                        | true, attempt when
-                            attempt > 0
-                            && not (digits.StartsWith('0'))
-                            && extensionLike extension
-                            ->
-                            yield { OriginalName = before + extension; OperationIdPrefix = prefix; Attempt = attempt }
-                        | _ -> ()
-
-                index <- name.IndexOf(Marker, index + 1, StringComparison.Ordinal)
-        ]
-
-    /// Whether a Library item can have this name: one portable segment, stored as normalized. A name normalization
-    /// can't read, such as one with an unpaired UTF-16 surrogate, which Windows allows in a filename, isn't one.
-    let private legalName (name: string) =
-        try
-            match normalizeName name with
-            | Ok normalized -> String.Equals(normalized, name, StringComparison.Ordinal)
-            | Error _ -> false
-        with
-        | :? ArgumentException -> false
-
-    /// The legal originals the shared rule may have cut to `stem`, before `extension`, for this attempt in a folder at
-    /// `parentPath`: enough that every name it makes by cutting regenerates from one of them. The rule cuts a stem at the
-    /// last rune that fits a byte budget, the segment limit's or the path limit's (#1126), so a cut stem falls short of
-    /// that budget by k bytes, 0 to 3, and the next rune took more than k. A shorter original that keeps its extension
-    /// regenerates the same name on its own; these stand-ins matter when the extension couldn't be kept, because
-    /// shortening such an original would change its extension. An original that starts with the stem, goes on with a
-    /// rune of exactly k + 1 bytes and then plain letters, before the same extension, has the same extension-rule outcome
-    /// as any legal original cut there.
-    let private cutOriginals (parentPath: string) (stem: string) (extension: string) attempt =
-        let bytes (value: string) = Text.Encoding.UTF8.GetByteCount value
-
-        let fixedBytes =
-            Marker.Length
-            + PrefixLength
-            + (if attempt = 0 then 0 else 1 + (string attempt).Length)
-            + bytes extension
-
-        let pathBudget =
-            MaximumPathBytes
-            - bytes (parentPath.Normalize(Text.NormalizationForm.FormC))
-            - 1
-
-        [ MaximumSegmentBytes; pathBudget ]
-        |> List.distinct
-        |> List.collect (fun budget ->
-            let short = budget - fixedBytes - bytes stem
-
-            if short < 0 || short > 3 then
-                []
-            else
-                let next = [| "a"; "é"; "€"; "😀" |][short]
-
-                let room =
-                    MaximumSegmentBytes
-                    - bytes stem
-                    - bytes next
-                    - bytes extension
-
-                [
-                    for letters in 0..room -> stem + next + String('a', letters) + extension
-                ])
-
-    /// Whether `name` is exactly the conflict-copy name this operation's id gives some legal original name in the folder
-    /// at `parentPath`, by the one shared rule the server and sync use. Each place the operation's suffix appears splits
-    /// the name into a stem and an extension; the original is the two together unless the rule cut the stem to fit, and
-    /// a cut name is accepted only when a legal original cut at the same place regenerates it.
-    let conflictCopyNameOf (parentPath: string) (operationId: Guid) (name: string) =
-        let id = operationId.ToString("N")
-
-        let splits (suffix: string) =
-            let rec from (start: int) =
-                seq {
-                    let index = name.IndexOf(suffix, start, StringComparison.Ordinal)
-
-                    if index >= 0 then
-                        yield name.Substring(0, index), name.Substring(index + suffix.Length)
-                        yield! from (index + 1)
-                }
-
-            from 0
-
-        carriesOperationId operationId name
-        && conflictCopyNameReadings name
-           |> List.filter (fun reading -> id.StartsWith(reading.OperationIdPrefix, StringComparison.Ordinal))
-           |> List.map (fun reading -> reading.Attempt)
-           |> List.distinct
-           |> List.exists (fun attempt ->
-               splits (
-                   suffixOf operationId
-                   + (if attempt = 0 then "" else $".{attempt}")
-               )
-               |> Seq.exists (fun (stem, extension) ->
-                   (stem + extension)
-                   :: cutOriginals parentPath stem extension attempt
-                   |> List.exists (fun original ->
-                       conflictName parentPath original operationId attempt = name
-                       && legalName original)))
-
-    /// The one operation among these whose id a conflict-copy name in the folder at `parentPath` carries, or None when no
-    /// operation or more than one does.
-    let operationOfConflictCopyName (parentPath: string) (operations: Operation array) (name: string) =
-        match operations
-              |> Array.filter (fun operation -> conflictCopyNameOf parentPath operation.OperationId name)
-            with
-        | [| operation |] -> Some operation
-        | _ -> None
 
     /// The folder part of a repository-relative path, with its trailing slash, or None for a path with no folder.
     let private folderOf (path: string) =
@@ -234,11 +84,6 @@ module internal LibraryConflictCopyMove =
                     | _ -> folder + nameOf operation.SourcePath
 
                 source, folder + name))
-
-    /// Where a local save's or folder's own entry goes when its stored receipt is a conflict copy (conflictCopyPlacement).
-    let conflictCopyPath (parentPath: LibraryParentDto -> string option) (operation: Operation) =
-        conflictCopyPlacement parentPath operation
-        |> Option.map snd
 
     /// Whether this operation's move is recorded: its SourcePath already ends in the receipt's conflict-copy name. It
     /// needs no parent path, so a later rename of a folder above doesn't change it.

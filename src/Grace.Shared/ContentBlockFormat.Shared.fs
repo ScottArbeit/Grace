@@ -342,8 +342,3 @@ module ContentBlockFormat =
             Ok()
         else
             Error(ContentBlockAddressMismatch(expectedAddress, decodedBlock.Address))
-
-    /// Validates payload address.
-    let validatePayloadAddress expectedAddress payload =
-        decode payload
-        |> Result.bind (validateAddress expectedAddress)

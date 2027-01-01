@@ -2,8 +2,6 @@ namespace Grace.Actors
 
 open Grace.Actors.Constants
 open Grace.Actors.Context
-open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -12,11 +10,9 @@ open Grace.Shared.Constants
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open Grace.Types.Events
-open Grace.Types.Policy
 open Grace.Types.Queue
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open Orleans.Runtime
 open System
@@ -30,16 +26,9 @@ module PromotionQueue =
     type PromotionQueueActor([<PersistentState(StateName.PromotionQueue, Constants.GraceActorStorage)>] state: IPersistentState<List<PromotionQueueEvent>>) =
         inherit Grain()
 
-        static let actorName = ActorName.PromotionQueue
-
         let log = loggerFactory.CreateLogger("PromotionQueue.Actor")
 
-        let mutable currentCommand = String.Empty
-
         let mutable promotionQueue = PromotionQueue.Default
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -52,9 +41,6 @@ module PromotionQueue =
 
             Task.CompletedTask
 
-        /// Retire the activation so the next turn reloads both the event history and its ETag.
-        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
-
         /// Applies one persisted PromotionQueue event to this activation's in-memory state.
         member private this.ApplyEvent(queueEvent: PromotionQueueEvent) =
             task {
@@ -62,11 +48,9 @@ module PromotionQueue =
 
                 try
                     state.State.Add(queueEvent)
-                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                    do! state.WriteStateAsync()
 
-                    promotionQueue <-
-                        promotionQueue
-                        |> PromotionQueueDto.UpdateDto queueEvent
+                    promotionQueue <- promotionQueue |> PromotionQueueDto.UpdateDto queueEvent
 
                     let graceEvent = GraceEvent.QueueEvent queueEvent
                     do! publishGraceEvent graceEvent queueEvent.Metadata
@@ -74,11 +58,10 @@ module PromotionQueue =
                     let returnValue =
                         (GraceReturnValue.Create "Promotion queue command succeeded." correlationId)
                             .enhance(nameof BranchId, promotionQueue.TargetBranchId)
-                            .enhance (nameof PromotionQueueEventType, getDiscriminatedUnionFullName queueEvent.Event)
+                            .enhance(nameof PromotionQueueEventType, getDiscriminatedUnionFullName queueEvent.Event)
 
                     return Ok returnValue
-                with
-                | ex ->
+                with ex ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Failed to apply event {eventType} for promotion queue {branchId}.",
@@ -91,43 +74,34 @@ module PromotionQueue =
 
                     let graceError =
                         (GraceError.CreateWithException ex (QueueError.getErrorMessage QueueError.FailedWhileApplyingEvent) correlationId)
-                            .enhance (nameof BranchId, promotionQueue.TargetBranchId)
+                            .enhance(nameof BranchId, promotionQueue.TargetBranchId)
 
                     return Error graceError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this PromotionQueue actor state.
-            member this.GetRepositoryId correlationId = RepositoryId.Empty |> returnTask
-
         interface IPromotionQueueActor with
             /// Reports whether this PromotionQueue actor has persisted state.
-            member this.Exists correlationId =
-                this.correlationId <- correlationId
-
-                (promotionQueue.TargetBranchId <> BranchId.Empty)
-                |> returnTask
+            member this.Exists correlationId = (promotionQueue.TargetBranchId <> BranchId.Empty) |> returnTask
 
             /// Returns the current PromotionQueue actor state snapshot.
-            member this.Get correlationId =
-                this.correlationId <- correlationId
-                promotionQueue |> returnTask
+            member this.Get correlationId = promotionQueue |> returnTask
 
             /// Returns for route data from the PromotionQueue actor state or related storage.
-            member this.GetForRoute correlationId =
-                this.correlationId <- correlationId
-                serialize promotionQueue |> returnTask
+            member this.GetForRoute correlationId = serialize promotionQueue |> returnTask
 
             /// Returns the persisted PromotionQueue event stream for replay or audit.
-            member this.GetEvents correlationId =
-                this.correlationId <- correlationId
+            member this.GetEvents correlationId = state.State :> IReadOnlyList<PromotionQueueEvent> |> returnTask
 
-                state.State :> IReadOnlyList<PromotionQueueEvent>
-                |> returnTask
-
-            /// Coordinates initialize for route logic for the PromotionQueue actor.
-            member this.InitializeForRoute targetBranchId policySnapshotId metadata =
-                (this :> IPromotionQueueActor).Handle (PromotionQueueCommand.Initialize(targetBranchId, PolicySnapshotId policySnapshotId)) metadata
+            /// Serialized grain calls let concurrent first enqueues share one initialization without resetting the queue.
+            member this.InitializeForRoute targetBranchId metadata =
+                if
+                    promotionQueue.TargetBranchId = targetBranchId
+                    && targetBranchId <> BranchId.Empty
+                then
+                    Ok(GraceReturnValue.Create "The queue is already initialized." metadata.CorrelationId)
+                    |> returnTask
+                else
+                    (this :> IPromotionQueueActor).Handle (PromotionQueueCommand.Initialize targetBranchId) metadata
 
             /// Adds enqueue for route data to the PromotionQueue actor workflow or state.
             member this.EnqueueForRoute promotionSetId metadata = (this :> IPromotionQueueActor).Handle (PromotionQueueCommand.Enqueue promotionSetId) metadata
@@ -170,7 +144,7 @@ module PromotionQueue =
                                                 Ok command
                                             else
                                                 Error(GraceError.Create (QueueError.getErrorMessage QueueError.PromotionSetNotInQueue) metadata.CorrelationId)
-                                        | SetRunning (Some promotionSetId) ->
+                                        | SetRunning(Some promotionSetId) ->
                                             let exists =
                                                 promotionQueue.PromotionSetIds
                                                 |> List.exists (fun existing -> existing = promotionSetId)
@@ -190,14 +164,13 @@ module PromotionQueue =
                         let! (queueEventType: PromotionQueueEventType) =
                             task {
                                 match command with
-                                | Initialize (targetBranchId, policySnapshotId) -> return Initialized(targetBranchId, policySnapshotId)
+                                | Initialize targetBranchId -> return Initialized targetBranchId
                                 | Enqueue promotionSetId -> return PromotionSetEnqueued promotionSetId
                                 | Dequeue promotionSetId -> return PromotionSetDequeued promotionSetId
                                 | SetRunning promotionSetId -> return RunningPromotionSetSet promotionSetId
                                 | Pause -> return Paused
                                 | Resume -> return Resumed
                                 | SetDegraded -> return Degraded
-                                | UpdatePolicySnapshot policySnapshotId -> return PolicySnapshotUpdated policySnapshotId
                             }
 
                         let queueEvent: PromotionQueueEvent = { Event = queueEventType; Metadata = metadata }
@@ -205,20 +178,15 @@ module PromotionQueue =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
                     match! isValid command metadata with
                     // Adding a PromotionSet that is already queued succeeds and changes nothing, so callers can safely repeat it.
-                    | Ok (Enqueue promotionSetId) when
-                        promotionQueue.PromotionSetIds
-                        |> List.contains promotionSetId
-                        ->
+                    | Ok(Enqueue promotionSetId) when promotionQueue.PromotionSetIds |> List.contains promotionSetId ->
                         return
                             Ok(
                                 (GraceReturnValue.Create "The PromotionSet is already queued." metadata.CorrelationId)
-                                    .enhance (nameof BranchId, promotionQueue.TargetBranchId)
+                                    .enhance(nameof BranchId, promotionQueue.TargetBranchId)
                             )
                     | Ok command -> return! processCommand command metadata
                     | Error error -> return Error error

@@ -30,10 +30,10 @@ pub struct OrganizationDto {
     pub search_visibility: Option<models::SearchVisibility>,
     #[serde(rename = "CreatedAt", skip_serializing_if = "Option::is_none")]
     pub created_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "UpdatedAt", skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<Box<models::BranchDtoUpdatedAt>>,
-    #[serde(rename = "DeletedAt", skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<Box<models::BranchDtoUpdatedAt>>,
+    #[serde(rename = "UpdatedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "DeletedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
     #[serde(rename = "DeleteReason", skip_serializing_if = "Option::is_none")]
     pub delete_reason: Option<String>,
 }

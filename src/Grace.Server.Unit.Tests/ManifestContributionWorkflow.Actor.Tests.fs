@@ -327,6 +327,14 @@ type RetriedContribution(repositoryId: RepositoryId, storagePoolId: StoragePoolI
 [<Parallelizable(ParallelScope.All)>]
 type ManifestContributionWorkflowActorTests() =
 
+    /// Returns the ranges the workflow has yet to complete.
+    let pendingRanges (workflow: ManifestContributionWorkflowDto) =
+        workflow.Ranges
+        |> Array.filter (fun range ->
+            workflow.CompletedRanges
+            |> Array.exists (fun completed -> completed.Range = range)
+            |> not)
+
     let timestamp = Instant.FromUtc(2026, 5, 24, 14, 0)
     let repositoryId = Guid.Parse("a6c6b60a-d4d2-40f6-8362-258dbe75a5bf")
     let storagePoolId = StoragePoolId "pool-main"
@@ -350,10 +358,6 @@ type ManifestContributionWorkflowActorTests() =
     /// Builds start With Ranges test data for the server unit manifest Contribution Workflow Actor scenarios in this file.
     let startWithRanges direction ranges =
         ManifestContributionWorkflowCommand.Start("workflow-start", repositoryId, storagePoolId, manifestAddress, direction, ranges, 1L)
-
-    /// Builds start With Operation test data for the server unit manifest Contribution Workflow Actor scenarios in this file.
-    let startWithOperation operationId direction ranges =
-        ManifestContributionWorkflowCommand.Start(operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges, 1L)
 
     /// Builds a start command carrying the counter revision that orders contribution cycles.
     let startWithOperationAtRevision operationId direction ranges counterRevision =
@@ -618,7 +622,7 @@ type ManifestContributionWorkflowActorTests() =
             Is.True
         )
 
-        let pending = ManifestContributionWorkflowActor.pendingRanges replay.Workflow
+        let pending = pendingRanges replay.Workflow
         Assert.That(pending, Has.Length.EqualTo(1))
         Assert.That(pending[0], Is.EqualTo(range1))
 
@@ -689,7 +693,7 @@ type ManifestContributionWorkflowActorTests() =
 
         Assert.That(restarted.Workflow.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
         Assert.That(restarted.Workflow.Direction, Is.EqualTo(ManifestContributionDirection.Decrement))
-        let restartedPending = ManifestContributionWorkflowActor.pendingRanges restarted.Workflow
+        let restartedPending = pendingRanges restarted.Workflow
         Assert.That(restartedPending.Length, Is.EqualTo(1))
         Assert.That(restartedPending[0], Is.EqualTo(range0))
 
@@ -840,7 +844,7 @@ type ManifestContributionWorkflowActorTests() =
         let afterActivation = applyAll allEvents ManifestContributionWorkflowDto.Default
 
         Assert.That(afterActivation.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
-        let pending = ManifestContributionWorkflowActor.pendingRanges afterActivation
+        let pending = pendingRanges afterActivation
         Assert.That(pending.Length, Is.EqualTo(1))
         Assert.That(pending[0], Is.EqualTo(range1))
 
@@ -874,7 +878,7 @@ type ManifestContributionWorkflowActorTests() =
         let afterFailure = applyAll range1Failed.Events afterRange0
 
         Assert.That(afterFailure.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
-        let pendingAfterFailure = ManifestContributionWorkflowActor.pendingRanges afterFailure
+        let pendingAfterFailure = pendingRanges afterFailure
         Assert.That(pendingAfterFailure.Length, Is.EqualTo(1))
         Assert.That(pendingAfterFailure[0], Is.EqualTo(range1))
 
@@ -894,7 +898,7 @@ type ManifestContributionWorkflowActorTests() =
             |> expectOk
 
         Assert.That(retrySucceeded.Workflow.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
-        Assert.That(ManifestContributionWorkflowActor.pendingRanges retrySucceeded.Workflow, Is.Empty)
+        Assert.That(pendingRanges retrySucceeded.Workflow, Is.Empty)
 
     /// Verifies that range Success Emits One Active Count Intent And Replay Does Not Emit Second Intent.
     [<Test>]
@@ -953,9 +957,9 @@ type ManifestContributionWorkflowActorTests() =
         Assert.That(decrement.Intents.Length, Is.EqualTo(1))
         Assert.That(decrement.Intents[0], Is.EqualTo(ManifestContributionWorkflowIntent.AdjustRangeActiveManifestCount(range0, -1)))
 
-    /// Verifies that pending Workflow Blocks Unsafe Deletion Until All Ranges Complete.
+    /// A decrement stays in progress until both ranges succeed.
     [<Test>]
-    member _.PendingWorkflowBlocksUnsafeDeletionUntilAllRangesComplete() =
+    member _.DecrementWorkflowCompletesOnlyAfterBothRangesSucceed() =
         let started =
             ManifestContributionWorkflowActor.decideCommand
                 []
@@ -966,8 +970,8 @@ type ManifestContributionWorkflowActorTests() =
 
         let afterStart = applyAll started.Events ManifestContributionWorkflowDto.Default
 
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion afterStart range0, Is.True)
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion afterStart range1, Is.True)
+        Assert.That(afterStart.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
+        Assert.That(pendingRanges afterStart, Is.EquivalentTo([| range0; range1 |]))
 
         let range0Done =
             ManifestContributionWorkflowActor.decideCommand started.Events afterStart (succeeded "range-0" range0) (metadata "corr-range-0")
@@ -975,8 +979,8 @@ type ManifestContributionWorkflowActorTests() =
 
         let afterRange0 = applyAll range0Done.Events afterStart
 
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion afterRange0 range0, Is.False)
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion afterRange0 range1, Is.True)
+        Assert.That(afterRange0.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
+        Assert.That(pendingRanges afterRange0, Is.EqualTo([| range1 |]))
 
         let range1Done =
             ManifestContributionWorkflowActor.decideCommand
@@ -986,8 +990,14 @@ type ManifestContributionWorkflowActorTests() =
                 (metadata "corr-range-1")
             |> expectOk
 
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion range1Done.Workflow range0, Is.False)
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion range1Done.Workflow range1, Is.False)
+        Assert.That(range1Done.Workflow.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
+        Assert.That(pendingRanges range1Done.Workflow, Is.Empty)
+
+        Assert.That(
+            range1Done.Workflow.CompletedRanges
+            |> Array.map (fun completed -> completed.Range),
+            Is.EquivalentTo([| range0; range1 |])
+        )
 
     /// A Handle request from a build that still wrote commands with the generated codec arrives here with its command
     /// unreadable. The grain gives the typed refusal that build gave the same request, and writes nothing.
@@ -1244,6 +1254,64 @@ type ManifestContributionWorkflowActorTests() =
 
                         for range in metadataAfter.Value.Ranges do
                             Assert.That(range.ActiveManifestCount, Is.Zero)
+                    }
+                    :> Task)
+        }
+
+    /// One block is counted, the next is refused, and saving the progress between them fails, either before it reaches storage
+    /// or with its reply lost. The caller still gets the refusal, and nothing more is written from the uncertain state. The next
+    /// call reads what storage holds and saves the refusal, and a later success counts each block once.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RefusedRangeIsReportedWhenSavingTheProgressBeforeItFails(progressLands: bool) =
+        task {
+            let counted = ContentBlockAddress(String('d', 64))
+            let refused = ContentBlockAddress(String('e', 64))
+
+            let contribution = RetriedContribution(repositoryId, storagePoolId, manifestAddress, ManifestContributionDirection.Increment, [ counted; refused ])
+
+            let refusal = $"ContentBlockMetadata does not exist for workflow range {storagePoolId}/{refused}."
+
+            let failProgress (saved: ManifestContributionWorkflowDto) =
+                if saved.CompletedRanges.Length > 0 then
+                    raise (TimeoutException "The progress write failed.")
+
+            do!
+                contribution.Run (fun () ->
+                    task {
+                        do! contribution.Upload(counted, 0)
+
+                        if progressLands then
+                            contribution.Stored.AfterCommit <- failProgress
+                        else
+                            contribution.Stored.BeforeCommit <- failProgress
+
+                        let! firstError = contribution.StartError()
+                        contribution.Stored.AfterCommit <- ignore
+                        contribution.Stored.BeforeCommit <- ignore
+                        Assert.That(firstError, Is.EqualTo(refusal), "The caller sees why the block was refused.")
+                        Assert.That(contribution.Saved.CompletedRanges, Has.Length.EqualTo(if progressLands then 1 else 0))
+                        Assert.That(contribution.Saved.FailedRanges, Is.Empty, "Nothing is saved from state a failed write left uncertain.")
+                        Assert.That(contribution.Stored.RejectedWrites, Is.Zero)
+
+                        let! retryError = contribution.StartError()
+                        Assert.That(retryError, Is.EqualTo(refusal))
+                        Assert.That(contribution.Saved.CompletedRanges, Has.Length.EqualTo(1))
+                        Assert.That(contribution.Saved.FailedRanges, Has.Length.EqualTo(1))
+                        Assert.That(contribution.Saved.FailedRanges[0].Message, Is.EqualTo(refusal))
+
+                        do! contribution.Upload(refused, 0)
+                        let! successError = contribution.StartError()
+                        Assert.That(successError, Is.EqualTo("none"))
+                        Assert.That(contribution.Saved.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
+                        Assert.That(contribution.Saved.FailedRanges, Is.Empty)
+
+                        for address in [ counted; refused ] do
+                            let! current = (contribution.Block address).Get "corr-counts"
+
+                            for range in current.Value.Ranges do
+                                Assert.That(range.ActiveManifestCount, Is.EqualTo(1), $"Block {address} is counted once.")
                     }
                     :> Task)
         }

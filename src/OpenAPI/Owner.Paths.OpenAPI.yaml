@@ -9,8 +9,6 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/CreateOwnerParameters'
             examples:
               createOwner:
                 summary: Create an owner
@@ -21,9 +19,11 @@
                   OwnerName: alice
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
+          description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -38,8 +38,6 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/SetOwnerNameParameters'
             examples:
               setOwnerName:
                 summary: Rename an owner
@@ -48,9 +46,11 @@
                   NewName: alice-renamed
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
+          description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -65,19 +65,19 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/SetOwnerTypeParameters'
             examples:
               setOwnerType:
                 summary: Set owner type
                 value:
                   <<: *ownerBaseExample
-                  OwnerType: Public
+                  OwnerType: public
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
+          description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -92,19 +92,19 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/SetOwnerSearchVisibilityParameters'
             examples:
               setOwnerSearchVisibility:
                 summary: Set owner search visibility
                 value:
                   <<: *ownerBaseExample
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
+          description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -119,8 +119,6 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/SetOwnerDescriptionParameters'
             examples:
               setOwnerDescription:
                 summary: Set owner description
@@ -129,9 +127,11 @@
                   Description: Source control owner for Alice's projects.
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
+          description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -146,17 +146,24 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/ListOrganizationsParameters'
             examples:
               listOwnerOrganizations:
                 summary: List organizations for an owner
                 value: *ownerBaseExample
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerOrganizationsResponse'
+          description: OK
+          content:
+            application/json:
+              examples:
+                organizations:
+                  summary: Owner organization id-to-name dictionary
+                  value:
+                    e35d64a9-b990-44f5-bf02-32ad7d15630c: alice-org
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -171,8 +178,6 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/DeleteOwnerParameters'
             examples:
               deleteOwner:
                 summary: Delete an owner
@@ -182,9 +187,11 @@
                   DeleteReason: Owner retired.
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
+          description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -199,17 +206,17 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/UndeleteOwnerParameters'
             examples:
               undeleteOwner:
                 summary: Restore an owner
                 value: *ownerBaseExample
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
+          description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -224,8 +231,6 @@
         required: true
         content:
           application/json:
-            schema:
-              $ref: './Owner.Components.OpenAPI.yaml#/GetOwnerParameters'
             examples:
               getOwner:
                 summary: Get an owner
@@ -234,8 +239,10 @@
                   IncludeDeleted: false
       responses:
         '200':
-          $ref: './Owner.Components.OpenAPI.yaml#/OwnerResponse'
+          description: OK
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'

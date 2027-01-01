@@ -8,14 +8,10 @@ open Orleans
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
-open System.IO
 open System.Linq
 open System.Runtime.Serialization
 open System.Text
 open System.Threading.Tasks
-open System.Text.Json
-open System.IO.Enumeration
-open Microsoft.Extensions.ObjectPool
 open System.Text.Json.Serialization
 open MessagePack
 
@@ -34,9 +30,6 @@ module Common =
 
     /// The name of the branch.
     type BranchName = string
-
-    /// The name of the storage container used by Grace.
-    type ContainerName = string
 
     /// The CorrelationId used during a Grace operation.
     type CorrelationId = string
@@ -60,9 +53,6 @@ module Common =
 
     /// The file path of a file in a repository.
     type FilePath = string
-
-    /// An entry in the .graceignore file.
-    type GraceIgnoreEntry = string
 
     /// The Id of the organization.
     type OrganizationId = Guid
@@ -102,9 +92,6 @@ module Common =
 
     /// The Id of an analysis receipt.
     type AnalysisReceiptId = Guid
-
-    /// The Id of a conflict resolution receipt.
-    type ConflictReceiptId = Guid
 
     /// The Id of a validation set.
     type ValidationSetId = Guid
@@ -187,8 +174,6 @@ module Common =
 
     /// Represents storage account name.
     type StorageAccountName = string
-    /// Represents storage connection string.
-    type StorageConnectionString = string
     /// Represents storage container name.
     type StorageContainerName = string
 
@@ -504,6 +489,14 @@ module Common =
         static member FileManifest manifest =
             { Class = "FileContentReference"; ReferenceType = FileContentReferenceType.FileManifest; Manifest = Some manifest }
 
+    /// Checks the recorded digest's format. Verifying the file bytes requires a separate content check.
+    let private requireFileBlake3Hash (blake3Hash: Blake3Hash) =
+        if
+            isNull blake3Hash
+            || not (Blake3FullHashRegex.IsMatch blake3Hash)
+        then
+            invalidArg (nameof blake3Hash) "Expected a BLAKE3 hash of 64 lowercase hexadecimal characters."
+
     /// A FileVersion represents a version of a file in a repository with unique contents, and therefore with unique
     /// SHA-256 and BLAKE3 hashes. It is immutable.
     ///
@@ -538,7 +531,7 @@ module Common =
         [<Key(7)>]
         member val ContentReference: FileContentReference = FileContentReference.WholeFileContent with get, set
 
-        /// Builds a content-addressed value carrying both BLAKE3 and SHA-256 hashes for compatibility checks.
+        /// Requires a full lowercase BLAKE3 hash and preserves the supplied SHA-256 metadata.
         static member CreateWithHashes
             //(repositoryId: RepositoryId)
             (relativePath: RelativePath)
@@ -548,6 +541,7 @@ module Common =
             (isBinary: bool)
             (size: int64)
             =
+            requireFileBlake3Hash blake3Hash
             let fileVersion = FileVersion()
             fileVersion.Class <- "FileVersion"
             //fileVersion.RepositoryId <- repositoryId
@@ -631,9 +625,12 @@ module Common =
             UploadedToObjectStorage: bool
             [<Key(7)>]
             LastWriteTimeUtc: DateTime
+            /// Bound to the saved DirectoryVersion and file identity. Absent for new or unconfirmed files.
+            [<Key(9); JsonIgnore>]
+            SavedContentReference: string option
         }
 
-        /// Builds a content-addressed value carrying both BLAKE3 and SHA-256 hashes for compatibility checks.
+        /// Requires a full lowercase BLAKE3 hash and preserves the supplied SHA-256 metadata.
         static member CreateWithHashes
             //(repositoryId: RepositoryId)
             (relativePath: RelativePath)
@@ -645,6 +642,8 @@ module Common =
             (uploadedToObjectStorage: bool)
             (lastWriteTimeUtc: DateTime)
             =
+            requireFileBlake3Hash blake3Hash
+
             {
                 Class = "LocalFileVersion"
                 //RepositoryId = repositoryId
@@ -656,6 +655,7 @@ module Common =
                 CreatedAt = createdAt
                 UploadedToObjectStorage = uploadedToObjectStorage
                 LastWriteTimeUtc = lastWriteTimeUtc
+                SavedContentReference = None
             }
 
         /// Converts a LocalFileVersion to a FileVersion. NOTE: at this point, we don't know the BlobUri.
@@ -890,6 +890,13 @@ module Common =
             directoryVersion.LastWriteTimeUtc <- lastWriteTimeUtc
             directoryVersion
 
+        /// Keep the previous tree intact while the scan edits the new tree's mutable lists.
+        member this.CopyForUpdate() =
+            let copy = this.MemberwiseClone() :?> LocalDirectoryVersion
+            copy.Directories <- List<DirectoryVersionId>(this.Directories)
+            copy.Files <- List<LocalFileVersion>(this.Files)
+            copy
+
         /// Converts a LocalDirectoryVersion to a DirectoryVersion.
         [<IgnoreMember>]
         member this.ToDirectoryVersion =
@@ -949,34 +956,6 @@ module Common =
             hashCode.Add(this.CreatedAt)
             hashCode.Add(this.LastWriteTimeUtc)
             hashCode.ToHashCode()
-
-    /// Specifies whether a specific entry in a directory is a DirectoryVersion or a FileVersion.
-    and [<KnownType("GetKnownTypes"); GenerateSerializer>] DirectoryEntry =
-        | Directory of DirectoryVersion
-        | File of FileVersion
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<DirectoryEntry>()
-
-        /// Converts a DirectoryEntry to a LocalDirectoryEntry.
-        member this.ToLocalDirectoryEntry lastWriteTimeUtc =
-            match this with
-            | DirectoryEntry.Directory d -> LocalDirectory(d.ToLocalDirectoryVersion lastWriteTimeUtc)
-            | DirectoryEntry.File f -> LocalFile(f.ToLocalFileVersion lastWriteTimeUtc)
-
-    /// Specifies whether a specific entry in a local directory is a LocalDirectoryVersion or a LocalFileVersion.
-    and [<KnownType("GetKnownTypes"); GenerateSerializer>] LocalDirectoryEntry =
-        | LocalDirectory of LocalDirectoryVersion
-        | LocalFile of LocalFileVersion
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<LocalDirectoryEntry>()
-
-        /// Converts a LocalDirectoryEntry to a DirectoryEntry.
-        member this.ToDirectoryEntry: DirectoryEntry =
-            match this with
-            | LocalDirectory d -> DirectoryEntry.Directory d.ToDirectoryVersion
-            | LocalFile f -> DirectoryEntry.File f.ToFileVersion
 
     /// Specifies whether a repository is public or private.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -1063,13 +1042,6 @@ module Common =
             [<Id 1u>]
             Permissions: List<ClaimPermission>
         }
-
-    /// Cleans up extra backslashes (escape characters) and converts \r\n to Environment.NewLine.
-    let cleanJson (s: string) =
-        s
-            .Replace("\\\\\\\\", @"\")
-            .Replace("\\\\", @"\")
-            .Replace(@"\r\n", Environment.NewLine)
 
     /// A serializable view of a .NET Exception
     type ExceptionObject =
@@ -1266,10 +1238,6 @@ module Common =
         static member Create differenceType fileSystemEntryType relativePath =
             { DifferenceType = differenceType; FileSystemEntryType = fileSystemEntryType; RelativePath = relativePath }
 
-    /// Represents the upload metadata contract.
-    [<GenerateSerializer>]
-    type UploadMetadata = { RelativePath: RelativePath; BlobUriWithSasToken: Uri; Sha256Hash: Sha256Hash }
-
     /// GraceIndex is Grace's representation of the contents of the local working directory (in GraceStatus), or of the object cache (in GraceObjectCache).
     [<GenerateSerializer>]
     type GraceIndex = ConcurrentDictionary<DirectoryVersionId, LocalDirectoryVersion>
@@ -1357,18 +1325,6 @@ module Common =
                 SideBySideOld = sideBySideOld
                 SideBySideNew = sideBySideNew
             }
-
-    /// Represents promotion type.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type PromotionType =
-        | SingleStep
-        | Complex
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<PromotionType>()
-
-        /// Returns the display representation for this value.
-        override this.ToString() = getDiscriminatedUnionFullName this
 
     /// Defines how promotions are handled for a branch.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -1483,34 +1439,6 @@ module Common =
 
         /// Returns the display representation for this value.
         override this.ToString() = getDiscriminatedUnionFullName this
-
-    /// Defines the different statuses of a reminder.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type ReminderStatus =
-        /// The reminder is pending and has not yet been dispatched.
-        | Pending
-        /// The reminder has been dispatched to the target actor.
-        | Dispatched
-        /// The reminder failed to execute.
-        | Failed
-        /// The reminder has been cancelled.
-        | Cancelled
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<ReminderStatus>()
-
-        /// Returns the display representation for this value.
-        override this.ToString() = getDiscriminatedUnionFullName this
-
-    /// Defines the different statuses of a .zip file.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type ZipFileStatus =
-        | NotCreated
-        | Creating
-        | Exists
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<ReminderStatus>()
 
     /// Represents the appearance contract.
     [<GenerateSerializer>]

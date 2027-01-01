@@ -15,19 +15,19 @@ Grace is a **version control system** designed and built for the AI Era.
 
 Grace is designed for kindness to humans, and velocity for agents. It's meant to help you stay calm, in-control, and in-flow as you ship code at agentic speed.
 
-It has all of the basics you'd expect from a version control system, plus primitives that help you monitor your agents, capture the work they're doing, and review that work in real-time using both deterministic checks and AI prompts that you can write, with rules that you set.
+It has all of the basics you'd expect from a version control system, plus primitives that help you monitor your agents, capture the work they're doing, and review that work in real-time, with approval rules that you set.
 
-Grace assumes that AI belongs in the version control system, reacting to events, reviewing changes, and generating whatever you need to get code from idea to agent to production.
+Grace assumes that AI belongs in the version control system, reacting to events and generating whatever you need to get code from idea to agent to production.
 
 Along with version control, Grace is designed to capture the work items, the prompts, the specifications, the model versions, and so much more - everything that goes into doing agentic coding - so you and your agents have the best possible context to complete the work successfully, and review it with confidence.
 
-All you have to do is tell your agents to run `grace agent bootstrap` at the start of the session. Grace and your agents will take care of the rest, automatically capturing what's going on. The `bootstrap` is customizable, and Grace will even help you customize it.
+All you have to do is tell your agents to run `grace agent bootstrap` at the start of every session. It prints a short guide that names the current Owner, Organization, Repository, and Branch, and shows your agents which Grace commands to use and when.
 
-In the repository, you define the checks you want run in respose to which events, you define the prompts, you choose the models, and Grace Server will do the rest, capturing the results in detailed Review reports. Again, Grace will help you define and customize all of it.
+In the repository, you define which events call your webhooks, and which promotions need approval before they go through, and Grace Server will do the rest.
 
 Of course it's fast. Grace is multitenant, built for massive repositories, insane numbers of developers and agents, and ludicrous amounts of code and binary files of any size.
 
-It ships with a promotion queue - Grace doesn't do merges, it does promotions - and automatically handles promotion conflict resolution according to rules and confidence levels you set.
+It ships with a promotion queue - Grace doesn't do merges, it does promotions - and automatically handles promotion conflict resolution according to rules and confidence levels you set. If you give Grace Server an OpenRouter key and choose a model, Grace can ask that model to suggest how to resolve conflicts in text files. When the model's confidence meets the level you set, Grace uses its suggestion. When it doesn't, the promotion waits for you to decide.
 
 > ⚠️👷🏻🚧 Grace is an alpha, and is going through rapid evolution with breaking changes, but it's ready for feedback and contributions. It is not ready for or intended for production usage at this time.
 
@@ -75,6 +75,11 @@ In normal development and debugging, there are three steps to running Grace.
 
 The first-time steps use local emulators for storage and test authentication for Grace. Configure a development Service Bus topic and subscription before starting Aspire. See [Azure Service Bus for Local Aspire](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire).
 
+Grace Server also needs one of these settings before it starts:
+
+- `grace__operations__sql__connectionstring`, the connection string of an existing SQL Server 2025 database, where Grace keeps its storage history.
+- `grace__operations__sql__local_only=true`, to run on your own machine without SQL Server. Grace then keeps no storage history. See [Operations SQL](src/docs/ENVIRONMENT.md#operations-sql).
+
 1. **Install prerequisites** for your platform:
    - [.NET SDK 11.0.100](https://dotnet.microsoft.com/en-us/download), selected by `global.json`
    - [PowerShell 7+](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell)
@@ -98,27 +103,28 @@ The first-time steps use local emulators for storage and test authentication for
 
 2. **Clone the Grace repo**: `git clone https://github.com/ScottArbeit/Grace.git` or `gh repo clone ScottArbeit/Grace`.
 3. **Build the solution**: `dotnet build ./src/Grace.slnx` to sanity-check your environment.
-4. **Create an alias to make your life easier**: Add an alias to your profile called `grace` that points to `./src/Grace.CLI/bin/Debug/net11.0/grace.exe`.
+4. **Publish the CLI**: `dotnet publish ./src/Grace.CLI -c Release`. The published `grace` is compiled ahead of time for your computer, so commands start faster than from the `dotnet build` output. Publish again after you pull or change the CLI.
+5. **Create an alias to make your life easier**: Add an alias to your profile called `grace` that points to the published CLI. The publish command prints its folder. These examples are for x64. On Windows on Arm, use `win-arm64` instead of `win-x64`.
 
    PowerShell:
 
    ```powershell
-   Set-Alias -Name grace -Value \<repo-path\>\src\Grace.CLI\bin\Debug\net11.0\grace.exe
+   Set-Alias -Name grace -Value \<repo-path\>\src\Grace.CLI\bin\Release\net11.0\win-x64\publish\grace.exe
    ```
 
    bash / zsh:
 
    ```bash
-   alias grace="\<repo-path\>/src/Grace.CLI/bin/Debug/net11.0/grace.exe"
+   alias grace="\<repo-path\>/src/Grace.CLI/bin/Release/net11.0/linux-x64/publish/grace"
    ```
 
-5. **Choose a test repository**: You can create an empty directory to start with a blank repo in, or you can copy or clone some code into a directory to start with that code.
+6. **Choose a test repository**: You can create an empty directory to start with a blank repo in, or you can copy or clone some code into a directory to start with that code.
 
-6. **Start Grace Server**: Run `pwsh ./scripts/dev-local.ps1` to start Grace Server using Aspire. This will automatically generate a personal access token that you'll use for authentication.
+7. **Start Grace Server**: Run `pwsh ./scripts/dev-local.ps1` to start Grace Server using Aspire. This will automatically generate a personal access token that you'll use for authentication.
 
     When `dev-local.ps1` finishes, it will output your new token, along with exact copy/paste commands to set `GRACE_SERVER_URI` and `GRACE_TOKEN`, the first environment variables you'll need.
 
-7. **Create Owner, Organization, and Repository**: Copy and paste (or modify if you want) the scripts below to set up your first Grace repo.
+8. **Create Owner, Organization, and Repository**: Copy and paste (or modify if you want) the scripts below to set up your first Grace repo.
 
     ```powershell
     # Create an owner, organization, and repo
@@ -130,13 +136,21 @@ The first-time steps use local emulators for storage and test authentication for
     grace connect demo/sandbox/hello
 
     # Initialize the repo with the contents of the current directory
-    grace repository init --directory .
+    grace repository init
     ```
 
     To see your current state:
 
     ```powershell
     grace status
+    ```
+
+    Your first Branch, `main`, accepts Promotions but not Checkpoints or Commits. Create a child Branch before you make your first ones. Grace switches to the new Branch for you:
+
+    ```powershell
+    grace branch create --branch-name first-change --parent-branch-name main
+    grace checkpoint -m "First checkpoint"
+    grace commit -m "First commit"
     ```
 
     To see what's changed in your branch vs. previous states, use `grace diff`:
@@ -146,6 +160,10 @@ The first-time steps use local emulators for storage and test authentication for
     grace diff promotion
     grace diff checkpoint
     ```
+
+### Run a separate server for each worktree (Windows only)
+
+`-Isolated` starts a server that belongs to one worktree, beside any others. It runs only on Windows and has its own requirements. See [Isolated DebugLocal](src/docs/ENVIRONMENT.md#isolated-debuglocal-for-parallel-worktrees).
 
 ### Verify the CLI can talk to the server
 
@@ -258,15 +276,13 @@ Together, they give us a step-by-step audit trail of everything an agent has don
 
 ### 5) “Continuous review” for rapid validation of changes
 
-Grace’s review system is designed to bring AI evaluations and human review and approvals together in one harmonious flow.
+Grace’s review system is designed to bring human review and approvals together in one harmonious flow.
 
 Key concepts include:
 
-- **Policy snapshots** (immutable rule bundles)
-- **Stage 0 analysis** (deterministic signals recorded for references)
-- **Promotion queues** and **integration candidates**
-- **Gates** and **attestations**
-- **Review packets** with easy-to-understand, customizable summaries
+- **Promotion sets** (one or more promotions that you review and apply together)
+- **Promotion conflicts** (see which files conflict, and choose how to resolve each one)
+- **Review reports** (a promotion set's status, what still needs attention, and what to do next, in Markdown or JSON)
 
 Grace now also has webhook and approval primitives for automation around review and promotion workflows:
 
@@ -307,9 +323,7 @@ Grace is evolving quickly. Strap in....
 
 ### Improved database backpressure handling
 
-### Agent skills to help you create and update Grace's automatic review policies
-
-### `grace agent bootstrap` command to give coding agents context for using Grace
+### AI review of changes, with prompts you write and models you choose, and agent skills to help you create and update the review policies
 
 ### Ergonomics
 

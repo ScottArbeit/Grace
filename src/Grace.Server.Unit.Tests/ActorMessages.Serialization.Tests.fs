@@ -32,22 +32,25 @@ module private ActorMessageSamples =
 
     /// Samples of types that have no parts of their own. No sample equals its type's default value.
     let private simpleSamples: IDictionary<Type, unit -> obj> =
-        dict [ typeof<string>, (fun () -> box $"text{next ()}")
-               typeof<obj>, (fun () -> box $"text{next ()}")
-               typeof<Guid>, (fun () -> box (Guid.NewGuid()))
-               typeof<bool>, (fun () -> box true)
-               typeof<byte>, (fun () -> box 7uy)
-               typeof<int>, (fun () -> box (next ()))
-               typeof<int64>, (fun () -> box (int64 (next ())))
-               typeof<uint32>, (fun () -> box (uint32 (next ())))
-               typeof<uint64>, (fun () -> box (uint64 (next ())))
-               typeof<float>, (fun () -> box (float (next ())))
-               typeof<decimal>, (fun () -> box (decimal (next ())))
-               typeof<unit>, (fun () -> box ())
-               typeof<Instant>, (fun () -> box (Instant.FromUnixTimeSeconds(1_700_000_000L + int64 (next ()))))
-               typeof<Duration>, (fun () -> box (Duration.FromSeconds(int64 (next ()))))
-               typeof<DateTime>, (fun () -> box (DateTime(2026, 12, 24, 0, 0, next () % 60, DateTimeKind.Utc)))
-               typeof<Uri>, (fun () -> box (Uri $"https://example.test/{next ()}")) ]
+        dict
+            [
+                typeof<string>, (fun () -> box $"text{next ()}")
+                typeof<obj>, (fun () -> box $"text{next ()}")
+                typeof<Guid>, (fun () -> box (Guid.NewGuid()))
+                typeof<bool>, (fun () -> box true)
+                typeof<byte>, (fun () -> box 7uy)
+                typeof<int>, (fun () -> box (next ()))
+                typeof<int64>, (fun () -> box (int64 (next ())))
+                typeof<uint32>, (fun () -> box (uint32 (next ())))
+                typeof<uint64>, (fun () -> box (uint64 (next ())))
+                typeof<float>, (fun () -> box (float (next ())))
+                typeof<decimal>, (fun () -> box (decimal (next ())))
+                typeof<unit>, (fun () -> box ())
+                typeof<Instant>, (fun () -> box (Instant.FromUnixTimeSeconds(1_700_000_000L + int64 (next ()))))
+                typeof<Duration>, (fun () -> box (Duration.FromSeconds(int64 (next ()))))
+                typeof<DateTime>, (fun () -> box (DateTime(2026, 12, 24, 0, 0, next () % 60, DateTimeKind.Utc)))
+                typeof<Uri>, (fun () -> box (Uri $"https://example.test/{next ()}"))
+            ]
 
     let private listInterfaces =
         [
@@ -58,11 +61,7 @@ module private ActorMessageSamples =
             typedefof<IReadOnlyCollection<_>>
         ]
 
-    let private dictionaryInterfaces =
-        [
-            typedefof<IReadOnlyDictionary<_, _>>
-            typedefof<IDictionary<_, _>>
-        ]
+    let private dictionaryInterfaces = [ typedefof<IReadOnlyDictionary<_, _>>; typedefof<IDictionary<_, _>> ]
 
     /// Fills in one value of the type, with one item in each collection.
     let rec create depth (sampleType: Type) : obj =
@@ -80,7 +79,10 @@ module private ActorMessageSamples =
         /// Holds one item, or none once the sample is deep enough.
         let items (itemType: Type) =
             let array = Array.CreateInstance(itemType, itemCount)
-            if itemCount = 1 then array.SetValue(part itemType, 0)
+
+            if itemCount = 1 then
+                array.SetValue(part itemType, 0)
+
             array
 
         if simpleSamples.ContainsKey sampleType then
@@ -107,41 +109,31 @@ module private ActorMessageSamples =
                 empty
             else
                 FSharpValue.MakeUnion(cases[1], [| part arguments[0]; empty |])
-        elif definition = typedefof<Dictionary<_, _>>
-             || List.contains definition dictionaryInterfaces then
+        elif
+            definition = typedefof<Dictionary<_, _>>
+            || List.contains definition dictionaryInterfaces
+        then
             let dictionary = Activator.CreateInstance(typedefof<Dictionary<_, _>>.MakeGenericType arguments) :?> IDictionary
 
-            if itemCount = 1 then dictionary.Add(part arguments[0], part arguments[1])
+            if itemCount = 1 then
+                dictionary.Add(part arguments[0], part arguments[1])
 
             box dictionary
-        elif definition = typedefof<List<_>>
-             || List.contains definition listInterfaces then
+        elif definition = typedefof<List<_>> || List.contains definition listInterfaces then
             Activator.CreateInstance(typedefof<List<_>>.MakeGenericType arguments, items arguments[0])
-        elif definition = typedefof<HashSet<_>>
-             || definition = typedefof<Set<_>> then
+        elif definition = typedefof<HashSet<_>> || definition = typedefof<Set<_>> then
             Activator.CreateInstance(sampleType, items arguments[0])
         elif definition = typedefof<Map<_, _>> then
             Activator.CreateInstance(sampleType, items (typedefof<Tuple<_, _>>.MakeGenericType arguments))
         elif FSharpType.IsTuple sampleType then
-            FSharpValue.MakeTuple(
-                FSharpType.GetTupleElements sampleType
-                |> Array.map part,
-                sampleType
-            )
+            FSharpValue.MakeTuple(FSharpType.GetTupleElements sampleType |> Array.map part, sampleType)
         elif FSharpType.IsRecord(sampleType, true) then
             let fields = FSharpType.GetRecordFields(sampleType, true)
 
-            FSharpValue.MakeRecord(
-                sampleType,
-                fields
-                |> Array.map (fun field -> part field.PropertyType),
-                true
-            )
+            FSharpValue.MakeRecord(sampleType, fields |> Array.map (fun field -> part field.PropertyType), true)
         elif FSharpType.IsUnion(sampleType, true) then
             // Search from the last case. When Orleans loses a union's tag, the value turns into the first case.
-            let cases =
-                FSharpType.GetUnionCases(sampleType, true)
-                |> Array.rev
+            let cases = FSharpType.GetUnionCases(sampleType, true) |> Array.rev
 
             let fieldCount (unionCase: UnionCaseInfo) = unionCase.GetFields().Length
 
@@ -160,8 +152,7 @@ module private ActorMessageSamples =
             let instance = Activator.CreateInstance sampleType
 
             for property in sampleType.GetProperties(BindingFlags.Public ||| BindingFlags.Instance) do
-                if property.CanWrite
-                   && property.GetIndexParameters().Length = 0 then
+                if property.CanWrite && property.GetIndexParameters().Length = 0 then
                     property.SetValue(instance, part property.PropertyType)
 
             instance
@@ -197,35 +188,29 @@ type ActorMessageSerializationTests() =
     /// Types that lose data today. When you fix a type, remove it from this list. Don't add to the list. Give the new type
     /// [<Id>] on each field, or leave out [<GenerateSerializer>] so that Orleans uses Grace's JSON serializer.
     let knownLosses =
-        set [ "Appearance"
-              "ApprovalRequestIndexCommand"
-              "ContentBlockMetadataCommand"
-              "ContentBlockRangePresence"
-              "FSharpOption<ConflictInspection>"
-              "FSharpOption<PolicySnapshot>"
-              "FSharpOption<ReviewNotes>"
-              "IReadOnlyList<ApprovalRequestEvent>"
-              "IReadOnlyList<ContentBlockMetadataEvent>"
-              "IReadOnlyList<ManifestContributionWorkflowEvent>"
-              "IReadOnlyList<PolicyAcknowledgement>"
-              "IReadOnlyList<PolicySnapshot>"
-              "List<FileVersion>"
-              "ObjectStorageProvider"
-              "PromotionQueue"
-              "ReferenceType"
-              "ReminderState"
-              "ReminderTypes" ]
+        set
+            [
+                "Appearance"
+                "ApprovalRequestIndexCommand"
+                "ContentBlockMetadataCommand"
+                "ContentBlockRangePresence"
+                "FSharpOption<ConflictInspection>"
+                "FSharpOption<ReviewNotes>"
+                "IReadOnlyList<ApprovalRequestEvent>"
+                "IReadOnlyList<ContentBlockMetadataEvent>"
+                "PromotionQueue"
+                "ReminderState"
+                "ReminderTypes"
+            ]
 
     /// Builds Orleans serialization with the registration Grace.Server uses.
     let buildServiceProvider () =
         let services = ServiceCollection()
 
-        services.AddSerializer (fun builder ->
-            builder.AddAssembly(typeof<DirectoryVersionDto>.Assembly)
-            |> ignore
+        services.AddSerializer(fun builder ->
+            builder.AddAssembly(typeof<DirectoryVersionDto>.Assembly) |> ignore
 
-            builder.AddAssembly(Assembly.Load "Grace.Orleans.CodeGen")
-            |> ignore
+            builder.AddAssembly(Assembly.Load "Grace.Orleans.CodeGen") |> ignore
 
             builder.AddNodaTimeSerializers() |> ignore
 
@@ -245,17 +230,17 @@ type ActorMessageSerializationTests() =
     let messageTypes () =
         /// Removes the Task around a result.
         let withoutTask (resultType: Type) =
-            if resultType.IsGenericType
-               && (resultType.GetGenericTypeDefinition() = typedefof<Task<_>>
-                   || resultType.GetGenericTypeDefinition() = typedefof<ValueTask<_>>) then
+            if
+                resultType.IsGenericType
+                && (resultType.GetGenericTypeDefinition() = typedefof<Task<_>>
+                    || resultType.GetGenericTypeDefinition() = typedefof<ValueTask<_>>)
+            then
                 resultType.GetGenericArguments()[0]
             else
                 resultType
 
-        typeof<IBranchActor>.Assembly.GetTypes ()
-        |> Array.filter (fun candidate ->
-            candidate.IsInterface
-            && typeof<IGrain>.IsAssignableFrom candidate)
+        typeof<IBranchActor>.Assembly.GetTypes()
+        |> Array.filter (fun candidate -> candidate.IsInterface && typeof<IGrain>.IsAssignableFrom candidate)
         |> Array.collect (fun actorInterface ->
             actorInterface.GetMethods()
             |> Array.collect (fun actorMethod ->
@@ -277,10 +262,7 @@ type ActorMessageSerializationTests() =
         if messageType.IsArray then
             $"{displayName (messageType.GetElementType())}[]"
         elif messageType.IsGenericType then
-            let arguments =
-                messageType.GetGenericArguments()
-                |> Array.map displayName
-                |> String.concat ", "
+            let arguments = messageType.GetGenericArguments() |> Array.map displayName |> String.concat ", "
 
             $"{messageType.Name.Split('`')[0]}<{arguments}>"
         else
@@ -298,15 +280,15 @@ type ActorMessageSerializationTests() =
         let show (messageType: Type) (value: obj) =
             try
                 JsonSerializer.Serialize(value, messageType, Constants.JsonSerializerOptions)
-            with
-            | ex -> $"unreadable: {ex.Message}"
+            with ex ->
+                $"unreadable: {ex.Message}"
 
         /// Sends a value through Orleans and shows what arrives.
         let received messageType (send: unit -> obj) =
             try
                 show messageType (send ())
-            with
-            | ex -> $"{ex.GetType().Name}: {ex.Message}"
+            with ex ->
+                $"{ex.GetType().Name}: {ex.Message}"
 
         let losses =
             types

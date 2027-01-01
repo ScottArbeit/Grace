@@ -14,23 +14,23 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Parameters for the /owner/delete endpoint.
+ *
  * @export
  * @interface DeleteOwnerParameters
  */
 export interface DeleteOwnerParameters {
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
+     *
+     * @type {boolean}
      * @memberof DeleteOwnerParameters
      */
-    CorrelationId?: string;
+    Force?: boolean;
     /**
-     * The entity on whose behalf the action is being performed.
+     *
      * @type {string}
      * @memberof DeleteOwnerParameters
      */
-    Principal?: string;
+    DeleteReason?: string;
     /**
      *
      * @type {string}
@@ -45,16 +45,16 @@ export interface DeleteOwnerParameters {
     OwnerName?: string;
     /**
      *
-     * @type {boolean}
+     * @type {string}
      * @memberof DeleteOwnerParameters
      */
-    Force?: boolean;
+    CorrelationId?: string;
     /**
      *
      * @type {string}
      * @memberof DeleteOwnerParameters
      */
-    DeleteReason?: string;
+    Principal?: string;
 }
 
 /**
@@ -74,12 +74,12 @@ export function DeleteOwnerParametersFromJSONTyped(json: any, ignoreDiscriminato
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
-        'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
-        'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
         'Force': json['Force'] == null ? undefined : json['Force'],
         'DeleteReason': json['DeleteReason'] == null ? undefined : json['DeleteReason'],
+        'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
+        'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -94,11 +94,11 @@ export function DeleteOwnerParametersToJSONTyped(value?: DeleteOwnerParameters |
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
-        'OwnerId': value['OwnerId'],
-        'OwnerName': value['OwnerName'],
         'Force': value['Force'],
         'DeleteReason': value['DeleteReason'],
+        'OwnerId': value['OwnerId'],
+        'OwnerName': value['OwnerName'],
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }

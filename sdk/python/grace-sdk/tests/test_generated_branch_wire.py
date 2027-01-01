@@ -1,6 +1,4 @@
-# Calls the installed generated get_branch operation against an in-process HTTP endpoint. The response bodies below are
-# handwritten PascalCase Grace envelopes, so the check does not depend on the generated serializer. Run it with the
-# interpreter of a virtual environment that has the built wheel installed; scripts/test-installed-client.ps1 does that.
+# Test the generated GetBranch operation on loopback with a Grace-serialized response.
 import copy
 import importlib
 import json
@@ -24,82 +22,23 @@ ZERO = "00000000-0000-0000-0000-000000000000"
 HASH_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 RETIRED_PROTOTYPE_PACKAGE = "grace_generated_openapi_probe"
 
-OWNER_ID = "9dd5f81f-dc43-4839-9173-85d09394f30f"
-ORGANIZATION_ID = "e35d64a9-b990-44f5-bf02-32ad7d15630c"
-REPOSITORY_ID = "ab6f35ef-6e01-440b-8f9b-c343a5272095"
-BRANCH_ID = "de7bf47d-23ae-4599-af68-68a317ea390d"
+OWNER_ID = "00000000-0000-4000-8000-000000000003"
+ORGANIZATION_ID = "00000000-0000-4000-8000-000000000004"
+REPOSITORY_ID = "00000000-0000-4000-8000-000000000005"
+BRANCH_ID = "00000000-0000-4000-8000-000000000002"
 
-PROMOTION = {
-    "Class": "ReferenceDto",
-    "ReferenceId": "c8f9bac8-d489-46c7-917f-b36b7d9efa9a",
-    "OwnerId": OWNER_ID,
-    "OrganizationId": ORGANIZATION_ID,
-    "RepositoryId": REPOSITORY_ID,
-    "BranchId": BRANCH_ID,
-    "DirectoryId": "33a4e36b-828f-4fae-9343-50b6560dc842",
-    "Sha256Hash": "805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243",
-    "Blake3Hash": "9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d",
-    "ReferenceType": "Promotion",
-    "ReferenceText": "Promote release candidate.",
-    "Links": [],
-    "CreatedAt": "2026-06-04T18:15:00Z",
-    "DeleteReason": "",
-}
-
-ABSENT = {
-    "Class": "ReferenceDto",
-    "ReferenceId": ZERO,
-    "OwnerId": ZERO,
-    "OrganizationId": ZERO,
-    "RepositoryId": ZERO,
-    "BranchId": ZERO,
-    "DirectoryId": ZERO,
-    "Sha256Hash": "",
-    "Blake3Hash": "",
-    "ReferenceType": "Save",
-    "ReferenceText": "",
-    "Links": [],
-    "CreatedAt": "2000-01-01T00:00:00Z",
-    "DeleteReason": "",
-}
+ENVELOPE = json.loads(
+    (Path(__file__).resolve().parents[4] / "test-vectors/sdk/branch-no-commit.json").read_text(encoding="utf-8")
+)
+PROMOTION = ENVELOPE["ReturnValue"]["LatestPromotion"]
+ABSENT = ENVELOPE["ReturnValue"]["LatestCommit"]
 
 
 def branch_envelope(**overrides):
-    branch = {
-        "Class": "BranchDto",
-        "BranchId": BRANCH_ID,
-        "BranchName": "main",
-        "ParentBranchId": ZERO,
-        "OwnerId": OWNER_ID,
-        "OrganizationId": ORGANIZATION_ID,
-        "RepositoryId": REPOSITORY_ID,
-        "BasedOn": PROMOTION,
-        "UserId": "user:alice",
-        "AssignEnabled": False,
-        "PromotionEnabled": True,
-        "CommitEnabled": True,
-        "CheckpointEnabled": True,
-        "SaveEnabled": True,
-        "TagEnabled": True,
-        "ExternalEnabled": False,
-        "AutoRebaseEnabled": True,
-        "PromotionMode": "IndividualOnly",
-        "LatestReference": PROMOTION,
-        "LatestPromotion": PROMOTION,
-        "LatestCommit": ABSENT,
-        "LatestCheckpoint": ABSENT,
-        "LatestSave": ABSENT,
-        "ShouldRecomputeLatestReferences": False,
-        "CreatedAt": "2026-06-04T18:15:00Z",
-        "DeleteReason": "",
-    }
-    branch.update(overrides)
-    return {
-        "ReturnValue": branch,
-        "EventTime": "2026-06-04T18:15:00Z",
-        "CorrelationId": "cli-20260604T181500Z-0001",
-        "Properties": {"Path": "/branch/get"},
-    }
+    """Keep mutations local to a copy of the Grace-serialized response."""
+    envelope = copy.deepcopy(ENVELOPE)
+    envelope["ReturnValue"].update(overrides)
+    return envelope
 
 
 def read_latest_slot(name, slot):
@@ -244,7 +183,7 @@ class GeneratedBranchWireTests(unittest.TestCase):
         )
         self.assertEqual(
             return_value.return_value.latest_promotion.actual_instance.created_at,
-            datetime(2026, 6, 4, 18, 15, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
         )
 
     def test_a_zero_reference_id_with_real_hashes_fails_the_wire_check(self):

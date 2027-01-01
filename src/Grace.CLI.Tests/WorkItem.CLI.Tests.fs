@@ -37,19 +37,20 @@ module WorkItemCommandTests =
             |]
 
     /// Runs the supplied action with ids and silent applied.
-    let private withIdsAndSilent (args: string array) =
-        args
-        |> Array.append [| "--output"; "Silent" |]
-        |> withIds
+    let private withIdsAndSilent (args: string array) = args |> Array.append [| "--output"; "Silent" |] |> withIds
 
-    /// Runs a CLI action against an isolated local configuration and removes it after the assertion finishes.
+    /// Uses the configured loopback listener and a synthetic PAT so OIDC discovery cannot consume the expected request.
     let private withTemporaryGraceConfiguration (serverUri: string) (action: string -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-description-tests-{Guid.NewGuid():N}")
         let graceDirectory = Path.Combine(root, ".grace")
         let originalDirectory = Environment.CurrentDirectory
+        let serverVariable = Grace.Shared.Constants.EnvironmentVariables.GraceServerUri
+        let originalServerUri = Environment.GetEnvironmentVariable(serverVariable)
+        let tokenVariable = Grace.Shared.Constants.EnvironmentVariables.GraceToken
+        let originalToken = Environment.GetEnvironmentVariable(tokenVariable)
+        let token = Grace.Types.PersonalAccessToken.formatToken "workitem" (Guid.NewGuid()) (Array.zeroCreate 32)
 
-        Directory.CreateDirectory(graceDirectory)
-        |> ignore
+        Directory.CreateDirectory(graceDirectory) |> ignore
 
         let configuration = GraceConfiguration()
         configuration.OwnerId <- ownerId
@@ -59,14 +60,19 @@ module WorkItemCommandTests =
         File.WriteAllText(Path.Combine(graceDirectory, "graceconfig.json"), serialize configuration)
 
         try
+            Environment.SetEnvironmentVariable(serverVariable, null)
+            Environment.SetEnvironmentVariable(tokenVariable, token)
             Environment.CurrentDirectory <- root
             resetConfiguration ()
             action root
         finally
+            Environment.SetEnvironmentVariable(tokenVariable, originalToken)
+            Environment.SetEnvironmentVariable(serverVariable, originalServerUri)
             Environment.CurrentDirectory <- originalDirectory
             resetConfiguration ()
 
-            if Directory.Exists(root) then Directory.Delete(root, true)
+            if Directory.Exists(root) then
+                Directory.Delete(root, true)
 
     /// Captures standard output while leaving the caller responsible for any process-wide input setup.
     let private captureStandardOutput (action: unit -> unit) =
@@ -84,8 +90,7 @@ module WorkItemCommandTests =
     let private findCrLf (bytes: byte array) (startIndex: int) =
         let mutable index = startIndex
 
-        while index + 1 < bytes.Length
-              && (bytes[index] <> 13uy || bytes[index + 1] <> 10uy) do
+        while index + 1 < bytes.Length && (bytes[index] <> 13uy || bytes[index + 1] <> 10uy) do
             index <- index + 1
 
         if index + 1 < bytes.Length then index else -1
@@ -121,11 +126,7 @@ module WorkItemCommandTests =
         try
             use document = JsonDocument.Parse(cliOutput)
 
-            let error =
-                document
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString()
+            let error = document.RootElement.GetProperty("Error").GetString()
 
             /// Reports whether the error text contains any of the phrases .NET uses for one kind of failure.
             let mentions phrases =
@@ -145,21 +146,11 @@ module WorkItemCommandTests =
             match status with
             | Some status -> $"HTTP error response ({status})"
             | None when mentions [ "HttpClient.Timeout" ] -> "HTTP timeout"
-            | None when
-                mentions [ "actively refused"
-                           "Connection refused" ]
-                ->
-                "connection refused"
-            | None when
-                mentions [ "ended prematurely"
-                           "forcibly closed"
-                           "Connection reset"
-                           "Broken pipe" ]
-                ->
-                "connection dropped"
+            | None when mentions [ "actively refused"; "Connection refused" ] -> "connection refused"
+            | None when mentions [ "ended prematurely"; "forcibly closed"; "Connection reset"; "Broken pipe" ] -> "connection dropped"
             | None -> "unrecognized error"
-        with
-        | _ -> "no readable error"
+        with _ ->
+            "no readable error"
 
     /// Formats a loopback server address without user information, path, or query, and withholds any other address.
     let private describeServerAddress (address: string) =
@@ -186,14 +177,9 @@ module WorkItemCommandTests =
         let port = (listener.LocalEndpoint :?> IPEndPoint).Port
 
         let requestTask =
-            Task.Run (fun () ->
+            Task.Run(fun () ->
                 try
-                    use client =
-                        listener
-                            .AcceptTcpClientAsync(cancellation.Token)
-                            .AsTask()
-                            .GetAwaiter()
-                            .GetResult()
+                    use client = listener.AcceptTcpClientAsync(cancellation.Token).AsTask().GetAwaiter().GetResult()
 
                     Interlocked.Increment(&requestCount) |> ignore
                     use stream = client.GetStream()
@@ -231,9 +217,7 @@ module WorkItemCommandTests =
                                     headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries)
                                     |> Array.tryPick (fun header ->
                                         if header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) then
-                                            header.Substring("Content-Length:".Length).Trim()
-                                            |> Int32.Parse
-                                            |> Some
+                                            header.Substring("Content-Length:".Length).Trim() |> Int32.Parse |> Some
                                         else
                                             None)
 
@@ -242,10 +226,7 @@ module WorkItemCommandTests =
                                 match contentLength, isChunked with
                                 | Some length, _ -> rawRequest.Length >= headerLength + length
                                 | None, true ->
-                                    Encoding
-                                        .ASCII
-                                        .GetString(rawRequest)
-                                        .IndexOf("\r\n0\r\n\r\n", headerLength, StringComparison.Ordinal)
+                                    Encoding.ASCII.GetString(rawRequest).IndexOf("\r\n0\r\n\r\n", headerLength, StringComparison.Ordinal)
                                     >= 0
                                 | None, false -> true
 
@@ -316,14 +297,7 @@ module WorkItemCommandTests =
     let private assertDescriptionSetFailsWithoutDispatch (sourceArgs: string array) =
         assertDescriptionSetDoesNotDispatch (fun serverUri ->
             withTemporaryGraceConfiguration serverUri (fun _ ->
-                let parseResult =
-                    GraceCommand.fullRootCommand.Value.Parse(
-                        withIdsAndSilent [| "workitem"
-                                            "description"
-                                            "set"
-                                            "42"
-                                            yield! sourceArgs |]
-                    )
+                let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "workitem"; "description"; "set"; "42"; yield! sourceArgs |])
 
                 parseResult.Errors.Count |> should equal 0
                 parseResult.Invoke() |> should equal -1))
@@ -332,13 +306,16 @@ module WorkItemCommandTests =
     let private invokeDescriptionSet (sourceArgs: string array) (describeListener: unit -> string) =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIds [| "--output"
-                           "Json"
-                           "workitem"
-                           "description"
-                           "set"
-                           "42"
-                           yield! sourceArgs |]
+                withIds
+                    [|
+                        "--output"
+                        "Json"
+                        "workitem"
+                        "description"
+                        "set"
+                        "42"
+                        yield! sourceArgs
+                    |]
             )
 
         parseResult.Errors.Count |> should equal 0
@@ -365,21 +342,12 @@ module WorkItemCommandTests =
 
         use request = JsonDocument.Parse(requestBody)
 
-        request
-            .RootElement
-            .GetProperty("Text")
-            .GetString()
-        |> should equal expectedText
+        request.RootElement.GetProperty("Text").GetString() |> should equal expectedText
 
     /// Verifies that workitem show rejects invalid work item identifier.
     [<Test>]
     let ``workitem show rejects invalid work item identifier`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "show"
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "workitem"; "show"; "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -387,19 +355,11 @@ module WorkItemCommandTests =
     /// Verifies that set-status dispatches the existing work item validation handler.
     [<Test>]
     let ``workitem set-status rejects invalid work item identifier through its bound action`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "set-status"
-                                    "not-a-work-item"
-                                    "--status"
-                                    "Done" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "workitem"; "set-status"; "not-a-work-item"; "--status"; "Done" |])
 
         parseResult.Errors.Count |> should equal 0
 
-        parseResult.CommandResult.Command.Name
-        |> should equal "set-status"
+        parseResult.CommandResult.Command.Name |> should equal "set-status"
 
         parseResult.CommandResult.Command.Action.GetType()
         |> should equal typeof<Grace.CLI.Command.WorkItemCommand.SetStatus>
@@ -411,18 +371,20 @@ module WorkItemCommandTests =
     let ``workitem description set rejects invalid work item identifier through its bound action`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "description"
-                                    "set"
-                                    "not-a-work-item"
-                                    "--text"
-                                    "Description" |]
+                withIdsAndSilent
+                    [|
+                        "workitem"
+                        "description"
+                        "set"
+                        "not-a-work-item"
+                        "--text"
+                        "Description"
+                    |]
             )
 
         parseResult.Errors.Count |> should equal 0
 
-        parseResult.CommandResult.Command.Name
-        |> should equal "set"
+        parseResult.CommandResult.Command.Name |> should equal "set"
 
         parseResult.CommandResult.Command.Action.GetType()
         |> should equal typeof<Grace.CLI.Command.WorkItemCommand.SetDescription>
@@ -432,13 +394,7 @@ module WorkItemCommandTests =
     /// Verifies that description clear rejects an invalid work-item identifier through its bound action before a server call.
     [<Test>]
     let ``workitem description clear rejects invalid work item identifier through its bound action`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "description"
-                                    "clear"
-                                    "not-a-work-item" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "workitem"; "description"; "clear"; "not-a-work-item" |])
 
         parseResult.Errors.Count |> should equal 0
 
@@ -465,7 +421,8 @@ module WorkItemCommandTests =
             args.Add("--text")
             args.Add("inline description")
 
-        if useStdin then args.Add("--stdin")
+        if useStdin then
+            args.Add("--stdin")
 
         assertDescriptionSetFailsWithoutDispatch (args.ToArray())
 
@@ -475,8 +432,7 @@ module WorkItemCommandTests =
     let ``workitem description set rejects a missing file through its bound action`` () =
         let filePath = Path.Combine(Path.GetTempPath(), $"missing-description-{Guid.NewGuid():N}.md")
 
-        assertDescriptionSetFailsWithoutDispatch [| "--file"
-                                                    filePath |]
+        assertDescriptionSetFailsWithoutDispatch [| "--file"; filePath |]
 
     /// Verifies that an empty description file fails through the bound action before SDK dispatch.
     [<Test>]
@@ -486,10 +442,10 @@ module WorkItemCommandTests =
         File.WriteAllText(filePath, String.Empty)
 
         try
-            assertDescriptionSetFailsWithoutDispatch [| "--file"
-                                                        filePath |]
+            assertDescriptionSetFailsWithoutDispatch [| "--file"; filePath |]
         finally
-            if File.Exists(filePath) then File.Delete(filePath)
+            if File.Exists(filePath) then
+                File.Delete(filePath)
 
     /// Verifies that a locally unreadable description file fails through the bound action before SDK dispatch.
     [<Test>]
@@ -500,19 +456,18 @@ module WorkItemCommandTests =
         let lockedFile = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
         try
-            assertDescriptionSetFailsWithoutDispatch [| "--file"
-                                                        filePath |]
+            assertDescriptionSetFailsWithoutDispatch [| "--file"; filePath |]
         finally
             lockedFile.Dispose()
 
-            if File.Exists(filePath) then File.Delete(filePath)
+            if File.Exists(filePath) then
+                File.Delete(filePath)
 
     /// Verifies that an empty inline description fails locally instead of becoming an implicit clear operation.
     [<Test>]
     [<Category("DescriptionInputReviewFix")>]
     let ``workitem description set rejects empty inline text through its bound action`` () =
-        assertDescriptionSetFailsWithoutDispatch [| "--text"
-                                                    String.Empty |]
+        assertDescriptionSetFailsWithoutDispatch [| "--text"; String.Empty |]
 
     /// Verifies that empty standard input fails through the bound action without leaking process-global console state.
     [<Test>]
@@ -547,14 +502,17 @@ module WorkItemCommandTests =
                     assertDescriptionSetDoesNotDispatch (fun serverUri ->
                         withTemporaryGraceConfiguration serverUri (fun _ ->
                             exitCode <-
-                                GraceCommand.main (
-                                    withIds [| "workitem"
-                                               "description"
-                                               "set"
-                                               "42"
-                                               "--file"
-                                               inaccessibleFile
-                                               introspectionOption |]
+                                TestUserDirectory.runMain (
+                                    withIds
+                                        [|
+                                            "workitem"
+                                            "description"
+                                            "set"
+                                            "42"
+                                            "--file"
+                                            inaccessibleFile
+                                            introspectionOption
+                                        |]
                                 ))))
 
             exitCode |> should equal 0
@@ -563,19 +521,14 @@ module WorkItemCommandTests =
             use document = JsonDocument.Parse(output)
             let inputContract = document.RootElement.GetProperty("Input")
 
-            inputContract.GetProperty("Selection").GetString()
-            |> should equal "ExactlyOne"
+            inputContract.GetProperty("Selection").GetString() |> should equal "ExactlyOne"
 
             inputContract.GetProperty("Options")
             |> fun options ->
                 options.EnumerateArray()
                 |> Seq.map (fun option -> option.GetProperty("Name").GetString())
                 |> Set.ofSeq
-            |> should
-                equal
-                (Set.ofList [ "--text"
-                              "--file"
-                              "--stdin" ])
+            |> should equal (Set.ofList [ "--text"; "--file"; "--stdin" ])
         finally
             Console.SetIn(originalIn)
 
@@ -590,15 +543,7 @@ module WorkItemCommandTests =
         try
             Console.SetIn(input)
 
-            let parseResult =
-                GraceCommand.fullRootCommand.Value.Parse(
-                    withIds [| "workitem"
-                               "description"
-                               "set"
-                               "42"
-                               "--stdin"
-                               "--help" |]
-                )
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds [| "workitem"; "description"; "set"; "42"; "--stdin"; "--help" |])
 
             parseResult.Errors.Count |> should equal 0
             parseResult.Invoke() |> should equal 0
@@ -619,7 +564,8 @@ module WorkItemCommandTests =
         try
             assertDescriptionSetDispatch [| "--file"; filePath |] expectedText
         finally
-            if File.Exists(filePath) then File.Delete(filePath)
+            if File.Exists(filePath) then
+                File.Delete(filePath)
 
         let originalIn = Console.In
         use input = new StringReader(expectedText)
@@ -648,14 +594,7 @@ module WorkItemCommandTests =
     /// Verifies that workitem link ref rejects invalid reference id.
     [<Test>]
     let ``workitem link ref rejects invalid reference id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "link"
-                                    "ref"
-                                    Guid.NewGuid().ToString()
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "workitem"; "link"; "ref"; Guid.NewGuid().ToString(); "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -663,14 +602,7 @@ module WorkItemCommandTests =
     /// Verifies that work link prset rejects invalid promotion set id.
     [<Test>]
     let ``work link prset rejects invalid promotion set id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "work"
-                                    "link"
-                                    "prset"
-                                    Guid.NewGuid().ToString()
-                                    "not-a-guid" |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent [| "work"; "link"; "prset"; Guid.NewGuid().ToString(); "not-a-guid" |])
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
@@ -680,14 +612,17 @@ module WorkItemCommandTests =
     let ``workitem attachments download rejects invalid artifact id`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "attachments"
-                                    "download"
-                                    "58"
-                                    "--artifact-id"
-                                    "not-a-guid"
-                                    "--output-file"
-                                    "C:\\temp\\attachment.bin" |]
+                withIdsAndSilent
+                    [|
+                        "workitem"
+                        "attachments"
+                        "download"
+                        "58"
+                        "--artifact-id"
+                        "not-a-guid"
+                        "--output-file"
+                        "C:\\temp\\attachment.bin"
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -698,14 +633,17 @@ module WorkItemCommandTests =
     let ``workitem attachments download rejects invalid output file path`` () =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent [| "workitem"
-                                    "attachments"
-                                    "download"
-                                    "59"
-                                    "--artifact-id"
-                                    Guid.NewGuid().ToString()
-                                    "--output-file"
-                                    "C:\\temp\\invalid|name.bin" |]
+                withIdsAndSilent
+                    [|
+                        "workitem"
+                        "attachments"
+                        "download"
+                        "59"
+                        "--artifact-id"
+                        Guid.NewGuid().ToString()
+                        "--output-file"
+                        "C:\\temp\\invalid|name.bin"
+                    |]
             )
 
         let exitCode = parseResult.Invoke()
@@ -730,17 +668,15 @@ module WorkItemCommandTests =
             args.Add("--text")
             args.Add("inline summary")
 
-        if useStdin then args.Add("--stdin")
+        if useStdin then
+            args.Add("--stdin")
 
         let selectedCount =
             (if useFile then 1 else 0)
             + (if useText then 1 else 0)
             + (if useStdin then 1 else 0)
 
-        let parseResult =
-            args.ToArray()
-            |> withIdsAndSilent
-            |> GraceCommand.fullRootCommand.Value.Parse
+        let parseResult = args.ToArray() |> withIdsAndSilent |> GraceCommand.fullRootCommand.Value.Parse
 
         if selectedCount = 1 then
             parseResult.Errors.Count = 0
@@ -782,15 +718,7 @@ module WorkItemAttachmentRequestTests =
             repositoryId.ToString()
         |]
 
-    let private expectedNames =
-        [
-            ""
-            "named-owner"
-            ""
-            "named-organization"
-            ""
-            "named-repository"
-        ]
+    let private expectedNames = [ ""; "named-owner"; ""; "named-organization"; ""; "named-repository" ]
 
     let private expectedIds =
         [
@@ -816,16 +744,7 @@ module WorkItemAttachmentRequestTests =
 
     /// Parses one attachment command with the real root command and Silent output.
     let private parse (args: string array) =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                [|
-                    "--output"
-                    "Silent"
-                    "workitem"
-                    "attachments"
-                    yield! args
-                |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; "Silent"; "workitem"; "attachments"; yield! args |])
 
         parseResult.Errors.Count |> should equal 0
         parseResult
@@ -854,13 +773,16 @@ module WorkItemAttachmentRequestTests =
         match verb with
         | "add" ->
             let parseResult =
-                parse [| "add"
-                         "42"
-                         "--type"
-                         "summary"
-                         "--text"
-                         "inline summary"
-                         yield! scopeOptions |]
+                parse
+                    [|
+                        "add"
+                        "42"
+                        "--type"
+                        "summary"
+                        "--text"
+                        "inline summary"
+                        yield! scopeOptions
+                    |]
 
             let result =
                 (WorkItemCommand.attachmentsAddHandlerWith
@@ -868,8 +790,7 @@ module WorkItemAttachmentRequestTests =
                     (fun graceIds uploadedWorkItemId _ input ->
                         uploadedWorkItemId |> should equal workItemId
 
-                        Encoding.UTF8.GetString input.Bytes
-                        |> should equal "inline summary"
+                        Encoding.UTF8.GetString input.Bytes |> should equal "inline summary"
 
                         let scope =
                             Parameters.WorkItem.WorkItemParameters(
@@ -891,19 +812,21 @@ module WorkItemAttachmentRequestTests =
             Result.isOk result |> should equal true
         | "delete" ->
             let parseResult =
-                parse [| "delete"
-                         "42"
-                         "--artifact-id"
-                         artifactId.ToString()
-                         "--delete-reason"
-                         "obsolete"
-                         yield! scopeOptions |]
+                parse
+                    [|
+                        "delete"
+                        "42"
+                        "--artifact-id"
+                        artifactId.ToString()
+                        "--delete-reason"
+                        "obsolete"
+                        yield! scopeOptions
+                    |]
 
             let result =
                 (WorkItemCommand.attachmentsDeleteHandlerWith
                     (fun parameters ->
-                        parameters.ArtifactId
-                        |> should equal (artifactId.ToString())
+                        parameters.ArtifactId |> should equal (artifactId.ToString())
 
                         parameters.DeleteReason |> should equal "obsolete"
 
@@ -915,17 +838,19 @@ module WorkItemAttachmentRequestTests =
             Result.isOk result |> should equal true
         | "undelete" ->
             let parseResult =
-                parse [| "undelete"
-                         "42"
-                         "--artifact-id"
-                         artifactId.ToString()
-                         yield! scopeOptions |]
+                parse
+                    [|
+                        "undelete"
+                        "42"
+                        "--artifact-id"
+                        artifactId.ToString()
+                        yield! scopeOptions
+                    |]
 
             let result =
                 (WorkItemCommand.attachmentsUndeleteHandlerWith
                     (fun parameters ->
-                        parameters.ArtifactId
-                        |> should equal (artifactId.ToString())
+                        parameters.ArtifactId |> should equal (artifactId.ToString())
 
                         answer "undelete" parameters "restored")
                     parseResult)
@@ -940,12 +865,7 @@ module WorkItemAttachmentRequestTests =
     /// Pairs each request a command must send with the scope that every one of them must carry.
     let private expectedRequests verb scope =
         match verb with
-        | "add" ->
-            [
-                "get", scope
-                "upload", scope
-                "link", scope
-            ]
+        | "add" -> [ "get", scope; "upload", scope; "link", scope ]
         | route -> [ route, scope ]
 
     /// Verifies that names reach the server without IDs, even when the current directory is connected to another Repository.
@@ -971,9 +891,7 @@ module WorkItemAttachmentRequestTests =
     [<TestCase("delete")>]
     [<TestCase("undelete")>]
     let ``workitem attachments send connected IDs in every request`` (verb: string) =
-        withConnectedConfiguration ownerId organizationId repositoryId (fun () ->
-            requestsSentBy verb [||]
-            |> should equal (expectedRequests verb expectedIds))
+        withConnectedConfiguration ownerId organizationId repositoryId (fun () -> requestsSentBy verb [||] |> should equal (expectedRequests verb expectedIds))
 
     /// Runs attachments add with input it must reject, and checks the message and that no server call was made.
     let private assertAddRejectedLocally (inputOptions: string array) (expectedMessage: string) =
@@ -984,13 +902,7 @@ module WorkItemAttachmentRequestTests =
             calls.Add route
             Task.FromResult(Error(GraceError.Create "The server is unreachable." "test"))
 
-        let parseResult =
-            parse [| "add"
-                     "42"
-                     "--type"
-                     "summary"
-                     yield! inputOptions
-                     yield! idOptions |]
+        let parseResult = parse [| "add"; "42"; "--type"; "summary"; yield! inputOptions; yield! idOptions |]
 
         let result =
             (WorkItemCommand.attachmentsAddHandlerWith
@@ -1005,8 +917,7 @@ module WorkItemAttachmentRequestTests =
         | Ok _ -> Assert.Fail("attachments add accepted invalid input.")
         | Error error -> error.Error |> should equal expectedMessage
 
-        List.ofSeq calls
-        |> should equal List.empty<string>
+        List.ofSeq calls |> should equal List.empty<string>
 
     /// Verifies that attachments add reports a missing or repeated input source without contacting the server.
     [<TestCase("")>]
@@ -1019,3 +930,156 @@ module WorkItemAttachmentRequestTests =
     let ``workitem attachments add reports a missing file before any request`` () =
         let missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.md")
         assertAddRejectedLocally [| "--file"; missingFile |] $"File does not exist: {missingFile}"
+
+/// Checks what `grace workitem create` prints, using a stand-in for the server call.
+[<NonParallelizable>]
+module WorkItemCreateOutputTests =
+    open Grace.CLI.Command
+    open Grace.Shared
+    open Grace.Types.Common
+    open Spectre.Console
+
+    /// Runs create against a stand-in server answer. Returns the WorkItemId in the request and everything the command printed.
+    let private create (outputFormat: string) (extraArgs: string array) (answer: string -> GraceResult<string>) =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--output"
+                    outputFormat
+                    "workitem"
+                    "create"
+                    "--title"
+                    "Synthetic WorkItem"
+                    "--owner-id"
+                    Guid.NewGuid().ToString()
+                    "--organization-id"
+                    Guid.NewGuid().ToString()
+                    "--repository-id"
+                    Guid.NewGuid().ToString()
+                    yield! extraArgs
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+
+        // The shared progress display keeps the console it was created with, so create it before redirecting output.
+        Common.progress |> ignore
+
+        use writer = new StringWriter()
+        let originalOut = Console.Out
+        let originalAnsiConsole = AnsiConsole.Console
+        // Without the default enrichers, Spectre does not turn ANSI codes back on when it detects GitHub Actions.
+        let settings =
+            AnsiConsoleSettings(
+                Ansi = AnsiSupport.No,
+                ColorSystem = ColorSystemSupport.NoColors,
+                Out = AnsiConsoleOutput(writer),
+                Enrichment = ProfileEnrichment(UseDefaultEnrichers = false)
+            )
+
+        let mutable requestedId = String.Empty
+
+        /// Records the WorkItemId so the test can compare the request with the rendered response.
+        let createWorkItem (parameters: Parameters.WorkItem.CreateWorkItemParameters) =
+            requestedId <- parameters.WorkItemId
+            Task.FromResult(answer requestedId)
+
+        try
+            Console.SetOut(writer)
+            AnsiConsole.Console <- AnsiConsole.Create(settings)
+
+            let result = (WorkItemCommand.createHandlerWith createWorkItem parseResult).GetAwaiter().GetResult()
+
+            Common.renderOutput parseResult result |> ignore
+        finally
+            Console.SetOut(originalOut)
+            AnsiConsole.Console <- originalAnsiConsole
+
+        requestedId, writer.ToString()
+
+    /// Mirrors the server's successful create response, including the ID from the request.
+    let private created (workItemId: string) =
+        Ok((GraceReturnValue.Create "Synthetic success" "synthetic-correlation-id").enhance("WorkItemId", Guid.Parse(workItemId)))
+
+    /// Counts the lines that tell the user which WorkItemId was generated.
+    let private countIdLines (workItemId: string) (output: string) =
+        output.Split('\n')
+        |> Array.filter (fun line -> line.Trim() = $"WorkItemId: {workItemId}")
+        |> Array.length
+
+    /// Verifies that the user sees the same generated WorkItemId that was sent to the server.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``create without an ID prints the generated WorkItemId once`` (outputFormat: string) =
+        let requestedId, output = create outputFormat [||] created
+
+        Guid.Parse(requestedId) |> should not' (equal Guid.Empty)
+
+        Assert.That(countIdLines requestedId output, Is.EqualTo(1), output)
+
+    /// Verifies that one JSON document contains both the server's answer and the generated ID.
+    [<Test>]
+    let ``create without an ID keeps JSON output to one document`` () =
+        let requestedId, output = create "Json" [||] created
+        use document = JsonDocument.Parse(output)
+
+        document.RootElement.GetProperty("ReturnValue").GetString()
+        |> should equal "Synthetic success"
+
+        let displayedId =
+            document.RootElement.GetProperty("Properties").EnumerateArray()
+            |> Seq.find (fun item -> item.GetProperty("Key").GetString() = "WorkItemId")
+            |> fun item -> item.GetProperty("Value").GetGuid()
+
+        displayedId |> should not' (equal Guid.Empty)
+        displayedId |> should equal (Guid.Parse(requestedId))
+
+    /// Create returns a string, so selecting a property must print only the JSON projection error.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    let ``create with select prints only the JSON projection error`` (outputFormat: string) =
+        // The shared progress display uses the original console. Make progress visible even under a test runner.
+        use progressOutput = new StringWriter()
+        let profile = AnsiConsole.Console.Profile
+        let originalOut = profile.Out
+        let wasInteractive = profile.Capabilities.Interactive
+
+        let requestedId, output =
+            try
+                profile.Out <- AnsiConsoleOutput(progressOutput)
+                profile.Capabilities.Interactive <- true
+                create outputFormat [| "--select"; "WorkItemId" |] created
+            finally
+                profile.Out <- originalOut
+                profile.Capabilities.Interactive <- wasInteractive
+
+        Guid.Parse(requestedId) |> should not' (equal Guid.Empty)
+
+        use document = JsonDocument.Parse(output)
+
+        document.RootElement.GetProperty("Error").GetString()
+        |> should haveSubstring "--select path 'WorkItemId'"
+
+        progressOutput.ToString() |> should equal String.Empty
+
+    /// Verifies that Silent output stays empty.
+    [<Test>]
+    let ``create without an ID prints nothing in Silent output`` () =
+        let _, output = create "Silent" [||] created
+        output |> should equal String.Empty
+
+    /// Verifies that a failed create doesn't show an ID for a WorkItem that may not exist.
+    [<Test>]
+    let ``failed create does not print a WorkItemId`` () =
+        let requestedId, output = create "Minimal" [||] (fun _ -> Error(GraceError.Create "Synthetic failure" "synthetic-correlation-id"))
+        output |> should haveSubstring "Synthetic failure"
+        output |> should not' (haveSubstring requestedId)
+
+    /// Verifies that Minimal output doesn't repeat an ID the user supplied.
+    [<Test>]
+    let ``create with an ID does not repeat it`` () =
+        let suppliedId = Guid.NewGuid().ToString()
+        let requestedId, output = create "Minimal" [| "--work-item-id"; suppliedId |] created
+        requestedId |> should equal suppliedId
+        output |> should equal String.Empty

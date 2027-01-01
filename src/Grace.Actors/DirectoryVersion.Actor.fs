@@ -1,12 +1,12 @@
 namespace Grace.Actors
 
+open Azure
 open Azure.Storage.Blobs
 open Azure.Storage.Blobs.Models
 open Azure.Storage.Blobs.Specialized
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -25,13 +25,11 @@ open Grace.Types.DirectoryVersion
 open Grace.Types.Common
 open Grace.Types.ContentBlockMetadata
 open Microsoft.Extensions.Logging
-open Microsoft.Extensions.ObjectPool
 open NodaTime
 open Orleans
 open Orleans.Concurrency
 open Orleans.Runtime
 open System
-open System.Buffers
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
@@ -41,19 +39,193 @@ open System.Linq
 open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
-open System.Reflection.Metadata
 open MessagePack
 open System.Threading
-open Azure.Storage
+
+/// Handles state writes and the error returned by the DirectoryVersion actor.
+module internal DirectoryVersionWrite =
+    /// Provider fields safe to record in the actor log.
+    type Diagnostic = { Status: System.Net.HttpStatusCode; SubStatus: int; ActivityId: Guid option; RequestCharge: float }
+
+    // GraceActorStorage is shared. Creation and writes with temporary groups opt in to size diagnostics.
+    let private currentReport = AsyncLocal<(Diagnostic -> unit) option>()
+
+    /// Restore the caller's scope before the actor updates its DTO or publishes the event.
+    let writeWithDiagnostics report (save: unit -> Task) =
+        task {
+            let previous = currentReport.Value
+            currentReport.Value <- Some report
+
+            try
+                do! save ()
+            finally
+                currentReport.Value <- previous
+        }
+        :> Task
+
+    /// Ordinary updates without temporary groups keep their original error handling.
+    let write event report save =
+        match event with
+        | Created _
+        | AccountingGroup _ -> writeWithDiagnostics report save
+        | _ -> save ()
+
+    /// Orleans preserves an existing WrappedException. Carry the reason without SDK text or headers.
+    type private SizeRejection() =
+        inherit WrappedException("Cosmos DB rejected the request.")
+
+    /// Recognize only a direct SDK rejection after the provider executor has handled retries.
+    let execute (run: unit -> Task<'T>) =
+        match currentReport.Value with
+        | None -> run ()
+        | Some report ->
+            task {
+                try
+                    return! run ()
+                with :? Microsoft.Azure.Cosmos.CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.RequestEntityTooLarge ->
+                    try
+                        let activityId =
+                            match Guid.TryParseExact(ex.ActivityId, "D") with
+                            | true, id -> Some id
+                            | _ -> None
+
+                        report { Status = ex.StatusCode; SubStatus = ex.SubStatusCode; ActivityId = activityId; RequestCharge = ex.RequestCharge }
+                    with _ ->
+                        () // A logging failure must not replace the write error.
+
+                    return raise (SizeRejection())
+            }
+
+    /// A mixed aggregate must retain every cause in the existing exception response.
+    let rec isSizeRejection (ex: exn) =
+        match ex with
+        | :? SizeRejection -> true
+        | :? AggregateException as errors when errors.InnerExceptions.Count = 1 -> isSizeRejection errors.InnerException
+        | _ -> false
+
+    /// The in-process store can report the SDK rejection directly.
+    let isDefiniteSizeRejection (ex: exn) =
+        match ex with
+        | :? Microsoft.Azure.Cosmos.CosmosException as rejected -> rejected.StatusCode = System.Net.HttpStatusCode.RequestEntityTooLarge
+        | _ -> isSizeRejection ex
+
+    /// Check for an embedded manifest without walking its blocks or requiring a content reference.
+    let private hasManifest (file: FileVersion) =
+        not (isNull (box file))
+        && not (isNull (box file.ContentReference))
+        && file.ContentReference.Manifest.IsSome
+
+    /// A manifest's block list can exceed the item limit even when there are few files.
+    let private sizeMessage (version: DirectoryVersion) =
+        match version.Files.Count with
+        | 1 -> $"Directory '{version.RelativePath}' has 1 file and is too large to save"
+        | count ->
+            let formatted = count.ToString("N0", Globalization.CultureInfo.InvariantCulture)
+            let description = $"Directory '{version.RelativePath}' has {formatted} files"
+
+            if count = 0 || version.Files.Exists(hasManifest) then
+                $"{description} and is too large to save"
+            else
+                $"{description}. That's too many for one directory"
+
+    /// The error properties describe the previous state. Match the exact diagnostic for this attempted Create.
+    let isSizeError (attempted: DirectoryVersion) (error: GraceError) =
+        match error.Properties.TryGetValue(nameof DirectoryVersionEventType) with
+        | true, eventType when string eventType = getDiscriminatedUnionFullName (Created attempted) ->
+            error.Exception.IsDefault() && error.Error = sizeMessage attempted
+        | _ -> false
+
+    /// Preserve the properties of the current DTO even when the attempted event failed.
+    let error (current: DirectoryVersion) (directoryVersionEvent: DirectoryVersionEvent) ex =
+        let graceError =
+            match directoryVersionEvent.Event with
+            | Created attempted when isSizeRejection ex -> GraceError.Create (sizeMessage attempted) directoryVersionEvent.Metadata.CorrelationId
+            | _ ->
+                GraceError.CreateWithException
+                    ex
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.FailedWhileApplyingEvent)
+                    directoryVersionEvent.Metadata.CorrelationId
+
+        graceError
+            .enhance(nameof RepositoryId, current.RepositoryId)
+            .enhance(nameof DirectoryVersionId, current.DirectoryVersionId)
+            .enhance(nameof Sha256Hash, current.Sha256Hash)
+            .enhance(nameof DirectoryVersionEventType, getDiscriminatedUnionFullName directoryVersionEvent.Event)
 
 /// Groups Orleans actor helpers for directory version keys, proxies, state, or workflow transitions.
 module DirectoryVersion =
 
-    /// Publishes a finished directory archive after copying child entries and stored file payloads.
+    /// How many ZIP sources one build reads at the same time.
+    [<Literal>]
+    let private zipReadAheadCount = 8
+
+    /// Bytes that all ZIP builds in this process may hold before their turn. Small files gain the most and need little room,
+    /// and production servers have 1 GiB of memory.
+    [<Literal>]
+    let private zipReadAheadBytes = 4194304L
+
+    /// Bytes currently promised to or held by read-ahead sources.
+    let mutable private zipReadAheadHeld = 0L
+
+    /// Takes room for read-ahead bytes without waiting. A negative count gives room back and always succeeds.
+    let private tryHoldZipBytes (count: int64) =
+        if Interlocked.Add(&zipReadAheadHeld, count) > zipReadAheadBytes && count > 0L then
+            Interlocked.Add(&zipReadAheadHeld, -count) |> ignore
+
+            false
+        else
+            true
+
+    /// Serves read-ahead bytes and gives their room back when disposed.
+    type private ReadAheadStream(bytes: byte array) =
+        inherit MemoryStream(bytes, false)
+
+        let mutable room = bytes.LongLength
+
+        /// ZipArchive and its caller both dispose a child stream, so give the room back once.
+        override _.Dispose(disposing) =
+            tryHoldZipBytes -(Interlocked.Exchange(&room, 0L)) |> ignore
+
+            base.Dispose disposing
+
+    /// Reads a whole Blob into memory before its turn in the ZIP. Returns None when it doesn't fit or doesn't exist, so the
+    /// caller opens it at its turn instead. Disposing the stream gives its room back.
+    let internal tryReadAhead (client: BlockBlobClient) (expectedBytes: int64) (cancellationToken: CancellationToken) =
+        task {
+            if not (tryHoldZipBytes expectedBytes) then
+                return None
+            else
+                let mutable held = expectedBytes
+                let mutable result = None
+
+                try
+                    try
+                        let! response = client.DownloadStreamingAsync(cancellationToken = cancellationToken)
+                        use download = response.Value
+                        let length = download.Details.ContentLength
+
+                        // Gzip can store a little more than the declared size, and a child ZIP's size is unknown until now.
+                        if tryHoldZipBytes (length - held) then
+                            held <- length
+                            let bytes = GC.AllocateUninitializedArray<byte>(int length)
+                            do! download.Content.ReadExactlyAsync(bytes.AsMemory(), cancellationToken)
+                            result <- Some(new ReadAheadStream(bytes) :> Stream)
+                    with :? RequestFailedException as ex when ex.Status = 404 ->
+                        ()
+                finally
+                    if result.IsNone then
+                        tryHoldZipBytes -held |> ignore
+
+                return result
+        }
+
+    /// Publishes a finished directory archive after copying child entries and stored file payloads. Sources are read ahead
+    /// through readAhead; one that returns None is opened at its turn.
     let internal buildZip
         (directoryVersionId: DirectoryVersionId)
         (children: seq<DirectoryVersionId>)
         (files: seq<FileVersion>)
+        (readAhead: Choice<DirectoryVersionId, FileVersion> -> CancellationToken -> Task<Stream option>)
         (openChild: DirectoryVersionId -> Task<Stream>)
         (openFile: FileVersion -> Task<Stream option>)
         (publish: Stream -> BlobUploadOptions -> Task<unit>)
@@ -75,24 +247,71 @@ module DirectoryVersion =
                 }
 
             // Child production can finish in any order. Only the immutable IDs determine traversal.
-            for child in children |> Seq.sort do
-                use! childStream = openChild child
-                use childZip = new ZipArchive(childStream, ZipArchiveMode.Read)
+            let sources =
+                [|
+                    yield! children |> Seq.sort |> Seq.map Choice1Of2
+                    yield!
+                        files
+                        |> Seq.sortWith (fun a b -> String.CompareOrdinal(a.RelativePath, b.RelativePath))
+                        |> Seq.map Choice2Of2
+                |]
 
-                // The child already wrote a stable order. Reordering by path would seek back and forth through the Blob.
-                for entry in childZip.Entries do
-                    if not (String.IsNullOrEmpty(entry.Name)) then
-                        use input = entry.Open()
-                        do! copyEntry entry.FullName entry.Comment input
+            let reads = Queue<Task<Stream option>>()
+            use cancellation = new CancellationTokenSource()
 
-            for file in
-                files
-                |> Seq.sortWith (fun a b -> String.CompareOrdinal(a.RelativePath, b.RelativePath)) do
-                match! openFile file with
-                | None -> raise (NormalFileMaterialization.missingZipSource ())
-                | Some stream ->
-                    use input = stream
-                    do! copyEntry file.RelativePath file.GetObjectFileName input
+            // After a failure, stop the reads that were not used and give back what they hold.
+            use _ =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() =
+                        ValueTask(
+                            task {
+                                cancellation.Cancel()
+
+                                for read in reads do
+                                    try
+                                        let! unused = read
+
+                                        unused |> Option.iter (fun stream -> stream.Dispose())
+                                    with _ ->
+                                        ()
+                            }
+                        )
+                }
+
+            let mutable started = 0
+
+            for source in sources do
+                while started < sources.Length && reads.Count < zipReadAheadCount do
+                    reads.Enqueue(readAhead sources[started] cancellation.Token)
+                    started <- started + 1
+
+                let! early = reads.Dequeue()
+
+                match source with
+                | Choice1Of2 child ->
+                    use! childStream =
+                        match early with
+                        | Some stream -> Task.FromResult stream
+                        | None -> openChild child
+
+                    use childZip = new ZipArchive(childStream, ZipArchiveMode.Read)
+
+                    // The child already wrote a stable order. Reordering by path would seek back and forth through the Blob.
+                    for entry in childZip.Entries do
+                        if not (String.IsNullOrEmpty(entry.Name)) then
+                            use input = entry.Open()
+                            do! copyEntry entry.FullName entry.Comment input
+                | Choice2Of2 file ->
+                    let! opened =
+                        match early with
+                        | Some _ -> Task.FromResult early
+                        | None -> openFile file
+
+                    match opened with
+                    | None -> raise (NormalFileMaterialization.missingZipSource ())
+                    | Some stream ->
+                        use input = stream
+                        do! copyEntry file.RelativePath file.GetObjectFileName input
 
             // Flush the central directory before describing and publishing these exact bytes.
             archive.Dispose()
@@ -132,7 +351,7 @@ module DirectoryVersion =
         if not (directoryVersionIds.Contains rootDirectoryVersionId) then
             Error(
                 (GraceError.Create "Recursive directory traversal did not include the root DirectoryVersion." correlationId)
-                    .enhance (nameof DirectoryVersionId, rootDirectoryVersionId)
+                    .enhance(nameof DirectoryVersionId, rootDirectoryVersionId)
             )
         else
             let missingChild =
@@ -143,12 +362,12 @@ module DirectoryVersion =
                 |> Seq.tryFind (fun (_, childDirectoryVersionId) -> not (directoryVersionIds.Contains childDirectoryVersionId))
 
             match missingChild with
-            | Some (parentDirectoryVersion, childDirectoryVersionId) ->
+            | Some(parentDirectoryVersion, childDirectoryVersionId) ->
                 Error(
                     (GraceError.Create "Recursive directory traversal did not include a declared child DirectoryVersion." correlationId)
                         .enhance(nameof DirectoryVersionId, rootDirectoryVersionId)
                         .enhance("ParentDirectoryVersionId", parentDirectoryVersion.DirectoryVersionId)
-                        .enhance ("ChildDirectoryVersionId", childDirectoryVersionId)
+                        .enhance("ChildDirectoryVersionId", childDirectoryVersionId)
                 )
             | None -> Ok directoryVersionDtoArray
 
@@ -169,9 +388,11 @@ module DirectoryVersion =
 
             stopwatch.Stop()
 
-            if computedSha256Hash = fileVersion.Sha256Hash
-               && not (String.IsNullOrWhiteSpace fileVersion.Blake3Hash)
-               && computedBlake3Hash = fileVersion.Blake3Hash then
+            if
+                computedSha256Hash = fileVersion.Sha256Hash
+                && not (String.IsNullOrWhiteSpace fileVersion.Blake3Hash)
+                && computedBlake3Hash = fileVersion.Blake3Hash
+            then
                 if decodedSize <> fileVersion.Size then
                     let message = $"size mismatch (declared {fileVersion.Size} bytes, decoded {decodedSize} bytes)"
                     return ValidationError(fileVersion, message, stopwatch.Elapsed.TotalMilliseconds)
@@ -189,7 +410,7 @@ module DirectoryVersion =
                     )
         }
 
-    /// Validates both hashes and the decoded size using one storage stream.
+    /// Validates both hashes and the decoded size using one storage request, whose answer also reports missing content.
     /// Note: Non-binary files are stored as GZip-compressed streams, so we need to decompress them first.
     let validateFileSha256 (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
         task {
@@ -197,16 +418,27 @@ module DirectoryVersion =
 
             try
                 let! blobClient = getReadableAzureBlobClientForFileVersion repositoryDto fileVersion correlationId
-                let! existsResponse = blobClient.ExistsAsync()
 
-                if not existsResponse.Value then
+                // Only the first answer can say the content is missing. A later failure, while reading, is a validation error.
+                let! download =
+                    task {
+                        try
+                            let! response = blobClient.DownloadStreamingAsync(BlobDownloadOptions(), CancellationToken.None)
+                            return Some response.Value
+                        with :? RequestFailedException as ex when
+                            ex.ErrorCode = BlobErrorCode.BlobNotFound.ToString()
+                            || ex.ErrorCode = BlobErrorCode.ContainerNotFound.ToString() ->
+                            return None
+                    }
+
+                match download with
+                | None ->
                     stopwatch.Stop()
                     return MissingInStorage(fileVersion, stopwatch.Elapsed.TotalMilliseconds)
-                else
-                    use! blobStream = blobClient.OpenReadAsync(position = 0, bufferSize = (64 * 1024))
+                | Some download ->
+                    use blobStream = download.Content
                     return! validateWholeFileStream fileVersion blobStream stopwatch
-            with
-            | ex ->
+            with ex ->
                 stopwatch.Stop()
                 return ValidationError(fileVersion, ex.Message, stopwatch.Elapsed.TotalMilliseconds)
         }
@@ -242,21 +474,16 @@ module DirectoryVersion =
             let previousFilesLookup = HashSet<RelativePath * Sha256Hash * Blake3Hash * bool * int64 * string>()
 
             previouslyValidatedFiles
-            |> Seq.iter (fun previousFile ->
-                previousFilesLookup.Add(fileIdentity previousFile)
-                |> ignore)
+            |> Seq.iter (fun previousFile -> previousFilesLookup.Add(fileIdentity previousFile) |> ignore)
 
             // Return files that are not in the old set (new or changed)
-            newFiles
-                .Where(fun f -> not (previousFilesLookup.Contains(fileIdentity f)))
-                .ToArray()
+            newFiles.Where(fun f -> not (previousFilesLookup.Contains(fileIdentity f))).ToArray()
         else
             newFiles.ToArray()
 
     /// Checks whether a file version stores whole-file content instead of manifest-backed content.
     let private isWholeFileContentReference (fileVersion: FileVersion) =
-        (normalizeContentReference fileVersion)
-            .ReferenceType = FileContentReferenceType.WholeFileContent
+        (normalizeContentReference fileVersion).ReferenceType = FileContentReferenceType.WholeFileContent
 
     /// Selects files whose content references still need save-boundary validation.
     let getFilesToValidateForSaveBoundary (newFiles: List<FileVersion>) (previouslyValidatedFiles: List<FileVersion>) : FileVersion array =
@@ -272,8 +499,7 @@ module DirectoryVersion =
 
     /// Normalizes directory-version children and files before save-boundary validation.
     let normalizeDirectoryVersionForSaveBoundary (directoryVersion: DirectoryVersion) =
-        if directoryVersion.Size
-           <> Constants.InitialDirectorySize then
+        if directoryVersion.Size <> Constants.InitialDirectorySize then
             directoryVersion
         else
             let normalizedDirectoryVersion = DirectoryVersion()
@@ -308,21 +534,14 @@ module DirectoryVersion =
             |> Seq.map (fun fileVersion ->
                 DirectoryVersionPreimageEntry.File fileVersion.RelativePath fileVersion.Size fileVersion.Blake3Hash fileVersion.Sha256Hash)
 
-        let entries =
-            Seq.append directoryEntries fileEntries
-            |> Seq.toArray
+        let entries = Seq.append directoryEntries fileEntries |> Seq.toArray
 
         computeSha256ForDirectoryEntries relativePath entries, computeBlake3ForDirectory relativePath entries
 
-    let validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-        correlationId
-        (directoryVersion: DirectoryVersion)
-        (childDirectoryVersions: seq<DirectoryVersion>)
-        (previouslyValidatedFiles: FileVersion seq)
-        =
+    /// Validates directory version hashes with children before the operation continues.
+    let validateDirectoryVersionHashesWithChildren correlationId (directoryVersion: DirectoryVersion) (childDirectoryVersions: seq<DirectoryVersion>) =
         let mutable error: GraceError option = None
         let childDirectoryVersions = childDirectoryVersions |> Seq.toArray
-        let previouslyValidatedFiles = previouslyValidatedFiles |> Seq.toArray
 
         if hasMissingHash directoryVersion.Sha256Hash then
             error <- Some(directoryVersionHashError correlationId directoryVersion "must include DirectoryVersion.Sha256Hash before Save.")
@@ -331,8 +550,7 @@ module DirectoryVersion =
         else
             let mutable childIndex = 0
 
-            while childIndex < childDirectoryVersions.Length
-                  && error.IsNone do
+            while childIndex < childDirectoryVersions.Length && error.IsNone do
                 let childDirectoryVersion = childDirectoryVersions[childIndex]
 
                 if hasMissingHash childDirectoryVersion.Sha256Hash then
@@ -356,8 +574,7 @@ module DirectoryVersion =
 
             let mutable fileIndex = 0
 
-            while fileIndex < directoryVersion.Files.Count
-                  && error.IsNone do
+            while fileIndex < directoryVersion.Files.Count && error.IsNone do
                 let fileVersion = directoryVersion.Files[fileIndex]
 
                 if hasMissingHash fileVersion.Sha256Hash then
@@ -366,6 +583,20 @@ module DirectoryVersion =
                     error <- Some(directoryVersionHashError correlationId directoryVersion $"has child file '{fileVersion.RelativePath}' without Blake3Hash.")
 
                 fileIndex <- fileIndex + 1
+
+        if error.IsNone then
+            let paths =
+                seq {
+                    for child in childDirectoryVersions do
+                        yield child.RelativePath
+
+                    for file in directoryVersion.Files do
+                        yield file.RelativePath
+                }
+
+            error <-
+                tryFindRepositoryPathCollision paths
+                |> Option.map (directoryVersionHashError correlationId directoryVersion)
 
         match error with
         | Some error -> Error error
@@ -390,10 +621,6 @@ module DirectoryVersion =
                 )
             else
                 Ok()
-
-    /// Validates directory version hashes with children before the operation continues.
-    let validateDirectoryVersionHashesWithChildren correlationId (directoryVersion: DirectoryVersion) (childDirectoryVersions: seq<DirectoryVersion>) =
-        validateDirectoryVersionHashesWithChildrenAndPreviousFiles correlationId directoryVersion childDirectoryVersions Array.empty<FileVersion>
 
     /// Reads each child a new DirectoryVersion names, through `tryGetChild`, for save-boundary validation.
     ///
@@ -430,12 +657,7 @@ module DirectoryVersion =
             if missingChildDirectoryIds.Count = 0 then
                 return Ok(childDirectoryVersions.ToArray())
             else
-                let missingIdsText =
-                    String.Join(
-                        ", ",
-                        missingChildDirectoryIds
-                        |> Seq.map (fun id -> $"'{id}'")
-                    )
+                let missingIdsText = String.Join(", ", missingChildDirectoryIds |> Seq.map (fun id -> $"'{id}'"))
 
                 return
                     directoryVersionHashError correlationId directoryVersion $"references missing child DirectoryVersionIds {missingIdsText}."
@@ -466,10 +688,7 @@ module DirectoryVersion =
 
     /// Validates manifest blocks before the operation continues.
     let private validateManifestBlocks correlationId (fileVersion: FileVersion) (manifest: FileManifest) =
-        if
-            isNull (box manifest.Blocks)
-            || manifest.Blocks.Count = 0
-        then
+        if isNull (box manifest.Blocks) || manifest.Blocks.Count = 0 then
             Error(manifestValidationError correlationId fileVersion "must include at least one ContentBlock before Save.")
         else
             let mutable expectedOffset = 0L
@@ -535,8 +754,8 @@ module DirectoryVersion =
                         )
                     else
                         Ok())
-        with
-        | ex -> Error(GraceError.CreateWithException ex $"FileManifest reference for '{fileVersion.RelativePath}' is invalid before Save." correlationId)
+        with ex ->
+            Error(GraceError.CreateWithException ex $"FileManifest reference for '{fileVersion.RelativePath}' is invalid before Save." correlationId)
 
     /// Wraps manifest reference for save boundary records exchanged by actor queries or projections.
     type ManifestReferenceForSaveBoundary = { Manifest: FileManifest; AuthorizedScope: RelativePath }
@@ -547,8 +766,7 @@ module DirectoryVersion =
         let mutable index = 0
         let mutable error: GraceError option = None
 
-        while index < directoryVersion.Files.Count
-              && error.IsNone do
+        while index < directoryVersion.Files.Count && error.IsNone do
             let fileVersion = directoryVersion.Files[index]
             let contentReference = normalizeContentReference fileVersion
 
@@ -557,7 +775,7 @@ module DirectoryVersion =
                 | None -> error <- Some(manifestValidationError correlationId fileVersion "is required before Save.")
                 | Some manifest ->
                     match validateManifestBackedFileForSaveBoundary correlationId fileVersion manifest with
-                    | Ok () ->
+                    | Ok() ->
                         let manifestKey = manifest.StoragePoolId, manifest.ManifestAddress, fileVersion.RelativePath
 
                         if not (manifests.ContainsKey manifestKey) then
@@ -570,17 +788,9 @@ module DirectoryVersion =
         | Some graceError -> Error graceError
         | None -> Ok(manifests.Values |> Seq.toList)
 
-    /// Coordinates content block metadata actor key for save boundary logic for the DirectoryVersion actor.
-    let contentBlockMetadataActorKeyForSaveBoundary storagePoolId contentBlockAddress = $"{storagePoolId}|{contentBlockAddress}"
-
     let validateManifestReferencesForSaveBoundaryWithResolver
-        (getScopedRangePresence: StoragePoolId
-                                     -> RepositoryId
-                                     -> RelativePath
-                                     -> ManifestAddress
-                                     -> ContentBlockAddress
-                                     -> ContentBlockRangeQuery
-                                     -> Task<ContentBlockRangePresence>)
+        (getScopedRangePresence:
+            StoragePoolId -> RepositoryId -> RelativePath -> ManifestAddress -> ContentBlockAddress -> ContentBlockRangeQuery -> Task<ContentBlockRangePresence>)
         repositoryId
         correlationId
         (manifestReferences: ManifestReferenceForSaveBoundary seq)
@@ -590,8 +800,7 @@ module DirectoryVersion =
             let mutable manifestIndex = 0
             let mutable error: GraceError option = None
 
-            while manifestIndex < manifestReferenceArray.Length
-                  && error.IsNone do
+            while manifestIndex < manifestReferenceArray.Length && error.IsNone do
                 let manifestReference = manifestReferenceArray[manifestIndex]
                 let manifest = manifestReference.Manifest
                 let mutable blockIndex = 0
@@ -642,6 +851,8 @@ module DirectoryVersion =
         /// A manifest's counter already holds its maximum unconfirmed removals; deletion stopped before releasing it
         /// and retries later.
         | WaitingForManifestCounterCapacity
+        /// An admitted writer can still add an outgoing relationship after the walk passes it.
+        | WaitingForAccounting
         /// This delivery handled as many positions as it may; the next delivery continues from where it stopped.
         | BatchLimitReached
         | ReadyToClear
@@ -712,10 +923,7 @@ module DirectoryVersion =
 
                 match page.ContinuationToken with
                 | Some next when relationships.Length = 0 ->
-                    if
-                        String.IsNullOrWhiteSpace next
-                        || not (tokens.Add next)
-                    then
+                    if String.IsNullOrWhiteSpace next || not (tokens.Add next) then
                         invalidOp "Incoming relationship enumeration returned a blank or repeated continuation token."
 
                     token <- Some next
@@ -792,8 +1000,7 @@ module DirectoryVersion =
                 Array.append
                     (manifestEvidence
                      |> Array.map (fun (relationship, manifest) -> relationship, Some manifest))
-                    (childEvidence
-                     |> Array.map (fun relationship -> relationship, None))
+                    (childEvidence |> Array.map (fun relationship -> relationship, None))
 
             let itemCount = evidence.Length
             let walkEnd = 2 * itemCount
@@ -844,7 +1051,8 @@ module DirectoryVersion =
                     | ExactRelationshipPresence.Absent -> ()
                     | ExactRelationshipPresence.Present -> outcome <- Some { Disposition = OutgoingRelationshipStillPresent; NextPosition = item }
 
-                if outcome.IsNone then current <- current + 1
+                if outcome.IsNone then
+                    current <- current + 1
 
             match outcome with
             | Some outcome -> return outcome
@@ -855,7 +1063,8 @@ module DirectoryVersion =
     /// Converges physical deletion from current exact evidence in one call, without recording deletion progress: it walks
     /// every position from the start, `BatchLimit` at a time, and answers the first disposition that isn't
     /// `BatchLimitReached`.
-    let convergePhysicalDeletionWith
+    let private convergePhysicalDeletionAfter
+        (stopAccounting: unit -> Task<bool>)
         (dependencies: PhysicalDeletionDependencies)
         (directoryVersionDto: DirectoryVersionDto)
         (metadata: EventMetadata)
@@ -869,7 +1078,8 @@ module DirectoryVersion =
             if incoming.Length > 0 then
                 return BlockedByIncomingRelationship
             else
-                let mutable outcome = { Disposition = BatchLimitReached; NextPosition = 0 }
+                let! ready = stopAccounting ()
+                let mutable outcome = { Disposition = (if ready then BatchLimitReached else WaitingForAccounting); NextPosition = 0 }
 
                 while outcome.Disposition = BatchLimitReached do
                     let! next =
@@ -880,6 +1090,10 @@ module DirectoryVersion =
                 return outcome.Disposition
         }
 
+    /// Runs the walk in isolation when the caller has already stopped outgoing accounting.
+    let convergePhysicalDeletionWith dependencies directoryVersionDto metadata cancellationToken =
+        convergePhysicalDeletionAfter (fun () -> Task.FromResult true) dependencies directoryVersionDto metadata cancellationToken
+
     /// Reclaims a DirectoryVersion with no recorded incoming relationships, one delivery of its reminder at a time from
     /// `position`, the position the reminder saved. Background accounting can still be recording a new Reference or
     /// parent when this check runs. Once `condemn` commits, later deliveries skip the check and subsequent Reference
@@ -888,6 +1102,7 @@ module DirectoryVersion =
     /// Still reachable, it answers `BlockedByIncomingRelationship` and changes nothing.
     let reclaimWith
         (dependencies: PhysicalDeletionDependencies)
+        (hasOutstandingAccounting: bool)
         (condemn: unit -> Task)
         (scheduleChildReclaim: ParentChildRelationship -> Task)
         (directoryVersionDto: DirectoryVersionDto)
@@ -908,8 +1123,13 @@ module DirectoryVersion =
             if incoming.Length > 0 then
                 return { Disposition = BlockedByIncomingRelationship; NextPosition = position }
             else
-                if not condemned then do! condemn ()
-                return! reclaimPositionsWith dependencies scheduleChildReclaim directoryVersionDto metadata position cancellationToken
+                if not condemned then
+                    do! condemn ()
+
+                if hasOutstandingAccounting then
+                    return { Disposition = WaitingForAccounting; NextPosition = position }
+                else
+                    return! reclaimPositionsWith dependencies scheduleChildReclaim directoryVersionDto metadata position cancellationToken
         }
 
     /// Converts a retained physical-deletion disposition into a retryable actor error.
@@ -917,20 +1137,19 @@ module DirectoryVersion =
         let message =
             match disposition with
             | BlockedByIncomingRelationship -> "DirectoryVersion physical deletion is blocked by a current incoming relationship."
+            | WaitingForAccounting -> "DirectoryVersion physical deletion is waiting for outgoing accounting writes."
             | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
             | WaitingForManifestCounterCapacity ->
                 "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
             | BatchLimitReached -> "DirectoryVersion reclaim reached its limit of files and child links for one delivery; it continues on its next delivery."
             | ReadyToClear -> invalidArg (nameof disposition) "Ready-to-clear physical deletion is not an error."
 
-        (GraceError.Create message correlationId)
-            .enhance ("IsRetryable", "true")
+        (GraceError.Create message correlationId).enhance("IsRetryable", "true")
 
     /// The retryable error a reclaim delivery answers when it hasn't finished, carrying the position its reminder's next
     /// delivery continues from.
     let reclaimError (outcome: ReclaimOutcome) correlationId =
-        (physicalDeletionError outcome.Disposition correlationId)
-            .enhance (Reminder.ReclaimPositionProperty, string outcome.NextPosition)
+        (physicalDeletionError outcome.Disposition correlationId).enhance(Reminder.ReclaimPositionProperty, string outcome.NextPosition)
 
     /// Derives a stable reminder id from a seed, so scheduling the same reclaim twice addresses one reminder.
     let private deterministicReminderId (seed: string) =
@@ -961,9 +1180,7 @@ module DirectoryVersion =
         (correlationId: CorrelationId)
         =
         task {
-            let directoryVersionGrainId =
-                (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId)
-                    .GetGrainId()
+            let directoryVersionGrainId = (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId).GetGrainId()
 
             let reminder =
                 ReminderDto.CreateWithId
@@ -988,8 +1205,10 @@ module DirectoryVersion =
     /// reads the same or an earlier instant. ReminderDto equality covers `CreatedAt`, and storage and grain calls keep
     /// an Instant to the nanosecond, so the replacement never equals the reminder stored when it was chosen.
     let reclaimReplacement (stored: ReminderDto) (requested: ReminderDto) =
-        if stored.ReminderId = requested.ReminderId
-           && requested.CreatedAt <= stored.CreatedAt then
+        if
+            stored.ReminderId = requested.ReminderId
+            && requested.CreatedAt <= stored.CreatedAt
+        then
             { requested with CreatedAt = stored.CreatedAt.Plus Duration.Epsilon }
         else
             requested
@@ -1040,9 +1259,7 @@ module DirectoryVersion =
         (deleteReason: DeleteReason)
         (correlationId: CorrelationId)
         =
-        let directoryVersionGrainId =
-            (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId)
-                .GetGrainId()
+        let directoryVersionGrainId = (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId).GetGrainId()
 
         replaceReclaimWithAsync
             (Reminder.CreateActorProxy reminderId correlationId)
@@ -1067,7 +1284,6 @@ module DirectoryVersion =
         let log = loggerFactory.CreateLogger("DirectoryVersion.Actor")
 
         let mutable directoryVersionDto = DirectoryVersionDto.Default
-        let mutable currentCommand = String.Empty
 
         /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
         /// until a later turn resolves it.
@@ -1079,21 +1295,14 @@ module DirectoryVersion =
         /// Gets the name of the blob file that holds the .zip file for the directory version.
         let getZipFileBlobName (directoryVersionId: DirectoryVersionId) = $"{GraceZipFilesFolderName}/{directoryVersionId}.zip"
 
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
-
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
         /// Releases one direct manifest contribution before removing its exact relationship evidence. The counter keeps
         /// the release pending until `ConfirmManifestRelease`, and answers `CounterAtCapacity` when its list is full.
         member private this.ReleaseManifestContribution
-            (
-                relationship: DirectoryVersionManifestRelationship,
-                manifest: FileManifest,
-                metadata: EventMetadata,
-                cancellationToken: CancellationToken
-            ) =
+            (relationship: DirectoryVersionManifestRelationship, manifest: FileManifest, metadata: EventMetadata, cancellationToken: CancellationToken)
+            =
             let grainFactory = this.GrainFactory
 
             task {
@@ -1104,14 +1313,21 @@ module DirectoryVersion =
                         manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
                     )
 
+                let ranges () : ManifestContributionWorkflowRange array =
+                    manifest.Blocks
+                    |> Seq.distinctBy (fun block -> block.Address)
+                    |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
+                    |> Seq.toArray
+
                 match!
-                    counterActor.RemoveTrackedReference
-                        (manifestReleaseOperationId relationship)
-                        relationship.RepositoryId
-                        relationship.StoragePoolId
-                        relationship.ManifestAddress
-                        metadata
-                    with
+                    withFirstFanOutRecovery counterActor ranges metadata (fun () ->
+                        counterActor.RemoveTrackedReference
+                            (manifestReleaseOperationId relationship)
+                            relationship.RepositoryId
+                            relationship.StoragePoolId
+                            relationship.ManifestAddress
+                            metadata)
+                with
                 | Error graceError -> return invalidOp graceError.Error
                 | Ok removal ->
                     match removal.ReturnValue with
@@ -1139,19 +1355,15 @@ module DirectoryVersion =
 
         /// Starts the content-block release workflow when the counter's decision, applied or replayed, crossed 1 to 0.
         member private this.StartManifestReleaseWorkflow
-            (
-                relationship: DirectoryVersionManifestRelationship,
-                manifest: FileManifest,
-                decision: RepositoryContentCounterDecision,
-                metadata: EventMetadata
-            ) =
+            (relationship: DirectoryVersionManifestRelationship, manifest: FileManifest, decision: RepositoryContentCounterDecision, metadata: EventMetadata)
+            =
             let grainFactory = this.GrainFactory
 
             task {
                 let decrementRevision =
                     decision.Intents
                     |> List.tryPick (function
-                        | RepositoryContentCounterIntent.DecrementManifestReferenceCount (repositoryId, storagePoolId, manifestAddress, counterRevision) when
+                        | RepositoryContentCounterIntent.DecrementManifestReferenceCount(repositoryId, storagePoolId, manifestAddress, counterRevision) when
                             repositoryId = relationship.RepositoryId
                             && storagePoolId = relationship.StoragePoolId
                             && manifestAddress = relationship.ManifestAddress
@@ -1187,7 +1399,7 @@ module DirectoryVersion =
                             ranges
                             counterRevision
                             metadata
-                        with
+                    with
                     | Ok _ -> ()
                     | Error graceError -> invalidOp graceError.Error
             }
@@ -1205,27 +1417,42 @@ module DirectoryVersion =
                 BatchLimit = reclaimBatchSize
             }
 
-        /// Runs the paginated incoming check and restart-safe outgoing convergence for physical deletion.
-        member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
-            convergePhysicalDeletionWith (this.PhysicalDeletionDependencies()) directoryVersionDto metadata cancellationToken
+        /// Both deletion paths stop new accounting before releasing the first outgoing relationship.
+        member private this.Condemn(metadata: EventMetadata) =
+            task {
+                let condemned: DirectoryVersionEvent =
+                    { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
 
-        /// Reclaims this DirectoryVersion if no retained Reference reaches it. Condemning persists `LogicalDeleted`, and
-        /// each removed child edge hands that child its own reclaim reminder.
+                // A failed write leaves this activation's state unresolved, so its next turn reads storage before
+                // it releases anything or returns a snapshot for Reference or Save validation.
+                match! this.ApplyEvent condemned with
+                | Ok _ -> ()
+                | Error graceError -> invalidOp graceError.Error
+            }
+            :> Task
+
+        /// A read of an absent relationship cannot resolve a request that may still commit.
+        member private this.HasOutstandingAccounting =
+            state.State.Exists(fun entry ->
+                match entry.Event with
+                | AccountingGroup _ -> true
+                | _ -> false)
+
+        /// Direct deletion also waits for previously admitted writes.
+        member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
+            let stopAccounting () =
+                task {
+                    if directoryVersionDto.DeletedAt.IsNone then
+                        do! this.Condemn metadata
+
+                    return not this.HasOutstandingAccounting
+                }
+
+            convergePhysicalDeletionAfter stopAccounting (this.PhysicalDeletionDependencies()) directoryVersionDto metadata cancellationToken
+
+        /// Defer the existing reminder at its current position while admitted accounting work is outstanding.
         member private this.Reclaim(metadata: EventMetadata, position: int, cancellationToken: CancellationToken) =
             let directoryVersion = directoryVersionDto.DirectoryVersion
-
-            let condemn () =
-                task {
-                    let condemned: DirectoryVersionEvent =
-                        { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
-
-                    // A failed write leaves this activation's state unresolved, so its next turn reads storage before
-                    // it releases anything or returns a snapshot for Reference or Save validation.
-                    match! this.ApplyEvent condemned with
-                    | Ok _ -> ()
-                    | Error graceError -> invalidOp graceError.Error
-                }
-                :> Task
 
             let scheduleChildReclaim (relationship: ParentChildRelationship) =
                 scheduleReclaimAsync
@@ -1237,7 +1464,15 @@ module DirectoryVersion =
                     $"Parent DirectoryVersion {relationship.ParentDirectoryVersionId} was reclaimed."
                     metadata.CorrelationId
 
-            reclaimWith (this.PhysicalDeletionDependencies()) condemn scheduleChildReclaim directoryVersionDto metadata position cancellationToken
+            reclaimWith
+                (this.PhysicalDeletionDependencies())
+                this.HasOutstandingAccounting
+                (fun () -> this.Condemn metadata)
+                scheduleChildReclaim
+                directoryVersionDto
+                metadata
+                position
+                cancellationToken
 
         /// Converts a retained physical-deletion disposition into a retryable actor error.
         member private this.PhysicalDeletionError(disposition, correlationId) = physicalDeletionError disposition correlationId
@@ -1249,9 +1484,7 @@ module DirectoryVersion =
             directoryVersionDto <-
                 state.State
                 |> Seq.fold
-                    (fun directoryVersionDto directoryVersionEvent ->
-                        directoryVersionDto
-                        |> DirectoryVersionDto.UpdateDto directoryVersionEvent)
+                    (fun directoryVersionDto directoryVersionEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryVersionEvent)
                     DirectoryVersionDto.Default
 
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
@@ -1281,13 +1514,10 @@ module DirectoryVersion =
             /// Receives a Grace reminder.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
-                    this.correlationId <- reminder.CorrelationId
                     do! this.EnsureStateResolvedAsync()
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.DeleteCachedState, ReminderState.DirectoryVersionDeleteCachedState reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         // Reclaim can clear the DTO before delivery. Use the same identities that routed the reminder.
                         let repositoryId = reminder.RepositoryId
                         let directoryVersionId = this.GetPrimaryKey()
@@ -1296,9 +1526,11 @@ module DirectoryVersion =
 
                         let! repositoryDto = repositoryActorProxy.Get reminderState.CorrelationId
 
-                        if repositoryId = Guid.Empty
-                           || directoryVersionId = Guid.Empty
-                           || repositoryDto.RepositoryId <> repositoryId then
+                        if
+                            repositoryId = Guid.Empty
+                            || directoryVersionId = Guid.Empty
+                            || repositoryDto.RepositoryId <> repositoryId
+                        then
                             invalidOp "Cannot resolve the repository and directory version for recursive cache cleanup."
 
                         // Delete the recursive directory version cache for this actor.
@@ -1330,8 +1562,6 @@ module DirectoryVersion =
 
                         return Ok()
                     | ReminderTypes.DeleteZipFile, ReminderState.DirectoryVersionDeleteZipFile reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         // Reclaim can clear the DTO before delivery. Use the same identities that routed the reminder.
                         let repositoryId = reminder.RepositoryId
                         let directoryVersionId = this.GetPrimaryKey()
@@ -1340,9 +1570,11 @@ module DirectoryVersion =
 
                         let! repositoryDto = repositoryActorProxy.Get reminderState.CorrelationId
 
-                        if repositoryId = Guid.Empty
-                           || directoryVersionId = Guid.Empty
-                           || repositoryDto.RepositoryId <> repositoryId then
+                        if
+                            repositoryId = Guid.Empty
+                            || directoryVersionId = Guid.Empty
+                            || repositoryDto.RepositoryId <> repositoryId
+                        then
                             invalidOp "Cannot resolve the repository and directory version for ZIP cleanup."
 
                         let blobName = getZipFileBlobName directoryVersionId
@@ -1377,11 +1609,9 @@ module DirectoryVersion =
                         return
                             Error(
                                 (GraceError.Create "DirectoryVersion state is still being confirmed after a failed write; retry." reminderState.CorrelationId)
-                                    .enhance ("IsRetryable", "true")
+                                    .enhance("IsRetryable", "true")
                             )
                     | ReminderTypes.PhysicalDeletion, ReminderState.DirectoryVersionPhysicalDeletion reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         let metadata = EventMetadata.New reminderState.CorrelationId "DirectoryVersionPhysicalDeletionReminder"
 
                         if directoryVersionDto.DirectoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt then
@@ -1443,8 +1673,8 @@ module DirectoryVersion =
                             Error(
                                 (GraceError.Create
                                     $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName state}."
-                                    this.correlationId)
-                                    .enhance ("IsRetryable", "false")
+                                    reminder.CorrelationId)
+                                    .enhance("IsRetryable", "false")
                             )
                 }
 
@@ -1460,9 +1690,7 @@ module DirectoryVersion =
                     directoryVersionDto <-
                         state.State
                         |> Seq.fold
-                            (fun directoryVersionDto directoryVersionEvent ->
-                                directoryVersionDto
-                                |> DirectoryVersionDto.UpdateDto directoryVersionEvent)
+                            (fun directoryVersionDto directoryVersionEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryVersionEvent)
                             DirectoryVersionDto.Default
             }
 
@@ -1477,13 +1705,34 @@ module DirectoryVersion =
                     // Add the event to the list of events, and save it to actor state.
                     state.State.Add(directoryVersionEvent)
                     stateWrite <- StateWriteOutcome.Unknown
-                    do! state.WriteStateAsync()
+                    // Keep provider diagnostics in the actor log, separate from the public error.
+                    let report (diagnostic: DirectoryVersionWrite.Diagnostic) =
+                        log.LogWarning(
+                            "Cosmos DB rejected a DirectoryVersion write. CorrelationId {CorrelationId}, status {StatusCode}, substatus {SubStatusCode}, activity {ActivityId}, request charge {RequestCharge}.",
+                            directoryVersionEvent.Metadata.CorrelationId,
+                            int diagnostic.Status,
+                            diagnostic.SubStatus,
+                            Option.toNullable diagnostic.ActivityId,
+                            diagnostic.RequestCharge
+                        )
+
+                    let hasGroups = this.HasOutstandingAccounting
+
+                    try
+                        if hasGroups then
+                            do! DirectoryVersionWrite.writeWithDiagnostics report (fun () -> state.WriteStateAsync())
+                        else
+                            do! DirectoryVersionWrite.write directoryVersionEvent.Event report (fun () -> state.WriteStateAsync())
+                    with ex when hasGroups && DirectoryVersionWrite.isDefiniteSizeRejection ex ->
+                        // A rejected append must not prevent the group from finishing and freeing space.
+                        state.State.RemoveAt(state.State.Count - 1)
+                        stateWrite <- StateWriteOutcome.Known
+                        raise ex
+
                     stateWrite <- StateWriteOutcome.Known
 
                     // Update the Dto with the event.
-                    directoryVersionDto <-
-                        directoryVersionDto
-                        |> DirectoryVersionDto.UpdateDto directoryVersionEvent
+                    directoryVersionDto <- directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryVersionEvent
 
                     // Publish the event to the rest of the world. A Created message carries IDs instead of the complete DirectoryVersion.
                     let graceEvent = GraceEvent.DirectoryVersionEvent(DirectoryVersionNotification.FromEvent directoryVersionEvent)
@@ -1495,39 +1744,96 @@ module DirectoryVersion =
                         .enhance(nameof RepositoryId, directoryVersionDto.DirectoryVersion.RepositoryId)
                         .enhance(nameof DirectoryVersionId, directoryVersionDto.DirectoryVersion.DirectoryVersionId)
                         .enhance(nameof Sha256Hash, directoryVersionDto.DirectoryVersion.Sha256Hash)
-                        .enhance (nameof DirectoryVersionEventType, getDiscriminatedUnionFullName directoryVersionEvent.Event)
+                        .enhance(nameof DirectoryVersionEventType, getDiscriminatedUnionFullName directoryVersionEvent.Event)
                     |> ignore
 
                     return Ok returnValue
-                with
-                | ex ->
-                    let graceError =
-                        GraceError.CreateWithException
-                            ex
-                            (getErrorMessage DirectoryVersionError.FailedWhileApplyingEvent)
-                            directoryVersionEvent.Metadata.CorrelationId
-
-                    graceError
-                        .enhance(nameof RepositoryId, directoryVersionDto.DirectoryVersion.RepositoryId)
-                        .enhance(nameof DirectoryVersionId, directoryVersionDto.DirectoryVersion.DirectoryVersionId)
-                        .enhance(nameof Sha256Hash, directoryVersionDto.DirectoryVersion.Sha256Hash)
-                        .enhance (nameof DirectoryVersionEventType, getDiscriminatedUnionFullName directoryVersionEvent.Event)
-                    |> ignore
-
-                    return Error graceError
+                with ex ->
+                    return Error(DirectoryVersionWrite.error directoryVersionDto.DirectoryVersion directoryVersionEvent ex)
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this DirectoryVersion actor state.
-            member this.GetRepositoryId correlationId =
-                directoryVersionDto.DirectoryVersion.RepositoryId
-                |> returnTask
+        /// Group changes share the parent's ETag with LogicalDeleted. Never publish these temporary records.
+        member private this.SaveAccountingGroups() =
+            task {
+                stateWrite <- StateWriteOutcome.Unknown
+                do! state.WriteStateAsync()
+                stateWrite <- StateWriteOutcome.Known
+            }
 
         interface IDirectoryVersionActor with
+            /// A fresh id identifies one admission, even for two deliveries of the same Reference.
+            member this.BeginAccountingGroup repositoryId keys correlationId =
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    let parent = directoryVersionDto.DirectoryVersion
+
+                    let belongsToParent key =
+                        match ExactRelationshipKey.tryParse key with
+                        | Ok(ExactRelationship.ParentChild child) ->
+                            child.RepositoryId = repositoryId
+                            && child.ParentDirectoryVersionId = parent.DirectoryVersionId
+                        | Ok(ExactRelationship.DirectoryVersionManifest manifest) ->
+                            manifest.RepositoryId = repositoryId
+                            && manifest.DirectoryVersionId = parent.DirectoryVersionId
+                        | _ -> false
+
+                    if stateWrite <> StateWriteOutcome.Known then
+                        invalidOp "DirectoryVersion state is uncertain."
+
+                    if
+                        parent.DirectoryVersionId = DirectoryVersionId.Empty
+                        || parent.RepositoryId <> repositoryId
+                        || directoryVersionDto.DeletedAt.IsSome
+                    then
+                        return None
+                    else
+                        if keys.Length < 1 || keys.Length > 100 || not (Array.forall belongsToParent keys) then
+                            invalidArg (nameof keys) "Expected 1 to 100 outgoing relationships for this DirectoryVersion."
+
+                        let id = Guid.NewGuid()
+                        let mutable count = keys.Length
+                        let mutable saved = false
+
+                        while not saved do
+                            let group = AccountingGroup(id, keys[.. count - 1])
+                            state.State.Add { Event = group; Metadata = EventMetadata.New correlationId "DirectoryVersionActor" }
+
+                            try
+                                do! DirectoryVersionWrite.write group ignore (fun () -> this.SaveAccountingGroups() :> Task)
+                                saved <- true
+                            with ex when DirectoryVersionWrite.isDefiniteSizeRejection ex ->
+                                // A definite 413 committed nothing, even when the last key cannot fit.
+                                state.State.RemoveAt(state.State.Count - 1)
+                                stateWrite <- StateWriteOutcome.Known
+
+                                if count = 1 then
+                                    raise ex
+
+                                count <- count / 2
+
+                        return Some(id, count)
+                }
+
+            /// Only the caller that observed every write finish can release its own admission.
+            member this.CompleteAccountingGroup groupId =
+                task {
+                    do! this.EnsureStateResolvedAsync()
+
+                    if stateWrite <> StateWriteOutcome.Known then
+                        invalidOp "DirectoryVersion state is uncertain."
+
+                    let removed =
+                        state.State.RemoveAll(fun entry ->
+                            match entry.Event with
+                            | AccountingGroup(id, _) -> id = groupId
+                            | _ -> false)
+
+                    if removed > 0 then
+                        do! this.SaveAccountingGroups()
+                }
+
             /// Reports whether this DirectoryVersion actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     do! this.EnsureStateResolvedAsync()
 
@@ -1538,59 +1844,33 @@ module DirectoryVersion =
 
             /// Removes or invalidates delete data from the DirectoryVersion actor state.
             member this.Delete correlationId =
-                this.correlationId <- correlationId
-
                 GraceResult.Error(GraceError.Create "Not implemented" correlationId)
                 |> returnTask
 
             /// Returns the current DirectoryVersion actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     do! this.EnsureStateResolvedAsync()
                     return directoryVersionDto
                 }
 
-            /// Returns the creation timestamp recorded for this directory version.
-            member this.GetCreatedAt correlationId =
-                this.correlationId <- correlationId
+            /// Reports whether accounting may still write edges out of this DirectoryVersion. One grain turn answers for
+            /// existence, Repository and DeletedAt together, because a DirectoryVersion cleared by reclaim has no DeletedAt.
+            member this.AcceptsOutgoingEdges repositoryId correlationId =
+                task {
+                    do! this.EnsureStateResolvedAsync()
 
-                directoryVersionDto.DirectoryVersion.CreatedAt
-                |> returnTask
+                    return
+                        directoryVersionDto.DirectoryVersion.DirectoryVersionId
+                        <> DirectoryVersion.Default.DirectoryVersionId
+                        && directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
+                        && directoryVersionDto.DeletedAt.IsNone
+                }
 
-            /// Returns child directory-version references recorded by this directory version.
-            member this.GetDirectories correlationId =
-                this.correlationId <- correlationId
-
-                directoryVersionDto.DirectoryVersion.Directories
-                |> returnTask
-
-            /// Returns file-version entries recorded by this directory version.
-            member this.GetFiles correlationId =
-                this.correlationId <- correlationId
-
-                directoryVersionDto.DirectoryVersion.Files
-                |> returnTask
-
-            /// Returns the SHA-256 directory hash recorded by this directory version.
-            member this.GetSha256Hash correlationId =
-                this.correlationId <- correlationId
-
-                directoryVersionDto.DirectoryVersion.Sha256Hash
-                |> returnTask
-
-            /// Returns the aggregate byte size recorded for this directory version.
-            member this.GetSize correlationId =
-                this.correlationId <- correlationId
-
-                directoryVersionDto.DirectoryVersion.Size
-                |> returnTask
-
-            /// Traverses child directory versions and returns the recursive directory tree.
+            /// Returns this DirectoryVersion and every one below it, and raises when any of them can't be read. A child that
+            /// doesn't exist isn't a failed read: the list leaves it out, and its parent still names it. Callers that need
+            /// the whole tree check that with `validateRecursiveDirectoryVersionsComplete`.
             member this.GetRecursiveDirectoryVersions (forceRegenerate: bool) correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     try
                         let directoryVersion = directoryVersionDto.DirectoryVersion
@@ -1604,19 +1884,30 @@ module DirectoryVersion =
                                 (getRecursiveDirectoryVersionsCacheFileName directoryVersionDto.DirectoryVersion.DirectoryVersionId)
                                 correlationId
 
-                        // Check if the subdirectory versions have already been generated and cached.
+                        // Only a missing Blob at open permits regeneration. Once the stream opens, any read failure must reach the caller.
                         let cachedSubdirectoryVersions =
                             task {
-                                if not forceRegenerate
-                                   && directoryVersionBlobClient.Exists() then
-                                    use! blobStream = directoryVersionBlobClient.OpenReadAsync()
+                                let! download =
+                                    task {
+                                        if forceRegenerate then
+                                            return None
+                                        else
+                                            try
+                                                let! response = directoryVersionBlobClient.DownloadStreamingAsync()
+                                                return Some response.Value
+                                            with :? RequestFailedException as ex when ex.Status = 404 && ex.ErrorCode = BlobErrorCode.BlobNotFound.ToString() ->
+                                                return None
+                                    }
+
+                                match download with
+                                | None -> return None
+                                | Some result ->
+                                    use blobStream = result.Content
 
                                     let! directoryVersions =
                                         MessagePackSerializer.DeserializeAsync<DirectoryVersionDto array>(blobStream, messagePackSerializerOptions)
 
                                     return Some directoryVersions
-                                else
-                                    return None
                             }
 
                         // If they have already been generated, return them.
@@ -1664,7 +1955,7 @@ module DirectoryVersion =
                             do!
                                 Parallel.ForEachAsync(
                                     directoryVersionDto.DirectoryVersion.Directories,
-                                    Constants.ParallelOptions,
+                                    Constants.NestedServerStorageParallelOptions,
                                     (fun subdirectoryVersionId ct ->
                                         ValueTask(
                                             task {
@@ -1690,8 +1981,13 @@ module DirectoryVersion =
                                                             serialize subdirectoryVersion
                                                         )
 
-                                                    // Get the full recursive contents of the subdirectory.
-                                                    let! subdirectoryResult = subdirectoryActor.GetRecursiveDirectoryVersions forceRegenerate correlationId
+                                                    // Get the full recursive contents of the subdirectory. One that doesn't exist has none.
+                                                    let! subdirectoryResult =
+                                                        if subdirectoryVersion.DirectoryVersion.DirectoryVersionId = DirectoryVersionId.Empty then
+                                                            Task.FromResult(Immutable Array.empty)
+                                                        else
+                                                            subdirectoryActor.GetRecursiveDirectoryVersions forceRegenerate correlationId
+
                                                     let subdirectoryContents = subdirectoryResult.Value
 
                                                     if traceEnabled then
@@ -1727,8 +2023,7 @@ module DirectoryVersion =
                                                             (fun _ _ -> directoryVersionDto)
                                                         )
                                                         |> ignore
-                                                with
-                                                | ex ->
+                                                with ex ->
                                                     log.LogError(
                                                         "{CurrentInstant}: Error in {methodName}; DirectoryId: {directoryId}; Exception: {exception}",
                                                         getCurrentInstantExtended (),
@@ -1736,16 +2031,15 @@ module DirectoryVersion =
                                                         subdirectoryVersionId,
                                                         ExceptionResponse.Create ex
                                                     )
+
+                                                    raise ex
                                             }
                                         ))
                                 )
 
                             // Sort the subdirectory versions by their relative path.
                             let subdirectoryVersionsList =
-                                subdirectoryVersionDtos
-                                    .Values
-                                    .OrderBy(fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.RelativePath)
-                                    .ToArray()
+                                subdirectoryVersionDtos.Values.OrderBy(fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.RelativePath).ToArray()
 
                             match validateRecursiveDirectoryVersionsComplete directoryVersion.DirectoryVersionId subdirectoryVersionsList correlationId with
                             | Error graceError ->
@@ -1758,83 +2052,93 @@ module DirectoryVersion =
                                     graceError
                                 )
                             | Ok completeSubdirectoryVersionsList ->
-                                // Save the recursive results to Azure Blob Storage only after completeness is known.
-                                let repositoryActorProxy = Repository.CreateActorProxy directoryVersionDto.DirectoryVersion.RepositoryId correlationId
+                                // Save the recursive results to Azure Blob Storage only after completeness is known. The saved listing is only a
+                                // cache, so a failure here is logged and the complete list is still returned. If only the Reminder fails, the
+                                // listing stays: it is correct, but nothing deletes it until a forced regeneration schedules another Reminder.
+                                try
+                                    let repositoryActorProxy = Repository.CreateActorProxy directoryVersionDto.DirectoryVersion.RepositoryId correlationId
 
-                                let! repositoryDto = repositoryActorProxy.Get correlationId
+                                    let! repositoryDto = repositoryActorProxy.Get correlationId
 
-                                let tags = Dictionary<string, string>()
-                                tags.Add(nameof OwnerId, $"{repositoryDto.OwnerId}")
-                                tags.Add(nameof OrganizationId, $"{repositoryDto.OrganizationId}")
-                                tags.Add(nameof RepositoryId, $"{repositoryDto.RepositoryId}")
-                                tags.Add(nameof DirectoryVersionId, $"{directoryVersionDto.DirectoryVersion.DirectoryVersionId}")
-                                tags.Add(nameof RelativePath, $"{directoryVersionDto.DirectoryVersion.RelativePath}")
-                                tags.Add(nameof Sha256Hash, $"{directoryVersionDto.DirectoryVersion.Sha256Hash}")
-                                tags.Add("RecursiveSize", $"{directoryVersionDto.RecursiveSize}")
+                                    // Azure rejects the blob if a tag value holds characters such as @ or #, so no tag may hold a path.
+                                    let tags = Dictionary<string, string>()
+                                    tags.Add(nameof OwnerId, $"{repositoryDto.OwnerId}")
+                                    tags.Add(nameof OrganizationId, $"{repositoryDto.OrganizationId}")
+                                    tags.Add(nameof RepositoryId, $"{repositoryDto.RepositoryId}")
+                                    tags.Add(nameof DirectoryVersionId, $"{directoryVersionDto.DirectoryVersion.DirectoryVersionId}")
+                                    tags.Add(nameof Sha256Hash, $"{directoryVersionDto.DirectoryVersion.Sha256Hash}")
+                                    tags.Add("RecursiveSize", $"{directoryVersionDto.RecursiveSize}")
 
-                                // Write the JSON using MessagePack serialization for efficiency.
-                                let blockBlobOpenWriteOptions =
-                                    BlockBlobOpenWriteOptions(Tags = tags, HttpHeaders = BlobHttpHeaders(ContentType = "application/msgpack"))
+                                    // Write the listing using MessagePack serialization for efficiency.
+                                    let uploadOptions = BlobUploadOptions(Tags = tags, HttpHeaders = BlobHttpHeaders(ContentType = "application/msgpack"))
 
-                                let conditionsSummary =
-                                    let conditionsProperty = typeof<BlockBlobOpenWriteOptions>.GetProperty ("Conditions")
+                                    let conditionsSummary =
+                                        let conditionsProperty = typeof<BlobUploadOptions>.GetProperty("Conditions")
 
-                                    if isNull conditionsProperty then
-                                        "not supported"
-                                    else
-                                        let conditionsValue = conditionsProperty.GetValue(blockBlobOpenWriteOptions)
-
-                                        if isNull conditionsValue then
-                                            "null"
+                                        if isNull conditionsProperty then
+                                            "not supported"
                                         else
-                                            let conditionProperties = conditionsValue.GetType().GetProperties()
+                                            let conditionsValue = conditionsProperty.GetValue(uploadOptions)
 
-                                            conditionProperties
-                                            |> Seq.map (fun propertyInfo ->
-                                                let value = propertyInfo.GetValue(conditionsValue)
-                                                $"{propertyInfo.Name}={value}")
-                                            |> String.concat "; "
+                                            if isNull conditionsValue then
+                                                "null"
+                                            else
+                                                let conditionProperties = conditionsValue.GetType().GetProperties()
 
-                                log.LogDebug(
-                                    "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Blob write conditions: {conditionsSummary}.",
-                                    this.GetPrimaryKey(),
-                                    conditionsSummary
-                                )
+                                                conditionProperties
+                                                |> Seq.map (fun propertyInfo ->
+                                                    let value = propertyInfo.GetValue(conditionsValue)
+                                                    $"{propertyInfo.Name}={value}")
+                                                |> String.concat "; "
 
-                                use! blobStream = directoryVersionBlobClient.OpenWriteAsync(overwrite = true, options = blockBlobOpenWriteOptions)
-                                do! MessagePackSerializer.SerializeAsync(blobStream, completeSubdirectoryVersionsList, messagePackSerializerOptions)
-                                do! blobStream.DisposeAsync()
+                                    log.LogDebug(
+                                        "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Blob write conditions: {conditionsSummary}.",
+                                        this.GetPrimaryKey(),
+                                        conditionsSummary
+                                    )
 
-                                log.LogDebug(
-                                    "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Saving cached list of directory versions. RelativePath: {relativePath}.",
-                                    this.GetPrimaryKey(),
-                                    directoryVersionDto.DirectoryVersion.RelativePath
-                                )
+                                    // Upload the listing whole. OpenWriteAsync stores an empty blob first, so a write that failed partway, or
+                                    // one still running, would leave every later read of this listing nothing to deserialize.
+                                    use listing =
+                                        new MemoryStream(MessagePackSerializer.Serialize(completeSubdirectoryVersionsList, messagePackSerializerOptions))
 
-                                // Create a reminder to delete the cached state after the configured number of cache days.
-                                let deletionReminderState: PhysicalDeletionReminderState =
-                                    {
-                                        DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState
-                                        CorrelationId = correlationId
-                                        ReclaimPosition = 0
-                                    }
+                                    let! _ = directoryVersionBlobClient.UploadAsync(listing, uploadOptions)
 
-                                do!
-                                    (this :> IGraceReminderWithGuidKey)
-                                        .ScheduleReminderAsync
-                                        ReminderTypes.DeleteCachedState
-                                        (Duration.FromDays(float repositoryDto.DirectoryVersionCacheDays))
-                                        (ReminderState.DirectoryVersionDeleteCachedState deletionReminderState)
+                                    log.LogDebug(
+                                        "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Saving cached list of directory versions. RelativePath: {relativePath}.",
+                                        this.GetPrimaryKey(),
+                                        directoryVersionDto.DirectoryVersion.RelativePath
+                                    )
+
+                                    // Create a reminder to delete the cached state after the configured number of cache days.
+                                    let deletionReminderState: PhysicalDeletionReminderState =
+                                        {
+                                            DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState
+                                            CorrelationId = correlationId
+                                            ReclaimPosition = 0
+                                        }
+
+                                    do!
+                                        (this :> IGraceReminderWithGuidKey).ScheduleReminderAsync
+                                            ReminderTypes.DeleteCachedState
+                                            (Duration.FromDays(float repositoryDto.DirectoryVersionCacheDays))
+                                            (ReminderState.DirectoryVersionDeleteCachedState deletionReminderState)
+                                            correlationId
+
+                                    log.LogDebug(
+                                        "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Delete cached state reminder was set.",
+                                        this.GetPrimaryKey()
+                                    )
+                                with ex ->
+                                    log.LogError(
+                                        ex,
+                                        "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}): Failed to save the recursive listing or schedule its cleanup. CorrelationId: {correlationId}.",
+                                        this.GetPrimaryKey(),
                                         correlationId
-
-                                log.LogDebug(
-                                    "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Delete cached state reminder was set.",
-                                    this.GetPrimaryKey()
-                                )
+                                    )
 
                             return Immutable subdirectoryVersionsList
-                    with
-                    | ex ->
+                    with ex ->
                         log.LogError(
                             "{CurrentInstant}: Error in {methodName}. Exception: {exception}",
                             getCurrentInstantExtended (),
@@ -1842,7 +2146,8 @@ module DirectoryVersion =
                             ExceptionResponse.Create ex
                         )
 
-                        return Immutable(Array.Empty<DirectoryVersionDto>())
+                        // The log has the cause. Raise a plain exception because Orleans can't serialize every library's exceptions.
+                        return invalidOp $"DirectoryVersion {this.GetPrimaryKey()} could not be read completely."
                 }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
@@ -1851,12 +2156,13 @@ module DirectoryVersion =
                 let isValid command (metadata: EventMetadata) =
                     task {
                         match command with
-                        | DirectoryVersionCommand.Create (directoryVersion, repositoryDto) ->
+                        | DirectoryVersionCommand.Create(directoryVersion, repositoryDto) ->
                             if
-                                state.State.Any (fun e ->
+                                state.State.Any(fun e ->
                                     match e.Event with
                                     | DirectoryVersionEventType.Created _ -> true
-                                    | _ -> false) then
+                                    | _ -> false)
+                            then
                                 return
                                     Error(
                                         GraceError.Create
@@ -1867,26 +2173,9 @@ module DirectoryVersion =
                                 match! getChildDirectoryVersionsForValidation repositoryDto.RepositoryId metadata.CorrelationId directoryVersion with
                                 | Error graceError -> return Error graceError
                                 | Ok childDirectoryVersions ->
-                                    let! mostRecentDirectoryVersion =
-                                        getMostRecentDirectoryVersionByRelativePath
-                                            repositoryDto.RepositoryId
-                                            directoryVersion.RelativePath
-                                            metadata.CorrelationId
-
-                                    let previouslyValidatedFiles =
-                                        match mostRecentDirectoryVersion with
-                                        | Some previousDirectoryVersion -> previousDirectoryVersion.Files :> seq<FileVersion>
-                                        | None -> Seq.empty
-
-                                    match
-                                        validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-                                            metadata.CorrelationId
-                                            directoryVersion
-                                            childDirectoryVersions
-                                            previouslyValidatedFiles
-                                        with
+                                    match validateDirectoryVersionHashesWithChildren metadata.CorrelationId directoryVersion childDirectoryVersions with
                                     | Error graceError -> return Error graceError
-                                    | Ok () -> return Ok command
+                                    | Ok() -> return Ok command
 
                         | _ ->
                             if directoryVersionDto.DirectoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt then
@@ -1902,13 +2191,13 @@ module DirectoryVersion =
                             let! event =
                                 task {
                                     match command with
-                                    | Create (directoryVersion, repositoryDto) ->
+                                    | Create(directoryVersion, repositoryDto) ->
                                         match getManifestReferencesForSaveBoundary directoryVersion metadata.CorrelationId with
                                         | Error graceError -> return Error graceError
                                         | Ok manifests ->
                                             match! validateManifestReferencesForSaveBoundary repositoryDto.RepositoryId metadata.CorrelationId manifests with
                                             | Error graceError -> return Error graceError
-                                            | Ok () ->
+                                            | Ok() ->
 
                                                 // Determine which whole-file entries need validation using incremental validation logic.
                                                 // Manifest-backed files are accepted only after their ContentBlock metadata ranges exist.
@@ -1941,7 +2230,7 @@ module DirectoryVersion =
                                                 do!
                                                     Parallel.ForEachAsync(
                                                         filesToValidate,
-                                                        Constants.ParallelOptions,
+                                                        Constants.ServerStorageParallelOptions,
                                                         (fun fileVersion ct ->
                                                             ValueTask(
                                                                 task {
@@ -1974,15 +2263,15 @@ module DirectoryVersion =
                                                     validationResults
                                                     |> Array.sumBy (fun result ->
                                                         match result with
-                                                        | Valid (_, _, _, ms) -> ms
-                                                        | HashMismatch (_, _, _, _, _, ms) -> ms
-                                                        | MissingInStorage (_, ms) -> ms
-                                                        | ValidationError (_, _, ms) -> ms)
+                                                        | Valid(_, _, _, ms) -> ms
+                                                        | HashMismatch(_, _, _, _, _, ms) -> ms
+                                                        | MissingInStorage(_, ms) -> ms
+                                                        | ValidationError(_, _, ms) -> ms)
 
                                                 // Log validation results
                                                 for result in validationResults do
                                                     match result with
-                                                    | Valid (fv, computedSha256Hash, computedBlake3Hash, elapsedMs) ->
+                                                    | Valid(fv, computedSha256Hash, computedBlake3Hash, elapsedMs) ->
                                                         log.LogDebug(
                                                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; file version hash validation passed; File: {RelativePath}; Sha256Hash: {Sha256Hash}; Blake3Hash: {Blake3Hash}; ElapsedMs: {ElapsedMs}.",
                                                             getCurrentInstantExtended (),
@@ -1993,12 +2282,7 @@ module DirectoryVersion =
                                                             computedBlake3Hash,
                                                             elapsedMs
                                                         )
-                                                    | HashMismatch (fv,
-                                                                    expectedSha256Hash,
-                                                                    computedSha256Hash,
-                                                                    expectedBlake3Hash,
-                                                                    computedBlake3Hash,
-                                                                    elapsedMs) ->
+                                                    | HashMismatch(fv, expectedSha256Hash, computedSha256Hash, expectedBlake3Hash, computedBlake3Hash, elapsedMs) ->
                                                         log.LogWarning(
                                                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; file version hash mismatch; File: {RelativePath}; ExpectedSha256Hash: {ExpectedSha256Hash}; ComputedSha256Hash: {ComputedSha256Hash}; ExpectedBlake3Hash: {ExpectedBlake3Hash}; ComputedBlake3Hash: {ComputedBlake3Hash}; ElapsedMs: {ElapsedMs}.",
                                                             getCurrentInstantExtended (),
@@ -2011,7 +2295,7 @@ module DirectoryVersion =
                                                             computedBlake3Hash,
                                                             elapsedMs
                                                         )
-                                                    | MissingInStorage (fv, elapsedMs) ->
+                                                    | MissingInStorage(fv, elapsedMs) ->
                                                         log.LogWarning(
                                                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; File not found in object storage; File: {RelativePath}; ExpectedHash: {ExpectedHash}; ElapsedMs: {ElapsedMs}.",
                                                             getCurrentInstantExtended (),
@@ -2021,7 +2305,7 @@ module DirectoryVersion =
                                                             fv.Sha256Hash,
                                                             elapsedMs
                                                         )
-                                                    | ValidationError (fv, errorMessage, elapsedMs) ->
+                                                    | ValidationError(fv, errorMessage, elapsedMs) ->
                                                         log.LogError(
                                                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; SHA-256 validation error; File: {RelativePath}; Error: {ErrorMessage}; ElapsedMs: {ElapsedMs}.",
                                                             getCurrentInstantExtended (),
@@ -2039,10 +2323,10 @@ module DirectoryVersion =
                                                         failures
                                                         |> List.map (fun failure ->
                                                             match failure with
-                                                            | HashMismatch (fv, expectedSha256, computedSha256, expectedBlake3, computedBlake3, _) ->
+                                                            | HashMismatch(fv, expectedSha256, computedSha256, expectedBlake3, computedBlake3, _) ->
                                                                 $"File '{fv.RelativePath}': hash mismatch (expected SHA-256: {expectedSha256}, computed SHA-256: {computedSha256}, expected BLAKE3: {expectedBlake3}, computed BLAKE3: {computedBlake3})"
-                                                            | MissingInStorage (fv, _) -> $"File '{fv.RelativePath}': not found in object storage"
-                                                            | ValidationError (fv, msg, _) -> $"File '{fv.RelativePath}': validation error ({msg})"
+                                                            | MissingInStorage(fv, _) -> $"File '{fv.RelativePath}': not found in object storage"
+                                                            | ValidationError(fv, msg, _) -> $"File '{fv.RelativePath}': validation error ({msg})"
                                                             | _ -> "Unknown error")
                                                         |> String.concat "; "
 
@@ -2128,8 +2412,7 @@ module DirectoryVersion =
                                             }
 
                                         do!
-                                            (this :> IGraceReminderWithGuidKey)
-                                                .ScheduleReminderAsync
+                                            (this :> IGraceReminderWithGuidKey).ScheduleReminderAsync
                                                 ReminderTypes.PhysicalDeletion
                                                 (Duration.FromDays(float repositoryDto.LogicalDeleteDays))
                                                 (ReminderState.DirectoryVersionPhysicalDeletion physicalDeletionReminderState)
@@ -2162,48 +2445,43 @@ module DirectoryVersion =
                                             .enhance(nameof RepositoryId, directoryVersion.RepositoryId)
                                             .enhance(nameof DirectoryVersionId, directoryVersion.DirectoryVersionId)
                                             .enhance(nameof Sha256Hash, directoryVersion.Sha256Hash)
-                                            .enhance (nameof DirectoryVersionEventType, getDiscriminatedUnionFullName PhysicalDeleted)
+                                            .enhance(nameof DirectoryVersionEventType, getDiscriminatedUnionFullName PhysicalDeleted)
                                     )
                             | Ok event -> return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Error error -> return Error error
-                        with
-                        | ex ->
+                        with ex ->
                             let metadataObj = Dictionary<string, obj>(metadata.Properties.Select(fun kvp -> KeyValuePair<string, obj>(kvp.Key, kvp.Value)))
                             return Error(GraceError.CreateWithMetadata ex String.Empty metadata.CorrelationId metadataObj)
                     }
 
                 task {
                     try
-                        this.correlationId <- metadata.CorrelationId
-                        currentCommand <- getDiscriminatedUnionCaseName command
                         do! this.EnsureStateResolvedAsync()
 
                         let normalizedCommand =
                             match command with
-                            | DirectoryVersionCommand.Create (directoryVersion, repositoryDto) ->
+                            | DirectoryVersionCommand.Create(directoryVersion, repositoryDto) ->
                                 DirectoryVersionCommand.Create(normalizeDirectoryVersionForSaveBoundary directoryVersion, repositoryDto)
                             | _ -> command
 
                         match! isValid normalizedCommand metadata with
                         | Ok command -> return! processCommand command metadata
                         | Error error -> return Error error
-                    with
-                    | ex ->
+                    with ex ->
                         logToConsole $"Exception in DirectoryVersionActor.Handle(): {ExceptionResponse.Create ex}"
                         return Error(GraceError.CreateWithException ex "Exception in DirectoryVersionActor.Handle()" metadata.CorrelationId)
                 }
 
-            /// Calculates recursive byte size from this directory version and its children.
+            /// Calculates recursive byte size from this directory version and its children. It raises, and stores no size, unless
+            /// it reads the whole tree.
             member this.GetRecursiveSize correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     if directoryVersionDto.RecursiveSize = Constants.InitialDirectorySize then
-                        let! directoryVersions =
-                            (this :> IDirectoryVersionActor)
-                                .GetRecursiveDirectoryVersions
-                                false
-                                correlationId
+                        let! directoryVersions = (this :> IDirectoryVersionActor).GetRecursiveDirectoryVersions false correlationId
+
+                        match validateRecursiveDirectoryVersionsComplete (this.GetPrimaryKey()) directoryVersions.Value correlationId with
+                        | Error error -> invalidOp error.Error
+                        | Ok _ -> ()
 
                         let recursiveSize =
                             directoryVersions.Value
@@ -2218,11 +2496,49 @@ module DirectoryVersion =
 
             /// Creates a readable URI for the zip artifact associated with this directory version.
             member this.GetZipFileUri(correlationId: CorrelationId) : Task<UriWithSharedAccessSignature> =
-                this.correlationId <- correlationId
                 let directoryVersion = directoryVersionDto.DirectoryVersion
 
                 /// Ensure all child archives exist before composing the parent.
                 let createDirectoryVersionZipFile (repositoryDto: RepositoryDto) (target: BlockBlobClient) =
+                    let openChild child =
+                        task {
+                            let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
+                            return! client.OpenReadAsync()
+                        }
+
+                    let openWholeFile file =
+                        task {
+                            let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
+                            let! exists = client.ExistsAsync()
+
+                            if exists.Value then
+                                let! stream = client.OpenReadAsync()
+                                return Some stream
+                            else
+                                return None
+                        }
+
+                    // A manifest file needs several times its size in memory while it is rebuilt, so it waits for its turn.
+                    let readAhead source cancellationToken =
+                        task {
+                            match source with
+                            | Choice1Of2 child ->
+                                let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
+                                return! tryReadAhead client 0L cancellationToken
+                            | Choice2Of2 file when NormalFileMaterialization.isWholeFile file ->
+                                let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
+                                return! tryReadAhead client file.Size cancellationToken
+                            | Choice2Of2 _ -> return None
+                        }
+
+                    let publish (stream: Stream) (options: BlobUploadOptions) =
+                        task {
+                            let! _ = target.UploadAsync(stream, options)
+                            ()
+                        }
+
+                    let openFile = NormalFileMaterialization.openZipSource repositoryDto openWholeFile correlationId
+
                     task {
                         do!
                             Parallel.ForEachAsync(
@@ -2238,32 +2554,15 @@ module DirectoryVersion =
                                     )
                             )
 
-                        let openChild child =
-                            task {
-                                let! client = getAzureBlobClient repositoryDto (getZipFileBlobName child) correlationId
-                                return! client.OpenReadAsync()
-                            }
-
-                        let openWholeFile file =
-                            task {
-                                let! client = getReadableAzureBlobClientForFileVersion repositoryDto file correlationId
-                                let! exists = client.ExistsAsync()
-
-                                if exists.Value then
-                                    let! stream = client.OpenReadAsync()
-                                    return Some stream
-                                else
-                                    return None
-                            }
-
-                        let publish (stream: Stream) (options: BlobUploadOptions) =
-                            task {
-                                let! _ = target.UploadAsync(stream, options)
-                                ()
-                            }
-
-                        let openFile = NormalFileMaterialization.openZipSource repositoryDto openWholeFile correlationId
-                        do! buildZip directoryVersion.DirectoryVersionId directoryVersion.Directories directoryVersion.Files openChild openFile publish
+                        do!
+                            buildZip
+                                directoryVersion.DirectoryVersionId
+                                directoryVersion.Directories
+                                directoryVersion.Files
+                                readAhead
+                                openChild
+                                openFile
+                                publish
                     }
 
                 task {
@@ -2295,8 +2594,7 @@ module DirectoryVersion =
                             { DeleteReason = getDiscriminatedUnionCaseName DeleteZipFile; CorrelationId = correlationId; ReclaimPosition = 0 }
 
                         do!
-                            (this :> IGraceReminderWithGuidKey)
-                                .ScheduleReminderAsync
+                            (this :> IGraceReminderWithGuidKey).ScheduleReminderAsync
                                 DeleteZipFile
                                 (Duration.FromDays(float repositoryDto.DirectoryVersionCacheDays))
                                 (ReminderState.DirectoryVersionDeleteZipFile deletionReminderState)

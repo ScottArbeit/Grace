@@ -144,13 +144,13 @@ export interface UploadSessionDto {
      * @type {Date}
      * @memberof UploadSessionDto
      */
-    CompletedAt: Date;
+    CompletedAt: Date | null;
     /**
      * Lowercase 64-character BLAKE3-derived FileManifest address.
      * @type {string}
      * @memberof UploadSessionDto
      */
-    FinalizedManifestAddress: string;
+    FinalizedManifestAddress: string | null;
     /**
      *
      * @type {Array<BlockUploadIntent>}
@@ -168,7 +168,7 @@ export interface UploadSessionDto {
      * @type {DedupeDiscoverySnapshot}
      * @memberof UploadSessionDto
      */
-    DedupeDiscovery: DedupeDiscoverySnapshot;
+    DedupeDiscovery: DedupeDiscoverySnapshot | null;
     /**
      *
      * @type {Array<ClaimedReuseRange>}
@@ -180,19 +180,19 @@ export interface UploadSessionDto {
      * @type {Date}
      * @memberof UploadSessionDto
      */
-    CleanupReminderScheduledAt: Date;
+    CleanupReminderScheduledAt: Date | null;
     /**
      * Caller-supplied idempotency key for one upload-session operation.
      * @type {string}
      * @memberof UploadSessionDto
      */
-    CleanupReminderOperationId: string;
+    CleanupReminderOperationId: string | null;
     /**
      * Caller-supplied idempotency key for one upload-session operation.
      * @type {string}
      * @memberof UploadSessionDto
      */
-    LastOperationId: string;
+    LastOperationId: string | null;
 }
 
 
@@ -258,13 +258,13 @@ export function UploadSessionDtoFromJSONTyped(json: any, ignoreDiscriminator: bo
         'SamplingPolicySnapshot': json['SamplingPolicySnapshot'],
         'LifecycleState': UploadSessionLifecycleStateFromJSON(json['LifecycleState']),
         'StartedAt': (new Date(json['StartedAt'])),
-        'CompletedAt': (new Date(json['CompletedAt'])),
+        'CompletedAt': (json['CompletedAt'] == null ? null : new Date(json['CompletedAt'])),
         'FinalizedManifestAddress': json['FinalizedManifestAddress'],
         'BlockUploadIntents': ((json['BlockUploadIntents'] as Array<any>).map(BlockUploadIntentFromJSON)),
         'ConfirmedBlockUploads': ((json['ConfirmedBlockUploads'] as Array<any>).map(ConfirmedBlockUploadFromJSON)),
         'DedupeDiscovery': DedupeDiscoverySnapshotFromJSON(json['DedupeDiscovery']),
         'ClaimedReuseRanges': ((json['ClaimedReuseRanges'] as Array<any>).map(ClaimedReuseRangeFromJSON)),
-        'CleanupReminderScheduledAt': (new Date(json['CleanupReminderScheduledAt'])),
+        'CleanupReminderScheduledAt': (json['CleanupReminderScheduledAt'] == null ? null : new Date(json['CleanupReminderScheduledAt'])),
         'CleanupReminderOperationId': json['CleanupReminderOperationId'],
         'LastOperationId': json['LastOperationId'],
     };
@@ -295,13 +295,13 @@ export function UploadSessionDtoToJSONTyped(value?: UploadSessionDto | null, ign
         'SamplingPolicySnapshot': value['SamplingPolicySnapshot'],
         'LifecycleState': UploadSessionLifecycleStateToJSON(value['LifecycleState']),
         'StartedAt': value['StartedAt'].toISOString(),
-        'CompletedAt': value['CompletedAt'].toISOString(),
+        'CompletedAt': value['CompletedAt'] == null ? value['CompletedAt'] : value['CompletedAt'].toISOString(),
         'FinalizedManifestAddress': value['FinalizedManifestAddress'],
         'BlockUploadIntents': ((value['BlockUploadIntents'] as Array<any>).map(BlockUploadIntentToJSON)),
         'ConfirmedBlockUploads': ((value['ConfirmedBlockUploads'] as Array<any>).map(ConfirmedBlockUploadToJSON)),
         'DedupeDiscovery': DedupeDiscoverySnapshotToJSON(value['DedupeDiscovery']),
         'ClaimedReuseRanges': ((value['ClaimedReuseRanges'] as Array<any>).map(ClaimedReuseRangeToJSON)),
-        'CleanupReminderScheduledAt': value['CleanupReminderScheduledAt'].toISOString(),
+        'CleanupReminderScheduledAt': value['CleanupReminderScheduledAt'] == null ? value['CleanupReminderScheduledAt'] : value['CleanupReminderScheduledAt'].toISOString(),
         'CleanupReminderOperationId': value['CleanupReminderOperationId'],
         'LastOperationId': value['LastOperationId'],
     };

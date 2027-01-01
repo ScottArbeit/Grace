@@ -38,9 +38,7 @@ module ExpiredReferenceReclaimHelpers =
 
     /// How long one reclaim may take to finish. A retryable answer defers its reminder `CounterCapacityRetryDelay`, and
     /// the test waits for that due time, as the reminder service would, so this allows two deferrals.
-    let private reclaimDeadline =
-        TimeSpan.FromSeconds 60.0
-        + CounterCapacityRetryDelay.ToTimeSpan() * 2.0
+    let private reclaimDeadline = TimeSpan.FromSeconds 60.0 + CounterCapacityRetryDelay.ToTimeSpan() * 2.0
 
     /// Clock difference allowed between this process and Grace.Server when comparing due times.
     let private clockSkew = Duration.FromSeconds 5.0
@@ -58,12 +56,7 @@ module ExpiredReferenceReclaimHelpers =
     /// Reads one Reminder grain; `None` when nothing is stored under the id.
     let tryGetReminderAsync (client: IClusterClient) (reminderId: ReminderId) =
         task {
-            let! reminder =
-                bounded (
-                    client
-                        .GetGrain<IReminderActor>(reminderId)
-                        .Get(generateCorrelationId ())
-                )
+            let! reminder = bounded (client.GetGrain<IReminderActor>(reminderId).Get(generateCorrelationId ()))
 
             return if reminder.ReminderTime = Instant.MinValue then None else Some reminder
         }
@@ -89,7 +82,7 @@ module ExpiredReferenceReclaimHelpers =
             let! answer = within deadline (TimeSpan.FromMinutes 2.0) (actor.Remind reminder.CorrelationId)
 
             match answer with
-            | Ok () -> do! deleteDeliveredAsync deadline client reminder
+            | Ok() -> do! deleteDeliveredAsync deadline client reminder
             | Error _ -> ()
 
             let! after = tryGetReminderAsync client reminder.ReminderId
@@ -114,9 +107,7 @@ module ExpiredReferenceReclaimHelpers =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
 
-            return
-                (deserialize<GraceReturnValue<Repository.RepositoryDto>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<Repository.RepositoryDto>> body).ReturnValue
         }
 
     /// Requires every listed DirectoryVersion to have stored events now. A later read that finds none then means reclaim
@@ -170,12 +161,8 @@ module ExpiredReferenceReclaimHelpers =
                 let retention = Duration.FromDays(float retentionDays)
 
                 Assert.That(
-                    reminder.ReminderTime
-                    >= savedNoEarlierThan
-                        .Plus(retention)
-                        .Minus(clockSkew)
-                    && reminder.ReminderTime
-                       <= readAt.Plus(retention).Plus(clockSkew),
+                    reminder.ReminderTime >= savedNoEarlierThan.Plus(retention).Minus(clockSkew)
+                    && reminder.ReminderTime <= readAt.Plus(retention).Plus(clockSkew),
                     Is.True,
                     $"The {label}'s expiry is due {retentionDays} days after it was saved, between {savedNoEarlierThan} and {readAt}: {reminder.ReminderTime}."
                 )
@@ -189,8 +176,8 @@ module ExpiredReferenceReclaimHelpers =
                 let deliveryDeadline = DateTime.UtcNow + TimeSpan.FromMinutes 2.0
 
                 match! deliverOnceAsync deliveryDeadline client reminder with
-                | Ok (), None -> ()
-                | Ok (), Some _ -> Assert.Fail $"The {label}'s expiry answered Ok, and its reminder is still stored."
+                | Ok(), None -> ()
+                | Ok(), Some _ -> Assert.Fail $"The {label}'s expiry answered Ok, and its reminder is still stored."
                 | Error error, _ -> Assert.Fail $"The {label}'s expiry answered {error.Error}."
         }
 
@@ -206,9 +193,7 @@ module ExpiredReferenceReclaimHelpers =
 
         Assert.That(
             reminder.ReminderTime
-            <= getCurrentInstant()
-                .Plus(CounterCapacityRetryDelay)
-                .Plus(clockSkew),
+            <= getCurrentInstant().Plus(CounterCapacityRetryDelay).Plus(clockSkew),
             Is.True,
             $"{message} A hand-off stores its reclaim due now, or deferred one retry delay: {reminder.ReminderTime}."
         )
@@ -261,7 +246,7 @@ module ExpiredReferenceReclaimHelpers =
                     | Error error, _ when not (isRetryable error) -> Assert.Fail $"{message} The reclaim answered a non-retryable error: {error.Error}"
                     | Error _, Some deferred when deferred.ReminderTime <= reminder.ReminderTime ->
                         Assert.Fail $"{message} A retryable failure did not advance the stored reminder time."
-                    | Ok (), Some _ -> do! Task.Delay 250
+                    | Ok(), Some _ -> do! Task.Delay 250
                     | _ -> ()
 
                     stored <- after
@@ -287,21 +272,13 @@ module ExpiredReferenceReclaimHelpers =
                 | Ok key -> key
                 | Error error -> invalidOp error
 
-            let partitionKey =
-                Microsoft
-                    .Azure
-                    .Cosmos
-                    .PartitionKeyBuilder()
-                    .Add(key.PartitionKey)
-                    .Add("ExactRelationship")
-                    .Add(key.ItemId)
-                    .Build()
+            let partitionKey = Microsoft.Azure.Cosmos.PartitionKeyBuilder().Add(key.PartitionKey).Add("ExactRelationship").Add(key.ItemId).Build()
 
             try
                 let! _ = bounded (container.ReadItemAsync<JsonElement>(key.ItemId, partitionKey))
                 return true
-            with
-            | :? Microsoft.Azure.Cosmos.CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
+            with :? Microsoft.Azure.Cosmos.CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
+                return false
         }
 
     /// `AspireTestHost.waitForExactRelationshipAsync` through a container the caller owns: up to 30 seconds.
@@ -329,9 +306,7 @@ module ExpiredReferenceReclaimHelpers =
         =
         task {
             let query =
-                Microsoft
-                    .Azure
-                    .Cosmos
+                Microsoft.Azure.Cosmos
                     .QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType")
                     .WithParameter("@scope", string repositoryId)
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
@@ -394,12 +369,7 @@ type StorageUsageAspireTests() =
                 Assert.That(usage.GetProperty("Coverage").GetString(), Is.EqualTo "partial")
                 let manifestClass = usage.GetProperty("ContentClasses")[0]
 
-                Assert.That(
-                    manifestClass
-                        .GetProperty("ContentClass")
-                        .GetString(),
-                    Is.EqualTo "manifestBackedFiles"
-                )
+                Assert.That(manifestClass.GetProperty("ContentClass").GetString(), Is.EqualTo "manifestBackedFiles")
 
                 let bytes = manifestClass.GetProperty("RetainedLogicalBytes")
                 Assert.That(bytes.ValueKind, Is.EqualTo JsonValueKind.Number, "A counted class must read as a number, never as missing.")
@@ -455,12 +425,7 @@ type StorageUsageAspireTests() =
 
             let builder = Microsoft.Azure.Cosmos.PartitionKeyBuilder()
 
-            let partitionKey =
-                builder
-                    .Add(key.PartitionKey)
-                    .Add("ExactRelationship")
-                    .Add(key.ItemId)
-                    .Build()
+            let partitionKey = builder.Add(key.PartitionKey).Add("ExactRelationship").Add(key.ItemId).Build()
 
             // The deadline also cancels a read or a pause in flight, so the wait never runs past it.
             use deadline = new CancellationTokenSource(physicalDeletionDeadline)
@@ -501,8 +466,7 @@ type StorageUsageAspireTests() =
             let! first = tryReadManifestBytes repositoryId
             let mutable latest = first
 
-            while latest <> Ok expected
-                  && DateTime.UtcNow < deadline do
+            while latest <> Ok expected && DateTime.UtcNow < deadline do
                 do! Task.Delay 250
                 let! next = tryReadManifestBytes repositoryId
                 latest <- next
@@ -694,21 +658,7 @@ type StorageUsageAspireTests() =
             let keptA = directory "a" [ keptB ]
             let keptRoot = directory (string Constants.RootDirectoryPath) [ keptA ]
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    [
-                        d
-                        c
-                        t
-                        s
-                        doomedB
-                        doomedA
-                        doomedRoot
-                        keptB
-                        keptA
-                        keptRoot
-                    ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ d; c; t; s; doomedB; doomedA; doomedRoot; keptB; keptA; keptRoot ]
 
             let save (branch: Branch.BranchDto) (root: Grace.Types.Common.DirectoryVersion) =
                 task {
@@ -765,33 +715,18 @@ type StorageUsageAspireTests() =
 
             // Every absence checked later was first seen present.
             for relationship in
-                (doomedEdges
-                 |> List.map (snd >> ExactRelationship.ParentChild))
-                @ (keptEdges
-                   |> List.map ExactRelationship.ParentChild)
-                  @ [ exclusiveEdge; sharedEdge ] do
+                (doomedEdges |> List.map (snd >> ExactRelationship.ParentChild))
+                @ (keptEdges |> List.map ExactRelationship.ParentChild)
+                @ [ exclusiveEdge; sharedEdge ] do
                 do! AspireTestHost.waitForExactRelationshipAsync state relationship
 
-            let allDirectories =
-                [
-                    d
-                    c
-                    t
-                    s
-                    doomedB
-                    doomedA
-                    doomedRoot
-                    keptB
-                    keptA
-                    keptRoot
-                ]
+            let allDirectories = [ d; c; t; s; doomedB; doomedA; doomedRoot; keptB; keptA; keptRoot ]
 
             do!
                 ExpiredReferenceReclaimHelpers.requireStoredAsync
                     state
                     repositoryGuid
-                    (allDirectories
-                     |> List.map (fun directory -> directory.DirectoryVersionId))
+                    (allDirectories |> List.map (fun directory -> directory.DirectoryVersionId))
 
             do! waitForManifestBytesThroughRetries repositoryId (exclusiveManifest.Size + sharedManifest.Size) "Both manifests are counted before the delete."
 
@@ -823,9 +758,7 @@ type StorageUsageAspireTests() =
 
                     while found.IsNone && DateTime.UtcNow < deadline do
                         let query =
-                            Microsoft
-                                .Azure
-                                .Cosmos
+                            Microsoft.Azure.Cosmos
                                 .QueryDefinition(
                                     "SELECT VALUE c.State.Reminder.ReminderId FROM c WHERE c.PartitionKey2 = @grainType AND c.State.Reminder.ActorName = @actorName AND ENDSWITH(LOWER(c.State.Reminder.ActorId), @referenceId)"
                                 )
@@ -840,10 +773,7 @@ type StorageUsageAspireTests() =
                             let! page = iterator.ReadNextAsync()
                             ids.AddRange(page |> Seq.map Guid.Parse)
 
-                        let candidates =
-                            ids
-                            |> Seq.filter (fun id -> id <> automatic)
-                            |> List.ofSeq
+                        let candidates = ids |> Seq.filter (fun id -> id <> automatic) |> List.ofSeq
 
                         Assert.That(candidates.Length, Is.LessThanOrEqualTo 1, $"Reference {referenceId} has one deletion reminder: {candidates}.")
 
@@ -863,8 +793,8 @@ type StorageUsageAspireTests() =
             let deliverRequiredAsync (client: IClusterClient) (reminder: ReminderDto) (label: string) =
                 task {
                     match! ExpiredReferenceReclaimHelpers.deliverOnceAsync (DateTime.UtcNow + TimeSpan.FromMinutes 2.0) client reminder with
-                    | Ok (), None -> ()
-                    | Ok (), Some _ -> Assert.Fail $"{label} answered Ok, and its reminder is still stored."
+                    | Ok(), None -> ()
+                    | Ok(), Some _ -> Assert.Fail $"{label} answered Ok, and its reminder is still stored."
                     | Error error, _ -> Assert.Fail $"{label} answered {error.Error}"
                 }
 
@@ -908,13 +838,10 @@ type StorageUsageAspireTests() =
                                 let! stored = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client reminderId
                                 Assert.That(stored.IsSome, Is.True, "Depth 4: the reclaim of `d` was handed off.")
 
-                                let! first =
-                                    client
-                                        .GetGrain<IReminderActor>(reminderId)
-                                        .Remind stored.Value.CorrelationId
+                                let! first = client.GetGrain<IReminderActor>(reminderId).Remind stored.Value.CorrelationId
 
                                 match first with
-                                | Ok () -> ()
+                                | Ok() -> ()
                                 | Error error -> Assert.Fail $"Depth 4: the first delivery of `d`'s reclaim answered {error.Error}"
 
                                 // The first delivery really reclaimed `d`, so the repeat below lands on a cleared leaf
@@ -925,9 +852,7 @@ type StorageUsageAspireTests() =
                                 Assert.That(exclusiveAfterFirst, Is.False, "Depth 4: the first delivery released the exclusive manifest edge.")
                                 let! stillStored = ExpiredReferenceReclaimHelpers.tryGetReminderAsync client reminderId
 
-                                let identity (reminder: ReminderDto option) =
-                                    reminder
-                                    |> Option.map (fun r -> r.ReminderId, r.ReminderTime)
+                                let identity (reminder: ReminderDto option) = reminder |> Option.map (fun r -> r.ReminderId, r.ReminderTime)
 
                                 Assert.That(identity stillStored, Is.EqualTo(identity stored), "Depth 4: the repeat delivers the same stored reminder.")
 
@@ -1139,11 +1064,7 @@ type StorageUsageAspireTests() =
             let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
             let branch = branches |> Seq.head
 
-            for route in
-                [
-                    "/branch/enableSave"
-                    "/branch/enableCheckpoint"
-                ] do
+            for route in [ "/branch/enableSave"; "/branch/enableCheckpoint" ] do
                 let enable = Parameters.Branch.EnableFeatureParameters()
                 enable.OwnerId <- ownerId
                 enable.OrganizationId <- organizationId
@@ -1167,14 +1088,7 @@ type StorageUsageAspireTests() =
             let checkpointRoot =
                 BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ checkpointOnly; shared ]
 
-            let directories =
-                [
-                    shared
-                    saveOnly
-                    checkpointOnly
-                    saveRoot
-                    checkpointRoot
-                ]
+            let directories = [ shared; saveOnly; checkpointOnly; saveRoot; checkpointRoot ]
 
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId directories
 
@@ -1242,19 +1156,12 @@ type StorageUsageAspireTests() =
                 ] do
                 do! AspireTestHost.waitForExactRelationshipAsync state relationship
 
-            do!
-                ExpiredReferenceReclaimHelpers.requireStoredAsync
-                    state
-                    repositoryGuid
-                    (directories
-                     |> List.map (fun directory -> directory.DirectoryVersionId))
+            do! ExpiredReferenceReclaimHelpers.requireStoredAsync state repositoryGuid (directories |> List.map (fun directory -> directory.DirectoryVersionId))
 
             do!
                 waitForManifestBytesThroughRetries
                     repositoryId
-                    (sharedManifest.Size
-                     + saveManifest.Size
-                     + checkpointManifest.Size)
+                    (sharedManifest.Size + saveManifest.Size + checkpointManifest.Size)
                     "Each manifest is counted once, however many References reach it."
 
             let present relationship = HostedGrainProbes.relationshipPresentAsync state relationship
@@ -1292,8 +1199,11 @@ type StorageUsageAspireTests() =
                                 saveCreatedNoEarlierThan
 
                         do!
-                            assertPresence [ saveRootEdge, false, "The expired Save no longer reaches its root."
-                                             checkpointRootEdge, true, "The Save's expiry leaves the Checkpoint's root edge." ]
+                            assertPresence
+                                [
+                                    saveRootEdge, false, "The expired Save no longer reaches its root."
+                                    checkpointRootEdge, true, "The Save's expiry leaves the Checkpoint's root edge."
+                                ]
 
                         let! _ =
                             ExpiredReferenceReclaimHelpers.deliverReclaimAsync
@@ -1326,17 +1236,17 @@ type StorageUsageAspireTests() =
                                 "The shared child is scheduled for reclaim and retained because the Checkpoint still reaches it."
 
                         do!
-                            assertPresence [ saveRootToSaveOnly, false, "Reclaiming the Save's root removes its edge to the directory only it reached."
-                                             saveRootToShared, false, "Reclaiming the Save's root removes its edge to the shared directory."
-                                             checkpointRootToShared, true, "The retained Checkpoint still reaches the shared directory."
-                                             saveEdge, false, "Reclaim releases the manifest only the expired Save held."
-                                             sharedEdge, true, "The shared manifest keeps its holder."
-                                             checkpointEdge, true, "The Checkpoint's own manifest is untouched by the Save's expiry." ]
+                            assertPresence
+                                [
+                                    saveRootToSaveOnly, false, "Reclaiming the Save's root removes its edge to the directory only it reached."
+                                    saveRootToShared, false, "Reclaiming the Save's root removes its edge to the shared directory."
+                                    checkpointRootToShared, true, "The retained Checkpoint still reaches the shared directory."
+                                    saveEdge, false, "Reclaim releases the manifest only the expired Save held."
+                                    sharedEdge, true, "The shared manifest keeps its holder."
+                                    checkpointEdge, true, "The Checkpoint's own manifest is untouched by the Save's expiry."
+                                ]
 
-                        do!
-                            assertRecords [ shared, false
-                                            checkpointRoot, false
-                                            checkpointOnly, false ]
+                        do! assertRecords [ shared, false; checkpointRoot, false; checkpointOnly, false ]
 
                         return ()
                     })
@@ -1360,7 +1270,11 @@ type StorageUsageAspireTests() =
                                 repository.CheckpointDays
                                 checkpointCreatedNoEarlierThan
 
-                        do! assertPresence [ checkpointRootEdge, false, "The expired Checkpoint no longer reaches its root." ]
+                        do!
+                            assertPresence
+                                [
+                                    checkpointRootEdge, false, "The expired Checkpoint no longer reaches its root."
+                                ]
 
                         let! _ =
                             ExpiredReferenceReclaimHelpers.deliverReclaimAsync
@@ -1386,8 +1300,11 @@ type StorageUsageAspireTests() =
                             ()
 
                         do!
-                            assertPresence [ sharedEdge, false, "The shared manifest is released after its last holder expires."
-                                             checkpointEdge, false, "Reclaim releases the manifest only the expired Checkpoint held." ]
+                            assertPresence
+                                [
+                                    sharedEdge, false, "The shared manifest is released after its last holder expires."
+                                    checkpointEdge, false, "Reclaim releases the manifest only the expired Checkpoint held."
+                                ]
 
                         return ()
                     })
@@ -1460,14 +1377,7 @@ type StorageUsageAspireTests() =
 
             do! AspireTestHost.waitForExactRelationshipAsync state (ExactRelationship.ParentChild rootToChild)
 
-            do!
-                ExpiredReferenceReclaimHelpers.requireStoredAsync
-                    state
-                    repositoryGuid
-                    [
-                        root.DirectoryVersionId
-                        child.DirectoryVersionId
-                    ]
+            do! ExpiredReferenceReclaimHelpers.requireStoredAsync state repositoryGuid [ root.DirectoryVersionId; child.DirectoryVersionId ]
 
             // The ordinary recursive read writes both caches and schedules their cleanup, unless a read during the save
             // already did.
@@ -1479,10 +1389,7 @@ type StorageUsageAspireTests() =
 
             let cacheExistsAsync (directory: Grace.Types.Common.DirectoryVersion) =
                 task {
-                    let! exists =
-                        container
-                            .GetBlobClient($"{directory.DirectoryVersionId}.msgpack")
-                            .ExistsAsync()
+                    let! exists = container.GetBlobClient($"{directory.DirectoryVersionId}.msgpack").ExistsAsync()
 
                     return exists.Value
                 }
@@ -1505,9 +1412,7 @@ type StorageUsageAspireTests() =
                     let! body = response.Content.ReadAsStringAsync()
                     Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
 
-                    return
-                        (deserialize<GraceReturnValue<ReminderDto array>> body)
-                            .ReturnValue
+                    return (deserialize<GraceReturnValue<ReminderDto array>> body).ReturnValue
                 }
 
             let remindersFor (reminders: ReminderDto array) (directory: Grace.Types.Common.DirectoryVersion) =
@@ -1515,15 +1420,12 @@ type StorageUsageAspireTests() =
                 |> Array.filter (fun reminder -> reminder.ActorId.Contains($"{directory.DirectoryVersionId:N}", StringComparison.OrdinalIgnoreCase))
 
             // The reminder list is a query, so it may trail the grain write the read made.
-            let listDeadline =
-                DateTime.UtcNow
-                + ExpiredReferenceReclaimHelpers.accountingDeadline
+            let listDeadline = DateTime.UtcNow + ExpiredReferenceReclaimHelpers.accountingDeadline
 
             let! firstList = listCacheRemindersAsync ()
             let mutable listed = firstList
 
-            while ((remindersFor listed root).Length = 0
-                   || (remindersFor listed child).Length = 0)
+            while ((remindersFor listed root).Length = 0 || (remindersFor listed child).Length = 0)
                   && DateTime.UtcNow < listDeadline do
                 do! Task.Delay 250
                 let! next = listCacheRemindersAsync ()
@@ -1543,9 +1445,7 @@ type StorageUsageAspireTests() =
 
                         Assert.That(
                             reminder.ReminderTime
-                            >= cachedNoEarlierThan
-                                .Plus(cacheDays)
-                                .Minus(Duration.FromSeconds 5.0),
+                            >= cachedNoEarlierThan.Plus(cacheDays).Minus(Duration.FromSeconds 5.0),
                             Is.True,
                             $"The cleanup is due {repository.DirectoryVersionCacheDays} days after the cache was written: {reminder.ReminderTime}."
                         )
@@ -1594,8 +1494,8 @@ type StorageUsageAspireTests() =
                             let deadline = DateTime.UtcNow + TimeSpan.FromMinutes 2.0
 
                             match! ExpiredReferenceReclaimHelpers.deliverOnceAsync deadline client reminder with
-                            | Ok (), None -> ()
-                            | Ok (), Some _ -> Assert.Fail $"The cache cleanup for '{directory.RelativePath}' answered Ok, and its reminder is still stored."
+                            | Ok(), None -> ()
+                            | Ok(), Some _ -> Assert.Fail $"The cache cleanup for '{directory.RelativePath}' answered Ok, and its reminder is still stored."
                             | Error error, _ -> Assert.Fail $"The cache cleanup for '{directory.RelativePath}' answered {error.Error}."
 
                         for directory in [ root; child ] do
@@ -1637,11 +1537,7 @@ type StorageUsageAspireTests() =
             let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
             let branch = branches |> Seq.head
 
-            for route in
-                [
-                    "/branch/enableSave"
-                    "/branch/enableCheckpoint"
-                ] do
+            for route in [ "/branch/enableSave"; "/branch/enableCheckpoint" ] do
                 let enable = Parameters.Branch.EnableFeatureParameters()
                 enable.OwnerId <- ownerId
                 enable.OrganizationId <- organizationId
@@ -1710,14 +1606,7 @@ type StorageUsageAspireTests() =
                 ] do
                 do! AspireTestHost.waitForExactRelationshipAsync state relationship
 
-            do!
-                ExpiredReferenceReclaimHelpers.requireStoredAsync
-                    state
-                    repositoryGuid
-                    [
-                        root.DirectoryVersionId
-                        leaf.DirectoryVersionId
-                    ]
+            do! ExpiredReferenceReclaimHelpers.requireStoredAsync state repositoryGuid [ root.DirectoryVersionId; leaf.DirectoryVersionId ]
 
             do! waitForManifestBytesThroughRetries repositoryId manifest.Size "Both References reach one manifest, counted once."
 
@@ -1736,9 +1625,7 @@ type StorageUsageAspireTests() =
                     if response.StatusCode <> HttpStatusCode.OK then
                         invalidOp $"/branch/getReference answered {response.StatusCode}: {body}"
 
-                    return
-                        (deserialize<GraceReturnValue<Grace.Types.Reference.ReferenceDto>> body)
-                            .ReturnValue
+                    return (deserialize<GraceReturnValue<Grace.Types.Reference.ReferenceDto>> body).ReturnValue
                 }
 
             let getDirectoryVersion (directoryVersionId: DirectoryVersionId) =
@@ -1749,9 +1636,7 @@ type StorageUsageAspireTests() =
                     let! body = response.Content.ReadAsStringAsync()
 
                     if response.StatusCode = HttpStatusCode.OK then
-                        return
-                            (deserialize<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto>> body)
-                                .ReturnValue
+                        return (deserialize<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto>> body).ReturnValue
                     else
                         return Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
                 }
@@ -1798,20 +1683,11 @@ type StorageUsageAspireTests() =
             let reachedAfterWrite = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
             let releaseAfterWrite = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
             let held = ref true
-            let io = Dictionary<string, int>()
 
-            let count name =
-                lock io (fun () ->
-                    match io.TryGetValue name with
-                    | true, value -> io[name] <- value + 1
-                    | _ -> io[name] <- 1)
-
-            let measuredStore =
+            let pausingStore =
                 { new IExactRelationshipStore with
                     member _.EnsurePresentAsync(relationship, cancellationToken) =
                         task {
-                            count "edge-write"
-
                             if held.Value && relationship = checkpointRootEdge then
                                 held.Value <- false
                                 reachedBeforeWrite.SetResult()
@@ -1824,49 +1700,39 @@ type StorageUsageAspireTests() =
                                 return! store.EnsurePresentAsync(relationship, cancellationToken)
                         }
 
-                    member _.EnsureAbsentAsync(relationship, cancellationToken) =
-                        count "edge-delete"
-                        store.EnsureAbsentAsync(relationship, cancellationToken)
+                    member _.EnsureAbsentAsync(relationship, cancellationToken) = store.EnsureAbsentAsync(relationship, cancellationToken)
 
                     member _.EnumerateAsync(partition, bound, continuationToken, cancellationToken) =
-                        count "edge-enumerate"
                         store.EnumerateAsync(partition, bound, continuationToken, cancellationToken)
 
-                    member _.VerifyAsync(relationship, cancellationToken) =
-                        count "edge-read"
-                        store.VerifyAsync(relationship, cancellationToken)
+                    member _.VerifyAsync(relationship, cancellationToken) = store.VerifyAsync(relationship, cancellationToken)
                 }
 
             let dependencies (client: IClusterClient) : Grace.Server.ManifestContributionAccounting.ManifestContributionAccountingDependencies =
                 {
-                    GetReference =
-                        fun _ referenceId _ ->
-                            count "reference-read"
-                            getReference referenceId
-                    GetDirectoryVersion =
-                        fun _ directoryVersionId _ ->
-                            count "directory-read"
-                            getDirectoryVersion directoryVersionId
-                    ExactRelationships = measuredStore
-                    EnsureAutomaticPhysicalDeletionReminder =
-                        fun _ _ _ _ ->
-                            count "expiry-reminder"
-                            Task.CompletedTask
-                    EnsureDirectoryVersionManifest =
-                        fun _ _ _ _ ->
-                            count "manifest-ensure"
-                            Task.CompletedTask
+                    GetReference = fun _ referenceId _ -> getReference referenceId
+                    GetDirectoryVersion = fun _ directoryVersionId _ -> getDirectoryVersion directoryVersionId
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
+                    AcceptsOutgoingEdges =
+                        fun repositoryId directoryVersionId _ ->
+                            task {
+                                let! current = getDirectoryVersion directoryVersionId
+
+                                return
+                                    current.DirectoryVersion.DirectoryVersionId = directoryVersionId
+                                    && current.DirectoryVersion.RepositoryId = repositoryId
+                                    && current.DeletedAt.IsNone
+                            }
+                    ExactRelationships = pausingStore
+                    EnsureAutomaticPhysicalDeletionReminder = fun _ _ _ _ -> Task.CompletedTask
+                    EnsureDirectoryVersionManifest = fun _ _ _ _ -> Task.CompletedTask
                     // Production's request, `DirectoryVersion.replaceReclaimWithAsync`, through this test's client.
                     ScheduleRootReclaim =
                         fun repositoryId referenceId rootDirectoryVersionId reminderOwnerId reminderOrganizationId correlationId ->
                             task {
-                                count "reclaim-request"
                                 let reminderId = Grace.Actors.DirectoryVersion.rootReclaimReminderId repositoryId referenceId rootDirectoryVersionId
 
-                                let grainId =
-                                    client
-                                        .GetGrain<IDirectoryVersionActor>(rootDirectoryVersionId)
-                                        .GetGrainId()
+                                let grainId = client.GetGrain<IDirectoryVersionActor>(rootDirectoryVersionId).GetGrainId()
 
                                 do!
                                     HostedGrainProbes.boundedAction (
@@ -1895,25 +1761,16 @@ type StorageUsageAspireTests() =
                     let! rootRecord = HostedGrainProbes.readDirectoryVersionRecordAsync true state repositoryGuid root.DirectoryVersionId
                     let! bytes = tryReadManifestBytes repositoryId
 
-                    let ioText =
-                        lock io (fun () ->
-                            io
-                            |> Seq.sortBy (fun pair -> pair.Key)
-                            |> Seq.map (fun pair -> $"{pair.Key}={pair.Value}")
-                            |> String.concat " ")
-
                     TestContext.Out.WriteLine(
-                        $"#1401 {ordering} {stage}: checkpoint-root-edge={edge}; root-cleared={HostedGrainProbes.isCleared rootRecord}; usage=%A{bytes}; io: {ioText}"
+                        $"#1401 {ordering} {stage}: checkpoint-root-edge={edge}; root-cleared={HostedGrainProbes.isCleared rootRecord}; usage=%A{bytes}"
                     )
-
-                    lock io (fun () -> io.Clear())
                 }
 
             do!
                 ExpiredReferenceReclaimHelpers.withPausedReminderServiceAsync state (fun client ->
                     task {
                         let accounting =
-                            Task.Run<unit> (fun () ->
+                            Task.Run<unit>(fun () ->
                                 task {
                                     do!
                                         Grace.Server.ManifestContributionAccounting.handleReferenceCreatedWith
@@ -2005,12 +1862,7 @@ type StorageUsageAspireTests() =
                                 | Some delivered ->
                                     let deadline = DateTime.UtcNow + TimeSpan.FromMinutes 2.0
 
-                                    let! answer =
-                                        HostedGrainProbes.bounded (
-                                            client
-                                                .GetGrain<IReminderActor>(checkpointReclaim)
-                                                .Remind delivered.CorrelationId
-                                        )
+                                    let! answer = HostedGrainProbes.bounded (client.GetGrain<IReminderActor>(checkpointReclaim).Remind delivered.CorrelationId)
 
                                     Assert.That(
                                         sprintf "%A" answer,
@@ -2060,8 +1912,7 @@ type StorageUsageAspireTests() =
                                 (not saveStaysLive)
                                 "Accounting asks again for the gone Checkpoint's root reclaim."
 
-                        if ordering = "write-then-reclaim"
-                           || ordering = "request-during-reclaim" then
+                        if ordering = "write-then-reclaim" || ordering = "request-during-reclaim" then
                             do!
                                 ExpiredReferenceReclaimHelpers.deliverReclaimAsync
                                     state
@@ -2140,11 +1991,7 @@ type StorageUsageAspireTests() =
             let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
             let branch = branches |> Seq.head
 
-            for route in
-                [
-                    "/branch/enableSave"
-                    "/branch/enableCheckpoint"
-                ] do
+            for route in [ "/branch/enableSave"; "/branch/enableCheckpoint" ] do
                 let enable = Parameters.Branch.EnableFeatureParameters()
                 enable.OwnerId <- ownerId
                 enable.OrganizationId <- organizationId
@@ -2182,10 +2029,7 @@ type StorageUsageAspireTests() =
                     relativePath
                     (Services.computeSha256ForDirectoryEntries relativePath entries)
                     (Services.computeBlake3ForDirectory relativePath entries)
-                    (List<DirectoryVersionId>(
-                        children
-                        |> Seq.map (fun child -> child.DirectoryVersionId)
-                    ))
+                    (List<DirectoryVersionId>(children |> Seq.map (fun child -> child.DirectoryVersionId)))
                     (List<FileVersion>(files))
                     (if files.IsEmpty then
                          Constants.InitialDirectorySize
@@ -2205,16 +2049,7 @@ type StorageUsageAspireTests() =
             let checkpointWide = directoryWith (RelativePath "wide") [] [ shared ]
             let checkpointRoot = directoryWith (RelativePath Constants.RootDirectoryPath) [] [ checkpointWide ]
 
-            do!
-                BranchServerTestHelpers.saveDirectoryVersionsAsync
-                    repositoryId
-                    (wideChildren
-                     @ [
-                         wide
-                         saveRoot
-                         checkpointWide
-                         checkpointRoot
-                     ])
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId (wideChildren @ [ wide; saveRoot; checkpointWide; checkpointRoot ])
 
             let createReference (route: string) (root: Grace.Types.Common.DirectoryVersion) =
                 task {
@@ -2291,7 +2126,9 @@ type StorageUsageAspireTests() =
 
                     for relationship in relationships do
                         let! present = relationshipPresentAsync relationship
-                        if present then count <- count + 1
+
+                        if present then
+                            count <- count + 1
 
                     return count
                 }
@@ -2332,7 +2169,7 @@ type StorageUsageAspireTests() =
 
                         let answerText =
                             match answer with
-                            | Ok () -> "Ok"
+                            | Ok() -> "Ok"
                             | Error error -> $"Error ({error.Error})"
 
                         let savedPositionOf (saved: ReminderDto option) =
@@ -2353,7 +2190,7 @@ type StorageUsageAspireTests() =
                         | Error error ->
                             Assert.That(string error.Properties["IsRetryable"], Is.EqualTo("true").IgnoreCase, error.Error)
                             Assert.That(error.Error, Does.Contain "limit of files and child links")
-                        | Ok () -> Assert.Fail "A pass over 101 files and child links answered Ok; it may handle 100."
+                        | Ok() -> Assert.Fail "A pass over 101 files and child links answered Ok; it may handle 100."
 
                         Assert.That(after.IsSome, Is.True, "The reclaim reminder stays stored to continue.")
                         Assert.That(savedPosition, Is.EqualTo 100, "It saves the position its next delivery continues from.")
@@ -2377,7 +2214,7 @@ type StorageUsageAspireTests() =
                         | Error error ->
                             Assert.That(string error.Properties["IsRetryable"], Is.EqualTo("true").IgnoreCase, error.Error)
                             Assert.That(error.Error, Does.Contain "limit of files and child links")
-                        | Ok () -> Assert.Fail "The second pass answered Ok with two edges still to verify."
+                        | Ok() -> Assert.Fail "The second pass answered Ok with two edges still to verify."
 
                         Assert.That(afterSecond.IsSome, Is.True, "The reclaim reminder stays stored to finish verifying.")
                         Assert.That(savedPositionOf afterSecond, Is.EqualTo 200, "The second pass continued from 100 and saves 200.")
@@ -2402,7 +2239,7 @@ type StorageUsageAspireTests() =
                                 afterSecond.Value
 
                         match thirdAnswer with
-                        | Ok () -> ()
+                        | Ok() -> ()
                         | Error error -> Assert.Fail $"The third pass has two edges left to verify and answered: {error.Error}"
 
                         Assert.That(afterThird.IsNone, Is.True, "The finished reclaim's reminder is deleted.")

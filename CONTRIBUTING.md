@@ -24,7 +24,22 @@ F# is formatted with Fantomas, and `Validate` checks changed F# files in its `li
 `git diff --check`, and OpenAPI/SDK metadata checks). Format the files you touch from `./src`:
 
 ```powershell
-dotnet tool run fantomas <files>
+pwsh -NoProfile -File ../scripts/fantomas.ps1 Version
+pwsh -NoProfile -File ../scripts/fantomas.ps1 Check <files>
+pwsh -NoProfile -File ../scripts/fantomas.ps1 Format <files>
+```
+
+Install the .NET 10 runtime alongside the repo SDK for Fantomas. After a pin change, run `dotnet tool restore` once
+from the repo root. The script uses the restored local tool and `src/.editorconfig`. Pass individual paths relative
+to `src`. Check exits 99 for formatting differences and 1 for errors. Run `pwsh -NoProfile -File scripts/test-fantomas.ps1`
+from the repo root to test the formatter on a temporary file.
+
+Run tests with `scripts/dotnet-test.ps1`, which takes the same arguments as `dotnet test`. It chooses a temporary directory
+before `dotnet` starts, so a test run can't use your own `.grace` directory. Grace's CLI and server tests refuse to start from a
+plain `dotnet test`:
+
+```powershell
+pwsh ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj -c Release --no-build --filter "Name~Watch"
 ```
 
 Build in Release before running `--no-build` tests; coding, CLI, server, and project-boundary rules are enforced by the
@@ -38,11 +53,15 @@ access token, along with the commands that set `GRACE_SERVER_URI` and `GRACE_TOK
 locally" section walks through a first repository. `pwsh ./scripts/start-debugazure.ps1` runs against real Azure
 resources instead.
 
-Keep local secrets in .NET user-secrets for `Grace.Server`; keys use `__` for hierarchy:
+Keep local secrets in .NET user-secrets for `Grace.Server`. Keys use `:` for hierarchy, where environment variable names
+use `__`:
 
 ```powershell
-dotnet user-secrets set --project ./src/Grace.Server/Grace.Server.fsproj "grace__azurecosmosdb__connectionstring" "<value>"
+dotnet user-secrets set --project ./src/Grace.Server/Grace.Server.fsproj "grace:operations:sql:connectionstring" "<value>"
 ```
+
+`Grace.Server` reads some settings, including its Azure Storage and Service Bus connection strings, only from environment
+variables. See [User secrets](src/docs/ENVIRONMENT.md#user-secrets) for the list.
 
 Environment variables, run modes, and test toggles are listed in `src/docs/ENVIRONMENT.md`.
 
@@ -129,7 +148,7 @@ resolve the discrepancy before changing the promise.
 1. Start with the observable result through the real caller. Use an existing test if it catches the failure.
    For a gap, write the failing test before the fix. Derive the expected result from the contract or a known example.
 1. Make the smallest complete change that passes. Refactor while the checks stay green.
-1. Format, run focused checks and `git diff --check`, review your diff, and commit.
+1. Format, run focused checks and `git diff --check`, review your diff, and commit. The [draft PR exception](#draft-prs-for-early-ci) lets you defer focused local checks.
 
 ## Verification
 
@@ -191,6 +210,19 @@ When focused checks pass on the complete slice, push it and open or update a rea
 - Use `Closes #123` only for a PR into `main` that completes the issue.
 - Use `Part of #123` for partial work or a PR into an epic branch. Identify the checks this PR covers and leave
   the rest on the issue. A partial PR must work safely on its target branch.
+
+### Draft PRs for early CI
+
+After independent source review of the exact diff for a bounded change, you may push it and open or update a
+draft PR before focused local checks solely to run GitHub's existing `Validate` workflow. In the PR description,
+record the exact head SHA and list the checks you haven't run.
+
+The configured `Validate` jobs may run their usual hosted server and CLI tests and use temporary CI resources
+with their established cleanup. This exception doesn't authorize new workflows, additional provisioning,
+deployments, or live operations. If CI would exceed an active hold, keep the change local.
+
+For these CI-only drafts, every applicable check must pass on the exact head before you mark the PR ready
+for review or merge it.
 
 ## Review
 

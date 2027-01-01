@@ -3,7 +3,6 @@ namespace Grace.SDK
 open Grace.SDK.Common
 open Grace.Shared.Parameters.WorkItem
 open Grace.Types.WorkItem
-open System.Threading.Tasks
 
 /// SDK entry point for work-item lifecycle, summaries, links, and reviewer attachments.
 type WorkItem() =

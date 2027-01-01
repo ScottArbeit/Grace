@@ -43,7 +43,7 @@ class ReferenceApiDto(BaseModel):
     blake3_hash: Annotated[str, Field(strict=True)] = Field(description="Lowercase 64-character BLAKE3 version hash persisted on new version graph DTOs.", alias="Blake3Hash")
     reference_type: ReferenceType = Field(alias="ReferenceType")
     reference_text: StrictStr = Field(alias="ReferenceText")
-    links: List[StrictStr] = Field(alias="Links")
+    links: List[Dict[str, UUID]] = Field(alias="Links")
     created_at: datetime = Field(alias="CreatedAt")
     updated_at: Optional[datetime] = Field(default=None, alias="UpdatedAt")
     deleted_at: Optional[datetime] = Field(default=None, alias="DeletedAt")
@@ -109,6 +109,16 @@ class ReferenceApiDto(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if updated_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.updated_at is None and "updated_at" in self.model_fields_set:
+            _dict['UpdatedAt'] = None
+
+        # set to None if deleted_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.deleted_at is None and "deleted_at" in self.model_fields_set:
+            _dict['DeletedAt'] = None
+
         return _dict
 
     @classmethod

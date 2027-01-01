@@ -35,10 +35,24 @@ module ConnectTests =
     let private ensureGraceConfig root =
         let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
 
-        Directory.CreateDirectory(graceDirectory)
-        |> ignore
+        Directory.CreateDirectory(graceDirectory) |> ignore
 
         File.WriteAllText(Path.Combine(graceDirectory, Constants.GraceConfigFileName), "{}")
+
+    /// Checks the saved file row directly so the assertion does not depend on the CLI's cache lookup.
+    let private hasCachedFile (dbPath: string) (file: LocalFileVersion) =
+        let settings = SqliteConnectionStringBuilder(DataSource = dbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false)
+        use connection = new SqliteConnection(settings.ToString())
+        connection.Open()
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT 1 FROM object_cache_directory_files WHERE relative_path = $path AND sha256_hash = $hash LIMIT 1;"
+
+        command.Parameters.AddWithValue("$path", file.RelativePath) |> ignore
+
+        command.Parameters.AddWithValue("$hash", file.Sha256Hash) |> ignore
+
+        use reader = command.ExecuteReader()
+        reader.Read()
 
     /// Configures the CLI local-state paths for a fresh Connect producer-path test repository.
     let private configureForRoot root =
@@ -80,8 +94,8 @@ module ConnectTests =
                 if Directory.Exists(tempDir) then
                     try
                         Directory.Delete(tempDir, true)
-                    with
-                    | _ -> ()
+                    with _ ->
+                        ()
         }
 
     /// Returns a private-contract value or fails at the construction boundary.
@@ -186,24 +200,19 @@ module ConnectTests =
     /// Initializes and reads the production local-state sentinel from a repository that has no local database.
     let private readFreshConnectStatus (configuration: GraceConfiguration) =
         task {
-            File.Exists(configuration.GraceStatusFile)
-            |> should equal false
+            File.Exists(configuration.GraceStatusFile) |> should equal false
 
             let! status = Services.readGraceStatusFile ()
 
-            File.Exists(configuration.GraceStatusFile)
-            |> should equal true
+            File.Exists(configuration.GraceStatusFile) |> should equal true
 
             status.Index.Count |> should equal 0
 
-            status.RootDirectoryId
-            |> should equal DirectoryVersionId.Empty
+            status.RootDirectoryId |> should equal DirectoryVersionId.Empty
 
-            status.RootDirectorySha256Hash
-            |> should equal (Sha256Hash String.Empty)
+            status.RootDirectorySha256Hash |> should equal (Sha256Hash String.Empty)
 
-            status.RootDirectoryBlake3Hash
-            |> should equal (Blake3Hash String.Empty)
+            status.RootDirectoryBlake3Hash |> should equal (Blake3Hash String.Empty)
 
             return status
         }
@@ -214,11 +223,10 @@ module ConnectTests =
             let targetStatus, _, targetFile = oneFileStatus configuration path bytes
 
             let manifest =
-                WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                              targetFile.RelativePath,
-                                                                              targetFile.Sha256Hash,
-                                                                              targetFile.Blake3Hash
-                                                                          ) ]
+                WorkingDirectoryUpdateContracts.PreparedManifest.create
+                    [
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(targetFile.RelativePath, targetFile.Sha256Hash, targetFile.Blake3Hash)
+                    ]
                 |> required
 
             let! preparedResult = WorkingDirectoryUpdateContracts.PreparedContent.create manifest (new ByteReader(path, bytes)) CancellationToken.None
@@ -258,7 +266,6 @@ module ConnectTests =
                         prepared
                         initialCursor
                         true
-                        "connect-845"
                         CancellationToken.None
                         WorkingDirectoryUpdate.Connect.none
 
@@ -277,8 +284,7 @@ module ConnectTests =
                 WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches targetStatus persistedStatus
                 |> should equal true
 
-                persistedStatus.RootDirectoryId
-                |> should equal targetStatus.RootDirectoryId
+                persistedStatus.RootDirectoryId |> should equal targetStatus.RootDirectoryId
 
                 persistedStatus.RootDirectorySha256Hash
                 |> should equal targetStatus.RootDirectorySha256Hash
@@ -293,14 +299,13 @@ module ConnectTests =
                         Services.getLocalObjectCacheFileName targetFile.RelativePath targetFile.Sha256Hash targetFile.Blake3Hash
                     )
 
-                File.ReadAllBytes(objectPath)
-                |> should equal selectedBytes
+                File.ReadAllBytes(objectPath) |> should equal selectedBytes
 
                 let! objectMetadataCommitted = LocalStateDb.isDirectoryVersionInObjectCache configuration.GraceStatusFile targetStatus.RootDirectoryId
 
                 objectMetadataCommitted |> should equal true
 
-                let! fileMetadataCommitted = LocalStateDb.isFileVersionInObjectCache configuration.GraceStatusFile targetFile
+                let fileMetadataCommitted = hasCachedFile configuration.GraceStatusFile targetFile
 
                 fileMetadataCommitted |> should equal true
 
@@ -356,7 +361,6 @@ module ConnectTests =
                         prepared
                         initialCursor
                         false
-                        "connect-846"
                         CancellationToken.None
                         WorkingDirectoryUpdate.Connect.none
 
@@ -375,8 +379,7 @@ module ConnectTests =
                 WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches currentStatus persistedStatus
                 |> should equal true
 
-                persistedStatus.RootDirectoryId
-                |> should equal currentStatus.RootDirectoryId
+                persistedStatus.RootDirectoryId |> should equal currentStatus.RootDirectoryId
 
                 let! boundary = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
 
@@ -398,8 +401,7 @@ module ConnectTests =
                 let! currentStatus = readFreshConnectStatus configuration
                 let selectedDirectory = Path.Combine(configuration.RootDirectory, selectedPath)
 
-                Directory.CreateDirectory(selectedDirectory)
-                |> ignore
+                Directory.CreateDirectory(selectedDirectory) |> ignore
 
                 File.WriteAllBytes(Path.Combine(selectedDirectory, "keep.txt"), nestedBytes)
 
@@ -411,7 +413,6 @@ module ConnectTests =
                         prepared
                         "branch-event-v1:846-force"
                         true
-                        "connect-846-force"
                         CancellationToken.None
                         WorkingDirectoryUpdate.Connect.none
 
@@ -419,16 +420,14 @@ module ConnectTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | other -> Assert.Fail($"Expected Connect WDU Rejected, got {other}.")
 
-                Directory.Exists(selectedDirectory)
-                |> should equal true
+                Directory.Exists(selectedDirectory) |> should equal true
 
                 File.ReadAllBytes(Path.Combine(selectedDirectory, "keep.txt"))
                 |> should equal nestedBytes
 
                 let! persistedStatus = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
 
-                persistedStatus.RootDirectoryId
-                |> should equal currentStatus.RootDirectoryId
+                persistedStatus.RootDirectoryId |> should equal currentStatus.RootDirectoryId
             })
 
     /// A failure at the Connect commit boundary leaves status, object metadata, cursor, and completion uncommitted together.
@@ -451,16 +450,7 @@ module ConnectTests =
                     }
 
                 let! outcome =
-                    WorkingDirectoryUpdate.Connect.run
-                        target
-                        currentStatus
-                        targetStatus
-                        prepared
-                        initialCursor
-                        false
-                        "connect-847"
-                        CancellationToken.None
-                        failureInjection
+                    WorkingDirectoryUpdate.Connect.run target currentStatus targetStatus prepared initialCursor false CancellationToken.None failureInjection
 
                 match outcome with
                 | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete failure ->
@@ -476,8 +466,7 @@ module ConnectTests =
                 WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches currentStatus persistedStatus
                 |> should equal true
 
-                persistedStatus.RootDirectoryId
-                |> should equal currentStatus.RootDirectoryId
+                persistedStatus.RootDirectoryId |> should equal currentStatus.RootDirectoryId
 
                 let! boundary = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
 
@@ -487,7 +476,7 @@ module ConnectTests =
 
                 objectMetadataCommitted |> should equal false
 
-                let! fileMetadataCommitted = LocalStateDb.isFileVersionInObjectCache configuration.GraceStatusFile targetFile
+                let fileMetadataCommitted = hasCachedFile configuration.GraceStatusFile targetFile
 
                 fileMetadataCommitted |> should equal false
 
@@ -515,11 +504,10 @@ module ConnectTests =
                 let! currentStatus = readFreshConnectStatus configuration
 
                 let manifest =
-                    WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                                  targetFile.RelativePath,
-                                                                                  targetFile.Sha256Hash,
-                                                                                  targetFile.Blake3Hash
-                                                                              ) ]
+                    WorkingDirectoryUpdateContracts.PreparedManifest.create
+                        [
+                            WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(targetFile.RelativePath, targetFile.Sha256Hash, targetFile.Blake3Hash)
+                        ]
                     |> required
 
                 let target =
@@ -536,8 +524,7 @@ module ConnectTests =
                 let correlationId = "connect-1031-cache-composition"
                 let stagingDirectory = Path.Combine(Path.GetTempPath(), $"grace-cache-connect-composition-{Guid.NewGuid():N}")
 
-                Directory.CreateDirectory(stagingDirectory)
-                |> ignore
+                Directory.CreateDirectory(stagingDirectory) |> ignore
 
                 File.WriteAllText(Path.Combine(configuration.RootDirectory, selectedPath), "conflicting Direct-era bytes")
 
@@ -623,7 +610,6 @@ module ConnectTests =
                                                 preparedContent
                                                 cursor
                                                 force
-                                                correlationId
                                                 cancellationToken
                                                 WorkingDirectoryUpdate.Connect.none
 
@@ -643,7 +629,7 @@ module ConnectTests =
                             CancellationToken.None
 
                     match result with
-                    | Ok (WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                    | Ok(WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
                     | Ok outcome -> Assert.Fail($"Expected Cache composition Updated, got {outcome}.")
                     | Error error -> Assert.Fail($"Unexpected Cache composition failure: {error.Error}")
 
@@ -686,19 +672,17 @@ module ConnectTests =
                 let targetStatus, _, targetFile = oneFileStatus configuration selectedPath selectedBytes
 
                 let manifest =
-                    WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                                  targetFile.RelativePath,
-                                                                                  targetFile.Sha256Hash,
-                                                                                  targetFile.Blake3Hash
-                                                                              ) ]
+                    WorkingDirectoryUpdateContracts.PreparedManifest.create
+                        [
+                            WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(targetFile.RelativePath, targetFile.Sha256Hash, targetFile.Blake3Hash)
+                        ]
                     |> required
 
                 let cacheUri = Uri("http://localhost:5341/")
                 let correlationId = "connect-1031-invalid-cache-zip"
                 let stagingDirectory = Path.Combine(Path.GetTempPath(), $"grace-cache-connect-invalid-{Guid.NewGuid():N}")
 
-                Directory.CreateDirectory(stagingDirectory)
-                |> ignore
+                Directory.CreateDirectory(stagingDirectory) |> ignore
 
                 let mutable directLookupCount = 0
                 let mutable directOpenCount = 0
@@ -777,9 +761,7 @@ module ConnectTests =
 
                     match result with
                     | Ok outcome -> Assert.Fail($"Expected invalid Cache ZIP rejection, got {outcome}.")
-                    | Error error ->
-                        error.Error
-                        |> should contain "Connect zip staging failed"
+                    | Error error -> error.Error |> should contain "Connect zip staging failed"
 
                     directLookupCount |> should equal 0
                     directOpenCount |> should equal 0
@@ -792,21 +774,6 @@ module ConnectTests =
                     if Directory.Exists(stagingDirectory) then
                         Directory.Delete(stagingDirectory, recursive = true)
             })
-
-    /// A no-download Connect never enters the retrieval path that can persist a remote boundary.
-    [<Test>]
-    let ``connect no download does not invoke materialization`` () =
-        task {
-            let mutable invoked = false
-
-            let! result =
-                Connect.retrieveWhenRequested false (fun () ->
-                    invoked <- true
-                    Task.FromResult 0)
-
-            Assert.That(result, Is.EqualTo(None))
-            Assert.That(invoked, Is.False)
-        }
 
     /// Sets ansi console output needed by the test scenario.
     let private setAnsiConsoleOutput (writer: TextWriter) =
@@ -829,7 +796,7 @@ module ConnectTests =
             setAnsiConsoleOutput originalOut
 
     /// Runs with captured output for test scenarios.
-    let private runWithCapturedOutput (args: string array) = captureOutput (fun () -> GraceCommand.main args)
+    let private runWithCapturedOutput (args: string array) = captureOutput (fun () -> TestUserDirectory.runMain args)
 
     /// Runs the supplied action in a new directory below the parent, then restores the working directory and deletes it.
     /// Refuses to start when Connect would find a configuration in a parent directory, which could belong to a user's workspace.
@@ -853,13 +820,13 @@ module ConnectTests =
                 for root in Array.append [| tempDir |] (Directory.GetDirectories tempDir) do
                     try
                         File.Delete(WorkingDirectoryUpdateCoordination.Lease.connectPath root)
-                    with
-                    | :? DirectoryNotFoundException -> ()
+                    with :? DirectoryNotFoundException ->
+                        ()
 
                 try
                     Directory.Delete(tempDir, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
 
     /// Runs the supplied action with temp dir applied.
     let private withTempDir (action: string -> unit) = withTempDirUnder (Path.GetTempPath()) action
@@ -896,10 +863,7 @@ module ConnectTests =
         }
 
         /// Counts the requests already received for one API route.
-        member this.Count route =
-            this.Requests
-            |> Seq.filter (fun request -> request = route)
-            |> Seq.length
+        member this.Count route = this.Requests |> Seq.filter (fun request -> request = route) |> Seq.length
 
     /// Serves one Repository with the named files from loopback, so Connect runs its real SDK calls, downloads and working-directory update offline.
     /// `refuse` receives each route with its request count, including this request, and can return a failure for it.
@@ -1009,19 +973,19 @@ module ConnectTests =
                         /// Answers the Azure Blob client's ranged reads.
                         let blob (content: byte array) =
                             response.ContentType <- "application/octet-stream"
-                            response.Headers[ "ETag" ] <- "\"loopback\""
-                            response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
-                            response.Headers[ "x-ms-blob-type" ] <- "BlockBlob"
+                            response.Headers["ETag"] <- "\"loopback\""
+                            response.Headers["Last-Modified"] <- "Tue, 01 Jan 2030 00:00:00 GMT"
+                            response.Headers["x-ms-blob-type"] <- "BlockBlob"
 
                             if request.HttpMethod = "GET" then
                                 response.StatusCode <- 206
-                                response.Headers[ "Content-Range" ] <- $"bytes 0-{content.Length - 1}/{content.Length}"
+                                response.Headers["Content-Range"] <- $"bytes 0-{content.Length - 1}/{content.Length}"
 
                             content
 
                         let body =
                             match refuse route (connectServer.Count route) with
-                            | Some (status, error) ->
+                            | Some(status, error) ->
                                 response.StatusCode <- int status
                                 Encoding.UTF8.GetBytes(serialize error)
                             | None ->
@@ -1032,7 +996,10 @@ module ConnectTests =
                                 | "/branch/get" -> envelope { BranchDto.Default with BranchId = view.Boundary.BranchId; BranchName = view.BranchName }
                                 | "/branch/getconnect" -> envelope view
                                 | "/directory/getdirectoryversionsrecursive" ->
-                                    envelope [| { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = rootVersion } |]
+                                    envelope
+                                        [|
+                                            { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = rootVersion }
+                                        |]
                                 | "/directory/getzipfile" -> envelope (Uri(uri + "/download/zip"))
                                 | "/storage/getdownloaduri" ->
                                     response.ContentType <- "text/plain"
@@ -1047,8 +1014,8 @@ module ConnectTests =
 
                         if request.HttpMethod <> "HEAD" then
                             do! response.OutputStream.WriteAsync(body, 0, body.Length)
-                with
-                | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                with :? OperationCanceledException when stop.IsCancellationRequested ->
+                    ()
             }
 
         let savedToken = Environment.GetEnvironmentVariable("GRACE_TOKEN")
@@ -1100,44 +1067,32 @@ module ConnectTests =
         captureOutput (fun () ->
             let parsed = GraceCommand.fullRootCommand.Value.Parse arguments
 
-            Connect
-                .Connect()
-                .InvokeAsync(parsed, cancellationToken)
-                .GetAwaiter()
-                .GetResult())
+            Connect.Connect().InvokeAsync(parsed, cancellationToken).GetAwaiter().GetResult())
 
     /// Connect uses a configuration found in any parent directory, so a test must stop before it can reach a user's workspace.
     [<Test>]
     let ``test directory below a configured directory is refused before Connect runs`` () =
         withTempDir (fun ancestor ->
-            withConnectServer
-                false
-                (fun _ _ -> None)
-                (fun server ->
-                    writeEarlierConfiguration ancestor |> ignore
-                    let before = directorySnapshot ancestor
+            withConnectServer false (fun _ _ -> None) (fun server ->
+                writeEarlierConfiguration ancestor |> ignore
+                let before = directorySnapshot ancestor
 
-                    let refusal =
-                        try
-                            withTempDirUnder ancestor (fun _ ->
-                                Array.append
-                                    (connectArguments server)
-                                    [|
-                                        "--retrieve-default-branch"
-                                        "false"
-                                    |]
-                                |> runWithCapturedOutput
-                                |> ignore)
+                let refusal =
+                    try
+                        withTempDirUnder ancestor (fun _ ->
+                            Array.append (connectArguments server) [| "--retrieve-default-branch"; "false" |]
+                            |> runWithCapturedOutput
+                            |> ignore)
 
-                            None
-                        with
-                        | :? InvalidOperationException as ex -> Some ex.Message
+                        None
+                    with :? InvalidOperationException as ex ->
+                        Some ex.Message
 
-                    Assert.Multiple (fun () ->
-                        Assert.That(directorySnapshot ancestor, Is.EqualTo before, "The test changed the configured parent directory.")
-                        Assert.That(server.Requests, Is.Empty, "Connect ran below a configured parent directory.")
-                        Assert.That(refusal |> Option.defaultValue "", Does.Contain "parent directory")
-                        Assert.That(Environment.CurrentDirectory, Is.EqualTo ancestor))))
+                Assert.Multiple(fun () ->
+                    Assert.That(directorySnapshot ancestor, Is.EqualTo before, "The test changed the configured parent directory.")
+                    Assert.That(server.Requests, Is.Empty, "Connect ran below a configured parent directory.")
+                    Assert.That(refusal |> Option.defaultValue "", Does.Contain "parent directory")
+                    Assert.That(Environment.CurrentDirectory, Is.EqualTo ancestor))))
 
     /// A failure before selection writes nothing, with or without an earlier configuration, and the same command then succeeds.
     [<TestCase("sign-in", true, false)>]
@@ -1163,13 +1118,11 @@ module ConnectTests =
                     None
 
             withConnectServer false refuse (fun server ->
-                if configured then writeEarlierConfiguration root |> ignore
+                if configured then
+                    writeEarlierConfiguration root |> ignore
 
                 let connect () =
-                    [|
-                        "--retrieve-default-branch"
-                        string retrieve
-                    |]
+                    [| "--retrieve-default-branch"; string retrieve |]
                     |> Array.append (connectArguments server)
                     |> runWithCapturedOutput
 
@@ -1207,23 +1160,23 @@ module ConnectTests =
             use cancellation = new CancellationTokenSource()
 
             let cancelDuringBranchLookup route _ =
-                if route = "/branch/get" then cancellation.Cancel()
+                if route = "/branch/get" then
+                    cancellation.Cancel()
+
                 None
 
             withConnectServer false cancelDuringBranchLookup (fun server ->
-                if configured then writeEarlierConfiguration root |> ignore
+                if configured then
+                    writeEarlierConfiguration root |> ignore
 
                 let arguments =
-                    [|
-                        "--retrieve-default-branch"
-                        string retrieve
-                    |]
+                    [| "--retrieve-default-branch"; string retrieve |]
                     |> Array.append (connectArguments server)
 
                 let before = directorySnapshot root
                 let cancelled, output = connectWithToken arguments cancellation.Token
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(cancellation.IsCancellationRequested, Is.True)
                     Assert.That(server.Requests |> Seq.last, Is.EqualTo "/branch/get")
                     Assert.That(cancelled, Is.Not.Zero, $"Cancelled Connect reported success. {output}")
@@ -1246,52 +1199,128 @@ module ConnectTests =
             let filtered = (workflow = "filtered")
             let retrieve = (workflow <> "configuration only")
 
-            withConnectServer
-                filtered
-                (fun _ _ -> None)
-                (fun server ->
-                    let expected = if configured then writeEarlierConfiguration root else GraceConfiguration()
-                    Environment.SetEnvironmentVariable("GRACE_SERVER_URI", null)
+            withConnectServer filtered (fun _ _ -> None) (fun server ->
+                let expected = if configured then writeEarlierConfiguration root else GraceConfiguration()
+                Environment.SetEnvironmentVariable("GRACE_SERVER_URI", null)
 
-                    let exitCode, output =
-                        [|
-                            "--retrieve-default-branch"
-                            string retrieve
-                        |]
-                        |> Array.append (connectArguments server)
-                        |> runWithCapturedOutput
+                let exitCode, output =
+                    [| "--retrieve-default-branch"; string retrieve |]
+                    |> Array.append (connectArguments server)
+                    |> runWithCapturedOutput
 
-                    Assert.That(exitCode, Is.Zero, output)
+                Assert.That(exitCode, Is.Zero, output)
 
-                    expected.OwnerId <- server.Owner.OwnerId
-                    expected.OrganizationId <- server.Organization.OrganizationId
+                expected.OwnerId <- server.Owner.OwnerId
+                expected.OrganizationId <- server.Organization.OrganizationId
 
-                    // A filtered Connect does not read the Owner or Organization, so it saves their IDs without names.
-                    expected.OwnerName <- if filtered then null else server.Owner.OwnerName
-                    expected.OrganizationName <- if filtered then null else server.Organization.OrganizationName
+                // A filtered Connect does not read the Owner or Organization, so it saves their IDs without names.
+                expected.OwnerName <- if filtered then null else server.Owner.OwnerName
+                expected.OrganizationName <- if filtered then null else server.Organization.OrganizationName
 
-                    expected.RepositoryId <- server.Repository.RepositoryId
-                    expected.RepositoryName <- server.Repository.RepositoryName
-                    expected.BranchId <- server.View.Boundary.BranchId
-                    expected.BranchName <- server.View.BranchName
-                    expected.DefaultBranchName <- server.Repository.DefaultBranchName
-                    expected.ObjectStorageProvider <- server.Repository.ObjectStorageProvider
-                    expected.FilteredReferenceId <- if filtered then server.View.ReferenceId else Guid.Empty
-                    expected.ServerUri <- server.Uri
-                    expected.RootDirectory <- root
-                    expected.GraceDirectory <- Path.Combine(root, Constants.GraceConfigDirectory)
-                    expected.ConfigurationDirectory <- expected.GraceDirectory
-                    expected.ObjectDirectory <- Path.Combine(expected.GraceDirectory, Constants.GraceObjectsDirectory)
-                    expected.DirectoryVersionCache <- Path.Combine(expected.GraceDirectory, Constants.GraceDirectoryVersionCacheName)
-                    expected.GraceStatusFile <- Path.Combine(expected.GraceDirectory, Constants.GraceLocalStateDbFileName)
-                    expected.GraceObjectCacheFile <- expected.GraceStatusFile
+                expected.RepositoryId <- server.Repository.RepositoryId
+                expected.RepositoryName <- server.Repository.RepositoryName
+                expected.BranchId <- server.View.Boundary.BranchId
+                expected.BranchName <- server.View.BranchName
+                expected.DefaultBranchName <- server.Repository.DefaultBranchName
+                expected.ObjectStorageProvider <- server.Repository.ObjectStorageProvider
+                expected.FilteredReferenceId <- if filtered then server.View.ReferenceId else Guid.Empty
+                expected.ServerUri <- server.Uri
+                expected.RootDirectory <- root
+                expected.GraceDirectory <- Path.Combine(root, Constants.GraceConfigDirectory)
+                expected.ConfigurationDirectory <- expected.GraceDirectory
+                expected.ObjectDirectory <- Path.Combine(expected.GraceDirectory, Constants.GraceObjectsDirectory)
+                expected.DirectoryVersionCache <- Path.Combine(expected.GraceDirectory, Constants.GraceDirectoryVersionCacheName)
+                expected.GraceStatusFile <- Path.Combine(expected.GraceDirectory, Constants.GraceLocalStateDbFileName)
+                expected.GraceObjectCacheFile <- expected.GraceStatusFile
 
-                    Assert.That(File.ReadAllText(getGraceConfigPath root), Is.EqualTo(serialize expected))
+                let savedText = File.ReadAllText(getGraceConfigPath root)
 
-                    for file in server.View.Files do
-                        let path = Path.Combine(root, file.RelativePath)
-                        Assert.That(File.Exists path, Is.EqualTo retrieve)
-                        if retrieve then Assert.That(File.ReadAllBytes path, Is.EqualTo server.Bytes)))
+                let savedVersion = (deserialize<GraceConfiguration> savedText).ConfigurationVersionId
+
+                // Every save creates a new ConfigurationVersionId, so only its change can be predicted.
+                Assert.That(savedVersion, Is.Not.EqualTo Guid.Empty)
+                Assert.That(savedVersion, Is.Not.EqualTo expected.ConfigurationVersionId)
+                expected.ConfigurationVersionId <- savedVersion
+
+                Assert.That(savedText, Is.EqualTo(serialize expected))
+
+                for file in server.View.Files do
+                    let path = Path.Combine(root, file.RelativePath)
+                    Assert.That(File.Exists path, Is.EqualTo retrieve)
+
+                    if retrieve then
+                        Assert.That(File.ReadAllBytes path, Is.EqualTo server.Bytes)))
+
+    /// After Connect, a scan doesn't open the file Connect wrote, and still finds an edit made later that keeps the size. The test sets the write
+    /// times itself, because a time that falls on a 10 ms step makes the scan hash the file.
+    [<Test>]
+    let ``scan after Connect reads no unchanged file and finds a later edit`` () =
+        withConfiguredTempDir (fun configuration ->
+            task {
+                let path = Path.Combine(configuration.RootDirectory, "selected.txt")
+                let selected = Encoding.UTF8.GetBytes "selected"
+
+                let writtenAt = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc).AddTicks 1_234_567L
+
+                let! status, _, target, prepared = createConnectInput configuration "selected.txt" selected
+                let! previous = readFreshConnectStatus configuration
+
+                let setWriteTime point =
+                    if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                        File.SetLastWriteTimeUtc(path, writtenAt)
+
+                let! outcome =
+                    WorkingDirectoryUpdate.Connect.run
+                        target
+                        previous
+                        status
+                        prepared
+                        "branch-event-v1:1201"
+                        false
+                        CancellationToken.None
+                        { WorkingDirectoryUpdate.Connect.none with ThrowAt = setWriteTime }
+
+                match outcome with
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | other -> Assert.Fail $"Connect returned {other}."
+
+                let scan () =
+                    task {
+                        let! saved = Services.readGraceStatusFile ()
+
+                        let scanInput: Services.WorkingTreeScanInput =
+                            {
+                                RootDirectory = configuration.RootDirectory
+                                GraceDirectory = configuration.GraceDirectory
+                                GraceStatusFile = configuration.GraceStatusFile
+                                DirectoryIgnoreEntries = Array.empty
+                                FileIgnoreEntries = Array.empty
+                                Libraries = Array.empty
+                            }
+
+                        match! Services.scanWorkingTreeForDifferencesReadOnly scanInput saved with
+                        | Ok differences ->
+                            return
+                                differences
+                                |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+                                |> Seq.toArray
+                        | Error error -> return failwith $"The scan read a file: {error}"
+                    }
+
+                let locked = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+                try
+                    let! whileLocked = scan ()
+                    Assert.That(whileLocked, Is.Empty)
+                finally
+                    locked.Dispose()
+
+                File.WriteAllBytes(path, Array.rev selected)
+                File.SetLastWriteTimeUtc(path, writtenAt.AddSeconds 3.)
+                let! afterEdit = scan ()
+
+                Assert.That(afterEdit, Is.EqualTo<_ array>([| DifferenceType.Change, RelativePath "selected.txt" |]))
+            })
 
     /// A filtered Connect that fails before its second selection check writes nothing, and the same command then succeeds.
     /// An untracked file that blocks the update is found after that check, so only the user's file is compared.
@@ -1320,20 +1349,19 @@ module ConnectTests =
                 | _ -> None
 
             withConnectServer true refuse (fun server ->
-                if configured then writeEarlierConfiguration root |> ignore
+                if configured then
+                    writeEarlierConfiguration root |> ignore
 
                 let arguments =
-                    [|
-                        "--reference-id"
-                        string server.View.ReferenceId
-                    |]
+                    [| "--reference-id"; string server.View.ReferenceId |]
                     |> Array.append (connectArguments server)
 
                 let connect () = runWithCapturedOutput arguments
                 let conflictPath = Path.Combine(root, "two.bin")
                 let localBytes = Encoding.UTF8.GetBytes "untracked local work"
 
-                if conflict then File.WriteAllBytes(conflictPath, localBytes)
+                if conflict then
+                    File.WriteAllBytes(conflictPath, localBytes)
 
                 let before = directorySnapshot root
 
@@ -1393,7 +1421,7 @@ module ConnectTests =
             )
 
         for name in [ "TEMP"; "TMP"; "TMPDIR" ] do
-            startInfo.Environment[ name ] <- temporary
+            startInfo.Environment[name] <- temporary
 
         startInfo.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "grace.dll"))
         arguments |> Array.iter startInfo.ArgumentList.Add
@@ -1422,21 +1450,18 @@ module ConnectTests =
         child.BeginErrorReadLine()
         let deadline = DateTime.UtcNow.AddSeconds 60.0
 
-        while writtenFiles () < 3
-              && not child.HasExited
-              && DateTime.UtcNow < deadline do
+        while writtenFiles () < 3 && not child.HasExited && DateTime.UtcNow < deadline do
             Thread.Sleep 1
 
         child.Kill()
-        child.WaitForExit()
+        Assert.That(child.WaitForExit(10000), Is.True, "The interrupted Connect process did not exit.")
+        TestUserDirectory.requireRedirect ()
         Assert.That(writtenFiles (), Is.InRange(3, fileCount - 1), "Connect was not killed between its first and last file.")
 
     /// Lists the user's files and the saved configuration. Reading local state can touch SQLite's own files.
     let private preservedFiles root =
         directorySnapshot root
-        |> Array.filter (fun entry ->
-            not (entry.StartsWith ".grace")
-            || entry.Contains "graceconfig.json")
+        |> Array.filter (fun entry -> not (entry.StartsWith ".grace") || entry.Contains "graceconfig.json")
 
     /// Kill the real CLI after filtered Connect has written some of its files. Every later command that depends on a finished
     /// directory must name the incomplete one, change nothing in it, and send the user to a new directory, where Connect works.
@@ -1445,90 +1470,84 @@ module ConnectTests =
         withTempDir (fun parent ->
             let fileNames = Array.init 120 (fun index -> $"file-{index:D3}.bin")
 
-            withConnectServerFor
-                fileNames
-                true
-                (fun _ _ -> None)
-                (fun server ->
-                    let interrupted = Path.Combine(parent, "interrupted")
-                    let temporary = Path.Combine(parent, "temporary")
-                    Directory.CreateDirectory interrupted |> ignore
+            withConnectServerFor fileNames true (fun _ _ -> None) (fun server ->
+                let interrupted = Path.Combine(parent, "interrupted")
+                let temporary = Path.Combine(parent, "temporary")
+                Directory.CreateDirectory interrupted |> ignore
 
-                    let connect =
-                        [|
-                            "--reference-id"
-                            string server.View.ReferenceId
-                        |]
-                        |> Array.append (connectArguments server)
+                let connect =
+                    [| "--reference-id"; string server.View.ReferenceId |]
+                    |> Array.append (connectArguments server)
 
-                    let writtenFiles () = Directory.GetFiles(interrupted, "*.bin")
+                let writtenFiles () = Directory.GetFiles(interrupted, "*.bin")
 
-                    killWhileWriting interrupted temporary connect fileNames.Length
-                    let written = writtenFiles ()
-                    File.WriteAllText(written[0], "local edit")
-                    File.WriteAllText(Path.Combine(interrupted, "notes.txt"), "untracked local work")
+                killWhileWriting interrupted temporary connect fileNames.Length
+                let written = writtenFiles ()
+                File.WriteAllText(written[0], "local edit")
+                File.WriteAllText(Path.Combine(interrupted, "notes.txt"), "untracked local work")
 
-                    let preserved () = preservedFiles interrupted
-                    let before = preserved ()
-                    let requests = server.Requests.Count
+                let preserved () = preservedFiles interrupted
+                let before = preserved ()
+                let requests = server.Requests.Count
 
-                    Assert.Multiple (fun () ->
-                        for arguments in
-                            [
-                                connect
-                                Array.append connect [| "--force" |]
-                                [| "--output"; "Json"; "status" |]
-                                [| "status" |]
-                                [|
-                                    "--output"
-                                    "Json"
-                                    "branch"
-                                    "save"
-                                |]
-                                [|
-                                    "--output"
-                                    "Json"
-                                    "doctor"
-                                    "--repair-local-state"
-                                |]
-                            ] do
-                            let command = String.Join(' ', arguments)
-                            let exitCode, output = runGrace interrupted temporary arguments
-                            Assert.That(exitCode, Is.Not.Zero, $"{command}: {output}")
-                            // The console wraps long lines, so compare the words without their line breaks.
-                            let words = String.Join(' ', output.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries))
-                            Assert.That(words, Does.Contain "Connect did not finish", command)
-                            Assert.That(words, Does.Contain "interrupted", command)
-                            Assert.That(words, Does.Contain "Connect in a new directory", command)
+                Assert.Multiple(fun () ->
+                    for arguments in
+                        [
+                            connect
+                            Array.append connect [| "--force" |]
+                            [| "--output"; "Json"; "config"; "write"; "--overwrite" |]
+                            [| "--output"; "Json"; "status" |]
+                            [| "status" |]
+                            [| "--output"; "Json"; "branch"; "save" |]
+                            [| "--output"; "Json"; "doctor"; "--repair-local-state" |]
+                        ] do
+                        let command = String.Join(' ', arguments)
+                        let exitCode, output = runGrace interrupted temporary arguments
+                        Assert.That(exitCode, Is.Not.Zero, $"{command}: {output}")
+                        // The console wraps long lines, so compare the words without their line breaks.
+                        let words = String.Join(' ', output.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries))
+                        Assert.That(words, Does.Contain "Connect did not finish", command)
+                        Assert.That(words, Does.Contain "interrupted", command)
+                        Assert.That(words, Does.Contain "Connect in a new directory", command)
 
-                        Assert.That(preserved (), Is.EqualTo before, "A command changed the interrupted directory.")
-                        Assert.That(server.Requests.Count, Is.EqualTo requests, "A command contacted the server from the interrupted directory."))
+                    // Naming the directory from outside it must give the same refusal as running inside it.
+                    let exitCode, output =
+                        runGrace
+                            parent
+                            temporary
+                            [|
+                                "--output"
+                                "Json"
+                                "config"
+                                "write"
+                                "--overwrite"
+                                "--directory"
+                                interrupted
+                            |]
 
-                    let replacement = Path.Combine(parent, "replacement")
-                    Directory.CreateDirectory replacement |> ignore
-                    let connected, output = runGrace replacement temporary connect
-                    Assert.That(connected, Is.Zero, output)
+                    Assert.That(exitCode, Is.Not.Zero, output)
+                    Assert.That(output, Does.Contain "Connect did not finish")
+                    Assert.That(preserved (), Is.EqualTo before, "A command changed the interrupted directory.")
+                    Assert.That(server.Requests.Count, Is.EqualTo requests, "A command contacted the server from the interrupted directory."))
 
-                    for name in fileNames do
-                        Assert.That(File.ReadAllBytes(Path.Combine(replacement, name)), Is.EqualTo server.Bytes)
+                let replacement = Path.Combine(parent, "replacement")
+                Directory.CreateDirectory replacement |> ignore
+                let connected, output = runGrace replacement temporary connect
+                Assert.That(connected, Is.Zero, output)
 
-                    let inspected, status = runGrace replacement temporary [| "--output"; "Json"; "status" |]
-                    Assert.That(inspected, Is.Zero, status)
-                    Assert.That(status, Does.Contain "No differences")
-                    Assert.That(preserved (), Is.EqualTo before, "Connecting the new directory changed the interrupted one.")))
+                for name in fileNames do
+                    Assert.That(File.ReadAllBytes(Path.Combine(replacement, name)), Is.EqualTo server.Bytes)
+
+                let inspected, status = runGrace replacement temporary [| "--output"; "Json"; "status" |]
+                Assert.That(inspected, Is.Zero, status)
+                Assert.That(status, Does.Contain "No differences")
+                Assert.That(preserved (), Is.EqualTo before, "Connecting the new directory changed the interrupted one.")))
 
     /// Builds the Connect arguments for the second of two overlapping commands, and names a request it makes after its startup check
     /// and before it can change the directory.
     let private secondConnect kind server =
         match kind with
-        | "configuration only" ->
-            Array.append
-                (connectArguments server)
-                [|
-                    "--retrieve-default-branch"
-                    "false"
-                |],
-            "/branch/get"
+        | "configuration only" -> Array.append (connectArguments server) [| "--retrieve-default-branch"; "false" |], "/branch/get"
         | "forced" -> Array.append (connectArguments server) [| "--force" |], "/branch/get"
         | "filtered" -> Array.append (connectArguments server) [| "--force" |], "/storage/getdownloaduri"
         | other -> invalidOp other
@@ -1571,46 +1590,44 @@ module ConnectTests =
 
                 None
 
-            withConnectServerFor
-                fileNames
-                true
-                (fun _ _ -> None)
-                (fun first ->
-                    withConnectServer (kind = "filtered") pause (fun second ->
-                        Environment.SetEnvironmentVariable("GRACE_SERVER_URI", null)
-                        let root = Path.Combine(parent, "shared")
-                        let temporary = Path.Combine(parent, "temporary")
-                        Directory.CreateDirectory root |> ignore
-                        let secondDirectory, secondTemporary = secondProcess place parent root
-                        let arguments, route = secondConnect kind second
-                        pauseAt <- route
-                        use overlapping = startGrace secondDirectory secondTemporary arguments
-                        let output = overlapping.StandardOutput.ReadToEndAsync()
-                        let error = overlapping.StandardError.ReadToEndAsync()
+            withConnectServerFor fileNames true (fun _ _ -> None) (fun first ->
+                withConnectServer (kind = "filtered") pause (fun second ->
+                    Environment.SetEnvironmentVariable("GRACE_SERVER_URI", null)
+                    let root = Path.Combine(parent, "shared")
+                    let temporary = Path.Combine(parent, "temporary")
+                    Directory.CreateDirectory root |> ignore
+                    let secondDirectory, secondTemporary = secondProcess place parent root
+                    let arguments, route = secondConnect kind second
+                    pauseAt <- route
+                    use overlapping = startGrace secondDirectory secondTemporary arguments
+                    let output = overlapping.StandardOutput.ReadToEndAsync()
+                    let error = overlapping.StandardError.ReadToEndAsync()
 
-                        try
-                            Assert.That(reached.Wait(TimeSpan.FromSeconds 60.0), Is.True, "The second Connect did not reach its pause.")
-                            killWhileWriting root temporary (connectArguments first) fileNames.Length
-                            File.WriteAllText(Path.Combine(root, fileNames[0]), "local edit")
-                            File.WriteAllText(Path.Combine(root, "notes.txt"), "untracked local work")
-                            let before = preservedFiles root
-                            resume.Set()
-                            Assert.That(overlapping.WaitForExit 60000, Is.True, "The second Connect did not exit.")
+                    try
+                        Assert.That(reached.Wait(TimeSpan.FromSeconds 60.0), Is.True, "The second Connect did not reach its pause.")
+                        killWhileWriting root temporary (connectArguments first) fileNames.Length
+                        File.WriteAllText(Path.Combine(root, fileNames[0]), "local edit")
+                        File.WriteAllText(Path.Combine(root, "notes.txt"), "untracked local work")
+                        let before = preservedFiles root
+                        resume.Set()
+                        Assert.That(overlapping.WaitForExit 60000, Is.True, "The second Connect did not exit.")
 
-                            Assert.Multiple (fun () ->
-                                Assert.That(overlapping.ExitCode, Is.Not.Zero, output.Result)
+                        Assert.Multiple(fun () ->
+                            Assert.That(overlapping.ExitCode, Is.Not.Zero, output.Result)
 
-                                // The interrupted Connect's marker is in its own temporary directory, so only a command using that one can name it.
-                                let refusal = if place = "same temp" then "Connect did not finish" else "read-only"
-                                Assert.That(output.Result + error.Result, Does.Contain refusal)
-                                Assert.That(preservedFiles root, Is.EqualTo before, "The second Connect changed the interrupted directory."))
+                            // The interrupted Connect's marker is in its own temporary directory, so only a command using that one can name it.
+                            let refusal = if place = "same temp" then "Connect did not finish" else "read-only"
+                            Assert.That(output.Result + error.Result, Does.Contain refusal)
+                            Assert.That(preservedFiles root, Is.EqualTo before, "The second Connect changed the interrupted directory."))
 
-                            let inspected, status = runGrace root temporary [| "--output"; "Json"; "status" |]
-                            Assert.That(inspected, Is.Not.Zero, status)
-                            Assert.That(status, Does.Contain "Connect did not finish")
-                        finally
-                            resume.Set()
-                            if not overlapping.HasExited then overlapping.Kill())))
+                        let inspected, status = runGrace root temporary [| "--output"; "Json"; "status" |]
+                        Assert.That(inspected, Is.Not.Zero, status)
+                        Assert.That(status, Does.Contain "Connect did not finish")
+                    finally
+                        resume.Set()
+
+                        if not overlapping.HasExited then
+                            overlapping.Kill())))
 
     /// A second real Connect waits while a filtered Connect is working in the directory, then leaves the finished directory alone.
     [<TestCase("configuration only", "same temp")>]
@@ -1633,8 +1650,7 @@ module ConnectTests =
                 if route = "/branch/getconnect" && count = 2 then
                     firstReached.Set()
 
-                    resumeFirst.Wait(TimeSpan.FromSeconds 120.0)
-                    |> ignore
+                    resumeFirst.Wait(TimeSpan.FromSeconds 120.0) |> ignore
 
                 None
 
@@ -1668,7 +1684,7 @@ module ConnectTests =
                         resume.Set()
                         let exitedEarly = overlapping.WaitForExit 3000
 
-                        Assert.Multiple (fun () ->
+                        Assert.Multiple(fun () ->
                             Assert.That(exitedEarly, Is.False, "The second Connect did not wait.")
                             Assert.That(directorySnapshot root, Is.EqualTo before, "The second Connect changed the directory without waiting."))
 
@@ -1698,36 +1714,34 @@ module ConnectTests =
                         resumeFirst.Set()
 
                         for child in [ overlapping; filtered ] do
-                            if not child.HasExited then child.Kill())))
+                            if not child.HasExited then
+                                child.Kill())))
 
     /// Losing the local database does not show that a finished Connect was interrupted, on the first command or on later ones.
     [<Test>]
     let ``finished filtered Connect is not called incomplete after its local database is lost`` () =
         withTempDir (fun parent ->
-            withConnectServer
-                true
-                (fun _ _ -> None)
-                (fun server ->
-                    let root = Path.Combine(parent, "finished")
-                    let temporary = Path.Combine(parent, "temporary")
-                    Directory.CreateDirectory root |> ignore
-                    let connected, output = runGrace root temporary (connectArguments server)
-                    Assert.That(connected, Is.Zero, output)
+            withConnectServer true (fun _ _ -> None) (fun server ->
+                let root = Path.Combine(parent, "finished")
+                let temporary = Path.Combine(parent, "temporary")
+                Directory.CreateDirectory root |> ignore
+                let connected, output = runGrace root temporary (connectArguments server)
+                Assert.That(connected, Is.Zero, output)
 
-                    for path in Directory.GetFiles(Path.Combine(root, ".grace"), Constants.GraceLocalStateDbFileName + "*") do
-                        File.Delete path
+                for path in Directory.GetFiles(Path.Combine(root, ".grace"), Constants.GraceLocalStateDbFileName + "*") do
+                    File.Delete path
 
-                    let before = preservedFiles root
+                let before = preservedFiles root
 
-                    for attempt in 1..2 do
-                        let inspected, status = runGrace root temporary [| "--output"; "Json"; "status" |]
-                        Assert.That(inspected, Is.Zero, $"Attempt {attempt}: {status}")
-                        let refused, reason = runGrace root temporary (connectArguments server)
-                        Assert.That(refused, Is.Not.Zero, reason)
-                        Assert.That(reason, Does.Contain "read-only")
-                        Assert.That(status + reason, Does.Not.Contain "did not finish")
+                for attempt in 1..2 do
+                    let inspected, status = runGrace root temporary [| "--output"; "Json"; "status" |]
+                    Assert.That(inspected, Is.Zero, $"Attempt {attempt}: {status}")
+                    let refused, reason = runGrace root temporary (connectArguments server)
+                    Assert.That(refused, Is.Not.Zero, reason)
+                    Assert.That(reason, Does.Contain "read-only")
+                    Assert.That(status + reason, Does.Not.Contain "did not finish")
 
-                    Assert.That(preservedFiles root, Is.EqualTo before)))
+                Assert.That(preservedFiles root, Is.EqualTo before)))
 
     /// Stop filtered Connect at each step in a directory that an earlier Connect had finished. The earlier Connect's saved
     /// completion must not make the interrupted one look finished, and a Connect that saved its own completion is finished.
@@ -1745,16 +1759,7 @@ module ConnectTests =
                         let! previous = Services.readGraceStatusFile ()
 
                         return!
-                            WorkingDirectoryUpdate.Connect.run
-                                target
-                                previous
-                                status
-                                prepared
-                                "branch-event-v1:1201"
-                                false
-                                "interrupted"
-                                CancellationToken.None
-                                injection
+                            WorkingDirectoryUpdate.Connect.run target previous status prepared "branch-event-v1:1201" false CancellationToken.None injection
                     }
 
                 match! connect "earlier" WorkingDirectoryUpdate.Connect.none with
@@ -1766,7 +1771,12 @@ module ConnectTests =
                 let! outcome =
                     connect
                         "filtered"
-                        { WorkingDirectoryUpdate.Connect.none with ThrowAt = fun point -> if string point = stopAt then invalidOp "Stopped by the test." }
+                        { WorkingDirectoryUpdate.Connect.none with
+                            ThrowAt =
+                                fun point ->
+                                    if string point = stopAt then
+                                        invalidOp "Stopped by the test."
+                        }
 
                 match outcome with
                 | WorkingDirectoryUpdateContracts.Outcome.Updated _ when finished -> ()
@@ -1775,10 +1785,7 @@ module ConnectTests =
 
                 resetConfiguration ()
 
-                let status () =
-                    runWithCapturedOutput [| "--output"
-                                             "Json"
-                                             "status" |]
+                let status () = runWithCapturedOutput [| "--output"; "Json"; "status" |]
 
                 let exitCode, output = status ()
 
@@ -1817,13 +1824,12 @@ module ConnectTests =
                 config.FilteredReferenceId <- Guid.NewGuid()
                 updateConfiguration config
 
-                for args in
-                    [
-                        [| "maintenance"; "stats" |]
-                        [| "watch"; "--check" |]
-                    ] do
+                for args in [ [| "maintenance"; "stats" |]; [| "watch"; "--check" |] ] do
                     let exit, report = runWithCapturedOutput (Array.append [| "--output"; "Json" |] args)
-                    if args[0] = "maintenance" then Assert.That(exit, Is.Zero, report)
+
+                    if args[0] = "maintenance" then
+                        Assert.That(exit, Is.Zero, report)
+
                     Assert.That(report, Does.Not.Contain "read-only", args[0])
                     use document = JsonDocument.Parse report
                     Assert.That(document.RootElement.ValueKind, Is.EqualTo JsonValueKind.Object)
@@ -1831,12 +1837,7 @@ module ConnectTests =
                 for args in
                     [
                         [| "branch"; "save" |]
-                        [|
-                            "br"
-                            "commit"
-                            "--message"
-                            "filtered"
-                        |]
+                        [| "br"; "commit"; "--message"; "filtered" |]
                         [| "watch" |]
                         [| "maintenance"; "update-index" |]
                         [| "diff"; "save" |]
@@ -1852,18 +1853,13 @@ module ConnectTests =
     [<Test>]
     let ``connect rejects cache uri without cache required before configuration`` () =
         withTempDir (fun root ->
-            let exitCode, output =
-                runWithCapturedOutput [| "connect"
-                                         OptionName.CacheUri
-                                         "http://localhost:5341/" |]
+            let exitCode, output = runWithCapturedOutput [| "connect"; OptionName.CacheUri; "http://localhost:5341/" |]
 
             exitCode |> should equal -1
 
-            output
-            |> should contain "requires --cache-required"
+            output |> should contain "requires --cache-required"
 
-            File.Exists(getGraceConfigPath root)
-            |> should equal false)
+            File.Exists(getGraceConfigPath root) |> should equal false)
 
     /// Cache-required Connect rejects a missing CLI and environment URI before local configuration.
     [<Test>]
@@ -1874,17 +1870,13 @@ module ConnectTests =
             Environment.SetEnvironmentVariable("GRACE_CACHE_URI", null)
 
             withTempDir (fun root ->
-                let exitCode, output =
-                    runWithCapturedOutput [| "connect"
-                                             OptionName.CacheRequired |]
+                let exitCode, output = runWithCapturedOutput [| "connect"; OptionName.CacheRequired |]
 
                 exitCode |> should equal -1
 
-                output
-                |> should contain "needs --cache-uri or GRACE_CACHE_URI"
+                output |> should contain "needs --cache-uri or GRACE_CACHE_URI"
 
-                File.Exists(getGraceConfigPath root)
-                |> should equal false)
+                File.Exists(getGraceConfigPath root) |> should equal false)
         finally
             Environment.SetEnvironmentVariable("GRACE_CACHE_URI", originalCacheUri)
 
@@ -1937,8 +1929,7 @@ module ConnectTests =
                                     File.WriteAllBytes(fullPath, edited)
                     }
 
-                let! outcome =
-                    WorkingDirectoryUpdate.Connect.run target previous status prepared "branch-event-v1:1201" false "verify" CancellationToken.None injection
+                let! outcome = WorkingDirectoryUpdate.Connect.run target previous status prepared "branch-event-v1:1201" false CancellationToken.None injection
 
                 use writer = new StringWriter()
                 let originalOut = Console.Out
@@ -1955,7 +1946,7 @@ module ConnectTests =
                     Console.SetOut originalOut
                     setAnsiConsoleOutput originalOut
 
-                let error = deserialize<GraceError> (writer.ToString())
+                let error = deserialize<GraceError>(writer.ToString())
                 let! persisted = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
                 let! boundary = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
                 resetConfiguration ()
@@ -1964,7 +1955,7 @@ module ConnectTests =
                 Assert.That(persisted.RootDirectoryId, Is.EqualTo previous.RootDirectoryId)
                 boundary |> should equal None
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(File.Exists marker, Is.EqualTo writesFile)
 
                     if writesFile then
@@ -2024,8 +2015,7 @@ module ConnectTests =
         use document = JsonDocument.Parse(writer.ToString())
         let root = document.RootElement
 
-        root.GetProperty("Error").GetString()
-        |> should equal "local update failed"
+        root.GetProperty("Error").GetString() |> should equal "local update failed"
 
         jsonPropertyValue root Connect.configurationOutcomeProperty
         |> should equal "Configured"
@@ -2036,11 +2026,9 @@ module ConnectTests =
         jsonPropertyValue root "Connect.RepositoryId"
         |> should equal (string repositoryId)
 
-        jsonPropertyValue root "Connect.BranchId"
-        |> should equal (string branchId)
+        jsonPropertyValue root "Connect.BranchId" |> should equal (string branchId)
 
-        writer.ToString()
-        |> should not' (contain "configuration remains saved")
+        writer.ToString() |> should not' (contain "configuration remains saved")
 
     /// A successful optional update reports configuration and update outcomes separately in one JSON success envelope.
     [<Test>]
@@ -2066,22 +2054,17 @@ module ConnectTests =
         let root = document.RootElement
         let returnValue = root.GetProperty("ReturnValue")
 
-        returnValue.GetProperty("RepositoryId").GetGuid()
-        |> should equal repositoryId
+        returnValue.GetProperty("RepositoryId").GetGuid() |> should equal repositoryId
 
-        returnValue.GetProperty("BranchId").GetGuid()
-        |> should equal branchId
+        returnValue.GetProperty("BranchId").GetGuid() |> should equal branchId
 
-        returnValue
-            .GetProperty("RetrievedDefaultBranch")
-            .GetBoolean()
+        returnValue.GetProperty("RetrievedDefaultBranch").GetBoolean()
         |> should equal true
 
         jsonPropertyValue root Connect.configurationOutcomeProperty
         |> should equal "Configured"
 
-        jsonPropertyValue root Connect.updateOutcomeProperty
-        |> should equal "Unchanged"
+        jsonPropertyValue root Connect.updateOutcomeProperty |> should equal "Unchanged"
 
     /// A failed optional update repeats the durable configuration result before the human-readable update error.
     [<Test>]
@@ -2106,23 +2089,4 @@ module ConnectTests =
         writer.ToString()
         |> should contain "Grace repository configuration remains saved."
 
-        writer.ToString()
-        |> should contain "local update failed"
-
-    /// Verifies that a typed default sentinel is reported as no Reference even if another field is adversarially populated.
-    [<Test>]
-    let ``typed reference lookup rejects canonical sentinel and wrong type`` () =
-        let promotion =
-            { ReferenceDto.Default with
-                ReferenceId = ReferenceId.NewGuid()
-                DirectoryId = DirectoryVersionId.NewGuid()
-                ReferenceType = ReferenceType.Promotion
-            }
-
-        let branch = { BranchDto.Default with LatestPromotion = promotion; LatestCommit = ReferenceDto.Default }
-
-        Connect.tryGetDirectoryIdFromBranch ReferenceType.Commit branch
-        |> should equal None
-
-        Connect.tryGetDirectoryIdFromBranch ReferenceType.Promotion branch
-        |> should equal (Some promotion.DirectoryId)
+        writer.ToString() |> should contain "local update failed"

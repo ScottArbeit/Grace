@@ -4,7 +4,6 @@ open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Interfaces
-open Grace.Actors.Timing
 open Grace.Actors.Types
 open Grace.Shared
 open Grace.Types.Common
@@ -19,9 +18,6 @@ open System.Text
 
 /// Groups Orleans actor helpers for actor proxy keys, proxies, state, or workflow transitions.
 module ActorProxy =
-
-    /// Formats the Orleans grain type and key for diagnostics and proxy tracing.
-    let getGrainIdentity (grainId: GrainId) = $"{grainId.Type}/{grainId.Key}"
 
     /// Coordinates scoped upload session actor id logic for the ActorProxy Extensions actor.
     let private scopedUploadSessionActorId (repositoryId: RepositoryId) (uploadSessionId: UploadSessionId) =
@@ -46,6 +42,11 @@ module ActorProxy =
             let grain = orleansClient.GetGrain<'T>(primaryKey)
             //logToConsole $"Created actor proxy: CorrelationId: {correlationId}; ActorType: {typeof<'T>.Name}; GrainIdentity: {grain.GetGrainId()}."
             grain
+
+        /// Creates a proxy for a grain whose key is its own ID plus the ID of the parent that owns its record.
+        member this.CreateActorProxyWithCorrelationId<'T when 'T :> IGrainWithGuidCompoundKey>(primaryKey: Guid, parentId: Guid, correlationId: string) =
+            RequestContext.Set(Constants.CorrelationId, correlationId)
+            orleansClient.GetGrain<'T>(primaryKey, $"{parentId}")
 
     /// Groups Orleans actor helpers for branch keys, proxies, state, or workflow transitions.
     module Branch =
@@ -159,7 +160,7 @@ module ActorProxy =
     module OwnerName =
         /// Creates an ActorProxy for an OwnerName actor with the correlationId.
         let CreateActorProxy (ownerName: OwnerName) (correlationId: string) =
-            orleansClient.CreateActorProxyWithCorrelationId<IOwnerNameActor>(ownerName, correlationId)
+            orleansClient.CreateActorProxyWithCorrelationId<IOwnerNameActor>(normalizeNameForKey ownerName, correlationId)
 
     /// Groups Orleans actor helpers for personal access token keys, proxies, state, or workflow transitions.
     module PersonalAccessToken =
@@ -190,9 +191,6 @@ module ActorProxy =
 
     /// Groups Orleans actor helpers for repository name keys, proxies, state, or workflow transitions.
     module RepositoryName =
-        /// Gets an ActorId for a RepositoryName actor.
-        let GetPrimaryKey (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: RepositoryName) = $"{repositoryName}|{ownerId}|{organizationId}"
-
         /// Creates an ActorProxy for a RepositoryName actor with the correlationId.
         let CreateActorProxy (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: RepositoryName) (correlationId: string) =
             orleansClient.CreateActorProxyWithCorrelationId<IRepositoryNameActor>(
@@ -260,6 +258,12 @@ module ActorProxy =
             RequestContext.Set(nameof RepositoryId, scope.RepositoryId)
             orleansClient.CreateActorProxyWithCorrelationId<IApprovalRequestIndexActor>(scopeKey scope, correlationId)
 
+    /// Creates proxies for the grain that holds a Repository's webhook rules.
+    module WebhookRules =
+        /// Creates the proxy for one Repository's webhook rules.
+        let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
+            orleansClient.CreateActorProxyWithCorrelationId<IWebhookRulesActor>(repositoryId, correlationId)
+
     /// Groups Orleans actor helpers for upload session keys, proxies, state, or workflow transitions.
     module UploadSession =
         open Grace.Types.UploadSession
@@ -277,15 +281,6 @@ module ActorProxy =
         let CreateActorProxyForPrimaryKey (primaryKey: Guid) (repositoryId: RepositoryId) (correlationId: string) =
             createActorProxyForPrimaryKey primaryKey repositoryId correlationId
 
-    /// Groups Orleans actor helpers for policy keys, proxies, state, or workflow transitions.
-    module Policy =
-        open Grace.Types.Policy
-
-        /// Creates an ActorProxy for a Policy actor with the correlationId and the RepositoryId that selects its partition.
-        let CreateActorProxy (targetBranchId: BranchId) (repositoryId: RepositoryId) (correlationId: string) =
-            RequestContext.Set(nameof RepositoryId, repositoryId)
-            orleansClient.CreateActorProxyWithCorrelationId<IPolicyActor>(targetBranchId, correlationId)
-
     /// Groups Orleans actor helpers for review keys, proxies, state, or workflow transitions.
     module Review =
         open Grace.Types.Review
@@ -299,10 +294,9 @@ module ActorProxy =
     module WorkItem =
         open Grace.Types.WorkItem
 
-        /// Creates an ActorProxy for a WorkItem actor with the correlationId and the RepositoryId that selects its partition.
+        /// Creates an ActorProxy for the WorkItem with this ID in this Repository. The same ID in another Repository is another actor.
         let CreateActorProxy (workItemId: WorkItemId) (repositoryId: RepositoryId) (correlationId: string) =
-            RequestContext.Set(nameof RepositoryId, repositoryId)
-            orleansClient.CreateActorProxyWithCorrelationId<IWorkItemActor>(workItemId, correlationId)
+            orleansClient.CreateActorProxyWithCorrelationId<IWorkItemActor>(workItemId, repositoryId, correlationId)
 
     /// Groups Orleans actor helpers for work item number keys, proxies, state, or workflow transitions.
     module WorkItemNumber =
