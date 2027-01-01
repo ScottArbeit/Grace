@@ -55,7 +55,11 @@ module ValidationCommandTests =
 
         try
             Console.SetOut writer
-            AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput writer))
+            // Keep GitHub Actions from inserting color codes between the label and its value.
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput writer, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
             action ()
             writer.ToString()
         finally
@@ -253,15 +257,15 @@ module ValidationCommandTests =
         | Error error, [] -> error.Error |> should contain "validation set ID is invalid"
         | result -> Assert.Fail($"Expected an error and no request, but got {result}.")
 
-    /// Runs validation-set create in the Verbose output mode with a fake service and renders the result as the command does.
+    /// Runs validation-set create with a fake service and renders the result in the requested output mode.
     /// Returns the exit code, what was written, and the ValidationSetId that was sent.
-    let private createVerboseOutput extraArgs =
+    let private createOutput mode extraArgs =
         let parseResult =
             [ "validation-set"; "create" ]
             @ testsOnSteps
             @ [ "--branch"; string mainBranchId ]
             @ extraArgs
-            |> parseWithOutput "Verbose"
+            |> parseWithOutput mode
 
         let mutable sentId = String.Empty
         let mutable exitCode = Int32.MinValue
@@ -283,12 +287,11 @@ module ValidationCommandTests =
 
         exitCode, output, sentId
 
-    /// Runs validation-result record in the Verbose output mode with a fake service and renders the result as the command
-    /// does. Returns the exit code and what was written.
-    let private recordVerboseOutput extraArgs =
+    /// Passes the status on the command line and returns the exit code and output after a fake success.
+    let private recordOutput mode status extraArgs =
         let parseResult =
-            [ "validation-result"; "record" ] @ recordArgs "" "" @ extraArgs
-            |> parseWithOutput "Verbose"
+            [ "validation-result"; "record" ] @ recordArgs "--status" status @ extraArgs
+            |> parseWithOutput mode
 
         let mutable exitCode = Int32.MinValue
 
@@ -304,6 +307,30 @@ module ValidationCommandTests =
                 exitCode <- Common.renderOutput parseResult result)
 
         exitCode, output
+
+    /// Normal output identifies the created ValidationSet by the ID sent to the fake service.
+    [<Test>]
+    let ``validation-set create shows the created ID in Normal output`` () =
+        let exitCode, output, sentId = createOutput "Normal" []
+        exitCode |> should equal 0
+        Guid.Parse sentId |> should not' (equal Guid.Empty)
+        output |> should contain $"Created validation set {sentId}"
+
+    /// Normal output spells each status as users see it, regardless of input case.
+    [<TestCase("pass", "Pass")>]
+    [<TestCase("fail", "Fail")>]
+    [<TestCase("BLOCK", "Block")>]
+    [<TestCase("skipped", "Skipped")>]
+    let ``validation-result record shows the status in Normal output`` (typed: string, expected: string) =
+        let exitCode, output = recordOutput "Normal" typed []
+        exitCode |> should equal 0
+        output |> should contain $"Recorded {expected} for validation tests 1.0"
+
+    /// Preserves the Verbose create arguments for the selection and envelope checks.
+    let private createVerboseOutput = createOutput "Verbose"
+
+    /// Uses the original Pass result for Verbose output checks.
+    let private recordVerboseOutput = recordOutput "Verbose" "Pass"
 
     /// A script that creates a validation set needs its ID, and must get only that value even in the Verbose output mode.
     [<Test>]
