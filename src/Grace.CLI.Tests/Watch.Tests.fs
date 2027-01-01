@@ -6328,9 +6328,8 @@ module WatchTests =
     let private processPendingWatchWorkWithUploadForTest upload =
         processPendingWatchWorkWithUploadAndIncrementalForTest upload (fun _ _ _ -> Task.FromResult(()))
 
-    /// Runs one pending-file pass whose copy step may request a resync, then counts the uploads the guarded production
-    /// uploader starts with the pending file's check.
-    let private pendingFileUploadsAfterCopy (supersedeDuringCopy: bool) =
+    /// Changes the pending work after capturing the bytes, then counts writes through the guarded production uploader.
+    let private pendingFileUploadsAfterCopy afterCopy =
         let mutable uploadsStarted = 0
 
         withTempRepo (fun root ->
@@ -6342,14 +6341,14 @@ module WatchTests =
             File.WriteAllText(filePath, "pending bytes")
             Watch.OnChanged(changedEvent filePath)
 
-            // The copy to the object cache, during which a resync supersedes the pending work.
+            /// Keep the captured version even if the working file changes before the first write.
             let copyToObjectCache (fullPath: FilePath) =
                 task {
-                    if supersedeDuringCopy then
-                        Watch.requestGraceWatchExplicitResyncForWatchTests "superseded while the pending file was copied"
-
                     match! Services.createLocalFileVersion (FileInfo($"{fullPath}")) with
-                    | Some localFileVersion -> return Some localFileVersion.ToFileVersion
+                    | Some localFileVersion ->
+                        afterCopy filePath
+                        Watch.processDueLocalObservationCandidatesForWatchTests (DateTime.UtcNow.AddSeconds(2.0))
+                        return Some localFileVersion.ToFileVersion
                     | None -> return None
                 }
 
@@ -6396,9 +6395,168 @@ module WatchTests =
     /// writes, while unsuperseded work uploads once.
     [<Test>]
     let ``watch pending file upload starts no write after a resync supersedes it during the copy`` () =
-        pendingFileUploadsAfterCopy false |> should equal 1
+        pendingFileUploadsAfterCopy ignore |> should equal 1
 
-        pendingFileUploadsAfterCopy true |> should equal 0
+        pendingFileUploadsAfterCopy (fun _ -> Watch.requestGraceWatchExplicitResyncForWatchTests "superseded while the pending file was copied")
+        |> should equal 0
+
+    /// A replacement or deletion invalidates the captured generation even when Watch stays healthy.
+    [<Test>]
+    let ``watch skips a captured file replaced or deleted before the first write`` () =
+        pendingFileUploadsAfterCopy (fun path ->
+            File.WriteAllText(path, "replacement")
+            Watch.OnChanged(changedEvent path))
+        |> should equal 0
+
+        pendingFileUploadsAfterCopy (fun path ->
+            File.Delete(path)
+            Watch.OnDeleted(deletedEvent path))
+        |> should equal 0
+
+    /// Holds one write across a timer interval and checks that later files get independent requests before it finishes.
+    [<Test>]
+    let ``watch uploads past the first fifty while one file waits`` () =
+        withTempRepo (fun root ->
+            let paths = [| for index in 1..55 -> Path.Combine(root, $"pending-{index:D2}.txt") |]
+            let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let othersFinished = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let writes = ConcurrentDictionary<string, GetUploadMetadataForFilesParameters>()
+
+            Watch.setLocalObservationCandidateSchedulingForWatchTests true
+
+            for path in paths[..53] do
+                File.WriteAllText(path, Path.GetFileName(path))
+                Watch.OnChanged(changedEvent path)
+
+            /// Simulates authorized storage that accepts every file except the first immediately.
+            let upload (stillAllowed: unit -> bool) parameters (filePath: FilePath) =
+                task {
+                    let path = $"{filePath}"
+
+                    if path = paths[0] then
+                        File.WriteAllText(paths[54], "arrived during upload")
+                        Watch.OnChanged(changedEvent paths[54])
+                        do! release.Task
+
+                    if stillAllowed () then
+                        recordUploadedFileVersion path
+                        writes.TryAdd(path, parameters) |> ignore
+
+                        if writes.Count = paths.Length - 1 then
+                            othersFinished.TrySetResult(()) |> ignore
+                }
+
+            let readStatus () = Task.FromResult(GraceStatus.Default)
+
+            let pass =
+                Watch.processChangedFilesWithGuardedClients
+                    readStatus
+                    readStatus
+                    upload
+                    (fun status _ -> Task.FromResult(Some status))
+                    scannerHostileDifferenceDiscovery
+                    (fun status _ _ -> Task.FromResult(Some status))
+                    (fun _ _ _ -> Task.FromResult(()))
+                    (fun _ _ -> Task.FromResult(()))
+
+            try
+                othersFinished.Task.Wait(TimeSpan.FromSeconds(10.0)) |> should equal true
+                writes.Keys |> Seq.sort |> Seq.toArray |> should equal paths[1..]
+            finally
+                release.TrySetResult(()) |> ignore
+                pass.GetAwaiter().GetResult() |> ignore
+
+            writes.Count |> should equal paths.Length
+            Object.ReferenceEquals(writes[paths[0]], writes[paths[1]]) |> should equal false
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal Array.empty<string>)
+
+    /// A timeout that is already due for retry must wait for another pass even if another upload spans a tick.
+    [<Test>]
+    let ``watch retries failed generations only on the next pass`` () =
+        withTempRepo (fun root ->
+            let first = Path.Combine(root, "a.txt")
+            let second = Path.Combine(root, "b.txt")
+            let late = Path.Combine(root, "c.txt")
+            let laterStarted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let starts = ConcurrentQueue<string>()
+            let mutable now = DateTime.UtcNow
+            Watch.setStableFileIdentityNowForWatchTests (fun () -> now)
+
+            for path in [ first; second ] do
+                File.WriteAllText(path, "pending")
+                Watch.OnChanged(changedEvent path)
+
+            /// The third file proves that Watch refreshed the queue while the second write was waiting.
+            let upload _ (filePath: FilePath) =
+                task {
+                    let path = $"{filePath}"
+                    starts.Enqueue(path)
+
+                    if path = late then
+                        recordUploadedFileVersion path
+                        laterStarted.TrySetResult(()) |> ignore
+                    else
+                        if path = second then
+                            File.WriteAllText(late, "new")
+                            Watch.OnChanged(changedEvent late)
+                            now <- now.AddSeconds(2.0)
+                            do! laterStarted.Task.WaitAsync(TimeSpan.FromSeconds(10.0))
+
+                        raise (Watch.stableFileUploadFailureForWatchTests "timeout")
+                }
+
+            processPendingWatchWorkWithUploadForTest upload
+            starts.ToArray() |> should equal [| first; second; late |]
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> Seq.sort
+            |> Seq.toArray
+            |> should equal [| first; second |])
+
+    /// Hold the first eight writes and check that the ninth waits for a free slot.
+    [<Test>]
+    let ``watch bounds concurrent pending uploads`` () =
+        withTempRepo (fun root ->
+            let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let started = ConcurrentQueue<string>()
+            let bytes = Array.zeroCreate<byte> 128
+
+            for index in 1..9 do
+                let path = Path.Combine(root, $"bounded-{index}.txt")
+                File.WriteAllBytes(path, bytes)
+                Watch.OnChanged(changedEvent path)
+
+            /// Hold all mock writes until the first group has been admitted.
+            let upload _ (path: FilePath) =
+                started.Enqueue($"{path}")
+
+                task {
+                    do! release.Task
+                    recordUploadedFileVersion $"{path}"
+                }
+
+            let readStatus () = Task.FromResult(GraceStatus.Default)
+
+            let pass =
+                Watch.processChangedFilesWithClients
+                    readStatus
+                    readStatus
+                    upload
+                    (fun status _ -> Task.FromResult(Some status))
+                    scannerHostileDifferenceDiscovery
+                    (fun status _ _ -> Task.FromResult(Some status))
+                    (fun _ _ _ -> Task.FromResult(()))
+                    (fun _ _ -> Task.FromResult(()))
+
+            try
+                started.Count |> should equal 8
+            finally
+                release.TrySetResult(()) |> ignore
+                pass.GetAwaiter().GetResult() |> ignore
+
+            started.Count |> should equal 9)
 
     /// Verifies that an unstable first identity attempt waits for its deterministic retry boundary and uploads only final bytes.
     [<Test>]
