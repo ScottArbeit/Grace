@@ -4191,10 +4191,13 @@ module Services =
                 work.HashQueries <- work.HashQueries + 1
 
                 use iterator =
-                    cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(
-                        queryDefinition,
-                        requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
-                    )
+                    try
+                        cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(
+                            queryDefinition,
+                            requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
+                        )
+                    with ex when not cancellationToken.IsCancellationRequested ->
+                        raise (QueryUnavailableException ex)
 
                 let visitPage (page: FeedResponse<DirectoryVersionEventValue>) =
                     work.HashPages <- work.HashPages + 1
@@ -4213,8 +4216,11 @@ module Services =
 
                 let readPage token =
                     task {
-                        let! page = readCosmosPageAsync iterator token
-                        return page
+                        try
+                            let! page = readCosmosPageAsync iterator token
+                            return page
+                        with ex when not cancellationToken.IsCancellationRequested ->
+                            return raise (QueryUnavailableException ex)
                     }
 
                 let! _ = readPagesUntilAsync (fun () -> iterator.HasMoreResults) readPage visitPage cancellationToken
@@ -4774,7 +4780,10 @@ module Services =
                 else
                     Task.FromResult NoMatches
 
-            return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
+            try
+                return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
+            with ex ->
+                return raise (QueryUnavailableException ex)
         }
 
     /// Gets a Root DirectoryVersion by searching using a Sha256Hash value.

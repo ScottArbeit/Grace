@@ -217,7 +217,7 @@ module Owner =
 
                     return! context |> result400BadRequest graceError
             with
-            | :? QueryUnavailableException ->
+            | :? System.InvalidOperationException as ex when ex.Message = QueryUnavailableMessage ->
                 return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create QueryUnavailableMessage correlationId) context
             | ex ->
                 let graceError =

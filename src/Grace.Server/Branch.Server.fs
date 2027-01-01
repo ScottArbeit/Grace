@@ -2728,17 +2728,22 @@ module Branch =
                             context
                             |> result400BadRequest (GraceError.Create (BranchError.getErrorMessage error) (getCorrelationId context))
                     | Ok() ->
-                        match! command parameters with
-                        | Some command -> return! processCommand context validations (fun parameters -> ValueTask<BranchCommand>(command))
-                        | None ->
-                            match tryGetBranchHashLookupError context with
-                            | Some graceError -> return! context |> result400BadRequest graceError
+                        try
+                            match! command parameters with
+                            | Some command -> return! processCommand context validations (fun parameters -> ValueTask<BranchCommand>(command))
                             | None ->
-                                return!
-                                    context
-                                    |> result400BadRequest (
-                                        GraceError.Create (getErrorMessage BranchError.EitherDirectoryVersionIdOrSha256HashRequired) (getCorrelationId context)
-                                    )
+                                match tryGetBranchHashLookupError context with
+                                | Some graceError -> return! context |> result400BadRequest graceError
+                                | None ->
+                                    return!
+                                        context
+                                        |> result400BadRequest (
+                                            GraceError.Create
+                                                (getErrorMessage BranchError.EitherDirectoryVersionIdOrSha256HashRequired)
+                                                (getCorrelationId context)
+                                        )
+                        with :? Grace.Actors.Services.QueryUnavailableException as ex ->
+                            return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message (getCorrelationId context)) context
             }
 
     /// Records a pre-change rejection when the source Branch a Promote names doesn't prove the base it supplies.

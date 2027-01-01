@@ -280,10 +280,14 @@ module Organization =
             member this.ListRepositories correlationId =
                 task {
                     this.correlationId <- correlationId
-                    let! repositoryDtos = Services.getRepositories organizationDto.OwnerId organizationDto.OrganizationId Int32.MaxValue false
-                    let dict = repositoryDtos.ToDictionary((fun repo -> repo.RepositoryId), (fun repo -> repo.RepositoryName))
+                    // Only send the plain framework exception across Orleans. The query logged the provider error.
+                    try
+                        let! repositoryDtos = Services.getRepositories organizationDto.OwnerId organizationDto.OrganizationId Int32.MaxValue false
+                        let dict = repositoryDtos.ToDictionary((fun repo -> repo.RepositoryId), (fun repo -> repo.RepositoryName))
 
-                    return dict :> IReadOnlyDictionary<RepositoryId, RepositoryName>
+                        return dict :> IReadOnlyDictionary<RepositoryId, RepositoryName>
+                    with :? QueryUnavailableException ->
+                        return invalidOp QueryUnavailableMessage
                 }
             //Task.FromResult(organizationDto.Repositories :> IReadOnlyDictionary<RepositoryId, RepositoryName>)
 

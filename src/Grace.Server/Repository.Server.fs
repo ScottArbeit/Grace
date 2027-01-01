@@ -186,7 +186,10 @@ module Repository =
                             .enhance("Error", errorMessage)
 
                     return! context |> result400BadRequest graceError
-            with ex ->
+            with
+            | :? QueryUnavailableException as ex ->
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message correlationId) context
+            | ex ->
                 log.LogError(
                     ex,
                     "{CurrentInstant}: Exception in Repository.Server.processCommand; Path: {path}; CorrelationId: {correlationId}.",

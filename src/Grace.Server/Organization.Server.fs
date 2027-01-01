@@ -149,7 +149,10 @@ module Organization =
                             .enhance("Error", errorMessage)
 
                     return! context |> result400BadRequest graceError
-            with ex ->
+            with
+            | :? QueryUnavailableException as ex ->
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message correlationId) context
+            | ex ->
                 log.LogError(
                     ex,
                     "{CurrentInstant}: Exception in Organization.Server.processCommand. CorrelationId: {correlationId}.",
@@ -224,7 +227,7 @@ module Organization =
 
                     return! context |> result400BadRequest graceError
             with
-            | :? QueryUnavailableException ->
+            | :? System.InvalidOperationException as ex when ex.Message = QueryUnavailableMessage ->
                 return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create QueryUnavailableMessage correlationId) context
             | ex ->
                 let graceError =

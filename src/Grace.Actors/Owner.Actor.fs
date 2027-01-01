@@ -309,10 +309,14 @@ module Owner =
             member this.ListOrganizations correlationId =
                 task {
                     this.correlationId <- correlationId
-                    let! organizationDtos = Services.getOrganizations ownerDto.OwnerId Int32.MaxValue false
-                    let dict = organizationDtos.ToDictionary((fun org -> org.OrganizationId), (fun org -> org.OrganizationName))
+                    // Only send the plain framework exception across Orleans. The query logged the provider error.
+                    try
+                        let! organizationDtos = Services.getOrganizations ownerDto.OwnerId Int32.MaxValue false
+                        let dict = organizationDtos.ToDictionary((fun org -> org.OrganizationId), (fun org -> org.OrganizationName))
 
-                    return dict :> IReadOnlyDictionary<OrganizationId, OrganizationName>
+                        return dict :> IReadOnlyDictionary<OrganizationId, OrganizationName>
+                    with :? QueryUnavailableException ->
+                        return invalidOp QueryUnavailableMessage
                 }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
