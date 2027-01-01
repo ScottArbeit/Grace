@@ -41,7 +41,8 @@ class GetBranchParameters(BaseModel):
     branch_name: Optional[StrictStr] = Field(default=None, alias="BranchName")
     reference_id: Optional[UUID] = Field(default=None, alias="ReferenceId")
     include_deleted: Optional[StrictBool] = Field(default=None, description="Accepted for client compatibility; /branch/get and /branch/getParentBranch do not read it.", alias="IncludeDeleted")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "ReferenceId", "IncludeDeleted"]
+    include_switch_save_protection: Optional[StrictBool] = Field(default=False, description="Ask /branch/get to verify whether the latest Reference protects an unchanged Branch Switch root. Ignored by /branch/getParentBranch.", alias="IncludeSwitchSaveProtection")
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "ReferenceId", "IncludeDeleted", "IncludeSwitchSaveProtection"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -105,6 +106,7 @@ class GetBranchParameters(BaseModel):
             "BranchId": obj.get("BranchId"),
             "BranchName": obj.get("BranchName"),
             "ReferenceId": obj.get("ReferenceId"),
-            "IncludeDeleted": obj.get("IncludeDeleted")
+            "IncludeDeleted": obj.get("IncludeDeleted"),
+            "IncludeSwitchSaveProtection": obj.get("IncludeSwitchSaveProtection") if obj.get("IncludeSwitchSaveProtection") is not None else False
         })
         return _obj

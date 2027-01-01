@@ -93,6 +93,19 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
     resource: {
       id: containerName
       indexingPolicy: {
+        // The Reminder sweep uses this order for pages and its reverse for the upper bound.
+        compositeIndexes: [
+          [
+            {
+              path: '/_ts'
+              order: 'ascending'
+            }
+            {
+              path: '/id'
+              order: 'ascending'
+            }
+          ]
+        ]
         automatic: true
         // No query looks inside a DirectoryVersion's Files. Indexing them raised the cost of creating one with 100 files from 25 to 144 RU.
         // Before adding a query that filters or sorts on Files, put this path back in the index.

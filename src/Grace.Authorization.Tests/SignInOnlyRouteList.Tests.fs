@@ -141,19 +141,7 @@ type SignInOnlyRouteListTests() =
         List.concat
             [
                 // #1253's table of routes not yet filed.
-                gaps
-                    "/repository"
-                    [
-                        "exists"
-                        "getBranches"
-                        "getBranchesByBranchId"
-                        "isEmpty"
-                        "setAllowsLargeFiles"
-                        "setDefaultServerApiVersion"
-                        "setConflictResolutionPolicy"
-                        "setName"
-                        "setRecordSaves"
-                    ]
+                gaps "/repository" [ "setDefaultServerApiVersion"; "setRecordSaves" ]
                 gaps
                     "/branch"
                     [
@@ -179,6 +167,8 @@ type SignInOnlyRouteListTests() =
                         "get-events"
                         "update-input-promotions"
                         "recompute"
+                        "recompute-status"
+                        "restart-recompute"
                         "apply"
                         "%O/resolve-conflicts"
                         "delete"

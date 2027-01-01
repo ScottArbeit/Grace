@@ -203,6 +203,8 @@ module Branch =
     type GetBranchParameters() =
         inherit BranchQueryParameters()
         member val public IncludeDeleted = false with get, set
+        /// Ask /branch/get to identify the latest Reference only when it can protect a no-op Switch.
+        member val public IncludeSwitchSaveProtection = false with get, set
 
     /// Represents list contents parameters.
     type ListContentsParameters() =

@@ -623,6 +623,7 @@ module RebaseTests =
                   "indexed",
                   "untracked",
                   "disjoint",
+                  "vanished-edit",
                   "save-disabled",
                   "save-error",
                   "download-error",
@@ -753,6 +754,7 @@ module RebaseTests =
                 | _ when matchingPair -> originalFiles
                 | "first-promotion-identical" -> child.Add("a.txt", bytes "parent")
                 | _ when interrupted -> child.Add("draft.txt", draft)
+                | "vanished-edit" -> child.Add("a.txt", draft).Add("b.txt", bytes "another edit")
                 | "disjoint" -> child.Add("b.txt", draft)
                 | "indexed"
                 | "overlap"
@@ -901,7 +903,12 @@ module RebaseTests =
                     GetGraceWatchStatus = fun () -> failwith "Must scan disk"
                     GetSavedDirectoryVersions = fun status -> read status.RootDirectoryId
                     GetDirectoryVersion = fun _ -> failwith "Unexpected recovery"
-                    UploadFileVersions = fun files -> Task.FromResult(Ok(files |> Seq.map (fun f -> f.ToFileVersion) |> Seq.toArray))
+                    UploadFileVersions =
+                        fun files ->
+                            if scenario = "vanished-edit" then
+                                calls.Add "file upload"
+
+                            Task.FromResult(Ok(files |> Seq.map (fun f -> f.ToFileVersion) |> Seq.toArray))
                     UploadDirectoryVersions =
                         fun directories ->
                             calls.Add "upload"
@@ -1082,7 +1089,14 @@ module RebaseTests =
 
                             let action =
                                 Grace.CLI.Command.Branch.Create(
-                                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create branch "test"))),
+                                    (fun request ->
+                                        let reply =
+                                            if request.BranchId = string parentBranch.BranchId then
+                                                { parentBranch with PromotionEnabled = true }
+                                            else
+                                                branch
+
+                                        Task.FromResult(Ok(GraceReturnValue.Create reply "test"))),
                                     (fun _ ->
                                         creates <- creates + 1
                                         Task.FromResult(Ok(GraceReturnValue.Create "created" "test")))
@@ -1258,6 +1272,12 @@ module RebaseTests =
                     if scenario = "retry-timer" && automatic then
                         tick <- timer ()
                         ranDuringRebase <- processed || tick.IsCompleted
+
+                    use _listing =
+                        if scenario = "vanished-edit" then
+                            Services.afterCopiedScanListingForTests (fun () -> File.Delete(Path.Combine(root, "a.txt")))
+                        else
+                            null
 
                     let! outcome = Branch.rebaseWith capture read download saveMerged record (Guid.NewGuid()) branch parentBranch status "test"
                     result <- Some outcome
@@ -1769,6 +1789,13 @@ module RebaseTests =
                     Assert.That(calls.Contains "rebase", Is.False)
 
                 match scenario with
+                | "vanished-edit" ->
+                    Assert.That(error, Does.Contain "a.txt")
+                    // Rebase caches the parent edit before scanning local files. No upload, Save or Rebase may follow.
+                    Assert.That(calls.ToArray(), Is.EqualTo [| "download" |])
+                    Assert.That(saves, Is.Empty)
+                    Assert.That((disk = working.Remove "a.txt"), Is.True)
+                    Assert.That(final.RootDirectoryId, Is.EqualTo initial.RootDirectoryId)
                 | "late-edit" ->
                     Assert.That(File.ReadAllText("a.txt"), Is.EqualTo "late edit")
 

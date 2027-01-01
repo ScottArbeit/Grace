@@ -8657,14 +8657,15 @@ module Watch =
 
             String.Join(Environment.NewLine, Array.append (Array.take listed lines) [| moreFiles (lines.Length - listed) |])
 
-    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history through `clients`.
-    let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
+    /// Publish only after the complete set of DirectoryVersions has been built.
+    let private saveBuiltStatus
+        (clients: WatchSaveClients)
+        graceStatus
+        (differences: List<FileSystemDifference>)
+        correlationId
+        (newGraceStatus: GraceStatus, newDirectoryVersions: List<LocalDirectoryVersion>)
+        =
         task {
-            printDifferences differences
-
-            // Get an updated Grace Index, and any new DirectoryVersions that were needed to build it.
-            let! (newGraceStatus, newDirectoryVersions) = clients.BuildUpdatedGraceStatus graceStatus differences
-
             // Log the changes.
             for dv in newDirectoryVersions do
                 logToAnsiConsole
@@ -8821,6 +8822,29 @@ module Watch =
                         return None
         }
 
+    /// A listed Add may still be locked. Queue its normal upload retry and discard the incomplete build.
+    let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
+        task {
+            printDifferences differences
+
+            let! built =
+                task {
+                    try
+                        let! result = clients.BuildUpdatedGraceStatus graceStatus differences
+                        return Some result
+                    with :? WorkingFileReadException as ex ->
+                        if statusSideEffectStillAllowed "working-file retry queueing" then
+                            enqueueFileUpload ex.FilePath |> ignore
+                            logToAnsiConsole Colors.Important ex.Message
+
+                        return None
+                }
+
+            match built with
+            | None -> return None
+            | Some result -> return! saveBuiltStatus clients graceStatus differences correlationId result
+        }
+
     /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
     let updateGraceStatusFromDifferences graceStatus (differences: List<FileSystemDifference>) correlationId =
         updateGraceStatusFromDifferencesWith (defaultWatchSaveClients correlationId) graceStatus differences correlationId
@@ -8897,7 +8921,10 @@ module Watch =
             //logToConsole $"*In fileChanged for {fullPath}."
             let! copiedOrCachedFileVersion =
                 task {
-                    match! copyFileToObjectCache fullPath with
+                    // File.Copy and its retry policy can block before the first await. Keep them off the Watch loop.
+                    let copy = Task.Run<FileVersion option>(Func<Task<FileVersion option>>(fun () -> copyFileToObjectCache fullPath))
+
+                    match! copy with
                     | Some fileVersion -> return Some fileVersion
                     | None -> return! getCachedFileVersion fullPath
                 }
@@ -9072,7 +9099,8 @@ module Watch =
 
             retryPendingDirectoryUploads ()
 
-            let getUploadMetadataForFilesParameters =
+            // FileVersions is mutable. Each pending upload owns its request until the SDK returns.
+            let createRequest () =
                 GetUploadMetadataForFilesParameters(
                     BranchId = string (Current().BranchId),
                     OwnerId = $"{Current().OwnerId}",
@@ -9081,7 +9109,21 @@ module Watch =
                     CorrelationId = correlationId
                 )
 
-            for pendingFile in filesToProcess.ToArray().OrderBy(fun entry -> entry.Key, StringComparer.Ordinal).Take(50).Select(fun entry -> entry.Value) do
+            let active = ResizeArray<string * Task<unit> * (Task<unit> -> unit)>()
+            let deferred = HashSet<int64>()
+            let slots = 8
+            let resyncFailures = ResizeArray<PendingFileWorkSnapshot * DateTime * string>()
+
+            /// Exhaustion can replace the resync attempt. Finish its other uploads before applying that transition.
+            let deferStabilization (pendingFile: PendingFileWorkSnapshot) now reason =
+                deferred.Add(pendingFile.Generation) |> ignore
+
+                match resyncAttempt with
+                | Some _ -> resyncFailures.Add((pendingFile, now, reason))
+                | None -> retryPendingFileStabilization pendingFile now reason
+
+            /// Start eligible work and serialize completion handling in the timer loop.
+            let startUpload (pendingFile: PendingFileWorkSnapshot) =
                 let pendingPair = KeyValuePair(pendingFile.FullPath, pendingFile)
                 let now = stableFileIdentityNowForWatch ()
 
@@ -9115,27 +9157,20 @@ module Watch =
                         Path.IsPathRooted(pendingFile.FullPath)
                         && not (File.Exists(pendingFile.FullPath))
                     then
-                        retryPendingFileStabilization pendingFile now "the final path was absent"
+                        deferStabilization pendingFile now "the final path was absent"
                     else
-                        // The upload awaits the copy and earlier uploads, so the uploader asks this again in the CLI
-                        // before each SDK call that writes.
+                        // A newer generation can replace this file during the copy or between SDK writes.
                         let pendingUploadStillAllowed () =
                             pendingFileWorkMatchesCurrentScope pendingFile
+                            && (filesToProcess :> ICollection<KeyValuePair<string, PendingFileWorkSnapshot>>).Contains(pendingPair)
                             && (match resyncAttempt with
                                 | Some attempt -> isGraceWatchResyncAttemptActive attempt
                                 | None ->
                                     not (isGraceWatchResyncPending ())
                                     && currentGraceWatchRuntimeMode () <> GraceWatchRuntimeMode.Suspended)
 
-                        try
-                            logToAnsiConsole Colors.Verbose $"Stabilizing {pendingFile.FullPath}. filesToProcess.Count: {filesToProcess.Count}."
-
-                            do!
-                                copyFileToObjectDirectoryAndUploadToStorageClient
-                                    pendingUploadStillAllowed
-                                    getUploadMetadataForFilesParameters
-                                    (FilePath pendingFile.FullPath)
-
+                        /// Records only a completion that still belongs to the queued generation.
+                        let completeUpload () =
                             let scopeStillCurrent = pendingFileWorkMatchesCurrentScope pendingFile
                             let currentMode = currentGraceWatchRuntimeMode ()
 
@@ -9176,15 +9211,115 @@ module Watch =
                                 logToAnsiConsole
                                     Colors.Important
                                     $"Grace Watch discarded upload completion for {pendingFile.FullPath} because runtime mode is {currentMode} and resync pending is {isGraceWatchResyncPending ()}."
-                        with
-                        | :? OperationCanceledException -> ()
-                        | :? StableFileUploadFailureException as ex -> retryPendingFileUpload pendingFile now ex.Message
-                        | ex ->
-                            retryPendingFileStabilization pendingFile now ex.Message
 
-                            match resyncAttempt with
-                            | Some _ -> raise ex
-                            | None -> ()
+                        /// Observe both synchronous and asynchronous failures with the same retry rules.
+                        let finish (upload: Task<unit>) =
+                            try
+                                upload.GetAwaiter().GetResult()
+                                completeUpload ()
+                            with
+                            | :? OperationCanceledException -> deferred.Add(pendingFile.Generation) |> ignore
+                            | :? StableFileUploadFailureException as ex ->
+                                deferred.Add(pendingFile.Generation) |> ignore
+                                retryPendingFileUpload pendingFile now ex.Message
+                            | ex -> deferStabilization pendingFile now ex.Message
+
+                        logToAnsiConsole Colors.Verbose $"Stabilizing {pendingFile.FullPath}. filesToProcess.Count: {filesToProcess.Count}."
+
+                        let upload =
+                            try
+                                copyFileToObjectDirectoryAndUploadToStorageClient pendingUploadStillAllowed (createRequest ()) (FilePath pendingFile.FullPath)
+                            with ex ->
+                                Task.FromException<unit>(ex)
+
+                        if upload.IsCompleted then
+                            finish upload
+                        else
+                            active.Add((pendingFile.FullPath, upload, finish))
+
+            /// Leave retries for the next pass so overlapping timeouts cannot keep this pass alive.
+            /// Each new observation gets a new generation, even if it replaces a failed file.
+            let nextBatch () =
+                let now = stableFileIdentityNowForWatch ()
+
+                filesToProcess.ToArray()
+                |> Seq.filter (fun entry ->
+                    entry.Value.RetryNotBeforeUtc <= now
+                    && not (deferred.Contains(entry.Value.Generation))
+                    && not (active.Exists(fun (path, _, _) -> path = entry.Key)))
+                |> Seq.sortWith (fun left right -> StringComparer.Ordinal.Compare(left.Key, right.Key))
+                |> Seq.truncate 50
+                |> Seq.toArray
+
+            let mutable pending = nextBatch ()
+            let mutable next = 0
+            let interval = Stopwatch.StartNew()
+
+            try
+                while next < pending.Length || active.Count > 0 do
+                    if next < pending.Length && active.Count < slots then
+                        startUpload pending[next].Value
+                        next <- next + 1
+                    else
+                        // If a write spans the next tick, admit another 50 without waiting for that write.
+                        let canExtend =
+                            next = pending.Length
+                            && active.Count < slots
+                            && pendingFileBatchStatusApplicationStillTrusted resyncAttempt
+
+                        let remaining = 1000L - interval.ElapsedMilliseconds
+
+                        if canExtend && remaining <= 0L then
+                            interval.Restart()
+
+                            // A resync can drain retained files, but only incremental Watch admits new filesystem observations.
+                            if resyncAttempt.IsNone then
+                                processDueLocalObservationCandidates DateTime.UtcNow
+
+                                match takeLocalObservationConfidenceLoss () with
+                                | Some reason ->
+                                    recordWatchBoundaryDiagnostic "local-observation-confidence-loss" reason
+                                    requestGraceWatchExplicitResync reason
+                                | None -> ()
+
+                            if pendingFileBatchStatusApplicationStillTrusted resyncAttempt then
+                                pending <- nextBatch ()
+                                next <- 0
+                        else
+                            let waits = ResizeArray<Task>()
+
+                            for _, upload, _ in active do
+                                waits.Add(upload)
+
+                            if canExtend then
+                                waits.Add(Task.Delay(int remaining))
+
+                            let! _ = Task.WhenAny(waits)
+
+                            for index in active.Count - 1 .. -1 .. 0 do
+                                let _, upload, finish = active[index]
+
+                                if upload.IsCompleted then
+                                    active.RemoveAt(index)
+                                    finish upload
+
+            with ex ->
+                // Keep the working tree capture until every started operation has returned.
+                for _, upload, _ in active do
+                    try
+                        do! upload
+                    with _ ->
+                        ()
+
+                raise ex
+
+            // Remaining queued files keep the caller from applying the resync scan.
+            if pendingFileBatchStatusApplicationStillTrusted resyncAttempt then
+                for pendingFile, now, reason in resyncFailures do
+                    let pair = KeyValuePair(pendingFile.FullPath, pendingFile)
+
+                    if (filesToProcess :> ICollection<KeyValuePair<string, PendingFileWorkSnapshot>>).Contains(pair) then
+                        retryPendingFileStabilization pendingFile now reason
 
             if
                 recordProcessedPaths

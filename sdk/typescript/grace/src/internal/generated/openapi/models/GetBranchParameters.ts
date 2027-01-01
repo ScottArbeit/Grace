@@ -91,6 +91,12 @@ export interface GetBranchParameters {
      * @memberof GetBranchParameters
      */
     IncludeDeleted?: boolean;
+    /**
+     * Ask /branch/get to verify whether the latest Reference protects an unchanged Branch Switch root. Ignored by /branch/getParentBranch.
+     * @type {boolean}
+     * @memberof GetBranchParameters
+     */
+    IncludeSwitchSaveProtection?: boolean;
 }
 
 /**
@@ -122,6 +128,7 @@ export function GetBranchParametersFromJSONTyped(json: any, ignoreDiscriminator:
         'BranchName': json['BranchName'] == null ? undefined : json['BranchName'],
         'ReferenceId': json['ReferenceId'] == null ? undefined : json['ReferenceId'],
         'IncludeDeleted': json['IncludeDeleted'] == null ? undefined : json['IncludeDeleted'],
+        'IncludeSwitchSaveProtection': json['IncludeSwitchSaveProtection'] == null ? undefined : json['IncludeSwitchSaveProtection'],
     };
 }
 
@@ -148,5 +155,6 @@ export function GetBranchParametersToJSONTyped(value?: GetBranchParameters | nul
         'BranchName': value['BranchName'],
         'ReferenceId': value['ReferenceId'],
         'IncludeDeleted': value['IncludeDeleted'],
+        'IncludeSwitchSaveProtection': value['IncludeSwitchSaveProtection'],
     };
 }
