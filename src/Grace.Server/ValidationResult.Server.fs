@@ -39,6 +39,21 @@ module ValidationResult =
     /// Accepts absent validation scope identifiers while rejecting malformed non-empty GUID values.
     let private parseOptionalGuid (rawValue: string) = if String.IsNullOrWhiteSpace(rawValue) then None else Some(Guid.Parse(rawValue))
 
+    /// Reject explicit null and invalid IDs while allowing the default empty array.
+    let internal validateArtifactIds (ids: string array) =
+        /// Keep the existing nonempty GUID requirement for every supplied element.
+        let validId (artifactId: string) =
+            if String.IsNullOrWhiteSpace artifactId then
+                false
+            else
+                let mutable parsed = Guid.Empty
+                Guid.TryParse(artifactId, &parsed) && parsed <> Guid.Empty
+
+        if not (isNull ids) && Array.forall validId ids then
+            Ok()
+        else
+            Error ValidationResultError.InvalidArtifactId
+
     /// Implements validations for record for the server request pipeline.
     let internal validationsForRecord (parameters: RecordValidationResultParameters) =
         [|
@@ -61,19 +76,7 @@ module ValidationResult =
             String.isNotEmpty parameters.ValidationName ValidationResultError.ValidationNameRequired
             String.isNotEmpty parameters.ValidationVersion ValidationResultError.ValidationVersionRequired
             DiscriminatedUnion.isMemberOf<ValidationStatus, ValidationResultError> parameters.Status ValidationResultError.InvalidValidationStatus
-            (if parameters.ArtifactIds
-                |> Seq.forall (fun artifactId ->
-                    if String.IsNullOrWhiteSpace artifactId then
-                        false
-                    else
-                        let mutable parsed = Guid.Empty
-
-                        Guid.TryParse(artifactId, &parsed)
-                        && parsed <> Guid.Empty) then
-                 Ok()
-             else
-                 Error ValidationResultError.InvalidArtifactId)
-            |> returnValueTask
+            validateArtifactIds parameters.ArtifactIds |> returnValueTask
             (if hasPromotionSetScope parameters.PromotionSetId then
                  if parameters.StepsComputationAttempt < 0 then
                      Error ValidationResultError.StepsComputationAttemptRequired
@@ -103,14 +106,9 @@ module ValidationResult =
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let validationStatus =
-                        discriminatedUnionFromString<ValidationStatus> parameters.Status
-                        |> Option.get
+                    let validationStatus = discriminatedUnionFromString<ValidationStatus> parameters.Status |> Option.get
 
-                    let artifactIds =
-                        parameters.ArtifactIds
-                        |> Seq.map Guid.Parse
-                        |> Seq.toList
+                    let artifactIds = parameters.ArtifactIds |> Seq.map Guid.Parse |> Seq.toList
 
                     let validationResultId =
                         if String.IsNullOrWhiteSpace(parameters.ValidationResultId) then
@@ -171,7 +169,7 @@ module ValidationResult =
                                     .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                     .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                     .enhance(nameof ValidationResultId, validationResultId)
-                                    .enhance ("Path", context.Request.Path.Value)
+                                    .enhance("Path", context.Request.Path.Value)
 
                             return! context |> result200Ok graceReturnValue
                 else
@@ -179,7 +177,5 @@ module ValidationResult =
 
                     let errorMessage = ValidationResultError.getErrorMessage (validationError: ValidationResultError option)
 
-                    return!
-                        context
-                        |> result400BadRequest (GraceError.Create errorMessage correlationId)
+                    return! context |> result400BadRequest (GraceError.Create errorMessage correlationId)
             }

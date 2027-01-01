@@ -172,6 +172,8 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/promotion-set/get" Authenticated
             endpoint "POST" "/promotion-set/get-events" Authenticated
             endpoint "POST" "/promotion-set/update-input-promotions" Authenticated
+            endpoint "POST" "/promotion-set/recompute-status" Authenticated
+            endpoint "POST" "/promotion-set/restart-recompute" Authenticated
             endpoint "POST" "/promotion-set/recompute" Authenticated
             endpoint "POST" "/promotion-set/apply" Authenticated
             endpoint "POST" "/promotion-set/%O/resolve-conflicts" Authenticated
@@ -257,9 +259,6 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/owner/setSearchVisibility" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/owner/setType" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/owner/undelete" (Authorized(OwnerAdmin, Owner))
-            endpoint "POST" "/policy/acknowledge" Authenticated
-            endpoint "POST" "/policy/current" Authenticated
-            endpoint "POST" "/policy/_seedSnapshot" Authenticated
             endpoint "POST" "/queue/dequeue" Authenticated
             endpoint "POST" "/queue/enqueue" Authenticated
             endpoint "POST" "/queue/pause" Authenticated

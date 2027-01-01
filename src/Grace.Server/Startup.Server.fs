@@ -1706,21 +1706,6 @@ module Application =
                             ]
                     ]
                 subRoute
-                    "/policy"
-                    [
-                        POST
-                            [
-                                route "/current" Policy.GetCurrent
-                                |> addMetadata typeof<Policy.GetPolicyParameters>
-
-                                route "/acknowledge" Policy.Acknowledge
-                                |> addMetadata typeof<Policy.AcknowledgePolicyParameters>
-
-                                route "/_seedSnapshot" Policy.SeedSnapshot
-                                |> addMetadata typeof<Policy.SeedPolicySnapshotParameters>
-                            ]
-                    ]
-                subRoute
                     "/review"
                     [
                         POST
@@ -1792,6 +1777,12 @@ module Application =
 
                                 route "/update-input-promotions" PromotionSet.UpdateInputPromotions
                                 |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters>
+
+                                route "/recompute-status" PromotionSet.RecomputeStatus
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RecomputeStatusParameters>
+
+                                route "/restart-recompute" PromotionSet.RestartRecompute
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RestartRecomputeParameters>
 
                                 route "/recompute" PromotionSet.Recompute
                                 |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RecomputePromotionSetParameters>

@@ -18,7 +18,6 @@ open Grace.Types.Diff
 open Grace.Types.Reference
 open Grace.Types.Common
 open Grace.Shared.Validation.Errors
-open Spectre.Console
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -28,10 +27,8 @@ open System.CommandLine.Parsing
 open System.Linq
 open System.IO
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Spectre.Console
 open Spectre.Console
 open Grace.Shared.Parameters.Storage
 
@@ -306,13 +303,6 @@ module Diff =
         finally
             stringBuilderPool.Return buffer
 
-    /// Formats the diff summary against the latest reference of the requested type.
-    type GetDiffByReferenceTypeParameters() =
-        /// Stores a parsed command value for handler execution.
-        member val public BranchId = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public BranchName = BranchName String.Empty with get, set
-
     /// Reference, SHA and single-ID comparisons can scan the working tree and create an implicit Save.
     let internal runWorkingTreeDiff correlationId (run: unit -> Task<'a>) =
         WorkingDirectoryUpdateCoordination.Lease.withCapture correlationId (fun () ->
@@ -341,14 +331,36 @@ module Diff =
     /// or saved, if one of those reads reported an error. Takes the build step so a test can make a read fail there.
     let internal buildDirectoryVersions (fileErrors: ConcurrentQueue<string>) (build: unit -> Task<'T>) =
         task {
-            let! built = build ()
+            let! built = stopOnFailedRead (fun () -> stopOnFileErrors fileErrors) build
             stopOnFileErrors fileErrors
             return built
         }
 
+    /// Operations used to prepare a Save and compare it with a Checkpoint without requiring a server in tests.
+    type internal ReferenceDiffOperations =
+        {
+            UploadFiles: GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>
+            ReadSavedTree: GraceStatus -> seq<LocalDirectoryVersion> -> FileVersion array -> CorrelationId -> Task<Result<DirectoryVersion array, GraceError>>
+            SaveDirectories: SaveDirectoryVersionsParameters -> Task<GraceResult<string>>
+            CreateSave: LocalDirectoryVersion -> string -> CorrelationId -> Task<GraceResult<string>>
+            GetCheckpoints: GetReferencesParameters -> Task<GraceResult<ReferenceDto array>>
+            GetDiff: GetDiffParameters -> Task<GraceResult<DiffDto>>
+        }
+
+    /// Uses the same SDK operations for every production invocation.
+    let private referenceDiffOperations =
+        {
+            UploadFiles = uploadFilesToObjectStorage
+            ReadSavedTree = getSavedDirectoryVersionsForSave
+            SaveDirectories = DirectoryVersion.SaveDirectoryVersions
+            CreateSave = createSaveReference
+            GetCheckpoints = Branch.GetCheckpoints
+            GetDiff = Diff.GetDiff
+        }
+
     /// Builds and runs the diff request for a specific reference type. JSON output runs the same steps as Normal and prints one
     /// document, either the server's DiffDto envelope or the first error.
-    let private runDiffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
+    let internal runDiffToReferenceTypeWith (operations: ReferenceDiffOperations) (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
             if parseResult |> verbose then
                 printParseResult parseResult
@@ -370,7 +382,7 @@ module Diff =
                     // A failed lookup leaves nothing to compare. JSON returns the first error after progress closes.
                     let firstError = ref None
 
-                    /// Record the failure for the exit code and print human-readable errors as they happen.
+                    /// Record the failure for the exit code and print human-readable errors as they happen. The logger escapes the message.
                     let reportError (error: GraceError) message =
                         if firstError.Value.IsNone then
                             firstError.Value <- Some error
@@ -428,10 +440,12 @@ module Diff =
                                                 let! previousGraceStatus = readGraceStatusFile ()
                                                 t0.Value <- 100.0
                                                 t1.StartTask()
-                                                let! differences = scanForDifferences previousGraceStatus
-                                                stopOnFileErrors fileErrors
-                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
-                                                stopOnFileErrors fileErrors
+                                                let stopOnErrors () = stopOnFileErrors fileErrors
+                                                let! differences = stopOnFailedRead stopOnErrors (fun () -> scanForDifferences previousGraceStatus)
+
+                                                let! newFileVersions =
+                                                    stopOnFailedRead stopOnErrors (fun () -> copyUpdatedFilesToObjectCache t1 previousGraceStatus differences)
+
                                                 t1.Value <- 100.0
 
                                                 t2.StartTask()
@@ -461,7 +475,7 @@ module Diff =
                                                              |> Seq.toArray)
                                                     )
 
-                                                let! uploadResult = uploadFilesToObjectStorage getUploadMetadataForFilesParameters
+                                                let! uploadResult = operations.UploadFiles getUploadMetadataForFilesParameters
 
                                                 let uploadedFileVersions =
                                                     match uploadResult with
@@ -479,7 +493,7 @@ module Diff =
                                                         let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                         let! savedDirectoryVersionsResult =
-                                                            getSavedDirectoryVersionsForSave
+                                                            operations.ReadSavedTree
                                                                 previousGraceStatus
                                                                 newDirectoryVersions
                                                                 uploadedFileVersions
@@ -499,7 +513,7 @@ module Diff =
                                                                 savedDirectoryVersions
                                                                 newDirectoryVersions
 
-                                                        match! DirectoryVersion.SaveDirectoryVersions saveParameters with
+                                                        match! operations.SaveDirectories saveParameters with
                                                         | Ok returnValue -> retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                                         | Error error ->
                                                             raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
@@ -515,7 +529,7 @@ module Diff =
 
                                                     (task {
                                                         match!
-                                                            createSaveReference
+                                                            operations.CreateSave
                                                                 (getRootDirectoryVersion updatedGraceStatus)
                                                                 $"Created during `grace diff {(getDiscriminatedUnionCaseName referenceType).ToLowerInvariant()}` operation."
                                                                 (getCorrelationId parseResult)
@@ -553,7 +567,7 @@ module Diff =
                                         task {
                                             match referenceType with
                                             | Commit -> return! Branch.GetCommits getReferencesParameters
-                                            | Checkpoint -> return! Branch.GetCheckpoints getReferencesParameters
+                                            | Checkpoint -> return! operations.GetCheckpoints getReferencesParameters
                                             | Save -> return! Branch.GetSaves getReferencesParameters
                                             | Tag ->
                                                 getReferencesParameters.TagName <- parseResult.GetValue(Options.tag)
@@ -583,7 +597,7 @@ module Diff =
                                                     let branchDto = returnValue.ReturnValue
                                                     promotions.Add(branchDto.BasedOn)
                                                 | Error error ->
-                                                    reportError error (Markup.Escape($"Error in Branch.Get: {error}"))
+                                                    reportError error $"Error in Branch.Get: {error}"
 
                                                     if parseResult |> verbose then
                                                         logToAnsiConsole Colors.Verbose (serialize error)
@@ -616,7 +630,7 @@ module Diff =
 
                                             selected
                                         | Error error ->
-                                            reportError error $"Error getting latest reference: {Markup.Escape(error.Error)}."
+                                            reportError error $"Error getting latest reference: {error.Error}."
                                             None
 
                                     t6.Value <- 100.0
@@ -642,13 +656,12 @@ module Diff =
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
-                                        let! getDiffResult = Diff.GetDiff(getDiffParameters)
+                                        let! getDiffResult = operations.GetDiff getDiffParameters
 
                                         match getDiffResult with
                                         | Ok returnValue -> fetchedDiff.Value <- Some returnValue
                                         | Error error ->
-                                            let s = StringExtensions.EscapeMarkup($"{error.Error}")
-                                            reportError error $"Error submitting diff: {s}"
+                                            reportError error $"Error submitting diff: {error.Error}"
 
                                             if parseResult |> verbose then
                                                 logToAnsiConsole Colors.Verbose (serialize error)
@@ -685,7 +698,7 @@ module Diff =
     let private diffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
             try
-                return! runDiffToReferenceType parseResult referenceType
+                return! runDiffToReferenceTypeWith referenceDiffOperations parseResult referenceType
             with
             | ex when referenceType = Tag && quietComparison parseResult ->
                 reportComparisonError parseResult (ex.GetBaseException().Message)
@@ -697,6 +710,9 @@ module Diff =
                 return
                     (Error(GraceError.CreateWithException cause cause.Message (getCorrelationId parseResult)): GraceResult<DiffDto>)
                     |> renderOutput parseResult
+            | :? IOException as ex ->
+                logToAnsiConsole Colors.Error ex.Message
+                return 1
         }
 
     /// Executes the promotion handler command by binding ParseResult values to the SDK request and CLI output contract.
@@ -882,18 +898,19 @@ module Diff =
                                             let! previousGraceStatus = readGraceStatusFile ()
                                             t0.Value <- 100.0
                                             t1.StartTask()
-                                            let! differences = scanForDifferences previousGraceStatus
-                                            stopOnFileErrors fileErrors
-                                            let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
-                                            stopOnFileErrors fileErrors
+                                            let stopOnErrors () = stopOnFileErrors fileErrors
+                                            let! differences = stopOnFailedRead stopOnErrors (fun () -> scanForDifferences previousGraceStatus)
+
+                                            let! newFileVersions =
+                                                stopOnFailedRead stopOnErrors (fun () -> copyUpdatedFilesToObjectCache t1 previousGraceStatus differences)
+
                                             t1.Value <- 100.0
 
                                             t2.StartTask()
 
                                             let! (updatedGraceStatus, newDirectoryVersions) =
-                                                getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                                stopOnFailedRead stopOnErrors (fun () -> getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
 
-                                            stopOnFileErrors fileErrors
                                             rootDirectoryId <- updatedGraceStatus.RootDirectoryId
                                             rootDirectorySha256Hash <- updatedGraceStatus.RootDirectorySha256Hash
                                             t2.Value <- 100.0
@@ -1038,10 +1055,29 @@ module Diff =
             task {
                 try
                     return! WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
-                with ex when quietComparison parseResult ->
+                with
+                | :? IOException as ex ->
+                    reportComparisonError parseResult ex.Message
+                    return 1
+                | ex when quietComparison parseResult ->
                     reportComparisonError parseResult (ex.GetBaseException().Message)
                     return 1
             }
+
+    /// Prints the BLAKE3 failure in the requested format and returns the command's exit code.
+    let internal renderBlake3Error (parseResult: ParseResult) (error: GraceError) =
+        if parseResult |> json then
+            Error error |> renderOutput parseResult
+        elif quietComparison parseResult then
+            reportComparisonError parseResult error.Error
+            1
+        else
+            logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {error.Error}"
+
+            if parseResult |> verbose then
+                logToAnsiConsole Colors.Verbose (serialize error)
+
+            1
 
     /// Compare both explicit BLAKE3 hashes even when the caller suppresses output.
     type Blake3Handler() =
@@ -1085,19 +1121,7 @@ module Diff =
                                     printDiffResults returnValue.ReturnValue
 
                                 return 0
-                        | Error error ->
-                            if parseResult |> json then
-                                return Error error |> renderOutput parseResult
-                            elif quietComparison parseResult then
-                                reportComparisonError parseResult error.Error
-                                return 1
-                            else
-                                logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {Markup.Escape(error.Error)}"
-
-                                if parseResult |> verbose then
-                                    logToAnsiConsole Colors.Verbose (serialize error)
-
-                                return 1
+                        | Error error -> return renderBlake3Error parseResult error
                     else
                         return 0
                 | Error error -> return (Error error) |> renderOutput parseResult

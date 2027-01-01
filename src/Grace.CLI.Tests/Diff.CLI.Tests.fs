@@ -246,6 +246,50 @@ type DiffCommandTests() =
 
         Assert.That(rows, Is.EqualTo(expected), output)
 
+    /// A BLAKE3 failure prints brackets and percent signs as typed, and keeps each output mode's existing text and exit code.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Json")>]
+    member _.``BLAKE3 errors print brackets and percent signs as typed``(mode: string) =
+        let command = System.CommandLine.Command("blake3")
+        command.Options.Add(Common.Options.output)
+        let parseResult = command.Parse([| "--output"; mode |])
+        let error = GraceError.Create "Cannot read app/[id]/my%20file.tsx [red]draft[/] [[copy]]." "diff-error-test"
+        let savedOut = Console.Out
+        let savedConsole = AnsiConsole.Console
+        use output = new StringWriter()
+
+        try
+            Console.SetOut output
+
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
+            AnsiConsole.Console.Profile.Width <- 512
+            let exitCode = Command.Diff.renderBlake3Error parseResult error
+            let text = output.ToString()
+
+            match mode with
+            | "Json" ->
+                Assert.That(exitCode, Is.EqualTo -1)
+                Assert.That(text.TrimEnd(), Is.EqualTo(serialize error))
+            | "Silent" ->
+                Assert.That(exitCode, Is.EqualTo 1)
+                Assert.That(text, Is.Empty)
+            | "Minimal" ->
+                Assert.That(exitCode, Is.EqualTo 1)
+                Assert.That(text.TrimEnd(), Is.EqualTo error.Error)
+            | _ ->
+                Assert.That(exitCode, Is.EqualTo 1)
+                Assert.That(text, Does.Contain $"Failed to get diff by BLAKE3 hash. {error.Error}")
+                Assert.That(text.Contains error.CorrelationId, Is.EqualTo((mode = "Verbose")))
+        finally
+            AnsiConsole.Console <- savedConsole
+            Console.SetOut savedOut
+
     /// Other people write the files in a diff, so nothing in their text or paths may reach the terminal as a command.
     [<Test>]
     member _.``control characters in a file and its path are printed as visible text``() =
@@ -326,6 +370,22 @@ type DiffFileReadFailureTests() =
         match result with
         | Error message -> Assert.That(message, Does.Contain "Could not read tracked.txt.")
         | Ok built -> Assert.Fail $"Continued with {built}."
+
+    /// A build step that raises its read error must still be reported in the diff's own words.
+    [<Test>]
+    member _.``a build that raises a read error reports that the diff stopped``() =
+        let fileErrors = ConcurrentQueue<string>()
+        use _collect = Grace.CLI.Services.collectFileErrors fileErrors
+
+        let failure =
+            Assert.Throws<InvalidOperationException>(fun () ->
+                (Grace.CLI.Command.Diff.buildDirectoryVersions fileErrors (fun () ->
+                    Task.FromException<string>(System.IO.IOException "Error reading tracked.txt.")))
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+        Assert.That(failure.Message, Is.EqualTo "The working directory could not be compared. Error reading tracked.txt.")
 
     /// Normal and Verbose output gather no errors, so they always continue.
     [<Test>]
@@ -636,6 +696,27 @@ type DiffWithReferenceCommandTests() =
 
                 if refusedRoute <> "/diff/getdiff" then
                     Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// Normal output prints the server's refusal as typed, with single brackets and percent signs, at each step that can be refused.
+    [<TestCase("promotion", "/branch/get")>]
+    [<TestCase("commit", "/branch/getcommits")>]
+    [<TestCase("commit", "/diff/getdiff")>]
+    member _.``Normal output prints a rejected request as typed``(verb: string, refusedRoute: string) =
+        // The console wraps at spaces, so the expected text has none.
+        let path = "app/[id]/my%20file.tsx"
+
+        withServer
+            (fun route ->
+                if route = refusedRoute then
+                    Some(400, serialize (GraceError.Create $"Cannot read {path}" "server"))
+                else
+                    None)
+            (fun _ requests ->
+                let exitCode, output, error = run [| "diff"; verb; "--output"; "Normal" |]
+                Assert.That(exitCode, Is.EqualTo 1, output + error)
+                Assert.That(routes requests, Does.Contain refusedRoute)
+                Assert.That(output, Does.Contain path)
+                Assert.That(output, Does.Not.Contain "[[id]]"))
 
     /// A Branch without a Reference of the requested type has nothing to compare with.
     [<Test>]
