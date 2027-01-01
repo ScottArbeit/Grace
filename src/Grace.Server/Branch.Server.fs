@@ -3369,6 +3369,91 @@ module Branch =
                 return! processCommand context validations command
             }
 
+    /// Verify the stored automatic deletion deadline. Today's SaveDays only sets the protection a new Save would provide.
+    let private protectsSwitchRoot (reference: Reference.ReferenceDto) (repository: RepositoryDto) (reminder: Grace.Types.Reminder.ReminderDto) now =
+        let days = float repository.SaveDays
+
+        repository.RepositoryId = reference.RepositoryId
+        && repository.OrganizationId = reference.OrganizationId
+        && repository.OwnerId = reference.OwnerId
+        && repository.DeletedAt.IsNone
+        && days >= 0.0
+        && days < 65536.0
+        && reminder.ReminderId = Grace.Actors.Reference.automaticPhysicalDeletionReminderId reference.RepositoryId reference.ReferenceId
+        && reminder.ActorName = ActorName.Reference
+        && reminder.ActorId = $"referenceactor/{reference.ReferenceId:N}"
+        && reminder.RepositoryId = reference.RepositoryId
+        && reminder.OrganizationId = reference.OrganizationId
+        && reminder.OwnerId = reference.OwnerId
+        && reminder.ReminderType = ReminderTypes.PhysicalDeletion
+        && reminder.ReminderTime > now
+        && reminder.ReminderTime >= reference.CreatedAt + NodaTime.Duration.FromDays(days)
+        && match reminder.State with
+           | Grace.Types.Reminder.ReminderState.ReferencePhysicalDeletion root ->
+               root.RepositoryId = reference.RepositoryId
+               && root.BranchId = reference.BranchId
+               && root.DirectoryVersionId = reference.DirectoryId
+               && root.Sha256Hash = reference.Sha256Hash
+               && root.Blake3Hash = reference.Blake3Hash
+           | _ -> false
+
+    /// Optional evidence must never turn an ordinary Branch read into a dependency on expiry storage.
+    let internal addSwitchSaveProtection
+        (parameters: GetBranchParameters)
+        (response: GraceReturnValue<BranchDto>)
+        (visible: Reference.ReferenceDto -> Task<bool>)
+        (readRepository: RepositoryId -> Task<RepositoryDto>)
+        (readReminder: ReminderId -> Task<Grace.Types.Reminder.ReminderDto>)
+        =
+        task {
+            let branch = response.ReturnValue
+            let latest = branch.LatestReference
+
+            if
+                parameters.IncludeSwitchSaveProtection
+                && branch.SaveEnabled
+                && branch.DeletedAt.IsNone
+                && not branch.ShouldRecomputeLatestReferences
+                && latest.DeletedAt.IsNone
+                && latest.ReferenceId <> ReferenceId.Empty
+                && latest.DirectoryId <> DirectoryVersionId.Empty
+                && latest.OwnerId = branch.OwnerId
+                && latest.OrganizationId = branch.OrganizationId
+                && latest.RepositoryId = branch.RepositoryId
+                && latest.BranchId = branch.BranchId
+                && not (String.IsNullOrWhiteSpace latest.Sha256Hash)
+                && not (String.IsNullOrWhiteSpace latest.Blake3Hash)
+            then
+                try
+                    let! observable = visible latest
+
+                    if observable then
+                        let! confirmed =
+                            task {
+                                match latest.ReferenceType with
+                                | ReferenceType.Commit -> return true
+                                | ReferenceType.Save
+                                | ReferenceType.Checkpoint when
+                                    latest.CreatedAt <= response.EventTime
+                                    && response.EventTime - latest.CreatedAt < NodaTime.Duration.FromDays(1)
+                                    ->
+                                    let! repository = readRepository branch.RepositoryId
+
+                                    let! reminder =
+                                        readReminder (Grace.Actors.Reference.automaticPhysicalDeletionReminderId branch.RepositoryId latest.ReferenceId)
+
+                                    return protectsSwitchRoot latest repository reminder response.EventTime
+                                | _ -> return false
+                            }
+
+                        if confirmed then
+                            response.enhance ("SwitchSaveProtectedReferenceId", string latest.ReferenceId)
+                            |> ignore
+                with
+                | :? OperationCanceledException as ex when ex.CancellationToken.IsCancellationRequested -> return raise ex
+                | _ -> () // Absent evidence keeps the Save.
+        }
+
     /// Gets details about the provided branch.
     let Get: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -3394,7 +3479,19 @@ module Branch =
                                     .enhance(nameof BranchId, graceIds.BranchId)
                                     .enhance("Path", context.Request.Path.Value)
 
-                            context |> result200Ok graceReturnValue
+                            task {
+                                let correlationId = getCorrelationId context
+
+                                do!
+                                    addSwitchSaveProtection
+                                        parameters
+                                        graceReturnValue
+                                        (BranchAudience.canObserveReferenceInBranch context branchDto)
+                                        (fun id -> (Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy id correlationId).Get correlationId)
+                                        (fun id -> (Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy id correlationId).Get correlationId)
+
+                                return! context |> result200Ok graceReturnValue
+                            }
                         | false ->
                             context
                             |> result400BadRequest (hiddenBranchError context (callerSuppliedBranchId context parameters))

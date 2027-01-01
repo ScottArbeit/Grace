@@ -451,7 +451,7 @@ type ManifestContributionRepairServerTests() =
                     }
                     :> Task
 
-                Grace.Server.ManifestContributionAccounting.ensureDirectoryVersionManifestWith
+                ManifestAccountingFixture.ensureDirectoryVersionManifestWith
                     verify
                     addReference
                     writeRelationship
@@ -1049,7 +1049,7 @@ type ManifestContributionRepairServerTests() =
                     }
                     :> Task
 
-                Grace.Server.ManifestContributionAccounting.ensureDirectoryVersionManifestWith
+                ManifestAccountingFixture.ensureDirectoryVersionManifestWith
                     verify
                     addReference
                     writeRelationship
@@ -1320,12 +1320,13 @@ type ManifestContributionRepairServerTests() =
                 {
                     GetReference = fun _ _ _ -> Task.FromResult reference
                     GetDirectoryVersion = fun _ id _ -> Task.FromResult sources[id]
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     ExactRelationships = store
                     EnsureAutomaticPhysicalDeletionReminder = fun _ _ _ _ -> Task.CompletedTask
                     EnsureDirectoryVersionManifest =
                         fun relationship _ _ ct ->
-                            Grace.Server.ManifestContributionAccounting.ensureDirectoryVersionManifestWith
+                            ManifestAccountingFixture.ensureDirectoryVersionManifestWith
                                 deps.VerifyRelationship
                                 increment
                                 add

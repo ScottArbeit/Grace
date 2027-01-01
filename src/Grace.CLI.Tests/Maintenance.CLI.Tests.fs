@@ -453,6 +453,9 @@ module MaintenanceCliTests =
                                     String.Empty
                                 | None when route.EndsWith("/isEmpty", StringComparison.OrdinalIgnoreCase) ->
                                     serialize (GraceReturnValue.Create true "loopback")
+                                | None when route.EndsWith("/branch/get", StringComparison.OrdinalIgnoreCase) ->
+                                    let branch = { Grace.Types.Branch.BranchDto.Default with BranchId = configuration.BranchId; SaveEnabled = true }
+                                    serialize (GraceReturnValue.Create branch "loopback")
                                 | None when route.EndsWith("/getUploadMetadataForFiles", StringComparison.OrdinalIgnoreCase) ->
                                     let request =
                                         deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters>(
@@ -834,6 +837,141 @@ module MaintenanceCliTests =
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Not.Contain("failed to upload"))
 
+    /// Model a running Watch that last published the indexed tree and has not observed the edits yet.
+    let private withSwitchWatchSnapshot action =
+        let current = Current()
+
+        let status =
+            (LocalStateDb.readCompleteStatusSnapshotReadOnly current.GraceStatusFile current.OwnerId current.OrganizationId current.RepositoryId)
+                .GetAwaiter()
+                .GetResult()
+            |> Result.defaultWith failwith
+
+        let ipc = Services.IpcFileName()
+        let directory = Path.GetDirectoryName(ipc)
+        let lockPath = Path.Combine(directory, Constants.WatchLockFileName)
+        let createdDirectory = not (Directory.Exists(directory))
+        Assert.That(File.Exists(ipc), Is.False, ipc)
+        Assert.That(File.Exists(lockPath), Is.False, lockPath)
+        Directory.CreateDirectory(directory) |> ignore
+
+        try
+            use _watchLock = new FileStream(lockPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)
+            BranchCommandTests.writeSwitchWatchSnapshot status
+            action ()
+        finally
+            File.Delete(ipc)
+            File.Delete(lockPath)
+
+            if createdDirectory then
+                Directory.Delete(directory)
+
+    /// A changed file in a subdirectory must stop the command before any upload, Reference, status replacement or switch.
+    [<TestCase("branch commit --message test")>]
+    [<TestCase("branch save --message test")>]
+    [<TestCase("branch checkpoint --message test")>]
+    [<TestCase("branch tag --message test")>]
+    [<TestCase("branch create-external --message test")>]
+    [<TestCase("branch switch --reference-id 62ca3599-9e43-4467-a5df-53b1eac31184")>]
+    [<TestCase("diff commit")>]
+    [<TestCase("maintenance scan")>]
+    [<TestCase("maintenance scan --output Json")>]
+    [<TestCase("maintenance update-index")>]
+    [<TestCase("maintenance update-index --output Json")>]
+    [<TestCase("maintenance update-index --output Silent")>]
+    [<TestCase("repository init")>]
+    let ``incomplete scan stops before publishing or replacing local state`` (command: string) =
+        let requests = ConcurrentQueue<string>()
+
+        /// Records requests without refusing them.
+        let record route =
+            requests.Enqueue(route)
+            None
+
+        withLoopbackServer ignore record (fun root run ->
+            let nested = Directory.CreateDirectory(Path.Combine(root, "src"))
+            let path = Path.Combine(nested.FullName, "edited.txt")
+            File.WriteAllText(path, "original")
+            let indexed, output, _ = run [ "maintenance"; "update-index" ]
+            Assert.That(indexed, Is.Zero, output)
+
+            /// Reads the committed revision without opening the database for writes.
+            let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly (Current().GraceStatusFile)).GetAwaiter().GetResult()
+
+            let before = revision ()
+            let config = Path.Combine(Current().GraceDirectory, Constants.GraceConfigFileName)
+            let originalConfig = File.ReadAllText(config)
+            File.WriteAllText(path, "a longer edit")
+            File.WriteAllText(Path.Combine(root, "second.txt"), "another edit")
+            requests.Clear()
+
+            let code, stdout, stderr =
+                use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                let arguments = command.Split(' ') |> Array.toList
+
+                match arguments with
+                | "branch" :: "switch" :: _ -> withSwitchWatchSnapshot (fun () -> run arguments)
+                | _ -> run arguments
+
+            Assert.That(code, Is.Not.Zero, stdout)
+
+            // Switch can log the locked path and then fail for a different reason. Require the read failure itself.
+            if command.StartsWith("branch switch ", StringComparison.Ordinal) then
+                Assert.That(stdout + stderr, Does.Contain("Error reading"))
+
+            if not (command.EndsWith("Silent", StringComparison.Ordinal)) then
+                // Spectre can wrap a long path inside the file name. Keep spaces and check each stream separately.
+                Assert.That(
+                    stdout.ReplaceLineEndings(String.Empty)
+                    + "\n"
+                    + stderr.ReplaceLineEndings(String.Empty),
+                    Does.Contain("edited.txt")
+                )
+
+            if command.EndsWith("Json", StringComparison.Ordinal) then
+                use document = JsonDocument.Parse(stdout)
+
+                Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain("edited.txt"))
+
+            Assert.That(revision (), Is.EqualTo(before))
+            Assert.That(File.ReadAllText(config), Is.EqualTo(originalConfig))
+            Assert.That(File.ReadAllText(path), Is.EqualTo("a longer edit"))
+            Assert.That(File.ReadAllText(Path.Combine(root, "second.txt")), Is.EqualTo("another edit"))
+
+            for route in requests do
+                Assert.That(
+                    [ "/libraries/catalog/get"; "/branch/get"; "/repository/isempty" ]
+                    |> List.exists (fun suffix -> route.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)),
+                    Is.True,
+                    route
+                ))
+
+    /// A failed read must not affect the next scan, and an ignored file must never need to open.
+    [<TestCase("scan")>]
+    [<TestCase("update-index")>]
+    let ``maintenance retries a locked addition and skips an ignored lock`` (command: string) =
+        withLoopbackServer ignore (fun _ -> None) (fun root run ->
+            File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "ignored.txt")
+            let ignored = Path.Combine(root, "ignored.txt")
+            use ignoredLock = new FileStream(ignored, FileMode.Create, FileAccess.Write, FileShare.None)
+            let indexed, output, _ = run [ "maintenance"; "update-index" ]
+            Assert.That(indexed, Is.Zero, output)
+
+            let args = [ "maintenance"; command; "--output"; "Json" ]
+
+            let failed, error, _ =
+                use held = new FileStream(Path.Combine(root, "added.txt"), FileMode.Create, FileAccess.Write, FileShare.None)
+                run args
+
+            Assert.That(failed, Is.Not.Zero, error)
+            Assert.That(error, Does.Contain("added.txt"))
+            let retried, result, _ = run args
+            Assert.That(retried, Is.Zero, result)
+            Assert.That(result, Does.Not.Contain("ignored.txt"))
+
+            if command = "scan" then
+                Assert.That(result, Does.Contain("added.txt")))
+
     /// A cached file can have the right name and the wrong bytes. The next run must replace it, because uploads read their bytes from the
     /// object cache and object storage keeps the first upload of each name. The damage keeps the file's size, so only its hash shows it.
     [<TestCase("Normal", "maintenance", "update-index")>]
@@ -944,8 +1082,8 @@ module MaintenanceCliTests =
             Assert.That(error.Message, Does.Contain "edited.txt")
             Assert.That(File.Exists(Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion), Is.False))
 
-    /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
-    /// one JSON document that names the problem, or nothing for Silent.
+    /// A quiet save that can't read or upload changed files fails, creates no Reference, and prints only what its mode promises:
+    /// one JSON document that names each file, or nothing for Silent.
     [<TestCase("Json", true)>]
     [<TestCase("Silent", true)>]
     [<TestCase("Json", false)>]
@@ -963,17 +1101,25 @@ module MaintenanceCliTests =
                 None
 
         withLoopbackServer ignore refuse (fun root run ->
-            // Records all three files in local status, so the save finds one changed file.
+            // Records all three files in local status, so the save finds the two changed files.
             let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
             Assert.That(indexed, Is.Zero, indexOutput)
 
             let changedFile = Path.Combine(root, "second.txt")
+            let otherChangedFile = Path.Combine(root, "third.txt")
             File.WriteAllText(changedFile, "changed content")
+            File.WriteAllText(otherChangedFile, "changed content")
             refuseUploads <- not heldByAnotherProcess
 
             use _held =
                 if heldByAnotherProcess then
                     new FileStream(changedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                else
+                    null
+
+            use _otherHeld =
+                if heldByAnotherProcess then
+                    new FileStream(otherChangedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
                 else
                     null
 
@@ -992,7 +1138,11 @@ module MaintenanceCliTests =
                 // Parsing the whole of stdout fails if anything but the JSON document was printed.
                 use document = JsonDocument.Parse(output)
 
-                Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain("second.txt"))
+                let message = document.RootElement.GetProperty("Error").GetString()
+
+                Assert.That(message, Does.StartWith("No save was created."))
+
+                Assert.That(message, Does.Contain("second.txt").And.Contain("third.txt"))
             else
                 Assert.That(output, Is.Empty)
 

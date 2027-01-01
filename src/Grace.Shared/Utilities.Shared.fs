@@ -414,7 +414,7 @@ module Utilities =
 
     /// Gets a value for the Content-Type HTTP header for storing a file.
     ///
-    /// If the file extension is found in the MimeTypes package, we'll use the content type from there.
+    /// If the file extension is found in the MimeTypeMapOfficial package, we'll use the content type from there.
     /// If it's not, and the file is binary, we'll use "application/octet-stream", otherwise we'll use "application/text".
     let getContentType (fileInfo: FileInfo) isBinary =
         let mutable mimeType = String.Empty

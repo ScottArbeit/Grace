@@ -84,6 +84,85 @@ module internal ActorStorage =
 /// Contains Grace Server program behavior and supporting helpers.
 module Program =
 
+    /// Bind the receipt to the configured deployment without putting configuration values in the Blob name.
+    let internal completionScope (configuration: IConfiguration) =
+        let values =
+            [|
+                EnvironmentVariables.OrleansServiceId
+                EnvironmentVariables.OrleansClusterId
+                EnvironmentVariables.AzureCosmosDBDatabaseName
+                EnvironmentVariables.AzureCosmosDBContainerName
+            |]
+            |> Array.map (fun key -> configuration[getConfigKey key])
+
+        if values |> Array.exists String.IsNullOrWhiteSpace then
+            invalidOp "Missing Recompute completion scope."
+
+        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(values)
+        |> System.Security.Cryptography.SHA256.HashData
+        |> Convert.ToHexString
+
+    /// Use only the existing private ZIP container. Do not create a container or change access on shutdown.
+    let private saveCompletion (configuration: IConfiguration) (token: CancellationToken) (instance: Guid) =
+        task {
+            let name = configuration[getConfigKey EnvironmentVariables.ZipFileContainerName]
+
+            if String.IsNullOrWhiteSpace name then
+                invalidOp "Missing Recompute completion container."
+
+            let container = Grace.Actors.Context.blobServiceClient.GetBlobContainerClient(name)
+            let receipt = Grace.Actors.RecomputeCompletion.Receipt(completionScope configuration, instance)
+
+            /// A write which lost its reply may have succeeded. Never replace the old object.
+            let create (path: string) (body: string) =
+                let options =
+                    Azure.Storage.Blobs.Models.BlobUploadOptions(Conditions = Azure.Storage.Blobs.Models.BlobRequestConditions(IfNoneMatch = Azure.ETag.All))
+
+                container.GetBlobClient(path).UploadAsync(BinaryData(body), options, token) :> Task
+
+            /// A missing or inaccessible record leaves completion unconfirmed.
+            let read (path: string) =
+                task {
+                    let! response = container.GetBlobClient(path).DownloadContentAsync(token)
+                    return Some(response.Value.Content.ToString())
+                }
+
+            let! confirmed = receipt.Confirm(create, read)
+
+            if not confirmed then
+                invalidOp "Could not confirm Recompute completion."
+        }
+        :> Task
+
+    /// Stop after the subscriber drains and before Orleans stops. Wait only within the host's shutdown budget.
+    type private CompletionService(configuration: IConfiguration, logger: ILogger<CompletionService>) =
+        let registry = Grace.Actors.RecomputeCompletion.registry
+
+        interface IHostedService with
+            member _.StartAsync _ =
+                Grace.Actors.RecomputeCompletion.confirmed <-
+                    fun instance ->
+                        let receipt = Grace.Actors.RecomputeCompletion.Receipt(completionScope configuration, instance)
+
+                        receipt.Exists(fun path ->
+                            task {
+                                let name = configuration[getConfigKey EnvironmentVariables.ZipFileContainerName]
+                                let container = Grace.Actors.Context.blobServiceClient.GetBlobContainerClient(name)
+                                let! response = container.GetBlobClient(path).DownloadContentAsync()
+                                return Some(response.Value.Content.ToString())
+                            })
+
+                Task.CompletedTask
+
+            member _.StopAsync token =
+                task {
+                    try
+                        do! registry.Complete(saveCompletion configuration token, token)
+                    with ex ->
+                        logger.LogWarning(ex, "Recompute shutdown completion remains unconfirmed.")
+                }
+                :> Task
+
     /// Library Control requires exactly one /PartitionKey path.
     let internal validateScalarCosmosPartitionKey containerName (paths: IReadOnlyList<string>) =
         if
@@ -552,6 +631,10 @@ module Program =
                         jsonSerializerOptions = Constants.JsonSerializerOptions
                     )
                     |> ignore)
+                |> ignore)
+            .ConfigureServices(fun services ->
+                services.AddHostedService<CompletionService>(fun provider ->
+                    CompletionService(configuration, provider.GetRequiredService<ILogger<CompletionService>>()))
                 |> ignore)
             .ConfigureLogging(fun logConfig ->
                 logConfig.SetMinimumLevel(LogLevel.Debug).AddFilter("Orleans", LogLevel.Information).AddFilter("Orleans.Providers", LogLevel.Debug)

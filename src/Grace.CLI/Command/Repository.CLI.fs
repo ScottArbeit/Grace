@@ -932,8 +932,9 @@ module Repository =
                     // Test on repositories with multiple branches and references - should fail.
                     | Error error -> return Error error
                 | Error error -> return Error error
-            with ex ->
-                return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            with
+            | :? System.IO.IOException as ex -> return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
+            | ex -> return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
     /// Runs init against the current directory's configuration and Grace Server.
@@ -1033,8 +1034,11 @@ module Repository =
             }
 
     /// Repository.Get subcommand definition
-    type Get() =
+    type Get internal (send: Parameters.Repository.GetRepositoryParameters -> System.Threading.Tasks.Task<GraceResult<Grace.Types.Repository.RepositoryDto>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Use the SDK for command-line invocations.
+        new() = Get(fun parameters -> Grace.SDK.Repository.Get(parameters))
 
         /// Runs the asynchronous get action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -1067,12 +1071,12 @@ module Repository =
                                     .StartAsync(fun progressContext ->
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                            let! response = Repository.Get(parameters)
+                                            let! response = send parameters
                                             t0.Increment(100.0)
                                             return response
                                         })
                             else
-                                Repository.Get(parameters)
+                                send parameters
 
                         match result with
                         | Ok graceReturnValue ->

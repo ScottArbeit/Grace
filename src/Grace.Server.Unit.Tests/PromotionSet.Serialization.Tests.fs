@@ -109,8 +109,124 @@ type IFirstBlockedRepositoryActor =
     inherit IRepositoryActor
     inherit IGrainBase
 
+/// Supplies Orleans identity for the synthetic notification recipient.
+type IStoppingPromotionSet =
+    inherit IPromotionSetActor
+    inherit IGrainBase
+
 /// Exercises the PromotionSet Get response from event replay through Orleans and API serialization.
 type PromotionSetSerializationTests() =
+
+    /// A remote silo can stop accepting work while this subscriber still processes deliveries.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.StoppingRecomputeLeavesDeliveryUnsettled() =
+        let id, repo = Guid.NewGuid(), Guid.NewGuid()
+        let mutable calls = 0
+
+        let actor =
+            ActorTestHarness.turnGated<IStoppingPromotionSet>
+                (SimulatedGrainTurns("stopping", TimeSpan.FromSeconds 5.))
+                (GrainId.Create("promotionset", string id))
+            <| ActorTestHarness.dispatchProxy<IPromotionSetActor>(fun methodInfo _ ->
+                match methodInfo.Name with
+                | "Exists" -> box (Task.FromResult true)
+                | "Recompute" ->
+                    calls <- calls + 1
+                    box (Task.FromResult<GraceResult<string>>(Error(GraceError.Create "Grace Server is stopping." "delivery")))
+                | name -> failwith name)
+
+        let factory = ActorTestHarness.grainFactory (fun _ _ -> box actor)
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let settlements = ResizeArray<string>()
+
+                let record name _ =
+                    settlements.Add name
+                    Task.CompletedTask
+
+                let dependencies: Grace.Server.Notification.Subscriber.GraceEventSettlementDependencies =
+                    {
+                        Parse =
+                            fun _ ->
+                                Ok(
+                                    Grace.Types.Events.GraceEvent.PromotionSetEvent
+                                        { Event = RecomputeStarted Guid.Empty; Metadata = EventMetadata.New "delivery" "tester" }
+                                )
+                        Handle = fun _ _ -> Grace.Server.Notification.Subscriber.triggerPromotionSetRecompute repo id "PromotionSet enqueued." "delivery"
+                        Complete = record "complete"
+                        Abandon = record "abandon"
+                        DeadLetter = fun _ _ -> record "dead letter"
+                    }
+
+                do!
+                    Grace.Server.Notification.Subscriber.processGraceEventWith
+                        dependencies
+                        { MessageId = "message"; CorrelationId = "delivery"; DeliveryCount = 1 }
+                        (BinaryData.FromString("{}"))
+                        CancellationToken.None
+
+                Assert.That(calls, Is.EqualTo 1)
+                Assert.That(settlements, Is.Empty, "A shutdown refusal must not consume the queued request.")
+            }
+            :> Task)
+
+    /// A blocked event must identify the reviewed step and file after JSON serialization.
+    [<Test>]
+    member _.RejectedProposalRoundTripsInBlockedEvent() =
+        let stepId = Guid.NewGuid()
+        let path = "src/Grüße.fs"
+        let blocked = PromotionSetEventType.Blocked(ProposalRejected(stepId, path), Option.None)
+        let json = System.Text.Json.JsonSerializer.Serialize(blocked, Constants.JsonSerializerOptions)
+        let restored = System.Text.Json.JsonSerializer.Deserialize<PromotionSetEventType>(json, Constants.JsonSerializerOptions)
+        Assert.That(restored, Is.EqualTo(blocked))
+
+    /// Serialize fabricated command and query responses without dispatching a request or starting a server.
+    [<Test>]
+    member _.RejectedProposalInHttpErrorAndBlockedDto() =
+        task {
+            use activity = new System.Diagnostics.Activity("presentation")
+            activity.Start() |> ignore
+
+            use services =
+                ServiceCollection().AddSingleton<Giraffe.Json.ISerializer>(Giraffe.Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
+
+            let stepId = Guid.NewGuid()
+            let path = "src/[review] 100%25/Grüße.fs"
+            let reason = ProposalRejected(stepId, path)
+            let correlation = "review-response"
+
+            /// Capture the Giraffe result in memory with the same JSON options as Grace.Server.
+            let capture status body =
+                task {
+                    use stream = new System.IO.MemoryStream()
+                    let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
+                    context.RequestServices <- services
+                    context.Items[Constants.CorrelationId] <- correlation
+                    context.Response.Body <- stream
+                    let! _ = Grace.Server.Services.returnResult status body context
+                    Assert.That(context.Response.StatusCode, Is.EqualTo status)
+                    return System.Text.Encoding.UTF8.GetString(stream.ToArray())
+                }
+
+            let! failure = capture 400 (GraceError.Create reason.Message correlation)
+            let error = JsonSerializer.Deserialize<GraceError>(failure, Constants.JsonSerializerOptions)
+            Assert.That(error.CorrelationId, Is.EqualTo correlation)
+            Assert.That(error.Error, Does.Contain(path).And.Contain(string stepId).And.Contain("rejected"))
+
+            let dto =
+                { PromotionSetDto.Default with
+                    Status = PromotionSetStatus.Blocked
+                    StepsComputationStatus = StepsComputationStatus.ComputeFailed
+                    StepsComputationError = Some reason.Message
+                }
+
+            let! success = capture 200 (GraceReturnValue.Create dto correlation)
+            let result = JsonSerializer.Deserialize<GraceReturnValue<PromotionSetDto>>(success, Constants.JsonSerializerOptions)
+            Assert.That(result.ReturnValue.Status, Is.EqualTo PromotionSetStatus.Blocked)
+            Assert.That(result.ReturnValue.StepsComputationError, Is.EqualTo(Some error.Error))
+        }
 
     /// Replacing the inputs clears computed roots from Get while GetEvents keeps the previous computation.
     [<Test>]
@@ -267,6 +383,7 @@ type PromotionSetSerializationTests() =
                         ModelResolutionFailed step.StepId
                         ModelResolutionReturnedNoContent step.StepId
                         ModelResolutionReturnedNoProposal step.StepId
+                        ProposalRejected(step.StepId, "src/reviewed.fs")
                         ConfidenceBelowThreshold(step.StepId, 0.25, 0.9)
                     ]
 
@@ -676,11 +793,13 @@ type PromotionSetSerializationTests() =
                             document.Document <- baseline
                             let! subject = activate ()
                             let mutable attempts = 0
+                            let mutable activeAtSave = 0
                             document.BeforeCommit <- fun _ -> attempts <- attempts + 1
 
                             document.AfterCommit <-
                                 fun events ->
                                     if events.Count = lostAt then
+                                        activeAtSave <- Grace.Actors.RecomputeCompletion.registry.ActiveCount
                                         raise (TimeoutException("lost reply"))
 
                             let! answer = subject.Handle retry (EventMetadata.New "uncertain" "tester")
@@ -688,9 +807,111 @@ type PromotionSetSerializationTests() =
                             document.AfterCommit <- ignore
                             Assert.That(Result.isError answer, Is.True)
                             Assert.That(attempts, Is.EqualTo(lostAt - 4))
+                            Assert.That(activeAtSave, Is.EqualTo 1, "The coordinator must stay registered through the save.")
+                            Assert.That(Grace.Actors.RecomputeCompletion.registry.ActiveCount, Is.Zero)
                             let saved = document.Activate().State
                             Assert.That(saved.Count, Is.EqualTo lostAt)
                             Assert.That(saved[lostAt - 1].Event, Is.EqualTo state[lostAt - 3].Event)
+
+                            // A new activation sees the committed start even when the first caller lost its reply.
+                            if lostAt = 5 then
+                                let! reloaded = activate ()
+                                let before = document.Document
+                                let writes = document.Writes
+
+                                let! replacement =
+                                    reloaded.Handle
+                                        (PromotionSetCommand.UpdateInputPromotions [ toPointer first ])
+                                        (EventMetadata.New "replace-while-computing" "tester")
+
+                                Assert.That(document.Writes, Is.EqualTo writes, "Replacing inputs must not clear a saved RecomputeStarted.")
+                                Assert.That(document.Document, Is.EqualTo before)
+
+                                match replacement with
+                                | Error error -> Assert.That(error.Error, Does.Contain("already computing"))
+                                | Ok _ -> Assert.Fail("Accepted replacement inputs while computing.")
+
+                                // Inspect the saved start, then change the evidence before the explicit command.
+                                let identity =
+                                    saved[4].RecomputeIdentity
+                                    |> System.Text.Json.Serialization.Skippable.toOption
+                                    |> Option.get
+
+                                let previous = Grace.Actors.RecomputeCompletion.confirmed
+                                let mutable available = true
+                                let mutable lookups = 0
+
+                                let restart token correlation =
+                                    reloaded.Handle (PromotionSetCommand.RestartRecompute token) (EventMetadata.New correlation "tester")
+
+                                try
+                                    Grace.Actors.RecomputeCompletion.confirmed <-
+                                        fun processId ->
+                                            lookups <- lookups + 1
+                                            Task.FromResult(available && processId = identity.ProcessId)
+
+                                    let! competing = activate ()
+                                    let! inspected = reloaded.RecomputeStatus()
+
+                                    Assert.That(
+                                        System.Text.Json.Serialization.Skippable.toOption inspected.RestartAttemptId,
+                                        Is.EqualTo(Some identity.AttemptId)
+                                    )
+
+                                    let! stale = restart (Guid.NewGuid()) "stale"
+                                    Assert.That(Result.isError stale, Is.True)
+                                    Assert.That(lookups, Is.EqualTo(1))
+                                    available <- false
+                                    let! denied = restart identity.AttemptId "unconfirmed"
+                                    Assert.That(Result.isError denied, Is.True)
+                                    Assert.That(document.Writes, Is.EqualTo(writes))
+                                    available <- true
+                                    let! _ = restart identity.AttemptId "confirmed"
+                                    let history = document.Activate().State
+                                    Assert.That(lookups, Is.EqualTo(3))
+                                    Assert.That(history.Count, Is.EqualTo(8))
+
+                                    match history[5].Event, history[6].Event with
+                                    | RecomputeFailed(_, oldBase), RecomputeStarted newBase -> Assert.That(newBase, Is.EqualTo(oldBase))
+                                    | _ -> Assert.Fail("Expected the interrupted outcome before a new start.")
+
+                                    Assert.That(history[7].Event, Is.EqualTo(state[3].Event))
+                                    let! repeated = restart identity.AttemptId "repeated"
+                                    Assert.That(Result.isError repeated, Is.True)
+                                    Assert.That(document.Writes, Is.EqualTo(writes + 3))
+
+                                    let nextId =
+                                        history[6].RecomputeIdentity
+                                        |> System.Text.Json.Serialization.Skippable.toOption
+                                        |> Option.get
+
+                                    Assert.That(nextId.AttemptId, Is.Not.EqualTo(identity.AttemptId))
+
+                                    // The competing snapshot had the same start, but its conditional append must lose.
+                                    document.EnforceEtag <- true
+
+                                    let! lost =
+                                        competing.Handle (PromotionSetCommand.RestartRecompute identity.AttemptId) (EventMetadata.New "competing" "tester")
+
+                                    Assert.That(Result.isError lost, Is.True)
+                                    Assert.That(document.RejectedWrites, Is.EqualTo(1))
+                                    Assert.That(document.Writes, Is.EqualTo(writes + 3))
+
+                                    // Restore the interrupted fixture. Losing the failure reply must not start work.
+                                    document.Document <- before
+                                    let! uncertain = activate ()
+                                    document.AfterCommit <- fun _ -> raise (TimeoutException("lost failure reply"))
+
+                                    let! unknown =
+                                        uncertain.Handle (PromotionSetCommand.RestartRecompute identity.AttemptId) (EventMetadata.New "lost-failure" "tester")
+
+                                    Assert.That(Result.isError unknown, Is.True)
+                                    Assert.That(document.Writes, Is.EqualTo(writes + 4))
+                                    Assert.That(document.Activate().State.Count, Is.EqualTo(6))
+                                finally
+                                    document.AfterCommit <- ignore
+                                    document.EnforceEtag <- false
+                                    Grace.Actors.RecomputeCompletion.confirmed <- previous
 
                         for label, command in commands do
                             document.Document <- baseline
@@ -704,6 +925,26 @@ type PromotionSetSerializationTests() =
                             let offset = if label = "inputs" then 5 else 4
                             Assert.That(history.Count, Is.EqualTo(offset + 2), label)
                             Assert.That(history[offset].Event, Is.EqualTo(RecomputeStarted Guid.Empty), label)
+
+                            let identity =
+                                history[offset].RecomputeIdentity
+                                |> System.Text.Json.Serialization.Skippable.toOption
+                                |> Option.get
+
+                            Assert.That(identity.ProcessId, Is.Not.EqualTo Guid.Empty)
+                            Assert.That(identity.AttemptId, Is.Not.EqualTo Guid.Empty)
+
+                            Assert.That(
+                                JsonSerializer.Serialize(history[offset].ToEvent(), Constants.JsonSerializerOptions),
+                                Does.Not.Contain(string identity.ProcessId)
+                            )
+
+                            Assert.That(
+                                (history[offset + 1].RecomputeIdentity
+                                 |> System.Text.Json.Serialization.Skippable.toOption)
+                                    .IsNone,
+                                Is.True
+                            )
 
                             match history[offset + 1].Event, answer with
                             | RecomputeFailed(reason, terminalId), Error error ->
@@ -1307,7 +1548,12 @@ type PromotionSetQueueRecoveryTests() =
                 do! activateQueue ()
 
                 let e id event : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
-                    { Event = event; Metadata = metadata id; BlockedDetails = System.Text.Json.Serialization.Skippable.Skip }
+                    {
+                        Event = event
+                        Metadata = metadata id
+                        RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
+                        BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                    }
 
                 let documents =
                     [
