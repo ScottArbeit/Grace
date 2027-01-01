@@ -3319,7 +3319,7 @@ module Services =
         | missingIds -> error |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
 
     /// A save's DirectoryVersions after a rebuild of the ones the server no longer has.
-    type private RebuiltDirectoryVersions =
+    type internal RebuiltDirectoryVersions =
         {
             /// The status whose affected DirectoryVersions now carry fresh ids.
             GraceStatus: GraceStatus
@@ -3882,7 +3882,8 @@ module Services =
     ///
     /// `savedDirectoryVersions` is the save's earlier read of its previous tree, held only so recovery can reuse its
     /// FileVersions; it may be empty when the server no longer has the previous root.
-    let uploadDirectoryVersionsWithRecovery
+    let private uploadDirectoryVersionsWithFailureHandler
+        (onUploadFailure: unit -> unit)
         (operations: MissingDirectoryVersionRecoveryOperations)
         (graceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
@@ -3905,10 +3906,15 @@ module Services =
                         }
             | Error error ->
                 match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
-                | [||] -> return Error error
+                | [||] ->
+                    onUploadFailure ()
+                    return Error error
                 | missingIds ->
                     return! rebuildAndRetrySave operations graceStatus newDirectoryVersions directoryVersionsToSave savedDirectoryVersions missingIds
         }
+
+    /// Uploads once with missing-tree recovery and leaves retry scheduling to the caller.
+    let uploadDirectoryVersionsWithRecovery operations = uploadDirectoryVersionsWithFailureHandler ignore operations
 
     /// After a Reference create answered that DirectoryVersions in its tree are missing, rebuilds those the answer names
     /// and any missing ones under them with fresh ids, relinks their ancestors, saves once, and retries the Reference once.
@@ -3960,6 +3966,39 @@ module Services =
                             missingIds
         }
 
+    /// Compare the prepared requests after resolving uploaded content. Only IDs allocated by this scan
+    /// and creation times may differ. Children outside the batch must still name the same saved versions.
+    let private sameWatchUpload (previous: List<DirectoryVersion>) (current: List<DirectoryVersion>) =
+        let contents (batch: List<DirectoryVersion>) =
+            let paths = batch |> Seq.map (fun dv -> dv.DirectoryVersionId, dv.RelativePath) |> dict
+
+            let child id =
+                match paths.TryGetValue id with
+                | true, path -> Choice1Of2 path
+                | _ -> Choice2Of2 id
+
+            batch
+            |> Seq.map (fun dv ->
+                let files =
+                    dv.Files
+                    |> Seq.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash, file.Size, file.IsBinary, file.ContentReference, file.BlobUri)
+                    |> Seq.sortBy (fun (path, _, _, _, _, _, _) -> path)
+                    |> Seq.toArray
+
+                dv.RelativePath,
+                (dv.OwnerId,
+                 dv.OrganizationId,
+                 dv.RepositoryId,
+                 dv.Sha256Hash,
+                 dv.Blake3Hash,
+                 dv.Size,
+                 dv.Directories |> Seq.map child |> Seq.sort |> Seq.toArray,
+                 files))
+            |> Seq.sortBy fst
+            |> Seq.toArray
+
+        previous.Count = current.Count && contents previous = contents current
+
     /// Uploads the DirectoryVersions of one of `grace watch`'s automatic saves and, when `createReference` is given, creates
     /// its Reference, with the recovery a manual save uses: a previous root the server no longer has is read as the typed
     /// missing answer, and a typed missing answer from the upload or the Reference rebuilds what is missing from local
@@ -3968,7 +4007,8 @@ module Services =
     /// `stillAllowed` is asked before every server write the save or its recovery makes: each file-content upload, each
     /// DirectoryVersion upload, and each Reference request, including the retries. A refusal stops the save with an error
     /// naming the step. `afterUpload` runs once the upload succeeds; false stops the save there and returns None.
-    let saveWatchChangesWithRecovery
+    let internal saveWatchChangesWithRecovery
+        (pending: RebuiltDirectoryVersions option ref)
         (operations: MissingDirectoryVersionRecoveryOperations)
         (readSavedTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>)
         (stillAllowed: string -> bool)
@@ -4005,12 +4045,26 @@ module Services =
                         (withPreviousStatusDirectoryVersions previousGraceStatus savedDirectoryVersions)
                         newDirectoryVersions
 
+                let batch =
+                    match pending.Value with
+                    | Some prior when sameWatchUpload prior.DirectoryVersionsToSave directoryVersionsToSave ->
+                        { prior with GraceStatus = { prior.GraceStatus with LastSuccessfulFileUpload = newGraceStatus.LastSuccessfulFileUpload } }
+                    | _ ->
+                        {
+                            GraceStatus = syncGraceStatusRootDirectoryHash newGraceStatus
+                            NewDirectoryVersions = newDirectoryVersions
+                            DirectoryVersionsToSave = directoryVersionsToSave
+                        }
+
+                pending.Value <- None
+
                 match!
-                    uploadDirectoryVersionsWithRecovery
+                    uploadDirectoryVersionsWithFailureHandler
+                        (fun () -> pending.Value <- Some batch)
                         operations
-                        (syncGraceStatusRootDirectoryHash newGraceStatus)
-                        newDirectoryVersions
-                        directoryVersionsToSave
+                        batch.GraceStatus
+                        batch.NewDirectoryVersions
+                        batch.DirectoryVersionsToSave
                         serverDirectories
                 with
                 | Error error -> return Error error
