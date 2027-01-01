@@ -2352,8 +2352,6 @@ module BranchCommandTests =
                             EventCursor = ReferenceCursor.encode created
                         }
 
-                    writeSwitchWatchSnapshot status
-
                     withSwitchResponses
                         (Some reply)
                         (fun _ -> 200, bytes)
@@ -2367,6 +2365,9 @@ module BranchCommandTests =
                         (fun uri requests _ bodies ->
                             Current().ServerUri <- uri
                             Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                            // A refused Switch leaves the saved configuration untouched. Watch must see the same loopback settings.
+                            saveConfigFile (Path.Combine(config.ConfigurationDirectory, Constants.GraceConfigFileName)) (Current())
+                            writeSwitchWatchSnapshot status
                             Environment.SetEnvironmentVariable(variable, uri)
 
                             let selector, value =
