@@ -1458,3 +1458,252 @@ module RebaseRefusal =
                 if not retained then
                     copy.Delete(true)
         }
+
+/// Exercise normal CLI retry against the disposable hosted server.
+module HostedRetry =
+    open BranchServerTestHelpers
+    open Grace.Shared.Client.Configuration
+
+
+
+    /// Run a command in the launcher's disposable working copy.
+    let run arguments =
+        let code, _ = runGraceCommandWithCapturedStdout arguments
+        Assert.That(code, Is.Zero)
+
+    /// Start a working copy at the assigned root, without copying the parent's later objects into its cache.
+    let withCopy (repositoryId: string) (branch: Grace.Types.Branch.BranchDto) (basis: DirectoryVersion) (files: Map<string, string>) work =
+        withExplicitSdkConfigurationForServerAsync (fun () ->
+            task {
+                let request = Parameters.Auth.CreatePersonalAccessTokenParameters()
+                request.TokenName <- $"rebase-{Guid.NewGuid():N}"
+                use! response = Client.PostAsync("/authenticate/token/create", createJsonContent request)
+                response.EnsureSuccessStatusCode() |> ignore
+                let! issued = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> response
+
+                // Release SQLite handles before the enclosing helper deletes this copy, even when Rebase fails.
+                use _cleanup =
+                    { new IAsyncDisposable with
+                        member _.DisposeAsync() =
+                            ValueTask(
+                                task {
+                                    Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                                    let revoke = Parameters.Auth.RevokePersonalAccessTokenParameters()
+                                    revoke.TokenId <- issued.ReturnValue.Summary.TokenId
+                                    use! revoked = Client.PostAsync("/authenticate/token/revoke", createJsonContent revoke)
+                                    revoked.EnsureSuccessStatusCode() |> ignore
+                                    TestContext.Out.WriteLine($"Revoked working copy token for Branch {branch.BranchId}.")
+                                }
+                                :> Task
+                            )
+                    }
+
+                let token = issued.ReturnValue.Token
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+                Grace.SDK.Auth.setTokenProvider (fun () -> Task.FromResult(Some token))
+                let cfg = Current()
+                cfg.OwnerId <- Guid.Parse ownerId
+                cfg.OrganizationId <- Guid.Parse organizationId
+                cfg.RepositoryId <- Guid.Parse repositoryId
+                cfg.BranchId <- branch.BranchId
+                cfg.BranchName <- branch.BranchName
+                cfg.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                saveConfigFile (Path.Combine(cfg.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) cfg
+
+                for KeyValue(path, content) in files do
+                    File.WriteAllText(path, content)
+
+                let local = Grace.CLI.Services.confirmedLocalDirectoryVersion basis DateTime.MinValue
+
+                let status =
+                    Grace.CLI.Command.Branch.selectedReferenceTargetStatus GraceStatus.Default [ local ]
+                    |> Result.defaultWith failwith
+
+                do! Grace.CLI.Services.writeGraceStatusFile status
+                return! work token
+            })
+
+    /// Read a Save through the Branch API and verify the exact root and every file's two hashes.
+    let checkSave repositoryId child (reference: ReferenceDto) (expected: Map<string, string>) =
+        task {
+            use! response = listContentsByShaAndBlake3HashResponseAsync repositoryId child reference.Sha256Hash reference.Blake3Hash
+            do! assertOk response
+            let! result = deserializeContent<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> response
+            let dirs = result.ReturnValue |> Array.map (fun dto -> dto.DirectoryVersion)
+            Assert.That(dirs |> Array.map (fun dv -> dv.DirectoryVersionId), Does.Contain reference.DirectoryId)
+
+            let actual =
+                dirs
+                |> Array.collect (fun dv ->
+                    dv.Files
+                    |> Seq.map (fun f -> f.RelativePath, f.Sha256Hash, f.Blake3Hash)
+                    |> Seq.toArray)
+
+            let hashes =
+                expected
+                |> Map.toArray
+                |> Array.map (fun (path, content) ->
+                    let bytes = Text.Encoding.UTF8.GetBytes(content)
+                    path, sha256Hex bytes, blake3Hex bytes)
+
+            Assert.That(actual, Is.EquivalentTo hashes)
+            TestContext.Out.WriteLine($"Save {reference.ReferenceId} root {reference.DirectoryId} verified {actual.Length} paths and both hashes.")
+        }
+
+    /// Stop a disposable Rebase at a recorded stage, then retry through the public command.
+    [<TestCase("before-commit"); TestCase("before-save"); TestCase("before-record"); NonParallelizable; Explicit("Disposable hosted retry only")>]
+    let RetryOriginalPromotion (stage: string) =
+        task {
+            Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
+
+            if
+                HostState.IsNone
+                || not (Uri(graceServerBaseAddress).IsLoopback)
+                || Environment.GetEnvironmentVariable("GRACE_1675_RETRY") <> "1"
+            then
+                invalidOp "Expected a disposable loopback server."
+
+            let repo = repositoryIds[0]
+            let suffix = Guid.NewGuid().ToString("N")
+            let! main = getBranchAsync repo repositoryDefaultBranchIds[0]
+            let! initial = uploadTextFileAsync repo "a.txt" $"initial {suffix}"
+            let! draft = uploadTextFileAsync repo "b.txt" $"child {suffix}"
+            let! file = uploadTextFileAsync repo "a.txt" $"incoming {suffix}"
+            let! later = uploadTextFileAsync repo "a.txt" $"newer {suffix}"
+            let! basis = saveRootWithFilesAsync repo [ initial ]
+            let! local = saveRootWithFilesAsync repo [ initial; draft ]
+            let! incoming = saveRootWithFilesAsync repo [ file ]
+            let! newer = saveRootWithFilesAsync repo [ later ]
+            let! parent = createBranchAsync repo main $"Parent{suffix}"
+            do! enablePromotionAsync repo parent
+            do! enableAssignAsync repo parent
+            let! prior = createRootReferenceAsync repo "/branch/assign" parent basis
+            let! parent = getBranchAsync repo (string parent.BranchId)
+            let! child = createBranchAsync repo parent $"Child{suffix}"
+            let! seed = createRootReferenceAsync repo "/branch/commit" child local
+            let! child = getBranchAsync repo (string child.BranchId)
+            let! promotion = createRootReferenceAsync repo "/branch/assign" parent incoming
+            let! parent = getBranchAsync repo (string parent.BranchId)
+            Assert.That(child.BasedOn.ReferenceId, Is.EqualTo prior)
+            Assert.That(parent.LatestPromotion.ReferenceId, Is.EqualTo promotion)
+            let files = Map.ofList [ "a.txt", $"initial {suffix}"; "b.txt", $"child {suffix}" ]
+
+            do!
+                withCopy repo child local files (fun _ ->
+                    task {
+                        let db = (Current()).GraceStatusFile
+                        // Branch creation records its own Rebase. Retry must preserve it and add only the original request.
+                        let! originalRefs = getBranchReferencesAsync repo (string child.BranchId)
+
+                        let initialRebases =
+                            originalRefs
+                            |> Array.filter (fun r -> r.ReferenceType = ReferenceType.Rebase)
+                            |> Array.map (fun r -> r.ReferenceId)
+
+                        Assert.That(initialRebases, Has.Length.EqualTo 1)
+                        let request = Guid.NewGuid()
+                        let! status = Grace.CLI.Services.readGraceStatusFile ()
+                        let capture = Grace.CLI.Services.defaultCliCurrentStateCaptureOperations suffix
+                        let read id = Grace.CLI.Services.getSavedDirectoryVersionsForRootDirectory id suffix
+
+                        let download (files: FileVersion array) =
+                            let p =
+                                Parameters.Storage.GetDownloadUriParameters(
+                                    OwnerId = ownerId,
+                                    OrganizationId = organizationId,
+                                    RepositoryId = repo,
+                                    ReferenceId = promotion,
+                                    CorrelationId = suffix
+                                )
+
+                            Grace.CLI.Services.downloadFileVersionsFromObjectStorage p files suffix
+
+                        let mutable stopped = false
+
+                        let stop () =
+                            stopped <- true
+                            raise (IOException $"test stop {stage}")
+
+                        let injection =
+                            { Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none with
+                                ThrowAt =
+                                    fun point ->
+                                        if
+                                            stage = "before-commit"
+                                            && point = Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit
+                                        then
+                                            stop ()
+                            }
+
+                        let save id (root: LocalDirectoryVersion) message =
+                            task {
+                                if stage = "before-save" then
+                                    stop ()
+
+                                let! saved =
+                                    Grace.SDK.Branch.Save(
+                                        Parameters.Branch.CreateReferenceParameters(
+                                            OwnerId = ownerId,
+                                            OrganizationId = organizationId,
+                                            RepositoryId = repo,
+                                            BranchId = string child.BranchId,
+                                            ReferenceId = id,
+                                            DirectoryVersionId = root.DirectoryVersionId,
+                                            Sha256Hash = root.Sha256Hash,
+                                            Blake3Hash = root.Blake3Hash,
+                                            Message = message,
+                                            CorrelationId = suffix
+                                        )
+                                    )
+
+                                return Result.map (fun _ -> id) saved
+                            }
+
+                        let record (id: Guid) (basedOn: Guid) =
+                            Assert.That(id, Is.EqualTo request)
+                            Assert.That(basedOn, Is.EqualTo promotion)
+                            Assert.That(stage, Is.EqualTo "before-record")
+                            stop ()
+
+                        let! first =
+                            Grace.CLI.Command.Branch.rebaseWithInjection injection capture read download save record request child parent status suffix
+
+                        match first with
+                        | Ok() -> failwith "Expected stop"
+                        | Error _ -> Assert.That(stopped, Is.True)
+
+                        let pending = Grace.CLI.LocalStateDb.readRebaseRecovery db |> Option.get
+                        Assert.That(pending.ReferenceId, Is.EqualTo request)
+                        Assert.That(pending.PromotionId, Is.EqualTo promotion)
+                        Assert.That(pending.BasedOnId, Is.EqualTo prior)
+                        Assert.That(pending.Applied, Is.EqualTo(stage <> "before-commit"))
+                        Assert.That(pending.Saved, Is.EqualTo((stage = "before-record")))
+                        let! paused = getBranchAsync repo (string child.BranchId)
+                        Assert.That(paused.BasedOn.ReferenceId, Is.EqualTo prior)
+                        let! next = createRootReferenceAsync repo "/branch/assign" parent newer
+                        let! advanced = getBranchAsync repo (string parent.BranchId)
+                        Assert.That(advanced.LatestPromotion.ReferenceId, Is.EqualTo next)
+                        Assert.That(next, Is.Not.EqualTo promotion)
+
+                        if pending.Applied then
+                            File.WriteAllText("b.txt", "later edit")
+
+                        run [| "branch"; "rebase" |]
+                        let! final = getBranchAsync repo (string child.BranchId)
+                        Assert.That(final.BasedOn.ReferenceId, Is.EqualTo promotion)
+                        Assert.That(Grace.CLI.LocalStateDb.readRebaseRecovery db |> Option.isNone, Is.True)
+                        let! refs = getBranchReferencesAsync repo (string child.BranchId)
+                        let saves = refs |> Array.filter (fun r -> r.ReferenceType = ReferenceType.Save)
+                        let recorded = refs |> Array.filter (fun r -> r.ReferenceType = ReferenceType.Rebase)
+                        Assert.That(saves |> Array.map (fun r -> r.ReferenceId), Is.EqualTo [| pending.SaveId |])
+                        Assert.That(recorded |> Array.map (fun r -> r.ReferenceId), Is.EquivalentTo(Array.append initialRebases [| request |]))
+                        Assert.That(saves[0].DirectoryId, Is.EqualTo pending.Merged.RootDirectoryId)
+                        do! checkSave repo child saves[0] (files.Add("a.txt", $"incoming {suffix}"))
+                        Assert.That(File.ReadAllText "a.txt", Is.EqualTo $"incoming {suffix}")
+                        Assert.That(File.ReadAllText "b.txt", Is.EqualTo(if pending.Applied then "later edit" else files["b.txt"]))
+
+                        TestContext.Out.WriteLine(
+                            $"Seed {seed} operation {pending.OperationId} Promotion {promotion} newer {next} Save {pending.SaveId} Rebase {request}"
+                        )
+                    })
+        }
