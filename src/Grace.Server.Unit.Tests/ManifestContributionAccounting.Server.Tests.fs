@@ -4389,12 +4389,15 @@ type ManifestContributionAccountingServerTests() =
             // A second physical-deletion reminder for the same DirectoryVersion, as the earlier retry chain could leave.
             let leftoverReminder = physicalDeletionReminder (Guid.Parse "8d1b5b2e-0b3c-5e6f-8a7b-9c0d1e2f3a4b")
 
-            // A reminder for another actor, which the reminder grain completes at once.
+            // An unrelated Branch accepts its reminder while the DirectoryVersion is still waiting for capacity.
+            let unrelatedBranchId = Guid.NewGuid()
+            let branchDeliveries = ResizeArray<ReminderId>()
+
             let unrelatedReminder =
                 ReminderDto.CreateWithId
                     (Guid.Parse "5c2e8a41-93d7-4b8f-a6c1-2d4e6f8a0b13")
-                    "UnitTestActor"
-                    $"unittestactor/{Guid.NewGuid():N}"
+                    Grace.Actors.Constants.ActorName.Branch
+                    $"branchactor/{unrelatedBranchId:N}"
                     ownerId
                     organizationId
                     repositoryId
@@ -4572,6 +4575,15 @@ type ManifestContributionAccountingServerTests() =
                         box (ActorTestHarness.acceptingStorageMeter ())
                     elif grainInterface = typeof<IDirectoryVersionActor> then
                         box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns directoryGrainId directoryVersion)
+                    elif grainInterface = typeof<IBranchActor> && unbox<Guid> key = unrelatedBranchId then
+                        box (
+                            ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo arguments ->
+                                match methodInfo.Name with
+                                | "ReceiveReminderAsync" ->
+                                    branchDeliveries.Add((unbox<ReminderDto> arguments[0]).ReminderId)
+                                    box (Task.FromResult<Result<unit, GraceError>>(Ok()))
+                                | name -> failwith $"Unexpected Branch call {name}.")
+                        )
                     elif grainInterface = typeof<IReminderActor> then
                         let reminderId = unbox<Guid> key
 
@@ -4739,6 +4751,7 @@ type ManifestContributionAccountingServerTests() =
 
                         if case = "batch-of-one" then
                             Assert.That(second |> Map.toList, Is.EqualTo([ unrelatedReminder.ReminderId, true ]), "The unrelated reminder is not starved.")
+                            Assert.That(branchDeliveries.ToArray(), Is.EqualTo [| unrelatedReminder.ReminderId |])
                             let! third = tick ()
                             assertDeferred third deletionReminders
                         else

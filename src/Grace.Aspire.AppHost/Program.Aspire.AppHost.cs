@@ -23,6 +23,15 @@ public partial class Program
     /// <summary>Scope, persisted state type and grain key for the primary store.</summary>
     internal static readonly string[] PrimaryPaths = ["/PartitionKey", "/PartitionKey2", "/PartitionKey3"];
 
+    /// <summary>Both Reminder sweep directions use the same timestamp and document id index.</summary>
+    internal static void AddReminderIndex(Microsoft.Azure.Cosmos.ContainerProperties properties)
+    {
+        properties.IndexingPolicy.CompositeIndexes.Add([
+            new() { Path = "/_ts", Order = Microsoft.Azure.Cosmos.CompositePathSortOrder.Ascending },
+            new() { Path = "/id", Order = Microsoft.Azure.Cosmos.CompositePathSortOrder.Ascending }
+        ]);
+    }
+
     /// <summary>Defines the fixed Library Cosmos containers and their ordered hierarchical partition-key paths.</summary>
     internal static readonly IReadOnlyDictionary<string, string[]> LibraryContainers =
         new Dictionary<string, string[]>(StringComparer.Ordinal)
@@ -709,7 +718,7 @@ public partial class Program
 #pragma warning restore ASPIRECOSMOSDB001
 
                     var cosmosDatabase = cosmos.AddCosmosDatabase(cosmosDatabaseName);
-                    _ = cosmosDatabase.AddContainer(cosmosDbContainerName, PrimaryPaths);
+                    AddReminderIndex(cosmosDatabase.AddContainer(cosmosDbContainerName, PrimaryPaths).Resource.ContainerProperties);
 
                     foreach (var libraryContainer in LibraryContainers)
                     {
@@ -880,7 +889,20 @@ public partial class Program
 
                 var cosmos = builder.AddAzureCosmosDB("cosmos");
                 var cosmosDatabase = cosmos.AddCosmosDatabase(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBDatabaseName)] ?? "grace-dev");
-                _ = cosmosDatabase.AddContainer(configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events", PrimaryPaths);
+                var primaryName = configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events";
+                AddReminderIndex(cosmosDatabase.AddContainer(primaryName, PrimaryPaths).Resource.ContainerProperties);
+                cosmos.ConfigureInfrastructure(infrastructure =>
+                {
+                    var primary = infrastructure.GetProvisionableResources()
+                        .OfType<Azure.Provisioning.CosmosDB.CosmosDBSqlContainer>()
+                        .Single(container => container.Resource.ContainerName.Value == primaryName);
+                    primary.Resource.IndexingPolicy.IncludedPaths.Add(new Azure.Provisioning.CosmosDB.CosmosDBIncludedPath { Path = "/*" });
+                    Azure.Provisioning.BicepList<Azure.Provisioning.CosmosDB.CosmosDBCompositePath> paths = [
+                        new Azure.Provisioning.CosmosDB.CosmosDBCompositePath { Path = "/_ts", Order = Azure.Provisioning.CosmosDB.CompositePathSortOrder.Ascending },
+                        new Azure.Provisioning.CosmosDB.CosmosDBCompositePath { Path = "/id", Order = Azure.Provisioning.CosmosDB.CompositePathSortOrder.Ascending }
+                    ];
+                    primary.Resource.IndexingPolicy.CompositeIndexes.Add(paths);
+                });
 
                 foreach (var libraryContainer in LibraryContainers)
                 {

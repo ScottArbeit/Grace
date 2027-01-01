@@ -1033,6 +1033,23 @@ type ReferenceExpiryInterruptionTests() =
                 assertHeld host
             })
 
+    /// Accounting schedules the expiry. One uninterrupted pass must reach its Reference once and remove the Reminder.
+    [<TestCase("Save"); TestCase("Checkpoint")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.Issue1696ReferenceExpiryIsDeliveredOnce(referenceTypeName: string) =
+        withOverdueReference (referenceTypeOf referenceTypeName) (fun host ->
+            task {
+                Assert.That(host.ExpiryReminder.IsSome, Is.True)
+                let! delivered = host.DeliverExpiry()
+                Assert.That(Result.isOk delivered, Is.True, $"Expiry returned {delivered}.")
+
+                let calls = host.Operations.Split(", ")
+                Assert.That(calls, Has.Exactly(1).EqualTo("Reference.ReceiveReminderAsync"))
+                Assert.That(calls, Has.Exactly(1).EqualTo("Reminder.Remind"))
+                Assert.That(calls, Has.Exactly(1).EqualTo("Reminder.DeleteIfUnchanged"))
+                assertFinished host
+            })
+
     /// Failures 16 and 19: every delivery reads the Repository once, and the next thing it does is remove the ReferenceRoot.
     /// The Repository's record doesn't change, and the expiry's Reminder is never rewritten.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
