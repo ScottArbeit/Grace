@@ -249,7 +249,12 @@ module private PromotionSetIntegrationHelpers =
 
         parameters.Decisions <-
             [
-                { FilePath = string (List.exactlyOne inspection.Entries).RelativePath; Accepted = true; OverrideContentArtifactId = Some artifactId }
+                {
+                    FilePath = string (List.exactlyOne inspection.Entries).RelativePath
+                    Accepted = true
+                    OverrideContentArtifactId = Some artifactId
+                    SelectedVersion = System.Text.Json.Serialization.Skippable.Skip
+                }
             ]
 
         parameters
