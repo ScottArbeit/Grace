@@ -3366,7 +3366,6 @@ module BranchCommandTests =
         withTempBranchSwitchRepo (fun () ->
             let updateMarkerFile = Services.updateInProgressFileName ()
             let switchLeaseFile = Branch.branchSwitchWorkflowLeaseFileName updateMarkerFile
-            let switchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
             let mutable inspectionCount = 0
             let mutable workflowRan = false
             let mutable leaseSeenByWorkflow = false
@@ -3388,7 +3387,7 @@ module BranchCommandTests =
                 }
 
             let result =
-                (Branch.runBranchSwitchWorkflowWithLease operations correlationId switchLeaseFile switchLeaseText (fun () ->
+                (Branch.runBranchSwitchWorkflowWithLease operations correlationId switchLeaseFile (fun () ->
                     task {
                         workflowRan <- true
                         leaseSeenByWorkflow <- File.Exists(switchLeaseFile)
@@ -3417,7 +3416,6 @@ module BranchCommandTests =
         withTempBranchSwitchRepo (fun () ->
             let updateMarkerFile = Services.updateInProgressFileName ()
             let switchLeaseFile = Branch.branchSwitchWorkflowLeaseFileName updateMarkerFile
-            let switchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
             let mutable inspected = false
             let mutable workflowRan = false
 
@@ -3436,7 +3434,7 @@ module BranchCommandTests =
                 }
 
             let result =
-                (Branch.runBranchSwitchWorkflowWithLease operations correlationId switchLeaseFile switchLeaseText (fun () ->
+                (Branch.runBranchSwitchWorkflowWithLease operations correlationId switchLeaseFile (fun () ->
                     task {
                         workflowRan <- true
                         return ()
@@ -3475,7 +3473,6 @@ module BranchCommandTests =
             targetSwitchLeaseFile |> should equal sourceSwitchLeaseFile
 
             let sourceSwitchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
-            let targetSwitchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
             let mutable inspected = false
             let mutable workflowRan = false
 
@@ -3498,7 +3495,7 @@ module BranchCommandTests =
                 }
 
             let result =
-                (Branch.runBranchSwitchWorkflowWithLease operations correlationId targetSwitchLeaseFile targetSwitchLeaseText (fun () ->
+                (Branch.runBranchSwitchWorkflowWithLease operations correlationId targetSwitchLeaseFile (fun () ->
                     task {
                         workflowRan <- true
                         return ()

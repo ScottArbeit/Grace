@@ -3745,66 +3745,41 @@ module Branch =
 
         Path.Combine(repositoryRootScopeDirectory.FullName, "branch-switch-workflow.lease")
 
-    /// Creates the branch-switch workflow lease through an injectable writer for deterministic race tests.
-    let internal createBranchSwitchWorkflowLeaseWithWriter (writeLeaseText: StreamWriter -> string -> Task) (switchLeaseFileName: string) (leaseText: string) =
-        createBranchSwitchUpdateMarkerWithWriter writeLeaseText switchLeaseFileName leaseText
-
-    /// Removes only the branch-switch workflow lease content written by this command invocation.
-    let internal deleteBranchSwitchWorkflowLeaseIfOwned (switchLeaseFileName: string) (leaseText: string) =
-        deleteBranchSwitchUpdateMarkerIfOwned switchLeaseFileName leaseText
-
-    /// Runs a branch-switch workflow under its precompute lease before state is computed.
+    /// Hold the exclusive file through Switch. On Windows the OS also removes it if the process dies before returning.
     let internal runBranchSwitchWorkflowWithLease
         (operations: BranchSwitchWatchCleanPreflightOperations)
         correlationId
         (switchLeaseFileName: string)
-        (leaseText: string)
         (workflow: unit -> Task<'T>)
         =
         task {
-            let mutable leaseCreatedByThisInvocation = false
-
-            let! leaseResult =
-                task {
-                    try
-                        do!
-                            createBranchSwitchWorkflowLeaseWithWriter
-                                (fun writer leaseText ->
-                                    task {
-                                        do! writer.WriteAsync(leaseText)
-                                        do! writer.FlushAsync()
-                                    })
-                                switchLeaseFileName
-                                leaseText
-
-                        leaseCreatedByThisInvocation <- true
-                        return Ok()
-                    with
-                    | :? IOException
-                    | :? UnauthorizedAccessException ->
-                        return
-                            Error(
-                                GraceError.Create
-                                    "Branch switch refused before state precomputation: another `grace switch` workflow is already in progress for the current branch."
-                                    correlationId
-                            )
-                }
-
-            match leaseResult with
-            | Error error -> return Error error
-            | Ok() ->
+            let lease =
                 try
+                    Directory.CreateDirectory(Path.GetDirectoryName(switchLeaseFileName)) |> ignore
+                    Some(new FileStream(switchLeaseFileName, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.DeleteOnClose))
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException -> None
+
+            match lease with
+            | None ->
+                return
+                    Error(
+                        GraceError.Create
+                            "Branch switch refused before state precomputation: another `grace switch` workflow is already in progress for the current branch."
+                            correlationId
+                    )
+            | Some stream ->
+                use _ownedLease = stream
+
+                match! runBranchSwitchWatchCleanPreflight operations correlationId with
+                | Error error -> return Error error
+                | Ok() ->
                     match! runBranchSwitchWatchCleanPreflight operations correlationId with
                     | Error error -> return Error error
                     | Ok() ->
-                        match! runBranchSwitchWatchCleanPreflight operations correlationId with
-                        | Error error -> return Error error
-                        | Ok() ->
-                            let! workflowResult = workflow ()
-                            return Ok workflowResult
-                finally
-                    if leaseCreatedByThisInvocation then
-                        deleteBranchSwitchWorkflowLeaseIfOwned switchLeaseFileName leaseText
+                        let! workflowResult = workflow ()
+                        return Ok workflowResult
         }
 
     /// Applies branch switch local state in the order that keeps branch identity ahead of cache refresh failures.
@@ -5793,7 +5768,6 @@ module Branch =
                                     task {
                                         let updateMarkerFileName = updateInProgressFileName ()
                                         let switchLeaseFileName = branchSwitchWorkflowLeaseFileName updateMarkerFileName
-                                        let switchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
 
                                         if parseResult |> verbose then
                                             printParseResult parseResult
@@ -5808,40 +5782,35 @@ module Branch =
                                             }
 
                                         let! switchResult =
-                                            runBranchSwitchWorkflowWithLease
-                                                preflightOperations
-                                                (getCorrelationId parseResult)
-                                                switchLeaseFileName
-                                                switchLeaseText
-                                                (fun () ->
-                                                    task {
-                                                        let switchParameters = SwitchParameters()
+                                            runBranchSwitchWorkflowWithLease preflightOperations (getCorrelationId parseResult) switchLeaseFileName (fun () ->
+                                                task {
+                                                    let switchParameters = SwitchParameters()
 
-                                                        match referenceTarget, referenceRoute with
-                                                        | Some target, Some ReferenceWithSave -> switchParameters.ReferenceId <- $"{target.ReferenceId}"
-                                                        | _ ->
-                                                            if requestedBranchId <> Guid.Empty then
-                                                                switchParameters.ToBranchId <- $"{requestedBranchId}"
+                                                    match referenceTarget, referenceRoute with
+                                                    | Some target, Some ReferenceWithSave -> switchParameters.ReferenceId <- $"{target.ReferenceId}"
+                                                    | _ ->
+                                                        if requestedBranchId <> Guid.Empty then
+                                                            switchParameters.ToBranchId <- $"{requestedBranchId}"
 
-                                                            switchParameters.ToBranchName <- requestedBranchName
+                                                        switchParameters.ToBranchName <- requestedBranchName
 
-                                                            let referenceId = parseResult.GetValue(Options.referenceId)
+                                                        let referenceId = parseResult.GetValue(Options.referenceId)
 
-                                                            if referenceId <> Guid.Empty then
-                                                                switchParameters.ReferenceId <- $"{referenceId}"
+                                                        if referenceId <> Guid.Empty then
+                                                            switchParameters.ReferenceId <- $"{referenceId}"
 
-                                                            switchParameters.Sha256Hash <- sha256Hash
-                                                            switchParameters.Blake3Hash <- blake3Hash
+                                                        switchParameters.Sha256Hash <- sha256Hash
+                                                        switchParameters.Blake3Hash <- blake3Hash
 
-                                                        let! result =
-                                                            switchHandler
-                                                                parseResult
-                                                                switchParameters
-                                                                (if referenceRoute = Some ReferenceWithSave then referenceTarget else None)
-                                                                cancellationToken
+                                                    let! result =
+                                                        switchHandler
+                                                            parseResult
+                                                            switchParameters
+                                                            (if referenceRoute = Some ReferenceWithSave then referenceTarget else None)
+                                                            cancellationToken
 
-                                                        return result
-                                                    })
+                                                    return result
+                                                })
 
                                         match switchResult with
                                         | Error error ->
