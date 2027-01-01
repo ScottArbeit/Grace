@@ -310,6 +310,11 @@ module AuthorizationMiddleware =
             | _ -> return false
         }
 
+    /// Evaluate Organization permissions only after confirming the recorded Owner. Unconfirmed Organizations look missing.
+    let internal requiresRecordedOrganizationPermission operation resourceFromContext readRecordedOwner =
+        requiresPermissionOnRecordedScope operation resourceFromContext EntityVisibility.Hidden (fun context resource ->
+            organizationRecordedUnderRequestOwner (readRecordedOwner context) resource)
+
     /// Handles the Grace Server requires any permission request.
     let requiresAnyPermission (operations: Operation list) (resourceFromContext: HttpContext -> Task<Resource>) : HttpHandler =
         if operations.IsEmpty then
