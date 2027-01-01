@@ -952,3 +952,38 @@ type ReferenceCliServer() =
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
                 ReferenceCliTestHelpers.deleteWorkingCopy received
         }
+
+    /// Issue #1747: the text of a commit is stored as typed, even when it starts with `--` or follows a colon.
+    [<Test>]
+    member _.CliCommitStoresTheMessageAsTyped() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
+            let! seededReferenceId = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId branch
+            let! token = ReferenceCliTestHelpers.createTokenAsync ()
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                do! ReferenceCliTestHelpers.connectAsync token copy repositoryId branch seededReferenceId
+
+                for message, arguments in
+                    [
+                        "--Force now works on Windows", [| "-m"; "--Force now works on Windows" |]
+                        "Fix Login", [| "--message:Fix Login" |]
+                        "Fix=Login", [| "--message:Fix=Login" |]
+                        // Windows also accepts the option name in any case.
+                        if OperatingSystem.IsWindows() then
+                            "Hello", [| "--Message=Hello" |]
+                    ] do
+                    let referenceId = Guid.NewGuid()
+                    File.WriteAllText(Path.Combine(copy, "file.txt"), message)
+
+                    let! _ = ReferenceCliTestHelpers.requireGraceAsync token copy message [| "commit"; yield! arguments; "--reference-id"; $"{referenceId}" |]
+
+                    let! stored = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId referenceId
+                    TestContext.Out.WriteLine($"[case] typed '{message}', stored '{stored.ReferenceText}'")
+                    Assert.That($"{stored.ReferenceText}", Is.EqualTo(message))
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
+        }

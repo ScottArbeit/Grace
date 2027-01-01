@@ -11,6 +11,35 @@ namespace Grace.Cache.Tests;
 [TestFixture]
 public sealed class CacheFillCoordinatorTests
 {
+    /// <summary>Answers only the redemption request. A failed redemption must never start a download.</summary>
+    private sealed class FailedRedemption(HttpStatusCode status) : HttpMessageHandler
+    {
+        /// <summary>Returns a fabricated Server response without contacting storage.</summary>
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.That(request.Method, Is.EqualTo(HttpMethod.Post));
+            return Task.FromResult(new HttpResponseMessage(status));
+        }
+    }
+
+    /// <summary>Distinguishes a Server failure from a rejected permit before any store lookup.</summary>
+    [TestCase(HttpStatusCode.InternalServerError, 502, "Grace Server failed")]
+    [TestCase(HttpStatusCode.Forbidden, 403, "Grace Server rejected the fill permit")]
+    public async Task FailedRedemptionKeepsItsReason(HttpStatusCode status, int expected, string detail)
+    {
+        using var client = new HttpClient(new FailedRedemption(status));
+        using var key = CacheProcessKey.Create();
+        using var coordinator = new CacheFillCoordinator(null!, key, new Uri("http://server/"), client, 1);
+        var result = await coordinator.Fill(Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), "test-permit");
+        Assert.That(result.IsError, Is.True);
+        var response = Host.fillError(result.ErrorValue);
+        Assert.That(((IStatusCodeHttpResult)response).StatusCode, Is.EqualTo(expected));
+        var json = System.Text.Json.JsonSerializer.Serialize(((IValueHttpResult)response).Value);
+        Assert.That(json, Does.Contain(detail));
+        if (expected == 502)
+            Assert.That(json, Does.Not.Contain("permit").IgnoreCase);
+    }
+
     /// <summary>An in-flight GET keeps its old bytes while a new GET opens the verified replacement.</summary>
     [Test]
     public async Task RepairPreservesBytesForAnOpenGet()

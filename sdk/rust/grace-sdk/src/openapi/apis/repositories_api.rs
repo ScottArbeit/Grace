@@ -367,7 +367,7 @@ pub async fn list_repository_branches(configuration: &configuration::Configurati
     }
 }
 
-/// Gets branches in the repository by branch ids.
+/// Supply 1 to 1000 BranchIds. Repeated IDs count toward the limit.
 pub async fn list_repository_branches_by_branch_id(configuration: &configuration::Configuration, get_branches_by_branch_id_parameters: models::GetBranchesByBranchIdParameters) -> Result<models::RepositoryBranchesReturnValue, Error<ListRepositoryBranchesByBranchIdError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_branches_by_branch_id_parameters = get_branches_by_branch_id_parameters;
@@ -408,7 +408,7 @@ pub async fn list_repository_branches_by_branch_id(configuration: &configuration
     }
 }
 
-/// Gets references in the repository by reference ids.
+/// Supply 1 to 1000 ReferenceIds. Repeated IDs count toward the limit.
 pub async fn list_repository_references_by_reference_id(configuration: &configuration::Configuration, get_references_by_reference_id_parameters: models::GetReferencesByReferenceIdParameters) -> Result<models::RepositoryReferencesReturnValue, Error<ListRepositoryReferencesByReferenceIdError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_references_by_reference_id_parameters = get_references_by_reference_id_parameters;

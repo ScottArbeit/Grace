@@ -1612,6 +1612,7 @@ module Branch =
 
     /// Uploads a save's new DirectoryVersions, reading the previous tree from Grace Server only when needed.
     let private uploadSaveDirectoryVersions
+        readTree
         (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
         (previousGraceStatus: GraceStatus)
         (newGraceStatus: GraceStatus)
@@ -1621,15 +1622,29 @@ module Branch =
         =
         uploadSaveDirectoryVersionsWith
             recoveryOperations
-            (fun rootDirectoryId -> getSavedDirectoryVersionsForRootDirectory rootDirectoryId correlationId)
+            (fun rootDirectoryId -> readTree rootDirectoryId correlationId)
             previousGraceStatus
             newGraceStatus
             newDirectoryVersions
             uploadedFileVersions
 
+    /// Keep the saved root and its opaque replay position together, including after an exact command retry.
+    let internal applyStoppedReferenceStatus path repositoryId branchId revision (response: GraceReturnValue<string>) status directories differences =
+        let cursor =
+            match response.Properties.TryGetValue "ReferenceEventCursor" with
+            | true, (:? string as value) -> value
+            | true, (:? System.Text.Json.JsonElement as value) when value.ValueKind = System.Text.Json.JsonValueKind.String -> value.GetString()
+            | _ -> String.Empty
+
+        if String.IsNullOrWhiteSpace cursor then
+            invalidOp "The Reference was created, but the server returned no replay cursor. Local status was left unchanged."
+
+        Grace.CLI.LocalStateDb.applySavedStatusIfRevision path repositoryId branchId revision cursor status directories differences
+
     /// Creates a save's Reference, recovering once if the server no longer has its root, and then writes the local
     /// status the Reference names.
     let private createReferenceAndApplyStatus
+        (applyStatus: GraceReturnValue<'T> -> GraceStatus -> IEnumerable<LocalDirectoryVersion> -> IEnumerable<FileSystemDifference> -> Task<unit>)
         (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
         (createReference: LocalDirectoryVersion -> Task<GraceResult<'T>>)
         (outcome: DirectoryVersionUploadOutcome)
@@ -1638,7 +1653,7 @@ module Branch =
         task {
             match! createReferenceWithRecovery recoveryOperations createReference outcome with
             | Ok(returnValue, finalOutcome) ->
-                do! applyGraceStatusIncremental finalOutcome.GraceStatus finalOutcome.NewDirectoryVersions differences
+                do! applyStatus returnValue finalOutcome.GraceStatus finalOutcome.NewDirectoryVersions differences
                 return Ok returnValue
             | Error error -> return Error error
         }
@@ -1651,7 +1666,16 @@ module Branch =
     /// Saves the working directory's changes and creates one Reference from them. Every output mode runs these same steps.
     /// Normal and Verbose print progress and errors about single files as they happen. The other modes print only their
     /// result, so there an error about a single file stops the save before it creates a Reference.
-    let private createReferenceHandler (parseResult: ParseResult) (message: string) (command: CreateReferenceCommand) (commandType: string) =
+    let internal createReferenceHandlerWith
+        (readLibraries: GraceIds -> CorrelationId -> Task<string array>)
+        (recoveryFor: GraceIds -> CorrelationId -> MissingDirectoryVersionRecoveryOperations)
+        (uploadFiles: Storage.GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>)
+        (readTree: DirectoryVersionId -> CorrelationId -> Task<Result<DirectoryVersion array, GraceError>>)
+        (parseResult: ParseResult)
+        (message: string)
+        (command: CreateReferenceCommand)
+        (commandType: string)
+        =
         task {
             try
                 if parseResult |> verbose then
@@ -1671,15 +1695,7 @@ module Branch =
 
                     let! graceIds = getDirectoryWriteIds parseResult
 
-                    let! libraries =
-                        getCurrentLibraries
-                            graceIds.OwnerIdString
-                            graceIds.OwnerName
-                            graceIds.OrganizationIdString
-                            graceIds.OrganizationName
-                            graceIds.RepositoryIdString
-                            graceIds.RepositoryName
-                            (getCorrelationId parseResult)
+                    let! libraries = readLibraries graceIds (getCorrelationId parseResult)
 
                     use _libraryPolicy = beginLibraryPolicy libraries
 
@@ -1716,8 +1732,9 @@ module Branch =
                                     //let mutable rootDirectoryId = DirectoryId.Empty
                                     //let mutable rootDirectorySha256Hash = Sha256Hash String.Empty
                                     let rootDirectoryVersion = ref (DirectoryVersionId.Empty, Sha256Hash String.Empty, Blake3Hash String.Empty)
-                                    let recoveryOperations = saveRecoveryOperations graceIds (getCorrelationId parseResult)
+                                    let recoveryOperations = recoveryFor graceIds (getCorrelationId parseResult)
                                     let mutable localUploadOutcome: DirectoryVersionUploadOutcome option = None
+                                    let mutable applyStatus = fun _ -> applyGraceStatusIncremental
                                     let mutable localDifferences = List<FileSystemDifference>()
 
                                     match! getGraceWatchStatus () with
@@ -1734,7 +1751,22 @@ module Branch =
                                              graceWatchStatus.RootDirectoryBlake3Hash)
                                     | None ->
                                         t0.StartTask() // Read Grace status file.
-                                        let! previousGraceStatus = readGraceStatusFile ()
+
+                                        let! previousGraceStatus =
+                                            task {
+                                                match commandType with
+                                                | "save"
+                                                | "commit"
+                                                | "checkpoint" ->
+                                                    let path = (Current()).GraceStatusFile
+                                                    let! status, revision = readGraceStatusWithRevision ()
+
+                                                    applyStatus <- applyStoppedReferenceStatus path graceIds.RepositoryId graceIds.BranchId revision
+
+                                                    return status
+                                                | _ -> return! readGraceStatusFile ()
+                                            }
+
                                         let mutable newGraceStatus = previousGraceStatus
                                         t0.Value <- 100.0
 
@@ -1787,7 +1819,7 @@ module Branch =
                                                          |> Seq.toArray)
                                                 )
 
-                                            match! uploadFilesToObjectStorage getUploadMetadataForFilesParameters with
+                                            match! uploadFiles getUploadMetadataForFilesParameters with
                                             | Ok returnValue -> uploadedFileVersions <- returnValue.ReturnValue
                                             | Error error ->
                                                 stopOnFileErrors ()
@@ -1812,6 +1844,7 @@ module Branch =
                                         if newDirectoryVersions.Count > 0 then
                                             let! uploadOutcome =
                                                 uploadSaveDirectoryVersions
+                                                    readTree
                                                     recoveryOperations
                                                     previousGraceStatus
                                                     newGraceStatus
@@ -1893,6 +1926,7 @@ module Branch =
                                             }
                                         | Some outcome ->
                                             createReferenceAndApplyStatus
+                                                applyStatus
                                                 recoveryOperations
                                                 (fun root -> createReference (root.DirectoryVersionId, root.Sha256Hash, root.Blake3Hash))
                                                 outcome
@@ -1907,6 +1941,26 @@ module Branch =
             with ex ->
                 return Error(saveFailureError ex (parseResult |> getCorrelationId))
         }
+
+    /// Supplies the SDK operations shared by the commands that create References.
+    let private createReferenceHandler parseResult message command commandType =
+        createReferenceHandlerWith
+            (fun ids correlationId ->
+                getCurrentLibraries
+                    ids.OwnerIdString
+                    ids.OwnerName
+                    ids.OrganizationIdString
+                    ids.OrganizationName
+                    ids.RepositoryIdString
+                    ids.RepositoryName
+                    correlationId)
+            saveRecoveryOperations
+            uploadFilesToObjectStorage
+            getSavedDirectoryVersionsForRootDirectory
+            parseResult
+            message
+            command
+            commandType
 
     /// Validates Promote, promotes to the parent Branch and rebases the current Branch using the supplied operations.
     let internal promotionHandlerWith
@@ -5847,7 +5901,20 @@ module Branch =
         Grace.CLI.LocalStateDb.validateCompleteStatusTree status
         |> Result.defaultWith invalidOp
 
-        status, uploads
+        // Both trees have been validated through every descendant. Keep the Promotion's exact IDs
+        // for matching content, unless an interrupted update already committed to another root.
+        if
+            status.RootDirectoryBlake3Hash = parent.RootDirectoryBlake3Hash
+            && status.RootDirectorySha256Hash = parent.RootDirectorySha256Hash
+            && Option.forall ((=) parent.RootDirectoryId) retryRootId
+        then
+            let promotedStatus =
+                selectedReferenceTargetStatus child parent.Index.Values
+                |> Result.defaultWith invalidOp
+
+            promotedStatus, List<DirectoryVersion>()
+        else
+            status, uploads
 
     /// Reconstruct the exact target, even when the local status has since advanced.
     let private rebaseTarget (branch: BranchDto) (merged: GraceStatus) =
@@ -6110,6 +6177,7 @@ module Branch =
 
     /// Finish the saved operation even if the parent has since received a different Promotion.
     let private finishRebase
+        completed
         injection
         fresh
         laterSave
@@ -6174,12 +6242,17 @@ module Branch =
                 | Ok() -> ()
 
             do! completeLocalRebase dbPath branch { applied with Saved = true }
+
+            // Recovery can reuse a Save without calling saveMerged, or preserve a verified later Save.
+            let savedId = if laterSave then branch.LatestSave.ReferenceId else applied.SaveId
+            completed (applied.RepositoryId, applied.BranchId, savedId, not fresh)
             return Ok()
         }
 
     /// Shared by manual and automatic Rebase. Stage incoming objects before creating any Reference, then
     /// save local edits before applying the parent and advance BasedOn only after the merged Save succeeds.
-    let internal rebaseWithInjection
+    let private rebaseWithCompletion
+        completed
         injection
         (operations: CliCurrentStateCaptureOperations)
         (readTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>)
@@ -6274,7 +6347,7 @@ module Branch =
                             Colors.Important
                             $"The parent Branch changed. Retrying the interrupted Rebase onto Promotion {pending.PromotionId} from Branch {pending.ParentBranchId}. Run Rebase again after success to incorporate changes from the new parent Branch {branch.ParentBranchId}."
 
-                    return! finishRebase injection false laterSave branch pending saveMerged record correlationId
+                    return! finishRebase completed injection false laterSave branch pending saveMerged record correlationId
                 | None ->
                     let promotion = parent.LatestPromotion
                     let! baseResult = readTree branch.BasedOn.DirectoryId
@@ -6357,16 +6430,29 @@ module Branch =
                             return! Grace.CLI.LocalStateDb.beginRebase config.GraceStatusFile recovery dirs diffs
                         }
 
-                    return! finishRebase injection interrupted.IsNone false branch { recovery with Revision = acceptedRevision } saveMerged record correlationId
+                    return!
+                        finishRebase
+                            completed
+                            injection
+                            interrupted.IsNone
+                            false
+                            branch
+                            { recovery with Revision = acceptedRevision }
+                            saveMerged
+                            record
+                            correlationId
             with ex ->
                 return Error ex.Message
         }
+
+    /// Runs the same workflow with injectable working directory effects for recovery checks.
+    let internal rebaseWithInjection = rebaseWithCompletion ignore
 
     /// Uses normal working directory effects for manual and automatic Rebase.
     let internal rebaseWith = rebaseWithInjection WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
     /// Binds the shared workflow to the configured Branch and the parent Promotion selected for this operation.
-    let rebaseHandler (graceIds: GraceIds) (graceStatus: GraceStatus) (referenceId: ReferenceId) =
+    let internal rebaseHandlerWithCompletion completed (graceIds: GraceIds) (graceStatus: GraceStatus) (referenceId: ReferenceId) =
         task {
             let correlationId = graceIds.CorrelationId
             let owner = graceIds.OwnerIdString
@@ -6484,7 +6570,9 @@ module Branch =
                         }
 
                     let! result =
-                        rebaseWith
+                        rebaseWithCompletion
+                            completed
+                            WorkingDirectoryUpdate.BranchDirectoryVersion.none
                             operations
                             (fun id -> getSavedDirectoryVersionsForRootDirectory id correlationId)
                             download
@@ -6497,9 +6585,7 @@ module Branch =
                             correlationId
 
                     match result with
-                    | Ok() ->
-                        AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
-                        return 0
+                    | Ok() -> return 0
                     | Error error ->
                         logToAnsiConsole Colors.Error error
                         return -1
@@ -6507,6 +6593,10 @@ module Branch =
                 logToAnsiConsole Colors.Error ex.Message
                 return -1
         }
+
+    /// Reports completion immediately for the standalone command, which has no Watch replay queue.
+    let rebaseHandler graceIds graceStatus referenceId =
+        rebaseHandlerWithCompletion (fun _ -> AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")) graceIds graceStatus referenceId
 
     /// Runs Rebase with the working directory's status and the caller's ReferenceId.
     type Rebase internal (run: GraceIds -> ParseResult -> Task<int>) =
@@ -6748,6 +6838,9 @@ module Branch =
 
         0
 
+    /// Logs a Branch status failure. The logger escapes the text, so it is passed as typed.
+    let internal logStatusError error = logToAnsiConsole Colors.Error $"{error}"
+
     /// Routes the status handler command from parsed options through validation, the SDK call, and result rendering.
     let private statusHandlerImpl (parseResult: ParseResult) =
         task {
@@ -6804,7 +6897,7 @@ module Branch =
                 return renderBranchStatus parseResult branchDto parentBranchDto mostRecentReferences parentBranchReferencesState
             | Error error, _
             | _, Error error ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                logStatusError error
                 return -1
         }
 
@@ -6838,7 +6931,7 @@ module Branch =
             with
             | :? OperationCanceledException -> return 1
             | ex ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{ExceptionResponse.Create ex}"))
+                logStatusError (ExceptionResponse.Create ex)
                 return -1
         }
 

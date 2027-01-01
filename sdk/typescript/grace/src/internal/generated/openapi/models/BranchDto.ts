@@ -13,13 +13,20 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { BranchDtoUpdatedAt } from './BranchDtoUpdatedAt.js';
+import type { TypedReferenceApiDto } from './TypedReferenceApiDto.js';
 import {
-    BranchDtoUpdatedAtFromJSON,
-    BranchDtoUpdatedAtFromJSONTyped,
-    BranchDtoUpdatedAtToJSON,
-    BranchDtoUpdatedAtToJSONTyped,
-} from './BranchDtoUpdatedAt.js';
+    TypedReferenceApiDtoFromJSON,
+    TypedReferenceApiDtoFromJSONTyped,
+    TypedReferenceApiDtoToJSON,
+    TypedReferenceApiDtoToJSONTyped,
+} from './TypedReferenceApiDto.js';
+import type { ReferenceApiDto } from './ReferenceApiDto.js';
+import {
+    ReferenceApiDtoFromJSON,
+    ReferenceApiDtoFromJSONTyped,
+    ReferenceApiDtoToJSON,
+    ReferenceApiDtoToJSONTyped,
+} from './ReferenceApiDto.js';
 
 /**
  * (automatically generated)
@@ -53,10 +60,10 @@ export interface BranchDto {
     ParentBranchId?: string;
     /**
      *
-     * @type {string}
+     * @type {ReferenceApiDto}
      * @memberof BranchDto
      */
-    BasedOn?: string;
+    BasedOn?: ReferenceApiDto;
     /**
      *
      * @type {string}
@@ -101,28 +108,34 @@ export interface BranchDto {
     TagEnabled?: boolean;
     /**
      *
-     * @type {string}
+     * @type {ReferenceApiDto}
      * @memberof BranchDto
      */
-    LatestPromotion?: string;
+    LatestReference?: ReferenceApiDto;
     /**
      *
-     * @type {string}
+     * @type {TypedReferenceApiDto}
      * @memberof BranchDto
      */
-    LatestCommit?: string;
+    LatestPromotion?: TypedReferenceApiDto;
     /**
      *
-     * @type {string}
+     * @type {TypedReferenceApiDto}
      * @memberof BranchDto
      */
-    LatestCheckpoint?: string;
+    LatestCommit?: TypedReferenceApiDto;
     /**
      *
-     * @type {string}
+     * @type {TypedReferenceApiDto}
      * @memberof BranchDto
      */
-    LatestSave?: string;
+    LatestCheckpoint?: TypedReferenceApiDto;
+    /**
+     *
+     * @type {TypedReferenceApiDto}
+     * @memberof BranchDto
+     */
+    LatestSave?: TypedReferenceApiDto;
     /**
      *
      * @type {Date}
@@ -131,16 +144,16 @@ export interface BranchDto {
     CreatedAt?: Date;
     /**
      *
-     * @type {BranchDtoUpdatedAt}
+     * @type {Date}
      * @memberof BranchDto
      */
-    UpdatedAt?: BranchDtoUpdatedAt;
+    UpdatedAt?: Date | null;
     /**
      *
-     * @type {BranchDtoUpdatedAt}
+     * @type {Date}
      * @memberof BranchDto
      */
-    DeletedAt?: BranchDtoUpdatedAt;
+    DeletedAt?: Date | null;
 }
 
 /**
@@ -164,7 +177,7 @@ export function BranchDtoFromJSONTyped(json: any, ignoreDiscriminator: boolean):
         'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'BranchName': json['BranchName'] == null ? undefined : json['BranchName'],
         'ParentBranchId': json['ParentBranchId'] == null ? undefined : json['ParentBranchId'],
-        'BasedOn': json['BasedOn'] == null ? undefined : json['BasedOn'],
+        'BasedOn': json['BasedOn'] == null ? undefined : ReferenceApiDtoFromJSON(json['BasedOn']),
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'UserId': json['UserId'] == null ? undefined : json['UserId'],
         'PromotionEnabled': json['PromotionEnabled'] == null ? undefined : json['PromotionEnabled'],
@@ -172,13 +185,14 @@ export function BranchDtoFromJSONTyped(json: any, ignoreDiscriminator: boolean):
         'CheckpointEnabled': json['CheckpointEnabled'] == null ? undefined : json['CheckpointEnabled'],
         'SaveEnabled': json['SaveEnabled'] == null ? undefined : json['SaveEnabled'],
         'TagEnabled': json['TagEnabled'] == null ? undefined : json['TagEnabled'],
-        'LatestPromotion': json['LatestPromotion'] == null ? undefined : json['LatestPromotion'],
-        'LatestCommit': json['LatestCommit'] == null ? undefined : json['LatestCommit'],
-        'LatestCheckpoint': json['LatestCheckpoint'] == null ? undefined : json['LatestCheckpoint'],
-        'LatestSave': json['LatestSave'] == null ? undefined : json['LatestSave'],
+        'LatestReference': json['LatestReference'] == null ? undefined : ReferenceApiDtoFromJSON(json['LatestReference']),
+        'LatestPromotion': json['LatestPromotion'] == null ? undefined : TypedReferenceApiDtoFromJSON(json['LatestPromotion']),
+        'LatestCommit': json['LatestCommit'] == null ? undefined : TypedReferenceApiDtoFromJSON(json['LatestCommit']),
+        'LatestCheckpoint': json['LatestCheckpoint'] == null ? undefined : TypedReferenceApiDtoFromJSON(json['LatestCheckpoint']),
+        'LatestSave': json['LatestSave'] == null ? undefined : TypedReferenceApiDtoFromJSON(json['LatestSave']),
         'CreatedAt': json['CreatedAt'] == null ? undefined : (new Date(json['CreatedAt'])),
-        'UpdatedAt': json['UpdatedAt'] == null ? undefined : BranchDtoUpdatedAtFromJSON(json['UpdatedAt']),
-        'DeletedAt': json['DeletedAt'] == null ? undefined : BranchDtoUpdatedAtFromJSON(json['DeletedAt']),
+        'UpdatedAt': json['UpdatedAt'] == null ? undefined : (new Date(json['UpdatedAt'])),
+        'DeletedAt': json['DeletedAt'] == null ? undefined : (new Date(json['DeletedAt'])),
     };
 }
 
@@ -197,7 +211,7 @@ export function BranchDtoToJSONTyped(value?: BranchDto | null, ignoreDiscriminat
         'BranchId': value['BranchId'],
         'BranchName': value['BranchName'],
         'ParentBranchId': value['ParentBranchId'],
-        'BasedOn': value['BasedOn'],
+        'BasedOn': ReferenceApiDtoToJSON(value['BasedOn']),
         'RepositoryId': value['RepositoryId'],
         'UserId': value['UserId'],
         'PromotionEnabled': value['PromotionEnabled'],
@@ -205,12 +219,13 @@ export function BranchDtoToJSONTyped(value?: BranchDto | null, ignoreDiscriminat
         'CheckpointEnabled': value['CheckpointEnabled'],
         'SaveEnabled': value['SaveEnabled'],
         'TagEnabled': value['TagEnabled'],
-        'LatestPromotion': value['LatestPromotion'],
-        'LatestCommit': value['LatestCommit'],
-        'LatestCheckpoint': value['LatestCheckpoint'],
-        'LatestSave': value['LatestSave'],
+        'LatestReference': ReferenceApiDtoToJSON(value['LatestReference']),
+        'LatestPromotion': TypedReferenceApiDtoToJSON(value['LatestPromotion']),
+        'LatestCommit': TypedReferenceApiDtoToJSON(value['LatestCommit']),
+        'LatestCheckpoint': TypedReferenceApiDtoToJSON(value['LatestCheckpoint']),
+        'LatestSave': TypedReferenceApiDtoToJSON(value['LatestSave']),
         'CreatedAt': value['CreatedAt'] == null ? value['CreatedAt'] : value['CreatedAt'].toISOString(),
-        'UpdatedAt': BranchDtoUpdatedAtToJSON(value['UpdatedAt']),
-        'DeletedAt': BranchDtoUpdatedAtToJSON(value['DeletedAt']),
+        'UpdatedAt': value['UpdatedAt'] == null ? value['UpdatedAt'] : value['UpdatedAt'].toISOString(),
+        'DeletedAt': value['DeletedAt'] == null ? value['DeletedAt'] : value['DeletedAt'].toISOString(),
     };
 }

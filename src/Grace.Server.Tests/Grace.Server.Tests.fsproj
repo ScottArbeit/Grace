@@ -55,11 +55,12 @@
     <Compile Include="Cache.Server.Tests.fs" />
     <Compile Include="CacheConnect.Diagnostics.Tests.fs" />
     <Compile Include="StorageUsageAccess.Diagnostics.Tests.fs" />
+    <Compile Include="Reference.Server.Tests.fs" />
     <Compile Include="Diff.Server.Tests.fs" />
     <Compile Include="Visibility.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />
-    <Compile Include="Reference.Server.Tests.fs" />
     <Compile Include="RepositoryRead.Server.Tests.fs" />
+    <Compile Include="StartupSettings.Server.Tests.fs" />
     <Compile Include="NotificationHub.Tests.fs" />
     <Compile Include="AgentSession.Server.Tests.fs" />
     <Compile Include="WorkItem.Integration.Server.Tests.fs" />
@@ -80,7 +81,6 @@
     <Compile Include="ManifestContributionRepair.Measurement.Tests.fs" />
     <Compile Include="ManifestContributionGrouped.Measurement.Tests.fs" />
     <Compile Include="RepositoryCounterRecentResult.Integration.Server.Tests.fs" />
-    <Compile Include="Policy.Server.Tests.fs" />
     <Compile Include="Queue.Integration.Server.Tests.fs" />
     <Compile Include="PromotionSet.Integration.Server.Tests.fs" />
     <Compile Include="Review.Integration.Server.Tests.fs" />
