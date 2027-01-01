@@ -946,13 +946,17 @@ module PromotionSet =
                         Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
-                let promotionSetId = Guid.Parse(parameters.PromotionSetId)
+                match RequiredInputs.parseId parameters.PromotionSetId QueueError.InvalidPromotionSetId with
+                | Error error ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
+                | Ok promotionSetId ->
+                    // Event metadata names an identity without a name claim, such as a personal access token, "http".
+                    let callerUserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId
 
-                // Event metadata names an identity without a name claim, such as a personal access token, "http".
-                let callerUserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId
-
-                let command = PromotionSetCommand.Apply([], callerUserId)
-                return! processCommand context parameters validations promotionSetId true command
+                    let command = PromotionSetCommand.Apply([], callerUserId)
+                    return! processCommand context parameters validations promotionSetId true command
             }
 
     /// Resolves blocked conflicts for a promotion set.
@@ -1026,7 +1030,12 @@ module PromotionSet =
                         Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
-                let promotionSetId = Guid.Parse(parameters.PromotionSetId)
-                let command = PromotionSetCommand.DeleteLogical(parameters.Force, DeleteReason parameters.DeleteReason)
-                return! processCommand context parameters validations promotionSetId true command
+                match RequiredInputs.parseId parameters.PromotionSetId QueueError.InvalidPromotionSetId with
+                | Error error ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
+                | Ok promotionSetId ->
+                    let command = PromotionSetCommand.DeleteLogical(parameters.Force, DeleteReason parameters.DeleteReason)
+                    return! processCommand context parameters validations promotionSetId true command
             }

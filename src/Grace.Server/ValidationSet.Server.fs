@@ -317,9 +317,14 @@ module ValidationSet =
                         Guid.isValidAndNotEmptyGuid parameters.ValidationSetId ValidationSetError.InvalidValidationSetId
                     |]
 
-                let validationSetId = Guid.Parse(parameters.ValidationSetId)
+                match RequiredInputs.parseId parameters.ValidationSetId ValidationSetError.InvalidValidationSetId with
+                | Error error ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (ValidationSetError.getErrorMessage error) (getCorrelationId context))
+                | Ok validationSetId ->
 
-                let command = ValidationSetCommand.DeleteLogical(parameters.Force, DeleteReason parameters.DeleteReason)
+                    let command = ValidationSetCommand.DeleteLogical(parameters.Force, DeleteReason parameters.DeleteReason)
 
-                return! processCommand context parameters validations validationSetId command
+                    return! processCommand context parameters validations validationSetId command
             }
