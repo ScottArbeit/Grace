@@ -40,20 +40,20 @@ pub struct ReferenceApiDto {
     #[serde(rename = "ReferenceText")]
     pub reference_text: String,
     #[serde(rename = "Links")]
-    pub links: Vec<String>,
+    pub links: Vec<std::collections::HashMap<String, uuid::Uuid>>,
     #[serde(rename = "CreatedAt")]
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
-    #[serde(rename = "UpdatedAt", skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "DeletedAt", skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(rename = "UpdatedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "DeletedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
     #[serde(rename = "DeleteReason")]
     pub delete_reason: String,
 }
 
 impl ReferenceApiDto {
     /// Public reference DTO returned through branch reference endpoints.
-    pub fn new(class: String, reference_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, branch_id: uuid::Uuid, directory_id: uuid::Uuid, sha256_hash: String, blake3_hash: String, reference_type: models::ReferenceType, reference_text: String, links: Vec<String>, created_at: chrono::DateTime<chrono::FixedOffset>, delete_reason: String) -> ReferenceApiDto {
+    pub fn new(class: String, reference_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, branch_id: uuid::Uuid, directory_id: uuid::Uuid, sha256_hash: String, blake3_hash: String, reference_type: models::ReferenceType, reference_text: String, links: Vec<std::collections::HashMap<String, uuid::Uuid>>, created_at: chrono::DateTime<chrono::FixedOffset>, delete_reason: String) -> ReferenceApiDto {
         ReferenceApiDto {
             class,
             reference_id,

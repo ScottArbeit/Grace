@@ -197,36 +197,46 @@ module WorkItemCommandParsingTests =
                 |> withIds
             )
 
-    /// Verifies that attachment creation requires the canonical lower-case type values.
-    [<TestCase("summary")>]
-    [<TestCase("prompt")>]
-    [<TestCase("notes")>]
-    let ``workitem attachments add accepts canonical lower-case type values`` (attachmentType: string) =
+    /// Checks the upload type and request label selected by both commands without invoking their actions.
+    [<Test>]
+    let ``attachment selectors preserve request values``
+        (
+            [<Values("add", "show")>] verb: string,
+            [<Values("summary", "Summary", "SuMmArY", "prompt", "PrOmPt", "notes", "Notes", "NOTES")>] spelling: string
+        )
+        =
+        let content = "MiXeD Notes and PROMPT"
+        let options = if verb = "add" then [| "--text"; content |] else [| "--latest" |]
+
         let parseResult =
-            buildAttachmentsArgs
-                "workitem"
-                "add"
-                "42"
-                [|
-                    "--type"
-                    attachmentType
-                    "--text"
-                    "content"
-                |]
+            buildAttachmentsArgs "wi" verb "42" [| "--type"; spelling; yield! options |]
             |> withIds
             |> GraceCommand.fullRootCommand.Value.Parse
 
         parseResult.Errors.Count |> should equal 0
+        let selected = parseResult.GetValue<Grace.CLI.Command.WorkItemCommand.AttachmentType>("--type")
 
-        let expected =
-            match attachmentType with
-            | "summary" -> Grace.CLI.Command.WorkItemCommand.AttachmentType.Summary
-            | "prompt" -> Grace.CLI.Command.WorkItemCommand.AttachmentType.Prompt
-            | "notes" -> Grace.CLI.Command.WorkItemCommand.AttachmentType.Notes
+        let label, expected =
+            match spelling with
+            | "summary"
+            | "Summary"
+            | "SuMmArY" -> "summary", Grace.Types.Artifact.ArtifactType.AgentSummary
+            | "prompt"
+            | "PrOmPt" -> "prompt", Grace.Types.Artifact.ArtifactType.Prompt
+            | "notes"
+            | "Notes"
+            | "NOTES" -> "notes", Grace.Types.Artifact.ArtifactType.ReviewNotes
             | value -> failwith $"Unexpected test attachment type: {value}"
 
-        parseResult.GetValue<Grace.CLI.Command.WorkItemCommand.AttachmentType>("--type")
-        |> should equal expected
+        selected.Label |> should equal label
+        selected.ArtifactType |> should equal expected
+
+        if verb = "add" then
+            parseResult.GetValue<string>("--text")
+            |> should equal content
+        else
+            parseResult.GetValue<bool>("--latest")
+            |> should equal true
 
     /// Verifies that normal and JSON modes bind the same one generic attachment action.
     [<TestCase(false)>]
@@ -258,11 +268,11 @@ module WorkItemCommandParsingTests =
         parseResult.CommandResult.Command.Action.GetType()
         |> should equal typeof<Grace.CLI.Command.WorkItemCommand.AttachmentsAdd>
 
-    /// Verifies that missing, unknown, and non-canonical attachment type spellings fail in the root parser.
+    /// Verifies that missing, unknown, and padded attachment types fail in the root parser.
     [<TestCase("--text", "content")>]
     [<TestCase("--type", "binary", "--text", "content")>]
-    [<TestCase("--type", "Summary", "--text", "content")>]
-    let ``workitem attachments add rejects missing invalid or non-canonical type values`` ([<ParamArray>] extraArgs: string array) =
+    [<TestCase("--type", " Summary ", "--text", "content")>]
+    let ``workitem attachments add rejects missing invalid or padded type values`` ([<ParamArray>] extraArgs: string array) =
         buildAttachmentsArgs "workitem" "add" "42" extraArgs
         |> withIds
         |> assertRejected

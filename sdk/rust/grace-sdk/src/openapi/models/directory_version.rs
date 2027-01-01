@@ -41,12 +41,12 @@ pub struct DirectoryVersion {
     pub recursive_size: Option<i64>,
     #[serde(rename = "CreatedAt")]
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
-    #[serde(rename = "HashesValidated")]
-    pub hashes_validated: bool,
+    #[serde(rename = "HashesValidated", skip_serializing_if = "Option::is_none")]
+    pub hashes_validated: Option<bool>,
 }
 
 impl DirectoryVersion {
-    pub fn new(class: String, directory_version_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, relative_path: String, sha256_hash: String, blake3_hash: String, directories: Vec<uuid::Uuid>, files: Vec<models::FileVersion>, size: i64, created_at: chrono::DateTime<chrono::FixedOffset>, hashes_validated: bool) -> DirectoryVersion {
+    pub fn new(class: String, directory_version_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, relative_path: String, sha256_hash: String, blake3_hash: String, directories: Vec<uuid::Uuid>, files: Vec<models::FileVersion>, size: i64, created_at: chrono::DateTime<chrono::FixedOffset>) -> DirectoryVersion {
         DirectoryVersion {
             class,
             directory_version_id,
@@ -61,7 +61,7 @@ impl DirectoryVersion {
             size,
             recursive_size: None,
             created_at,
-            hashes_validated,
+            hashes_validated: None,
         }
     }
 }

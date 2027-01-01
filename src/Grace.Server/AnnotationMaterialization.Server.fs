@@ -1,6 +1,7 @@
 namespace Grace.Server
 
 open Azure
+open Azure.Storage.Blobs.Specialized
 open Grace.Actors.Services
 open Grace.Shared
 open Grace.Shared.Utilities
@@ -113,14 +114,12 @@ module internal AnnotationMaterialization =
                 let buffer = Array.zeroCreate<byte> 81920
                 let mutable bytesRead = gzipStream.Read(buffer, 0, buffer.Length)
 
-                while bytesRead > 0
-                      && decompressed.Length <= fileVersion.Size do
+                while bytesRead > 0 && decompressed.Length <= fileVersion.Size do
                     decompressed.Write(buffer, 0, bytesRead)
                     bytesRead <- gzipStream.Read(buffer, 0, buffer.Length)
 
                 Ok(decompressed.ToArray())
-            with
-            | :? InvalidDataException as ex ->
+            with :? InvalidDataException as ex ->
                 Error(error correlationId $"Annotation target '{fileVersion.RelativePath}' gzip content could not be decompressed: {ex.Message}")
         else
             Ok bytes
@@ -137,8 +136,7 @@ module internal AnnotationMaterialization =
             try
                 let strictUtf8 = UTF8Encoding(encoderShouldEmitUTF8Identifier = false, throwOnInvalidBytes = true)
                 Ok(strictUtf8.GetString bytes)
-            with
-            | :? DecoderFallbackException as ex ->
+            with :? DecoderFallbackException as ex ->
                 Error(error correlationId $"Annotation target '{fileVersion.RelativePath}' is not valid UTF-8 text: {ex.Message}")
 
     /// Implements describe manifest validation error for the server request pipeline.
@@ -176,8 +174,7 @@ module internal AnnotationMaterialization =
                     correlationId
                     $"Annotation target '{fileVersion.RelativePath}' ContentBlockMetadata StoragePoolId does not match FileManifest.StoragePoolId for {contentBlockAddress}."
             )
-        elif metadata.ContentBlockAddress
-             <> contentBlockAddress then
+        elif metadata.ContentBlockAddress <> contentBlockAddress then
             Error(
                 error
                     correlationId
@@ -196,14 +193,58 @@ module internal AnnotationMaterialization =
                     $"Annotation target '{fileVersion.RelativePath}' ContentBlockMetadata StoragePlacement is incomplete for manifest block {contentBlockAddress}."
             )
         else
-            Ok metadata.StoragePlacement
+            Ok metadata
 
-    /// Implements manifest payloads for the server request pipeline.
+    /// The request owns one repository. Match each current scope, block identity and versioned placement within it.
+    type private PayloadKey = { Scope: string; Pool: StoragePoolId; Address: ContentBlockAddress; Format: int16; Placement: ContentBlockStoragePlacement }
+
+    /// Keep only the last verified manifest. In-flight payloads already belong to reconstruction.
+    type RequestPayloads() =
+        let mutable verified = System.Collections.Generic.Dictionary<PayloadKey, byte array>()
+
+        /// Count encoded bytes, including the trailer and footer.
+        member _.RetainedBytes = verified.Values |> Seq.sumBy (fun bytes -> bytes.LongLength)
+
+        /// Prepare one file without making its bytes available to any later file until validation succeeds.
+        member _.BeginFile(scope: string, read: ContentBlockPlacementPayloadReader) =
+            let next = System.Collections.Generic.Dictionary<PayloadKey, byte array>()
+            let mutable remaining = MaxContentBlockPayloadBytes
+
+            /// Called only after the current manifest and block metadata checks, in manifest order.
+            let readBlock (metadata: ContentBlockMetadata) address correlationId (token: CancellationToken) =
+                task {
+                    let placement = metadata.StoragePlacement
+
+                    match placement.ETag with
+                    | Some tag when not (String.IsNullOrWhiteSpace tag) ->
+                        let key =
+                            { Scope = scope; Pool = metadata.StoragePoolId; Address = address; Format = metadata.BlockFormatVersion; Placement = placement }
+
+                        let! result =
+                            match verified.TryGetValue key with
+                            | true, bytes ->
+                                token.ThrowIfCancellationRequested()
+                                Task.FromResult(Ok bytes)
+                            | _ -> read placement address correlationId token
+
+                        match result with
+                        | Ok bytes when not (isNull bytes) && bytes.LongLength <= remaining ->
+                            next.Add(key, bytes)
+                            remaining <- remaining - bytes.LongLength
+                        | _ -> ()
+
+                        return result
+                    | _ -> return! read placement address correlationId token
+                }
+
+            readBlock, (fun () -> verified <- next)
+
+    /// Resolve and validate each distinct address before consulting the request payloads.
     let private manifestPayloads
         (fileVersion: FileVersion)
         (manifest: FileManifest)
         (resolveContentBlockMetadata: ContentBlockMetadataResolver)
-        (readContentBlockPayload: ContentBlockPlacementPayloadReader)
+        readContentBlockPayload
         correlationId
         (cancellationToken: CancellationToken)
         =
@@ -222,8 +263,7 @@ module internal AnnotationMaterialization =
             let mutable error = None
             let mutable index = 0
 
-            while index < blockAddresses.Length
-                  && Option.isNone error do
+            while index < blockAddresses.Length && Option.isNone error do
                 let address = blockAddresses[index]
 
                 match! resolveContentBlockMetadata manifest address correlationId cancellationToken with
@@ -231,8 +271,8 @@ module internal AnnotationMaterialization =
                 | Ok metadata ->
                     match validateManifestBlockMetadata fileVersion manifest address metadata correlationId with
                     | Error validationError -> error <- Some validationError
-                    | Ok placement ->
-                        match! readContentBlockPayload placement address correlationId cancellationToken with
+                    | Ok validated ->
+                        match! readContentBlockPayload validated address correlationId cancellationToken with
                         | Ok payload -> payloads.Add(ManifestValidation.createBlockPayload address payload)
                         | Error readError -> error <- Some readError
 
@@ -248,7 +288,7 @@ module internal AnnotationMaterialization =
         (fileVersion: FileVersion)
         (manifest: FileManifest)
         (resolveContentBlockMetadata: ContentBlockMetadataResolver)
-        (readContentBlockPayload: ContentBlockPlacementPayloadReader)
+        readContentBlockPayload
         correlationId
         cancellationToken
         =
@@ -272,7 +312,7 @@ module internal AnnotationMaterialization =
             else
                 match validateManifestStoragePool fileVersion manifest correlationId with
                 | Error validationError -> return Error validationError
-                | Ok () ->
+                | Ok() ->
                     match! manifestPayloads fileVersion manifest resolveContentBlockMetadata readContentBlockPayload correlationId cancellationToken with
                     | Error readError -> return Error readError
                     | Ok payloads ->
@@ -312,8 +352,10 @@ module internal AnnotationMaterialization =
             | Error readError -> return Error readError
         }
 
-    /// Implements materialize text with readers for the server request pipeline.
-    let materializeTextWithReaders
+    /// Publish reusable payloads only after all file and text checks succeed.
+    let materializeWithPayloads
+        (request: RequestPayloads)
+        scope
         (readWholeFileObjectPayload: ObjectPayloadReader)
         (resolveContentBlockMetadata: ContentBlockMetadataResolver)
         (readContentBlockPayload: ContentBlockPlacementPayloadReader)
@@ -324,15 +366,16 @@ module internal AnnotationMaterialization =
         task {
             match validateFileVersionShape fileVersion correlationId with
             | Error validationError -> return Error validationError
-            | Ok () ->
+            | Ok() ->
+                let readBlock, remember = request.BeginFile(scope, readContentBlockPayload)
+
                 let! bytesResult =
                     match fileVersion.ContentReference.ReferenceType with
                     | FileContentReferenceType.WholeFileContent ->
                         materializeWholeFileBytes fileVersion readWholeFileObjectPayload correlationId cancellationToken
                     | FileContentReferenceType.FileManifest ->
                         match fileVersion.ContentReference.Manifest with
-                        | Some manifest ->
-                            materializeManifestBytes fileVersion manifest resolveContentBlockMetadata readContentBlockPayload correlationId cancellationToken
+                        | Some manifest -> materializeManifestBytes fileVersion manifest resolveContentBlockMetadata readBlock correlationId cancellationToken
                         | None ->
                             Task.FromResult(
                                 Error(
@@ -349,8 +392,14 @@ module internal AnnotationMaterialization =
                 | Ok bytes ->
                     match decodeUtf8Text fileVersion bytes correlationId with
                     | Error decodeError -> return Error decodeError
-                    | Ok text -> return Ok { FileVersion = fileVersion; Bytes = bytes; Text = text }
+                    | Ok text ->
+                        remember ()
+                        return Ok { FileVersion = fileVersion; Bytes = bytes; Text = text }
         }
+
+    /// Single-file callers do not share payloads across requests.
+    let materializeTextWithReaders whole resolve read file correlationId token =
+        materializeWithPayloads (RequestPayloads()) String.Empty whole resolve read file correlationId token
 
     /// Implements materialize text with object reader for the server request pipeline.
     let materializeTextWithObjectReader
@@ -367,6 +416,25 @@ module internal AnnotationMaterialization =
             correlationId
             cancellationToken
 
+    /// Reads one blob in a single request. The answer's headers give the size, so a blob over the limit is refused with
+    /// its size before its content is read. A missing blob is reported with the error of a properties request, which has
+    /// no response body in its text.
+    let private readBlobWithinLimit (blobClient: BlockBlobClient) maxPayloadBytes (cancellationToken: CancellationToken) =
+        task {
+            try
+                let! response = blobClient.DownloadStreamingAsync(cancellationToken = cancellationToken)
+                use download = response.Value
+
+                if download.Details.ContentLength > maxPayloadBytes then
+                    return Error download.Details.ContentLength
+                else
+                    let! content = BinaryData.FromStreamAsync(download.Content, cancellationToken)
+                    return Ok(content.ToArray())
+            with :? RequestFailedException as ex when ex.Status = 404 ->
+                let! _ = blobClient.GetPropertiesAsync(cancellationToken = cancellationToken)
+                return raise ex
+        }
+
     /// Implements azure object payload reader for the server request pipeline.
     let private azureObjectPayloadReader
         (repositoryDto: RepositoryDto)
@@ -380,20 +448,17 @@ module internal AnnotationMaterialization =
             | AzureBlobStorage ->
                 try
                     let! blobClient = getAzureBlobClient repositoryDto objectKey correlationId
-                    let! properties = blobClient.GetPropertiesAsync(cancellationToken = cancellationToken)
 
-                    if properties.Value.ContentLength > maxPayloadBytes then
+                    match! readBlobWithinLimit blobClient maxPayloadBytes cancellationToken with
+                    | Ok payload -> return Ok payload
+                    | Error contentLength ->
                         return
                             Error(
                                 error
                                     correlationId
-                                    $"Annotation content object '{objectKey}' is too large to read. Content length {properties.Value.ContentLength} bytes exceeds the {maxPayloadBytes} byte read limit."
+                                    $"Annotation content object '{objectKey}' is too large to read. Content length {contentLength} bytes exceeds the {maxPayloadBytes} byte read limit."
                             )
-                    else
-                        let! download = blobClient.DownloadContentAsync(cancellationToken)
-                        return Ok(download.Value.Content.ToArray())
-                with
-                | :? RequestFailedException as ex ->
+                with :? RequestFailedException as ex ->
                     return Error(error correlationId $"Annotation content object '{objectKey}' could not be read from object storage: {ex.Message}")
             | AWSS3 -> return Error(error correlationId "Annotation content materialization is not implemented for AWS S3 object storage.")
             | GoogleCloudStorage -> return Error(error correlationId "Annotation content materialization is not implemented for Google Cloud Storage.")
@@ -414,69 +479,57 @@ module internal AnnotationMaterialization =
                 match! getAzureContentBlockClientForPlacement placement correlationId with
                 | Error error -> return Error error
                 | Ok blobClient ->
-                    let! properties = blobClient.GetPropertiesAsync(cancellationToken = cancellationToken)
-
-                    if properties.Value.ContentLength > maxPayloadBytes then
+                    match! readBlobWithinLimit blobClient maxPayloadBytes cancellationToken with
+                    | Ok payload -> return Ok payload
+                    | Error contentLength ->
                         return
                             Error(
                                 error
                                     correlationId
-                                    $"Annotation ContentBlock payload '{contentBlockAddress}' is too large to read. Content length {properties.Value.ContentLength} bytes exceeds the {maxPayloadBytes} byte read limit."
+                                    $"Annotation ContentBlock payload '{contentBlockAddress}' is too large to read. Content length {contentLength} bytes exceeds the {maxPayloadBytes} byte read limit."
                             )
-                    else
-                        let! download = blobClient.DownloadContentAsync(cancellationToken)
-                        return Ok(download.Value.Content.ToArray())
-            with
-            | :? RequestFailedException as ex ->
+            with :? RequestFailedException as ex ->
                 return
                     Error(
                         error correlationId $"Annotation ContentBlock payload '{contentBlockAddress}' could not be read from stored CAS placement: {ex.Message}"
                     )
         }
 
-    /// Implements finalized manifest metadata resolver for the server request pipeline.
+    /// Share the manifest check for one file. Each distinct block still resolves its own placement just before its read.
     let private finalizedManifestMetadataResolver
         (repositoryDto: RepositoryDto)
         (fileVersion: FileVersion)
         (authorizedScope: string)
-        (manifest: FileManifest)
-        contentBlockAddress
         correlationId
-        _
+        : ContentBlockMetadataResolver
         =
-        task {
-            let! metadata =
-                Grace.Actors.DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
-                    correlationId
-                    manifest.StoragePoolId
-                    repositoryDto.RepositoryId
-                    authorizedScope
-                    manifest.ManifestAddress
-                    contentBlockAddress
+        let resolve = Grace.Actors.DedupeIndexActor.scopedContentBlockMetadataResolver correlationId
 
-            match metadata with
-            | Some metadata -> return Ok metadata
-            | None ->
-                return
-                    Error(
-                        error
-                            correlationId
-                            $"Annotation target '{fileVersion.RelativePath}' has no finalized StoragePool placement evidence for FileManifest block {contentBlockAddress}."
-                    )
-        }
+        fun manifest contentBlockAddress correlationId _ ->
+            task {
+                let! metadata = resolve manifest.StoragePoolId repositoryDto.RepositoryId authorizedScope manifest.ManifestAddress contentBlockAddress
+
+                match metadata with
+                | Some metadata -> return Ok metadata
+                | None ->
+                    return
+                        Error(
+                            error
+                                correlationId
+                                $"Annotation target '{fileVersion.RelativePath}' has no finalized StoragePool placement evidence for FileManifest block {contentBlockAddress}."
+                        )
+            }
 
     /// Implements materialize target text for the server request pipeline.
-    let materializeTargetText (repositoryDto: RepositoryDto) authorizedScope (fileVersion: FileVersion) correlationId cancellationToken =
+    let materializeTargetText request (repositoryDto: RepositoryDto) authorizedScope (fileVersion: FileVersion) correlationId cancellationToken =
         /// Implements whole file reader for the server request pipeline.
         let wholeFileReader (objectKey: string) correlationId cancellationToken =
             azureObjectPayloadReader repositoryDto MaxContentBlockPayloadBytes objectKey correlationId cancellationToken
 
-        /// Computes metadata resolver data used by Grace Server.
-        let metadataResolver manifest contentBlockAddress correlationId cancellationToken =
-            finalizedManifestMetadataResolver repositoryDto fileVersion authorizedScope manifest contentBlockAddress correlationId cancellationToken
+        let metadataResolver = finalizedManifestMetadataResolver repositoryDto fileVersion authorizedScope correlationId
 
         /// Implements content block reader for the server request pipeline.
         let contentBlockReader placement contentBlockAddress correlationId cancellationToken =
             azureContentBlockPlacementPayloadReader MaxContentBlockPayloadBytes placement contentBlockAddress correlationId cancellationToken
 
-        materializeTextWithReaders wholeFileReader metadataResolver contentBlockReader fileVersion correlationId cancellationToken
+        materializeWithPayloads request authorizedScope wholeFileReader metadataResolver contentBlockReader fileVersion correlationId cancellationToken

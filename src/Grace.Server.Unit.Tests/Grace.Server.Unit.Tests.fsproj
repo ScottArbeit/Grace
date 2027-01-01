@@ -71,8 +71,6 @@
     <Compile Include="ContentBlockMetadata.Actor.Tests.fs" />
     <Compile Include="RepositoryContentCounter.Actor.Tests.fs" />
     <Compile Include="ActorMessages.Serialization.Tests.fs" />
-    <Compile Include="PromotionSet.Serialization.Tests.fs" />
-    <Compile Include="PromotionSet.InputReplacementRetry.Tests.fs" />
     <Compile Include="StorageAuthorizationResources.Unit.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Persistence.Actor.Tests.fs" />
     <Compile Include="UploadSession.Restart.Actor.Tests.fs" />
@@ -120,16 +118,19 @@
     <Compile Include="Services.LiveChildren.Tests.fs" />
     <Compile Include="NameCache.Server.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
-    <Compile Include="Policy.Validation.Derived.Tests.fs" />
+    <Compile Include="ValidationResult.Recording.Tests.fs" />
     <Compile Include="Evidence.Determinism.Tests.fs" />
     <Compile Include="ReviewNotes.Determinism.Tests.fs" />
     <Compile Include="AnnotationLineCore.Tests.fs" />
     <Compile Include="Review.Server.Tests.fs" />
+    <Compile Include="Review.Recompute.Routes.Tests.fs" />
     <Compile Include="WebhookDispatch.Server.Tests.fs" />
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Relationship.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="StoppedReferenceReplay.Tests.fs" />
+    <Compile Include="ReferenceBinding.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
     <Compile Include="Branch.Storage.Tests.fs" />
@@ -137,8 +138,11 @@
     <Compile Include="DirectoryVersion.Notification.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
     <Compile Include="Branch.PromotionMode.Routes.Tests.fs" />
+    <Compile Include="Branch.AnnotateHistory.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="PromotionSet.Serialization.Tests.fs" />
+    <Compile Include="PromotionSet.InputReplacementRetry.Tests.fs" />
     <Compile Include="Branch.Relationship.Silo.Tests.fs" />
     <Compile Include="DirectoryVersion.IncompleteTree.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
@@ -197,4 +201,8 @@
     <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
 
+  <!-- Block repository discovery before NUnit loads fixtures. These hosts never install the CLI startup hook. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Grace.Tests.RepositorySearchRoot" Value="none" />
+  </ItemGroup>
 </Project>

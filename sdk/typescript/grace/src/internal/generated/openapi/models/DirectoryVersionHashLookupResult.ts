@@ -110,7 +110,7 @@ export interface DirectoryVersionHashLookupResult {
      * @type {boolean}
      * @memberof DirectoryVersionHashLookupResult
      */
-    HashesValidated: boolean;
+    HashesValidated?: boolean;
 }
 
 /**
@@ -129,7 +129,6 @@ export function instanceOfDirectoryVersionHashLookupResult(value: object): value
     if (!('Files' in value) || value['Files'] === undefined) return false;
     if (!('Size' in value) || value['Size'] === undefined) return false;
     if (!('CreatedAt' in value) || value['CreatedAt'] === undefined) return false;
-    if (!('HashesValidated' in value) || value['HashesValidated'] === undefined) return false;
     return true;
 }
 
@@ -156,7 +155,7 @@ export function DirectoryVersionHashLookupResultFromJSONTyped(json: any, ignoreD
         'Size': json['Size'],
         'RecursiveSize': json['RecursiveSize'] == null ? undefined : json['RecursiveSize'],
         'CreatedAt': (new Date(json['CreatedAt'])),
-        'HashesValidated': json['HashesValidated'],
+        'HashesValidated': json['HashesValidated'] == null ? undefined : json['HashesValidated'],
     };
 }
 

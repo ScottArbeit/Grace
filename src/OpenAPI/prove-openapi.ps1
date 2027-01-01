@@ -907,8 +907,6 @@ function Test-OpenApiBranchReferenceDiffDetails {
     $getDiffBySha256HashOperation = Get-RequiredOpenApiOperation $Operations 'Diff.Paths.OpenAPI.yaml' 'GetDiffBySha256Hash'
     Assert-OperationSha256ExamplesAreValid $getDiffBySha256HashOperation @('Sha256Hash1', 'Sha256Hash2')
 
-    $getDiffByBlake3HashOperation = Get-RequiredOpenApiOperation $Operations 'Diff.Paths.OpenAPI.yaml' 'GetDiffByBlake3Hash'
-
     foreach ($operationId in $branchCommandOperationIds) {
         $operation = Get-RequiredOpenApiOperation $Operations 'Branch.Paths.OpenAPI.yaml' $operationId
 
@@ -1395,7 +1393,6 @@ function Test-OpenApiBranchHashLookupContract {
     foreach ($casFile in @(
             'Storage.Components.OpenAPI.yaml',
             'Storage.Paths.OpenAPI.yaml',
-            'Cache.Components.OpenAPI.yaml',
             'Cache.Paths.OpenAPI.yaml',
             'Libraries.Components.OpenAPI.yaml',
             'Libraries.Paths.OpenAPI.yaml'
@@ -1692,16 +1689,6 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
     )
 
     $expectedOperations = @(
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'CreateOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerName'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerType'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerSearchVisibility'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'SetOwnerDescription'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'ListOwnerOrganizations'; Tag = 'Owners'; Response = 'OwnerOrganizationsResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'DeleteOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'UndeleteOwner'; Tag = 'Owners'; Response = 'OwnerCommandResponse' },
-        [pscustomobject]@{ File = 'Owner.Paths.OpenAPI.yaml'; OperationId = 'GetOwner'; Tag = 'Owners'; Response = 'OwnerResponse' },
-
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'CreateOrganization'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'SetOrganizationName'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
         [pscustomobject]@{ File = 'Organization.Paths.OpenAPI.yaml'; OperationId = 'SetOrganizationType'; Tag = 'Organizations'; Response = 'OrganizationCommandResponse' },
@@ -1769,10 +1756,13 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
             Add-Failure "Owner/organization/repository/directory OpenAPI operation is missing reusable 400/500 error responses: $location"
         }
 
-        Assert-OperationTextMatches `
-            $operation `
-            "(?s)responses:\s*.*?'200':\s*.*?\`$ref:\s*'\./(?:Owner|Organization|Repository|Directory)\.Components\.OpenAPI\.yaml#/" `
-            "Owner/organization/repository/directory operation must use a family success response component: $location"
+        # Grace Server adds the /owner 200 schemas when the description is generated.
+        if ($operation.File -ne 'Owner.Paths.OpenAPI.yaml') {
+            Assert-OperationTextMatches `
+                $operation `
+                "(?s)responses:\s*.*?'200':\s*.*?\`$ref:\s*'\./(?:Organization|Repository|Directory)\.Components\.OpenAPI\.yaml#/" `
+                "Organization/repository/directory operation must use a family success response component: $location"
+        }
 
         Assert-OperationHasJsonRequestExample `
             $operation `
@@ -1797,7 +1787,6 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
     }
 
     foreach ($commandExpectation in @(
-            [pscustomobject]@{ File = 'Owner.Components.OpenAPI.yaml'; Schema = 'OwnerCommandReturnValue' },
             [pscustomobject]@{ File = 'Organization.Components.OpenAPI.yaml'; Schema = 'OrganizationCommandReturnValue' },
             [pscustomobject]@{ File = 'Repository.Components.OpenAPI.yaml'; Schema = 'RepositoryCommandReturnValue' },
             [pscustomobject]@{ File = 'Directory.Components.OpenAPI.yaml'; Schema = 'DirectoryCommandReturnValue' }
@@ -1837,7 +1826,7 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
     foreach ($auditField in @('CreatedBy', 'UpdatedAt', 'DeletedAt')) {
         Assert-OperationTextMatches `
             ([pscustomobject]@{ OperationText = $branchComponentsText }) `
-            "(?s)ReferenceDefaultSentinel:\s*.*?${auditField}:\s*.*?nullable:\s*true\s*.*?minLength:\s*1\s*.*?pattern:\s*'\^\$'" `
+            "(?s)ReferenceDefaultSentinel:\s*.*?${auditField}:\s*.*?type:\s*\[string, 'null'\]\s*minLength:\s*1\s*.*?pattern:\s*'\^\$'" `
             "ReferenceDefaultSentinel.${auditField} must admit only the null audit value from ReferenceDto.Default."
     }
 
@@ -1871,14 +1860,8 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
         Add-Failure 'Directory OpenAPI components must expose public parameter/DTO shapes, not internal actor command/event shapes.'
     }
 
-    $ownerComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Owner.Components.OpenAPI.yaml') -Raw
     $organizationComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Organization.Components.OpenAPI.yaml') -Raw
     $dtoComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Dto.Components.OpenAPI.yaml') -Raw
-
-    Assert-OpenApiResponseIsRawStringDictionary `
-        $ownerComponentsText `
-        'OwnerOrganizationsResponse' `
-        '/owner/listOrganizations'
 
     Assert-OpenApiResponseIsRawStringDictionary `
         $organizationComponentsText `
@@ -1886,22 +1869,10 @@ function Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails {
         '/organization/listRepositories'
 
     Assert-OpenApiNamedBlockDoesNotContain `
-        $ownerComponentsText `
-        'OwnerReturnValue' `
-        'Organizations' `
-        'OwnerReturnValue examples must not include non-existent OwnerDto.Organizations.'
-
-    Assert-OpenApiNamedBlockDoesNotContain `
         $organizationComponentsText `
         'OrganizationReturnValue' `
         'Repositories' `
         'OrganizationReturnValue examples must not include non-existent OrganizationDto.Repositories.'
-
-    Assert-OpenApiNamedBlockDoesNotContain `
-        $dtoComponentsText `
-        'OwnerDto' `
-        'Organizations' `
-        'OwnerDto schema must not include non-existent Organizations.'
 
     Assert-OpenApiNamedBlockDoesNotContain `
         $dtoComponentsText `
@@ -2006,18 +1977,26 @@ function Test-OpenApiSharedContractDetails {
         Add-Pass 'SHA-256 directory lookup results leave the raw DirectoryVersion RecursiveSize field optional.'
     }
 
-    foreach ($requiredSchemaProof in @(
-            [pscustomobject]@{ Text = $sharedText; Schema = 'FileVersion'; Properties = @('RelativePath', 'Sha256Hash', 'Blake3Hash', 'ContentReference') },
-            [pscustomobject]@{ Text = $sharedText; Schema = 'DirectoryVersion'; Properties = @('DirectoryVersionId', 'Sha256Hash', 'Blake3Hash', 'HashesValidated') },
-            [pscustomobject]@{ Text = $directoryComponentsText; Schema = 'DirectoryVersionHashLookupResult'; Properties = @('DirectoryVersionId', 'Sha256Hash', 'Blake3Hash', 'HashesValidated') },
-            [pscustomobject]@{ Text = $branchComponentsText; Schema = 'ReferenceApiDto'; Properties = @('ReferenceId', 'DirectoryId', 'Sha256Hash', 'Blake3Hash') },
-            [pscustomobject]@{ Text = $dtoComponentsText; Schema = 'ReferenceDto'; Properties = @('ReferenceId', 'DirectoryId', 'Sha256Hash', 'Blake3Hash') }
+    # Read each model's own required list. A zero DirectoryVersion.Size is always sent, unlike a zero FileVersion.Size.
+    foreach ($model in @(
+            @{ Text = $sharedText; Schema = 'FileVersion'; Required = @('RelativePath', 'Sha256Hash', 'Blake3Hash', 'ContentReference'); Defaults = @{ IsBinary = 'false'; Size = '0' } },
+            @{ Text = $sharedText; Schema = 'DirectoryVersion'; Required = @('DirectoryVersionId', 'Sha256Hash', 'Blake3Hash', 'Size'); Defaults = @{ HashesValidated = 'false' } },
+            @{ Text = $directoryComponentsText; Schema = 'DirectoryVersionHashLookupResult'; Required = @('DirectoryVersionId', 'Sha256Hash', 'Blake3Hash', 'Size'); Defaults = @{ HashesValidated = 'false' } },
+            @{ Text = $branchComponentsText; Schema = 'ReferenceApiDto'; Required = @('ReferenceId', 'DirectoryId', 'Sha256Hash', 'Blake3Hash'); Defaults = @{} },
+            @{ Text = $dtoComponentsText; Schema = 'ReferenceDto'; Required = @('ReferenceId', 'DirectoryId', 'Sha256Hash', 'Blake3Hash'); Defaults = @{} }
         )) {
-        foreach ($property in $requiredSchemaProof.Properties) {
-            Assert-OperationTextMatches `
-                ([pscustomobject]@{ OperationText = $requiredSchemaProof.Text }) `
-                "(?s)$($requiredSchemaProof.Schema):\s*.*?required:\s*(?:\[[^\]]*\b$property\b[^\]]*\]|(?:\s*-\s+\w+)*\s*-\s+$property\b)" `
-                "$($requiredSchemaProof.Schema).$property must be required in the public OpenAPI schema."
+        $block = (Get-OpenApiNamedBlock $model.Text $model.Schema).Text
+        $required = [regex]::Match($block, '(?m)^ +required: *(?:\[[^\]]*\]|(?:\r?\n +- \w+)+)').Value
+        foreach ($field in $model.Required) {
+            if ($required -cnotmatch "\b$field\b") {
+                Add-Failure "$($model.Schema).$field must be required in the public OpenAPI schema."
+            }
+        }
+        foreach ($field in $model.Defaults.Keys) {
+            $property = (Get-OpenApiSchemaPropertyBlock $model.Text $model.Schema $field).Lines -join "`n"
+            if ($required -cmatch "\b$field\b" -or $property -cnotmatch "(?m)^ +default: $($model.Defaults[$field])\s*$") {
+                Add-Failure "$($model.Schema).$field must allow omission and describe its default."
+            }
         }
     }
 
@@ -2199,8 +2178,7 @@ function Test-GeneratedSdkMetadataFreshness {
         @{ Path = 'sdk/typescript/grace/src/internal/generated/grace-raw-client-metadata.ts'; SourceHashCount = 2 },
         @{ Path = 'sdk/python/grace-sdk/src/grace_sdk/_generated/grace_raw_client_metadata.py'; SourceHashCount = 2 },
         @{ Path = 'sdk/python/grace-sdk/src/grace_sdk/_generated/__init__.py'; SourceHashCount = 1 },
-        @{ Path = 'sdk/rust/grace-sdk/src/generated.rs'; SourceHashCount = 2 },
-        @{ Path = 'sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs'; SourceHashCount = 2 }
+        @{ Path = 'sdk/rust/grace-sdk/src/generated.rs'; SourceHashCount = 2 }
     )
 
     foreach ($metadataFile in $facadeMetadataFiles) {

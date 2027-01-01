@@ -11,13 +11,16 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BranchLookupResponsePropertiesValue {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BranchLookupResponsePropertiesValue {
+    String(String),
+    Boolean(bool),
+    Null,
 }
 
-impl BranchLookupResponsePropertiesValue {
-    pub fn new() -> BranchLookupResponsePropertiesValue {
-        BranchLookupResponsePropertiesValue {
-        }
+impl Default for BranchLookupResponsePropertiesValue {
+    fn default() -> Self {
+        Self::String(Default::default())
     }
 }
