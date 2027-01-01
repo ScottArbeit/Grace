@@ -52,12 +52,7 @@ module WorkItem =
             let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
             let! promotionSet = promotionSetActorProxy.Get correlationId
 
-            if promotionSet.PromotionSetId = PromotionSetId.Empty then
-                return Option.None
-            else
-                let! canObserve = Grace.Server.PromotionSet.canObservePromotionSet context promotionSet
-
-                if canObserve then return Some promotionSet else return Option.None
+            return! Grace.Server.PromotionSet.observableRequestedPromotionSet context repositoryId promotionSet
         }
 
     /// Copies private PromotionSet visibility facts onto work-item automation metadata.
@@ -731,6 +726,24 @@ module WorkItem =
         withCorrelationId metadata (addSummaryCorrelationId baseCorrelationId segment)
         |> withPromotionSetProjectionScope promotionSetId
 
+    /// Validate the optional link before saving either Artifact. Only the link inherits visibility.
+    let internal prepareSummaryPromotionSetLink
+        (resolve: PromotionSetId -> Task<Grace.Types.PromotionSet.PromotionSetDto option>)
+        metadata
+        correlationId
+        promotionSetId
+        =
+        task {
+            match promotionSetId with
+            | None -> return Ok None
+            | Some id ->
+                match! resolve id with
+                | None -> return Error(GraceError.Create "PromotionSet does not exist." correlationId)
+                | Some promotionSet ->
+                    let link = addSummaryProjectionMetadata metadata correlationId "promotion-set-link" promotionSetId
+                    return Ok(Some(id, inheritPromotionSetVisibilityMetadata link promotionSet))
+        }
+
     /// Determines whether duplicate correlation id error.
     let private isDuplicateCorrelationIdError (graceError: GraceError) =
         String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.DuplicateCorrelationId, StringComparison.OrdinalIgnoreCase)
@@ -991,18 +1004,26 @@ module WorkItem =
                         context
                         |> result400BadRequest (GraceError.Create validationError correlationId |> withContext)
                 | Ok _ ->
-                    let! workItemIdResult = resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId
+                    let promotionSetIdOption = tryParseNonEmptyGuid parameters.PromotionSetId
 
-                    match workItemIdResult with
+                    let! inputs =
+                        task {
+                            match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                            | Error error -> return Error error
+                            | Ok workItemId ->
+                                let metadata = createMetadata context
+                                let resolve = tryGetObservablePromotionSet context graceIds.RepositoryId correlationId
+                                let! link = prepareSummaryPromotionSetLink resolve metadata correlationId promotionSetIdOption
+                                return link |> Result.map (fun prepared -> workItemId, metadata, prepared)
+                        }
+
+                    match inputs with
                     | Error graceError -> return! context |> result400BadRequest (graceError |> withContext)
-                    | Ok workItemId ->
-                        let requestMetadata = createMetadata context
+                    | Ok(workItemId, requestMetadata, promotionSetLink) ->
                         let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                         let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                         let! repositoryDto = repositoryActorProxy.Get correlationId
-
-                        let promotionSetIdOption = tryParseNonEmptyGuid parameters.PromotionSetId
 
                         let summaryArtifactMetadata = addSummaryProjectionMetadata requestMetadata correlationId "summary-artifact" promotionSetIdOption
 
@@ -1072,11 +1093,8 @@ module WorkItem =
                                 | Error graceError -> return! context |> result400BadRequest (graceError |> withContext)
                                 | Ok promptArtifactId ->
                                     let! promotionSetLinkResult =
-                                        match promotionSetIdOption with
-                                        | Some promotionSetId ->
-                                            let promotionSetLinkMetadata =
-                                                addSummaryProjectionMetadata requestMetadata correlationId "promotion-set-link" promotionSetIdOption
-
+                                        match promotionSetLink with
+                                        | Some(promotionSetId, promotionSetLinkMetadata) ->
                                             handleWorkItemCommandAllowReplay
                                                 workItemActorProxy
                                                 (WorkItemCommand.LinkPromotionSet promotionSetId)

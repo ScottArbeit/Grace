@@ -430,6 +430,62 @@ type WorkItemServerUnitTests() =
         Assert.That(linked.Properties["ObservedArtifactAt"], Is.EqualTo "2026-07-09T10:21:00.000000001Z")
         Assert.That(promptLink.Properties.Keys, Is.EqualTo([ "Unrelated" ]))
 
+    /// Neither a missing nor a differently scoped DTO needs a permission evaluator.
+    [<Test>]
+    member _.SummaryRejectsUnobservablePromotionSetBeforePreparingLinks() =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let id = Guid.NewGuid()
+            let request = metadata (Instant.FromUtc(2026, 7, 9, 10, 25))
+            let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
+            let empty = Grace.Types.PromotionSet.PromotionSetDto.Default
+
+            for dto in [ { empty with RepositoryId = repositoryId }; { empty with RepositoryId = Guid.NewGuid(); PromotionSetId = id } ] do
+                let resolve _ = PromotionSet.observableRequestedPromotionSet context repositoryId dto
+                let! result = WorkItem.prepareSummaryPromotionSetLink resolve request "corr" (Some id)
+
+                match result with
+                | Error error -> Assert.That(error.Error, Is.EqualTo "PromotionSet does not exist.")
+                | Ok _ -> Assert.Fail("An unavailable PromotionSet must stop the summary.")
+
+            let! omitted = WorkItem.prepareSummaryPromotionSetLink (fun _ -> failwith "Unexpected lookup") request "corr" None
+
+            match omitted with
+            | Ok None -> ()
+            | _ -> Assert.Fail("An omitted PromotionSet must leave the summary unlinked.")
+        }
+
+    /// A replay uses the same link identity and copies visibility only onto the PromotionSet link.
+    [<Test>]
+    member _.SummaryPromotionSetLinkInheritsVisibilityOnReplay() =
+        task {
+            let dto =
+                { Grace.Types.PromotionSet.PromotionSetDto.Default with
+                    PromotionSetId = Guid.NewGuid()
+                    Visibility = Grace.Types.Visibility.ResourceVisibility.Private
+                    Ownership = Grace.Types.Visibility.ResourceOwnership.ContributorOwned
+                    CreatorUserId = Some(UserId "summary-author")
+                }
+
+            let request = metadata (Instant.FromUtc(2026, 7, 9, 10, 25))
+            let id = Some dto.PromotionSetId
+            let expected = WorkItem.addSummaryProjectionMetadata request "corr" "promotion-set-link" id
+
+            for _ in 1..2 do
+                let! result = WorkItem.prepareSummaryPromotionSetLink (fun _ -> Task.FromResult(Some dto)) request "corr" id
+
+                match result with
+                | Ok(Some(linkId, link)) ->
+                    Assert.That(linkId, Is.EqualTo dto.PromotionSetId)
+                    Assert.That(link.CorrelationId, Is.EqualTo expected.CorrelationId)
+                    Assert.That(link.Properties["InheritedVisibility"], Is.EqualTo "Private")
+                    Assert.That(link.Properties["InheritedOwnership"], Is.EqualTo "ContributorOwned")
+                    Assert.That(link.Properties["InheritedCreatorUserId"], Is.EqualTo "summary-author")
+                | _ -> Assert.Fail("The visible PromotionSet must be linked.")
+
+            Assert.That(request.Properties.ContainsKey("InheritedVisibility"), Is.False)
+        }
+
     /// Verifies that add-summary artifact creation, artifact link, and PromotionSet link metadata share projection scope.
     [<Test>]
     member _.AddSummaryProjectionMetadataCarriesPromotionSetScopeForAllFanoutSegments() =

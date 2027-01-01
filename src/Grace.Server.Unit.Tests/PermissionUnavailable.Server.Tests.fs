@@ -504,6 +504,19 @@ type PermissionUnavailableTests() =
             this.AssertDecided "hidden" decided
         }
 
+    /// A matching Repository still requires visibility. The contributor can see their own private PromotionSet.
+    [<Test>]
+    member this.RepositoryScopePreservesPrivatePromotionSetVisibility() =
+        task {
+            let context = createContext false None
+            let dto = this.ContributorPromotionSet()
+            let own = { dto with CreatorUserId = Some principal.PrincipalId }
+            let! hidden = PromotionSet.observableRequestedPromotionSet context dto.RepositoryId dto
+            let! visible = PromotionSet.observableRequestedPromotionSet context own.RepositoryId own
+            Assert.That(hidden.IsNone, Is.True)
+            Assert.That(visible |> Option.map (fun value -> value.PromotionSetId), Is.EqualTo(Some own.PromotionSetId))
+        }
+
     /// PromotionSet visibility, whose handlers let failures escape: the pipeline answers 503 with no PromotionSet.
     [<Test>]
     member this.``PromotionSet visibility answers 503 when its check cannot run``() =
