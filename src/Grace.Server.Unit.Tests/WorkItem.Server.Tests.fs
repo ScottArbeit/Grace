@@ -1538,11 +1538,8 @@ type WorkItemSummaryPayloadActorTests() =
             (fun () -> List<'T>())
         )
 
-    /// The recorded Size comes from the submitted bytes and is saved before the PUT. A failed PUT, a stored payload with other
-    /// bytes at any length, or a failed download must leave both saved documents alone. Only a download of the submitted bytes
-    /// completes the retry, which adds exactly one link.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.RecordedSizeAloneNeverLinksASummaryWhoseStoredBytesAreMissingDifferentOrUnreadable() =
+    /// Run AddSummary against fresh activations backed by this test's documents and Blob.
+    let runSummary (promotionSetId: Guid option) =
         let ownerId, organizationId, repositoryId, workItemId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
         let correlationId = "summary-payload"
         let content = "é😀"
@@ -1563,7 +1560,7 @@ type WorkItemSummaryPayloadActorTests() =
         let workItems: StoredGrainDocument<List<WorkItemEvent>> = storedEvents ()
 
         let mutable stored: byte array option = None
-        let mutable rejectPut = true
+        let mutable rejectPut = promotionSetId.IsNone
         let mutable rejectRead = false
 
         let submit (bytes: byte array) =
@@ -1619,6 +1616,24 @@ type WorkItemSummaryPayloadActorTests() =
                     activate (Grace.Actors.Artifact.ArtifactActor(artifacts.Activate())) "artifact" artifactId
                 elif kind = typeof<IWorkItemActor> && key = box workItemId then
                     activate (WorkItemActor(workItems.Activate())) "workitem" workItemId
+                elif kind = typeof<IPromotionSetActor> && promotionSetId = Some(unbox<Guid> key) then
+                    let dto =
+                        { Grace.Types.PromotionSet.PromotionSetDto.Default with
+                            OwnerId = ownerId
+                            OrganizationId = organizationId
+                            RepositoryId = repositoryId
+                            PromotionSetId = promotionSetId.Value
+                            Visibility = Grace.Types.Visibility.ResourceVisibility.Private
+                            Ownership = Grace.Types.Visibility.ResourceOwnership.ContributorOwned
+                            CreatorUserId = Some Grace.Server.Unit.Tests.EntityNotFoundAnswers.principal.PrincipalId
+                        }
+
+                    box (
+                        ActorTestHarness.dispatchProxy<IPromotionSetActor>(fun methodInfo _ ->
+                            match methodInfo.Name with
+                            | "Get" -> box (Task.FromResult dto)
+                            | name -> failwith $"Unexpected PromotionSet call {name}.")
+                    )
                 elif kind = typeof<IRepositoryActor> && key = box repositoryId then
                     box (
                         ActorTestHarness.dispatchProxy<IRepositoryActor>(fun methodInfo _ ->
@@ -1633,6 +1648,7 @@ type WorkItemSummaryPayloadActorTests() =
         let addSummary () =
             let context = Grace.Server.Unit.Tests.EntityNotFoundAnswers.createContext []
             let parameters = AddSummaryParameters(WorkItemId = string workItemId, SummaryContent = content, SummaryMimeType = "text/plain")
+            promotionSetId |> Option.iter (fun id -> parameters.PromotionSetId <- string id)
             context.Request.Body <- new IO.MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
             context.Items[Grace.Shared.Constants.CorrelationId] <- correlationId
 
@@ -1669,80 +1685,113 @@ type WorkItemSummaryPayloadActorTests() =
                 |> ignore
 
                 try
-                    let! failedPut = addSummary ()
-                    Assert.That(failedPut.Status, Is.EqualTo 400, failedPut.Body)
-                    Assert.That(failedPut.Body, Does.Contain "rejected PUT")
-                    Assert.That(stored.IsNone, Is.True)
-                    Assert.That(workItems.Document, Is.EqualTo unlinked)
+                    match promotionSetId with
+                    | Some id ->
+                        let! first = addSummary ()
+                        Assert.That(first.Status, Is.EqualTo 200, first.Body)
+                        Assert.That(stored, Is.EqualTo(Some submitted))
+                        Assert.That(artifacts.Activate().State.Count, Is.EqualTo 1)
 
-                    let created = artifacts.Activate().State |> Seq.exactlyOne
-                    Assert.That(created.Event, Is.EqualTo ArtifactEventNames.Created)
-                    Assert.That(created.BlobPath, Is.EqualTo path)
-                    Assert.That(created.Size, Is.EqualTo 6L)
-                    let recorded = artifacts.Document
+                        let events = workItems.Activate().State
+                        Assert.That(events.Count, Is.EqualTo 3)
+                        Assert.That(events[1].Event, Is.EqualTo(WorkItemEventType.ArtifactLinked artifactId))
+                        Assert.That(events[2].Event, Is.EqualTo(WorkItemEventType.PromotionSetLinked id))
+                        let properties = events[2].Metadata.Properties
+                        Assert.That(properties["InheritedVisibility"], Is.EqualTo "Private")
+                        Assert.That(properties["InheritedOwnership"], Is.EqualTo "ContributorOwned")
+                        Assert.That(properties["InheritedCreatorUserId"], Is.EqualTo Grace.Server.Unit.Tests.EntityNotFoundAnswers.principal.PrincipalId)
 
-                    /// Repeats the request over `payload`, which must be refused without changing either saved document.
-                    let refuse (payload: byte array) (reason: string) =
-                        task {
-                            stored <- Some payload
-                            let! answer = addSummary ()
-                            Assert.That(answer.Status, Is.EqualTo 400, answer.Body)
-                            Assert.That(answer.Body, Does.Contain reason)
-                            Assert.That(stored, Is.EqualTo(Some payload))
-                            Assert.That(artifacts.Document, Is.EqualTo recorded, reason)
-                            Assert.That(workItems.Document, Is.EqualTo unlinked, reason)
-                        }
+                        let saved = artifacts.Document, workItems.Document
+                        let writes = artifacts.Writes, workItems.Writes
+                        let! replay = addSummary ()
+                        Assert.That(replay.Status, Is.EqualTo 200, replay.Body)
+                        Assert.That((artifacts.Document, workItems.Document), Is.EqualTo saved)
+                        Assert.That((artifacts.Writes, workItems.Writes), Is.EqualTo writes)
+                    | None ->
+                        let! failedPut = addSummary ()
+                        Assert.That(failedPut.Status, Is.EqualTo 400, failedPut.Body)
+                        Assert.That(failedPut.Body, Does.Contain "rejected PUT")
+                        Assert.That(stored.IsNone, Is.True)
+                        Assert.That(workItems.Document, Is.EqualTo unlinked)
 
-                    rejectPut <- false
-                    do! refuse submitted[0..1] "Stored Artifact content differs"
+                        let created = artifacts.Activate().State |> Seq.exactlyOne
+                        Assert.That(created.Event, Is.EqualTo ArtifactEventNames.Created)
+                        Assert.That(created.BlobPath, Is.EqualTo path)
+                        Assert.That(created.Size, Is.EqualTo 6L)
+                        let recorded = artifacts.Document
 
-                    let sameLength = Encoding.UTF8.GetBytes "é😁"
-                    Assert.That(sameLength.Length, Is.EqualTo submitted.Length)
-                    do! refuse sameLength "Stored Artifact content differs"
+                        /// Repeats the request over `payload`, which must be refused without changing either saved document.
+                        let refuse (payload: byte array) (reason: string) =
+                            task {
+                                stored <- Some payload
+                                let! answer = addSummary ()
+                                Assert.That(answer.Status, Is.EqualTo 400, answer.Body)
+                                Assert.That(answer.Body, Does.Contain reason)
+                                Assert.That(stored, Is.EqualTo(Some payload))
+                                Assert.That(artifacts.Document, Is.EqualTo recorded, reason)
+                                Assert.That(workItems.Document, Is.EqualTo unlinked, reason)
+                            }
 
-                    rejectRead <- true
-                    do! refuse submitted "rejected GET"
+                        rejectPut <- false
+                        do! refuse submitted[0..1] "Stored Artifact content differs"
 
-                    rejectRead <- false
-                    let beforeObservation = Grace.Shared.Utilities.getCurrentInstant ()
-                    let! completed = addSummary ()
-                    let afterLink = Grace.Shared.Utilities.getCurrentInstant ()
-                    Assert.That(completed.Status, Is.EqualTo 200, completed.Body)
+                        let sameLength = Encoding.UTF8.GetBytes "é😁"
+                        Assert.That(sameLength.Length, Is.EqualTo submitted.Length)
+                        do! refuse sameLength "Stored Artifact content differs"
 
-                    // The WorkItem gains this one link and nothing else.
-                    let added =
-                        workItems.Activate().State
-                        |> Seq.skip 1
-                        |> Seq.map (fun event -> event.Event)
-                        |> Seq.toList
+                        rejectRead <- true
+                        do! refuse submitted "rejected GET"
 
-                    Assert.That(added, Is.EqualTo([ WorkItemEventType.ArtifactLinked artifactId ]))
+                        rejectRead <- false
+                        let beforeObservation = Grace.Shared.Utilities.getCurrentInstant ()
+                        let! completed = addSummary ()
+                        let afterLink = Grace.Shared.Utilities.getCurrentInstant ()
+                        Assert.That(completed.Status, Is.EqualTo 200, completed.Body)
 
-                    let! workItem = (activate (WorkItemActor(workItems.Activate())) "workitem" workItemId :?> IWorkItemActor).Get correlationId
+                        // The WorkItem gains this one link and nothing else.
+                        let added =
+                            workItems.Activate().State
+                            |> Seq.skip 1
+                            |> Seq.map (fun event -> event.Event)
+                            |> Seq.toList
 
-                    Assert.That(workItem.ArtifactIds, Is.EqualTo([ artifactId ]))
+                        Assert.That(added, Is.EqualTo([ WorkItemEventType.ArtifactLinked artifactId ]))
 
-                    // The link records the length read back from storage on this attempt, not the time of the first failed one.
-                    let link = (Seq.last (workItems.Activate().State)).Metadata
-                    Assert.That(link.Properties["ObservedArtifactLength"], Is.EqualTo "6")
+                        let! workItem = (activate (WorkItemActor(workItems.Activate())) "workitem" workItemId :?> IWorkItemActor).Get correlationId
 
-                    let observedAt = (NodaTime.Text.InstantPattern.ExtendedIso.Parse(link.Properties["ObservedArtifactAt"])).Value
+                        Assert.That(workItem.ArtifactIds, Is.EqualTo([ artifactId ]))
 
-                    Assert.That(observedAt, Is.GreaterThanOrEqualTo beforeObservation)
-                    Assert.That(observedAt, Is.LessThanOrEqualTo afterLink)
+                        // The link records the length read back from storage on this attempt, not the time of the first failed one.
+                        let link = (Seq.last (workItems.Activate().State)).Metadata
+                        Assert.That(link.Properties["ObservedArtifactLength"], Is.EqualTo "6")
 
-                    // Completing the upload adds nothing to the Artifact. Its Created event holds only the submitted length.
-                    Assert.That(artifacts.Document, Is.EqualTo recorded)
+                        let observedAt = (NodaTime.Text.InstantPattern.ExtendedIso.Parse(link.Properties["ObservedArtifactAt"])).Value
 
-                    // Repeating the request reads the bytes again but keeps the first saved observation.
-                    let linked = workItems.Document
-                    let! repeated = addSummary ()
-                    Assert.That(repeated.Status, Is.EqualTo 200, repeated.Body)
-                    Assert.That(workItems.Document, Is.EqualTo linked)
+                        Assert.That(observedAt, Is.GreaterThanOrEqualTo beforeObservation)
+                        Assert.That(observedAt, Is.LessThanOrEqualTo afterLink)
+
+                        // Completing the upload adds nothing to the Artifact. Its Created event holds only the submitted length.
+                        Assert.That(artifacts.Document, Is.EqualTo recorded)
+
+                        // Repeating the request reads the bytes again but keeps the first saved observation.
+                        let linked = workItems.Document
+                        let! repeated = addSummary ()
+                        Assert.That(repeated.Status, Is.EqualTo 200, repeated.Body)
+                        Assert.That(workItems.Document, Is.EqualTo linked)
                 finally
                     Grace.Shared.Utilities.memoryCache.Remove cacheKey
                     ApplicationContext.loggerFactory <- previousLoggerFactory
             })
+
+    /// The recorded Size comes from the submitted bytes and is saved before the PUT. A failed PUT, a stored payload with other
+    /// bytes at any length, or a failed download must leave both saved documents alone. Only a download of the submitted bytes
+    /// completes the retry, which adds exactly one link.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecordedSizeAloneNeverLinksASummaryWhoseStoredBytesAreMissingDifferentOrUnreadable() = runSummary None
+
+    /// Replaying a contributor's summary must keep the original Artifact and both links, including the PromotionSet audience.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.VisiblePromotionSetSummaryReplayPreservesOneLinkAndItsVisibility() = runSummary (Some(Guid.NewGuid()))
 
 /// Checks what a direct LinkArtifact request saves about the stored Blob. The Artifact's recorded Size is only what the caller
 /// declared, and the upload URI lets the caller overwrite the Blob, so neither can stand in for a read.
