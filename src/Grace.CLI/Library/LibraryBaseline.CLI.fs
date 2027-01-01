@@ -300,7 +300,13 @@ module internal LibraryBaseline =
     let private installItem observe (remote: Remote) (configuration: GraceConfiguration) (expected: RepositoryState) (original: PendingOperation) relative =
         task {
             let item = original.BaselineItem.Value
-            do! check remote configuration expected
+            let liveFile = item.Tombstone.IsNone && item.ItemKind = ItemKind.File
+
+            if not liveFile then
+                do! check remote configuration expected
+            elif current configuration <> expected then
+                invalidOp "Library baseline catalog or selection changed; local work is retained."
+
             let mutable operation = original
 
             if not operation.Prepared && item.Tombstone.IsNone then
@@ -393,7 +399,10 @@ module internal LibraryBaseline =
                     if actual.IsSome && actual <> expectedFingerprint item then
                         invalidOp "Prepared baseline target contains a local obstruction."
 
-                    if actual.IsNone then
+                    if actual.IsSome then
+                        // A restart can reuse verified bytes without publishing again. Check before accepting them.
+                        do! check remote configuration expected
+                    else
                         let! bytes = remote.Read item
                         let received = LibraryFilesystem.content bytes
 
@@ -412,7 +421,10 @@ module internal LibraryBaseline =
                 observe "publish"
                 verify configuration relative item
 
-            do! check remote configuration expected
+            // For files the next publication or the final boundary check detects a move or removal.
+            if not liveFile then
+                do! check remote configuration expected
+
             revalidate ()
 
             if item.Tombstone.IsNone then
