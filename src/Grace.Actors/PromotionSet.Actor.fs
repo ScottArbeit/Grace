@@ -3426,7 +3426,14 @@ module PromotionSet =
 
         interface IPromotionSetActor with
             member this.RecomputeStatus() = this.InspectRecovery()
-            member this.RestartRecompute expected metadata = this.Admit(PromotionSetCommand.RestartRecompute expected, metadata)
+
+            /// Input replacement and conflict resolution can own a live reservation outside Admit.
+            /// Refuse before queuing a self-call behind a coordinator whose final save may retire this activation.
+            member this.RestartRecompute expected metadata =
+                match interrupted with
+                | Some(identity, _) when RecomputeCompletion.registry.Running identity ->
+                    Task.FromResult(Error(GraceError.Create OperationInProgress metadata.CorrelationId))
+                | _ -> this.Admit(PromotionSetCommand.RestartRecompute expected, metadata)
 
             /// Only the projection changes after a successful write. Leave the active correlation alone.
             member _.GetForOperation() = Task.FromResult promotionSetDto
