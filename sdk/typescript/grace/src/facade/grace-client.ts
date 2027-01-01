@@ -542,11 +542,12 @@ function createUploadHeaders(contentType?: string): Headers {
 
 async function readTransferStep(response: Response): Promise<GraceTransferStep & { readonly body?: unknown; readonly bytes?: Uint8Array }> {
   const lifecycle = parseLifecycleDiagnostics(response.headers);
-  const contentType = response.headers.get("Content-Type") ?? "";
 
   if (!response.ok) {
+    const contentType = response.headers.get("Content-Type") ?? "";
+    const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
     const text = await response.text();
-    const body = contentType.toLowerCase().includes("application/json") && text ? JSON.parse(text) : text;
+    const body = mediaType === "application/json" && text ? JSON.parse(text) : text;
     return {
       body,
       headers: response.headers,

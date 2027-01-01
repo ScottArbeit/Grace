@@ -26,9 +26,6 @@ module LocalPlanner =
                 BlockFormat = DefaultBlockFormat
             }
 
-    /// Whole-file payload retained when a file is not eligible for manifest-backed upload.
-    type FallbackUploadPlan = { Bytes: byte array }
-
     /// Local Rabin chunk with its file offset, length, content address, and key-chunk status.
     type LocalChunkPlan = { ChunkIndex: int; Offset: int64; Length: int; Address: ChunkAddress; IsKeyChunk: bool }
 
@@ -46,13 +43,12 @@ module LocalPlanner =
             ChunkIndexes: int array
             ChunkAddresses: ChunkAddress array
             KeyChunkAddress: ChunkAddress
-            DuplicateOfBlockIndex: int option
         }
 
     /// Encodable block payload the SDK may upload when the server cannot reuse the block.
     type ContentBlockUploadPlan = { BlockIndex: int; BlockAddress: ContentBlockAddress; Bytes: byte array }
 
-    /// Complete local upload plan including manifest metadata, dedupe keys, block layout, and fallback bytes.
+    /// Complete local upload plan including manifest metadata, dedupe keys, and block layout.
     type LocalFilePlan =
         {
             ReferenceType: FileContentReferenceType
@@ -64,7 +60,6 @@ module LocalPlanner =
             KeyChunks: KeyChunkPlan array
             Blocks: ContentBlockPlan array
             ContentBlockUploads: ContentBlockUploadPlan array
-            FallbackUpload: FallbackUploadPlan option
         }
 
     /// Copies a byte range into an isolated payload buffer for a planned ContentBlock upload.
@@ -74,7 +69,7 @@ module LocalPlanner =
         copied
 
     /// Builds the whole-file upload plan used when manifest eligibility or chunking is unavailable.
-    let private fallbackPlan (options: Options) (fileContentHash: FileContentHash) expectedSize bytes =
+    let private fallbackPlan (options: Options) (fileContentHash: FileContentHash) expectedSize =
         {
             ReferenceType = FileContentReferenceType.WholeFileContent
             FileContentHash = fileContentHash
@@ -85,7 +80,6 @@ module LocalPlanner =
             KeyChunks = Array.empty
             Blocks = Array.empty
             ContentBlockUploads = Array.empty
-            FallbackUpload = Some { Bytes = Array.copy bytes }
         }
 
     /// Rejects planner options that request a chunking suite the SDK cannot reproduce locally.
@@ -127,7 +121,7 @@ module LocalPlanner =
         ensureSupportedChunkingSuite options
 
         let firstChunkIndexesByAddress = Dictionary<ChunkAddress, int>()
-        let firstBlockIndexesByAddress = Dictionary<ContentBlockAddress, int>()
+        let plannedBlockAddresses = HashSet<ContentBlockAddress>()
         let uploadPlans = ResizeArray<ContentBlockUploadPlan>()
 
         let chunks =
@@ -150,15 +144,8 @@ module LocalPlanner =
                 let offset = members[0].Offset
                 let length = members |> Array.sumBy (fun chunk -> chunk.Length)
 
-                let duplicateOfBlockIndex =
-                    if firstBlockIndexesByAddress.ContainsKey(blockAddress) then
-                        Some firstBlockIndexesByAddress[blockAddress]
-                    else
-                        firstBlockIndexesByAddress[blockAddress] <- index
-
-                        uploadPlans.Add({ BlockIndex = index; BlockAddress = blockAddress; Bytes = copyRange bytes (int offset) length })
-
-                        None
+                if plannedBlockAddresses.Add(blockAddress) then
+                    uploadPlans.Add({ BlockIndex = index; BlockAddress = blockAddress; Bytes = copyRange bytes (int offset) length })
 
                 {
                     BlockIndex = index
@@ -170,7 +157,6 @@ module LocalPlanner =
                         |> Array.map (fun chunk -> chunk.ChunkIndex)
                     ChunkAddresses = chunkAddresses
                     KeyChunkAddress = chunkAddresses[0]
-                    DuplicateOfBlockIndex = duplicateOfBlockIndex
                 })
 
         let contentBlocks =
@@ -201,7 +187,6 @@ module LocalPlanner =
             KeyChunks = keyChunks
             Blocks = blocks
             ContentBlockUploads = uploadPlans.ToArray()
-            FallbackUpload = None
         }
 
     /// Analyzes local bytes and returns the deterministic upload plan without contacting Grace Server.
@@ -215,8 +200,8 @@ module LocalPlanner =
         let expectedSize = int64 bytes.Length
 
         match bytes.Length, ManifestEligibility.evaluateContentReferenceType options.EligibilityPolicy bytes with
-        | 0, _ -> fallbackPlan options fileContentHash expectedSize bytes
-        | _, FileContentReferenceType.WholeFileContent -> fallbackPlan options fileContentHash expectedSize bytes
+        | 0, _ -> fallbackPlan options fileContentHash expectedSize
+        | _, FileContentReferenceType.WholeFileContent -> fallbackPlan options fileContentHash expectedSize
         | _, FileContentReferenceType.FileManifest -> planManifest options fileContentHash expectedSize bytes
         | _, unexpected -> invalidOp $"Unsupported file content reference type: {unexpected}."
 

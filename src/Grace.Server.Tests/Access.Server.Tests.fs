@@ -587,7 +587,7 @@ type AccessControl() =
             Assert.That(granted.IsSome, Is.True)
 
             match granted.Value.Scope with
-            | Scope.Repository (storedOwnerId, storedOrganizationId, storedRepositoryId) ->
+            | Scope.Repository(storedOwnerId, storedOrganizationId, storedRepositoryId) ->
                 Assert.That(storedOwnerId, Is.EqualTo(Guid.Parse(ownerId)))
                 Assert.That(storedOrganizationId, Is.EqualTo(Guid.Parse(organizationId)))
                 Assert.That(storedRepositoryId, Is.EqualTo(Guid.Parse(repositoryId)))
@@ -628,21 +628,9 @@ type AccessControl() =
 
             do! grantRoleAsync Client ownerId organizationId "" "org" "OrganizationAdmin" testUserId
 
-            do!
-                upsertPathPermissionAsync
-                    Client
-                    ownerId
-                    organizationId
-                    repositoryId
-                    "/images"
-                    [
-                        ("engineering", "NoAccess")
-                        ("writers", "Modify")
-                    ]
+            do! upsertPathPermissionAsync Client ownerId organizationId repositoryId "/images" [ ("engineering", "NoAccess"); ("writers", "Modify") ]
 
-            use claimsClient =
-                createClientWithClaims [ "engineering"
-                                         "writers" ]
+            use claimsClient = createClientWithClaims [ "engineering"; "writers" ]
 
             let! permission = checkPermissionAsync claimsClient ownerId organizationId repositoryId "path" "PathWrite" "/images"
 
@@ -694,21 +682,9 @@ type AccessControl() =
 
             do! grantRoleAsync Client ownerId orgId "" "org" "OrganizationAdmin" testUserId
 
-            do!
-                upsertPathPermissionAsync
-                    Client
-                    ownerId
-                    orgId
-                    repoId
-                    "images/foo.png"
-                    [
-                        ("engineering", "NoAccess")
-                        ("writers", "Modify")
-                    ]
+            do! upsertPathPermissionAsync Client ownerId orgId repoId "images/foo.png" [ ("engineering", "NoAccess"); ("writers", "Modify") ]
 
-            use claimsClient =
-                createClientWithClaims [ "engineering"
-                                         "writers" ]
+            use claimsClient = createClientWithClaims [ "engineering"; "writers" ]
 
             let fileVersion = AccessStorageTestData.createFileVersion "images/foo.png"
 
@@ -745,9 +721,7 @@ type AccessControl() =
             let! branchBody = branchResponse.Content.ReadAsStringAsync()
             Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchBody)
 
-            let branch =
-                (deserialize<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchBody)
-                    .ReturnValue
+            let branch = (deserialize<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchBody).ReturnValue
 
             do! grantRoleAsync Client ownerId organizationId repositoryId "repo" "RepositoryReader" testUserId
 
@@ -972,15 +946,13 @@ type EndpointAuthorizationTests() =
 
     /// Builds a deterministic client with user ID for integration setup fixture for the server integration access assertions.
     let createClientWithUserId (userId: string) =
-        let client = new HttpClient()
-        client.BaseAddress <- Client.BaseAddress
+        let client = PublishedAnswerCheck.CreateClient Client.BaseAddress
         client.DefaultRequestHeaders.Add("x-grace-user-id", userId)
         client
 
     /// Builds a deterministic unauthenticated client for integration setup fixture for the server integration access assertions.
     let createUnauthenticatedClient () =
-        let client = new HttpClient()
-        client.BaseAddress <- Client.BaseAddress
+        let client = PublishedAnswerCheck.CreateClient Client.BaseAddress
         client
 
     /// Grants role needed by authorization-sensitive tests.
@@ -1021,18 +993,9 @@ type EndpointAuthorizationTests() =
 
             let roles =
                 if rebasePath |> Option.isSome then
-                    [
-                        "NoGrant"
-                        "BranchReader"
-                        allowedRole
-                    ]
+                    [ "NoGrant"; "BranchReader"; allowedRole ]
                 else
-                    [
-                        "NoGrant"
-                        "BranchReader"
-                        "BranchWriter"
-                        allowedRole
-                    ]
+                    [ "NoGrant"; "BranchReader"; "BranchWriter"; allowedRole ]
 
             for role in roles do
                 let user = string (Guid.NewGuid())
@@ -1085,9 +1048,7 @@ type EndpointAuthorizationTests() =
     /// Gets default branch from the running test server.
     let getDefaultBranchAsync (repositoryId: string) =
         task {
-            let repositoryIndex =
-                repositoryIds
-                |> Array.findIndex (fun candidate -> candidate = repositoryId)
+            let repositoryIndex = repositoryIds |> Array.findIndex (fun candidate -> candidate = repositoryId)
 
             let branchId = repositoryDefaultBranchIds[repositoryIndex]
             let parameters = Parameters.Branch.GetBranchParameters()
@@ -1113,9 +1074,10 @@ type EndpointAuthorizationTests() =
                     let returnValue = deserialize<GraceReturnValue<BranchDto>> responseBody
                     let branchDto = returnValue.ReturnValue
 
-                    if branchDto.BranchId <> Guid.Empty
-                       && branchDto.LatestPromotion.ReferenceId
-                          <> Guid.Empty then
+                    if
+                        branchDto.BranchId <> Guid.Empty
+                        && branchDto.LatestPromotion.ReferenceId <> Guid.Empty
+                    then
                         branch <- Some branchDto
 
                 if branch.IsNone then
@@ -1268,10 +1230,7 @@ type EndpointAuthorizationTests() =
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId
 
-        parameters.FileVersions <-
-            [|
-                AccessStorageTestData.createFileVersion "images/test.txt"
-            |]
+        parameters.FileVersions <- [| AccessStorageTestData.createFileVersion "images/test.txt" |]
 
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
@@ -1326,7 +1285,8 @@ type EndpointAuthorizationTests() =
             // Issue the CLI token as the principal; with sendClaim it carries the claim a path rule names.
             use agent = createClientWithUserId user
 
-            if sendClaim then agent.DefaultRequestHeaders.Add("x-grace-claims", user)
+            if sendClaim then
+                agent.DefaultRequestHeaders.Add("x-grace-claims", user)
 
             let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"principal-{user}", CorrelationId = generateCorrelationId ())
             use! issued = agent.PostAsync("/authenticate/token/create", createJsonContent request)
@@ -1356,30 +1316,20 @@ type EndpointAuthorizationTests() =
 
                         let path = Path.Combine(config.RootDirectory, relativePath)
 
-                        Directory.CreateDirectory(Path.GetDirectoryName(path))
-                        |> ignore
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
 
                         File.WriteAllBytes(path, expected)
 
                         let exitCode, _ =
-                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                                         "save"
-                                                                                         "--message"
-                                                                                         "principal save"
-                                                                                         "--output"
-                                                                                         "Normal" |]
+                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout
+                                [| "branch"; "save"; "--message"; "principal save"; "--output"; "Normal" |]
 
                         Assert.That(exitCode, Is.Zero)
                         let! status = Grace.CLI.Services.readGraceStatusFile ()
 
                         // The same principal reads the Branch history through the public CLI.
                         let historyExitCode, historyOutput =
-                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
-                                                                                         "get-references"
-                                                                                         "--max-count"
-                                                                                         "10"
-                                                                                         "--output"
-                                                                                         "Json" |]
+                            BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"; "get-references"; "--max-count"; "10"; "--output"; "Json" |]
 
                         Assert.That(historyExitCode, Is.Zero, historyOutput)
                         return status, historyOutput
@@ -1415,22 +1365,13 @@ type EndpointAuthorizationTests() =
             use history = Text.Json.JsonDocument.Parse(historyOutput)
 
             let historyBranch, historyReferences =
-                deserialize<BranchDto * Grace.Types.Reference.ReferenceDto array> (
-                    history
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetRawText()
-                )
+                deserialize<BranchDto * Grace.Types.Reference.ReferenceDto array>(history.RootElement.GetProperty("ReturnValue").GetRawText())
 
             Assert.That(historyBranch.BranchId, Is.EqualTo(branch.BranchId))
 
             Assert.That(
-                historyReferences
-                |> Array.map (fun reference -> reference.ReferenceId),
-                Is.EquivalentTo(
-                    after
-                    |> Array.map (fun reference -> reference.ReferenceId)
-                )
+                historyReferences |> Array.map (fun reference -> reference.ReferenceId),
+                Is.EquivalentTo(after |> Array.map (fun reference -> reference.ReferenceId))
             )
 
             Assert.That(
@@ -1599,6 +1540,239 @@ type EndpointAuthorizationTests() =
             let! allowedSet = adminClient.PostAsync("/organization/setName", createJsonContent (createOrganizationSetNameParameters ()))
 
             Assert.That(allowedSet.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+        }
+
+    /// A caller who can't see an Organization gets one answer from the six Organization admin routes, whether the request
+    /// names its Owner, another Owner, or an Organization that doesn't exist. An admin of the other Owner gets it too (#1704).
+    [<Test>]
+    member _.OrganizationAdminRoutesDontRevealTheOrganizationOrItsOwner() =
+        task {
+            let otherOwner = Parameters.Owner.CreateOwnerParameters()
+            otherOwner.OwnerId <- $"{Guid.NewGuid()}"
+            otherOwner.OwnerName <- $"Owner{Guid.NewGuid():N}"
+            otherOwner.CorrelationId <- generateCorrelationId ()
+            use! created = Client.PostAsync("/owner/create", createJsonContent otherOwner)
+            Assert.That(created.StatusCode, Is.EqualTo HttpStatusCode.OK)
+
+            let otherAdmin = $"{Guid.NewGuid()}"
+            use! granted = grantRoleAsync Client "owner" otherOwner.OwnerId "" "" "" otherAdmin "OwnerAdmin"
+            Assert.That(granted.StatusCode, Is.EqualTo HttpStatusCode.OK)
+
+            // Every request in this test shares one correlation ID, so only the time can differ between two answers.
+            let correlationId = generateCorrelationId ()
+
+            /// The body one route takes for the Organization under the Owner.
+            let parametersFor (route: string) (requestOwnerId: string) (requestOrganizationId: string) : obj =
+                let parameters: Parameters.Organization.OrganizationParameters =
+                    match route with
+                    | "/organization/setName" -> Parameters.Organization.SetOrganizationNameParameters(NewName = $"Org{Guid.NewGuid():N}")
+                    | "/organization/delete" -> Parameters.Organization.DeleteOrganizationParameters(DeleteReason = "Issue #1704 test")
+                    | "/organization/setDescription" -> Parameters.Organization.SetOrganizationDescriptionParameters(Description = "Issue #1924 test")
+                    | "/organization/setSearchVisibility" -> Parameters.Organization.SetOrganizationSearchVisibilityParameters(SearchVisibility = "NotVisible")
+                    | "/organization/setType" -> Parameters.Organization.SetOrganizationTypeParameters(OrganizationType = "Private")
+                    | _ -> Parameters.Organization.UndeleteOrganizationParameters()
+
+                parameters.OwnerId <- requestOwnerId
+                parameters.OrganizationId <- requestOrganizationId
+                parameters.CorrelationId <- correlationId
+                parameters
+
+            /// Sends one request, and returns its status and its body without the time.
+            let answerAsync (client: HttpClient) (route: string) (requestOwnerId: string) (requestOrganizationId: string) =
+                task {
+                    use! response = client.PostAsync(route, createJsonContent (parametersFor route requestOwnerId requestOrganizationId))
+                    let! body = response.Content.ReadAsStringAsync()
+
+                    let body =
+                        match body.StartsWith '{' with
+                        | true ->
+                            let answer = System.Text.Json.Nodes.JsonNode.Parse(body).AsObject()
+
+                            answer.Remove "EventTime" |> ignore
+                            answer.ToJsonString()
+                        | false -> body
+
+                    return response.StatusCode, body
+                }
+
+            use noRole = createClientWithUserId $"{Guid.NewGuid()}"
+            noRole.DefaultRequestHeaders.Add("X-Correlation-Id", correlationId)
+            use otherOwnerAdmin = createClientWithUserId otherAdmin
+            otherOwnerAdmin.DefaultRequestHeaders.Add("X-Correlation-Id", correlationId)
+
+            for route in
+                [
+                    "/organization/setName"
+                    "/organization/delete"
+                    "/organization/undelete"
+                    "/organization/setDescription"
+                    "/organization/setSearchVisibility"
+                    "/organization/setType"
+                ] do
+                let! missingStatus, missingBody = answerAsync noRole route ownerId $"{Guid.NewGuid()}"
+                Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{route} for a missing Organization: {missingBody}")
+
+                for situation, client, requestOwnerId in
+                    [
+                        "no role, recorded Owner", noRole, ownerId
+                        "no role, another Owner", noRole, otherOwner.OwnerId
+                        "admin of another Owner", otherOwnerAdmin, otherOwner.OwnerId
+                    ] do
+                    let! status, body = answerAsync client route requestOwnerId organizationId
+                    Assert.That((status, body), Is.EqualTo((missingStatus, missingBody)), $"{route}: {situation}")
+        }
+
+    /// Reading an Owner's or Organization's listing needs read on it, and changing its description, search visibility or
+    /// type needs admin (#1924). A refused request changes nothing. A caller who can't see the Organization gets the answer
+    /// a missing one gets.
+    [<Test>]
+    member _.OwnerAndOrganizationSettingsAndListingsRequireAGrant() =
+        task {
+            let newOwnerId = $"{Guid.NewGuid()}"
+            let newOrganizationId = $"{Guid.NewGuid()}"
+
+            /// Sends one request, and returns its status and body.
+            let postAsync (client: HttpClient) (route: string) (parameters: obj) =
+                task {
+                    use! response = client.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    return response.StatusCode, body
+                }
+
+            /// Sends one request as the test administrator, and requires it to succeed.
+            let setUpAsync (route: string) (parameters: obj) =
+                task {
+                    let! status, body = postAsync Client route parameters
+                    Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{route}: {body}")
+                    return body
+                }
+
+            let! _ = setUpAsync "/owner/create" (Parameters.Owner.CreateOwnerParameters(OwnerId = newOwnerId, OwnerName = $"Owner{Guid.NewGuid():N}"))
+
+            let! _ =
+                setUpAsync
+                    "/organization/create"
+                    (Parameters.Organization.CreateOrganizationParameters(
+                        OwnerId = newOwnerId,
+                        OrganizationId = newOrganizationId,
+                        OrganizationName = $"Org{Guid.NewGuid():N}"
+                    ))
+
+            /// Creates a client for a new user who holds only this role.
+            let clientWithRoleAsync (scope: string) (roleOrganizationId: string) (role: string) =
+                task {
+                    let user = $"{Guid.NewGuid()}"
+                    use! granted = grantRoleAsync Client scope newOwnerId roleOrganizationId "" "" user role
+                    Assert.That(granted.StatusCode, Is.EqualTo HttpStatusCode.OK, role)
+                    return createClientWithUserId user
+                }
+
+            use noRole = createClientWithUserId $"{Guid.NewGuid()}"
+            use! ownerReader = clientWithRoleAsync "owner" "" "OwnerReader"
+            use! ownerContributor = clientWithRoleAsync "owner" "" "OwnerContributor"
+            use! ownerAdmin = clientWithRoleAsync "owner" "" "OwnerAdmin"
+            use! organizationReader = clientWithRoleAsync "org" newOrganizationId "OrganizationReader"
+            use! organizationContributor = clientWithRoleAsync "org" newOrganizationId "OrganizationContributor"
+            use! organizationAdmin = clientWithRoleAsync "org" newOrganizationId "OrganizationAdmin"
+
+            /// Reads the six settings that the routes below can change.
+            let settingsAsync () =
+                task {
+                    let! ownerBody = setUpAsync "/owner/get" (Parameters.Owner.GetOwnerParameters(OwnerId = newOwnerId))
+                    let owner = (deserialize<GraceReturnValue<Grace.Types.Owner.OwnerDto>> ownerBody).ReturnValue
+
+                    let! organizationBody =
+                        setUpAsync
+                            "/organization/get"
+                            (Parameters.Organization.GetOrganizationParameters(OwnerId = newOwnerId, OrganizationId = newOrganizationId))
+
+                    let organization = (deserialize<GraceReturnValue<Grace.Types.Organization.OrganizationDto>> organizationBody).ReturnValue
+
+                    return
+                        (owner.Description, owner.SearchVisibility, owner.OwnerType),
+                        (organization.Description, organization.SearchVisibility, organization.OrganizationType)
+                }
+
+            let ownerSettings: (string * obj) list =
+                [
+                    "/owner/setDescription", Parameters.Owner.SetOwnerDescriptionParameters(OwnerId = newOwnerId, Description = "New Owner description")
+                    "/owner/setSearchVisibility", Parameters.Owner.SetOwnerSearchVisibilityParameters(OwnerId = newOwnerId, SearchVisibility = "NotVisible")
+                    "/owner/setType", Parameters.Owner.SetOwnerTypeParameters(OwnerId = newOwnerId, OwnerType = "Private")
+                ]
+
+            let organizationSettings: (string * obj) list =
+                [
+                    "/organization/setDescription",
+                    Parameters.Organization.SetOrganizationDescriptionParameters(
+                        OwnerId = newOwnerId,
+                        OrganizationId = newOrganizationId,
+                        Description = "New Organization description"
+                    )
+                    "/organization/setSearchVisibility",
+                    Parameters.Organization.SetOrganizationSearchVisibilityParameters(
+                        OwnerId = newOwnerId,
+                        OrganizationId = newOrganizationId,
+                        SearchVisibility = "NotVisible"
+                    )
+                    "/organization/setType",
+                    Parameters.Organization.SetOrganizationTypeParameters(
+                        OwnerId = newOwnerId,
+                        OrganizationId = newOrganizationId,
+                        OrganizationType = "Private"
+                    )
+                ]
+
+            let listOrganizations: string * obj = "/owner/listOrganizations", Parameters.Owner.ListOrganizationsParameters(OwnerId = newOwnerId)
+
+            let listRepositories: string * obj =
+                "/organization/listRepositories", Parameters.Organization.ListRepositoriesParameters(OwnerId = newOwnerId, OrganizationId = newOrganizationId)
+
+            let! original = settingsAsync ()
+
+            let refused =
+                [
+                    for request in listOrganizations :: ownerSettings do
+                        "no role", noRole, request, HttpStatusCode.Forbidden
+                    for request in listRepositories :: organizationSettings do
+                        "no role", noRole, request, HttpStatusCode.NotFound
+                    for request in ownerSettings do
+                        "OwnerReader", ownerReader, request, HttpStatusCode.Forbidden
+                        "OwnerContributor", ownerContributor, request, HttpStatusCode.Forbidden
+                    for request in organizationSettings do
+                        "OrganizationReader", organizationReader, request, HttpStatusCode.Forbidden
+                        "OrganizationContributor", organizationContributor, request, HttpStatusCode.Forbidden
+                ]
+
+            for caller, client, (route, parameters), expected in refused do
+                let! status, body = postAsync client route parameters
+                Assert.That(status, Is.EqualTo expected, $"{route} with {caller}: {body}")
+
+            let! afterRefusals = settingsAsync ()
+            Assert.That(afterRefusals, Is.EqualTo original, "A refused request changed a setting.")
+
+            let allowed =
+                [
+                    "OwnerReader", ownerReader, listOrganizations
+                    "OrganizationReader", organizationReader, listRepositories
+                    for request in ownerSettings do
+                        "OwnerAdmin", ownerAdmin, request
+                    for request in organizationSettings do
+                        "OrganizationAdmin", organizationAdmin, request
+                ]
+
+            for caller, client, (route, parameters) in allowed do
+                let! status, body = postAsync client route parameters
+                Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{route} with {caller}: {body}")
+
+            let! changed = settingsAsync ()
+
+            Assert.That(
+                changed,
+                Is.EqualTo(
+                    (("New Owner description", SearchVisibility.NotVisible, OwnerType.Private),
+                     ("New Organization description", SearchVisibility.NotVisible, OrganizationType.Private))
+                )
+            )
         }
 
     /// Verifies the repository endpoints require authorization scenario.
@@ -1879,10 +2053,7 @@ type EndpointAuthorizationTests() =
                             OwnerId = ownerId
                             OrganizationId = organizationId
                             RepositoryId = repositoryId
-                            FileVersions =
-                                [|
-                                    AccessStorageTestData.createFileVersion relativePath
-                                |]
+                            FileVersions = [| AccessStorageTestData.createFileVersion relativePath |]
                             CorrelationId = generateCorrelationId ()
                         |}
 
@@ -1896,10 +2067,7 @@ type EndpointAuthorizationTests() =
                     let! body = response.Content.ReadAsStringAsync()
 
                     if expected = HttpStatusCode.Forbidden then
-                        let containsUrl =
-                            body
-                                .Replace("\\/", "/")
-                                .Contains("://", StringComparison.Ordinal)
+                        let containsUrl = body.Replace("\\/", "/").Contains("://", StringComparison.Ordinal)
 
                         Assert.That(containsUrl, Is.False, label)
                         Assert.That(response.Headers.Location |> isNull, Is.True, label)
@@ -1911,12 +2079,9 @@ type EndpointAuthorizationTests() =
                                         let uploads = deserialize<System.Collections.Generic.Dictionary<string, Uri>> body
                                         if uploads.Count = 1 then uploads[relativePath] else null
                                     else
-                                        let metadata =
-                                            (deserialize<GraceReturnValue<Parameters.Storage.UploadMetadata array>> body)
-                                                .ReturnValue
+                                        let metadata = (deserialize<GraceReturnValue<Parameters.Storage.UploadMetadata array>> body).ReturnValue
 
-                                        if metadata.Length = 1
-                                           && metadata[0].RelativePath = relativePath then
+                                        if metadata.Length = 1 && metadata[0].RelativePath = relativePath then
                                             metadata[0].BlobUriWithSasToken
                                         else
                                             null
@@ -1924,8 +2089,8 @@ type EndpointAuthorizationTests() =
                                 not (isNull uri)
                                 && uri.IsAbsoluteUri
                                 && (uri.Scheme = "https" || uri.Scheme = "http")
-                            with
-                            | _ -> false
+                            with _ ->
+                                false
 
                         Assert.That(hasUpload, Is.True, label)
                 }
@@ -2026,10 +2191,7 @@ type EndpointAuthorizationTests() =
                     relativePath
                     (Grace.Shared.Services.computeSha256ForDirectoryEntries relativePath entries)
                     (Grace.Shared.Services.computeBlake3ForDirectory relativePath entries)
-                    (Collections.Generic.List<DirectoryVersionId>(
-                        children
-                        |> List.map (fun child -> child.DirectoryVersionId)
-                    ))
+                    (Collections.Generic.List<DirectoryVersionId>(children |> List.map (fun child -> child.DirectoryVersionId)))
                     (Collections.Generic.List<FileVersion>(files))
                     ((children |> List.sumBy (fun child -> child.Size))
                      + (files |> List.sumBy (fun file -> file.Size)))
@@ -2068,10 +2230,7 @@ type EndpointAuthorizationTests() =
             Assert.That(refused.StatusCode, Is.EqualTo HttpStatusCode.Forbidden)
             let! refusedBody = refused.Content.ReadAsStringAsync()
 
-            let containsUrl =
-                refusedBody
-                    .Replace("\\/", "/")
-                    .Contains("://", StringComparison.Ordinal)
+            let containsUrl = refusedBody.Replace("\\/", "/").Contains("://", StringComparison.Ordinal)
 
             Assert.That(containsUrl, Is.False)
             Assert.That(refused.Headers.Location |> isNull, Is.True)

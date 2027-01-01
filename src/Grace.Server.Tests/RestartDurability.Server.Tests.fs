@@ -36,16 +36,12 @@ module RestartDurabilityHelpers =
     /// Defines content block placement from URI behavior for the surrounding tests used by the server integration restart Durability scenario.
     let contentBlockPlacementFromUri (blobUriWithSasToken: Uri) eTag =
         let pathSegments =
-            blobUriWithSasToken
-                .AbsolutePath
-                .Trim('/')
-                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
+            blobUriWithSasToken.AbsolutePath.Trim('/').Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
             |> Array.map Uri.UnescapeDataString
 
         let isPathStyleAzurite =
             blobUriWithSasToken.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || IPAddress.TryParse(blobUriWithSasToken.Host)
-               |> fst
+            || IPAddress.TryParse(blobUriWithSasToken.Host) |> fst
 
         let accountName =
             if isPathStyleAzurite && pathSegments.Length >= 3 then
@@ -471,9 +467,7 @@ module ManifestCounterFixtures =
         withCounterAsync state repositoryId storagePoolId manifestAddress (fun counter -> counter.Get(generateCorrelationId ()))
 
     /// Lists the operation ids of a counter's pending removals, in order.
-    let pendingOperationIds (counter: RepositoryContentCounterDto) =
-        counter.PendingRemovals
-        |> List.map (fun pending -> pending.OperationId)
+    let pendingOperationIds (counter: RepositoryContentCounterDto) = counter.PendingRemovals |> List.map (fun pending -> pending.OperationId)
 
     /// Requires the counter's durable accounting fields to match `expected` exactly. Pending storage-meter changes are left
     /// out, because the repository's storage meter releases them on its own schedule.
@@ -522,7 +516,8 @@ module ManifestCounterFixtures =
                     let decision = expectRemoved $"Withheld removal {index}" removed
                     Assert.That(decision.WasIdempotentReplay, Is.False, $"Withheld removal {index} must be new.")
 
-                    if firstRemoval.IsNone then firstRemoval <- Some decision
+                    if firstRemoval.IsNone then
+                        firstRemoval <- Some decision
 
                     withheld.Add operationId
                     index <- index + 1
@@ -536,10 +531,7 @@ module ManifestCounterFixtures =
 
                 Assert.That(
                     saturated.Revision,
-                    Is.EqualTo(
-                        before.Revision
-                        + int64 (holders.Length + ExpectedPendingRemovalCap)
-                    ),
+                    Is.EqualTo(before.Revision + int64 (holders.Length + ExpectedPendingRemovalCap)),
                     "Every add and every withheld removal moves the revision once."
                 )
 
@@ -550,9 +542,7 @@ module ManifestCounterFixtures =
                         Operation = RepositoryContentCounterChangeOperation.Removed
                         PreviousCount = before.Count + 2L
                         CurrentCount = before.Count + 1L
-                        Revision =
-                            before.Revision
-                            + int64 (holders.Length + ExpectedPendingRemovalCap)
+                        Revision = before.Revision + int64 (holders.Length + ExpectedPendingRemovalCap)
                     }
 
                 Assert.That(saturated.LastCompletedChange, Is.EqualTo(Some lastStagedRemoval), "The last withheld removal is the last completed change.")
@@ -592,8 +582,8 @@ module internal PendingRemovalRestartScenario =
                     ManifestCounterFixtures.saturateAsync state (Guid.Parse repositoryId) (StoragePoolId Constants.DefaultStoragePoolId) manifestAddress 2765L
 
                 return { Saturation = saturation }
-            with
-            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart pending-removal preparation failed.", ex))
+            with ex ->
+                return raise (InvalidOperationException("Shared Grace.Server restart pending-removal preparation failed.", ex))
         }
 
     /// After the restart, the full pending list is still there; a new removal is refused before any change; a withheld
@@ -755,17 +745,13 @@ module HostedGrainProbes =
                     bounded (
                         container.ReadItemAsync<JsonElement>(
                             key.ItemId,
-                            PartitionKeyBuilder()
-                                .Add(key.PartitionKey)
-                                .Add("ExactRelationship")
-                                .Add(key.ItemId)
-                                .Build()
+                            PartitionKeyBuilder().Add(key.PartitionKey).Add("ExactRelationship").Add(key.ItemId).Build()
                         )
                     )
 
                 return true
-            with
-            | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
+            with :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
+                return false
         }
 
     /// Waits up to `timeout` for one exact relationship to be present or absent, and reports whether it got there.
@@ -775,8 +761,7 @@ module HostedGrainProbes =
             let! first = relationshipPresentAsync state relationship
             let mutable present = first
 
-            while present <> expectedPresent
-                  && DateTime.UtcNow < deadline do
+            while present <> expectedPresent && DateTime.UtcNow < deadline do
                 do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
                 let! next = relationshipPresentAsync state relationship
                 present <- next
@@ -806,12 +791,13 @@ module HostedGrainProbes =
                         let! locked = reminderLock.AcquireLock(holder)
                         acquired.Value <- locked
 
-                        if not locked then do! Task.Delay(TimeSpan.FromSeconds(1.0))
+                        if not locked then
+                            do! Task.Delay(TimeSpan.FromSeconds(1.0))
 
                     Assert.That(acquired.Value, Is.True, "The reminder service's lock was not acquired.")
                     do! work ()
-                with
-                | ex -> failure.Value <- Some ex
+                with ex ->
+                    failure.Value <- Some ex
 
                 // The finally: release on the same client, before withClientAsync stops and disposes it. The lock has no
                 // expiry, so release tries up to 3 times, 1 s apart, within 30 s in all. `releaseFailure` holds a fixed
@@ -825,27 +811,21 @@ module HostedGrainProbes =
                     let finished = ref false
                     let faulted = ref false
 
-                    while not finished.Value
-                          && attempts.Value < 3
-                          && timeLeft () > TimeSpan.Zero do
+                    while not finished.Value && attempts.Value < 3 && timeLeft () > TimeSpan.Zero do
                         attempts.Value <- attempts.Value + 1
 
                         try
-                            let! released =
-                                reminderLock
-                                    .ReleaseLock(holder)
-                                    .WaitAsync(timeLeft ())
+                            let! released = reminderLock.ReleaseLock(holder).WaitAsync(timeLeft ())
 
                             finished.Value <- true
 
                             match released with
-                            | Ok () -> releaseFailure.Value <- None
+                            | Ok() -> releaseFailure.Value <- None
                             // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:47-58). That's harmless
                             // unless this holder's acquire confirmed and no earlier attempt may have released it.
                             | Error _ when acquired.Value && not faulted.Value -> releaseFailure.Value <- Some "Error"
                             | Error _ -> releaseFailure.Value <- None
-                        with
-                        | ex ->
+                        with ex ->
                             faulted.Value <- true
                             releaseFailure.Value <- Some(ex.GetType().Name)
 
@@ -860,12 +840,7 @@ module HostedGrainProbes =
                         TestContext.Progress.WriteLine(releaseMessage)
                         TestContext.Progress.Flush()
 
-                    System
-                        .Runtime
-                        .ExceptionServices
-                        .ExceptionDispatchInfo
-                        .Capture(ex)
-                        .Throw()
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
                 | None, Some failureName -> Assert.Fail($"{releaseMessage} ({failureName})")
                 | None, None -> ()
             })
@@ -895,11 +870,7 @@ module HostedGrainProbes =
 
             use iterator = container.GetItemQueryIterator<JsonElement>(query)
 
-            let names =
-                [
-                    $"{directoryVersionId:N}"
-                    $"{directoryVersionId:D}"
-                ]
+            let names = [ $"{directoryVersionId:N}"; $"{directoryVersionId:D}" ]
 
             let counts = ResizeArray<int>()
 
@@ -992,20 +963,20 @@ module internal PhysicalDeletionRestartScenarios =
     let private deliverAsync (reminder: IReminderActor) (correlationId: CorrelationId) =
         task {
             try
-                match! (reminder.Remind correlationId)
-                           .WaitAsync(TimeSpan.FromMinutes(2.0))
-                    with
-                | Ok () ->
+                match! (reminder.Remind correlationId).WaitAsync(TimeSpan.FromMinutes(2.0)) with
+                | Ok() ->
                     do! boundedAction (reminder.Delete correlationId)
                     return Completed
                 | Error error -> return Kept error
-            with
-            | ReminderReplyLost _ -> return ReplyLost
+            with ReminderReplyLost _ ->
+                return ReplyLost
         }
 
     /// Fails preparation with a plain exception, so the shared restart fixture keeps running and the scenario's own
     /// test reports the failure.
-    let private require condition (message: string) = if not condition then invalidOp message
+    let private require condition (message: string) =
+        if not condition then
+            invalidOp message
 
     /// Everything the interrupted pass left, read before the restart.
     type Prepared =
@@ -1169,7 +1140,8 @@ module internal PhysicalDeletionRestartScenarios =
                                     ReminderTypes.PhysicalDeletion
                                     farFuture
                                     (ReminderState.DirectoryVersionPhysicalDeletion(
-                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId; ReclaimPosition = 0 }
+                                        : Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                                     ))
                                     correlationId
 
@@ -1202,7 +1174,8 @@ module internal PhysicalDeletionRestartScenarios =
                                             Blake3Hash = root.Blake3Hash
                                             DeleteReason = "restart-physical-deletion"
                                             CorrelationId = referenceCorrelationId
-                                        }: Reference.PhysicalDeletionReminderState
+                                        }
+                                        : Reference.PhysicalDeletionReminderState
                                     ))
                                     referenceCorrelationId
 
@@ -1225,7 +1198,8 @@ module internal PhysicalDeletionRestartScenarios =
                                             manifest.Blocks
                                             |> Seq.distinctBy (fun block -> block.Address)
                                             |> Seq.map (fun block ->
-                                                ({ StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address }: ManifestContributionWorkflowRange))
+                                                ({ StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address }
+                                                : ManifestContributionWorkflowRange))
                                             |> Seq.toArray
 
                                         let! staged =
@@ -1318,8 +1292,8 @@ module internal PhysicalDeletionRestartScenarios =
                                     StoppedEdit = None
                                 }
                         })
-            with
-            | ex -> return { Prepared = Error ex; StoppedEdit = None }
+            with ex ->
+                return { Prepared = Error ex; StoppedEdit = None }
         }
 
     /// While Grace.Server is stopped: in the fault scenario, puts back the workflow record the save left; in both, makes
@@ -1349,9 +1323,7 @@ module internal PhysicalDeletionRestartScenarios =
 
                         ()
 
-                    let due =
-                        getCurrentInstant()
-                            .Minus(Duration.FromMinutes(1.0))
+                    let due = getCurrentInstant().Minus(Duration.FromMinutes(1.0))
 
                     let! _ =
                         LibraryActorSnapshots.rewriteFrom<ReminderWrapper>
@@ -1369,8 +1341,8 @@ module internal PhysicalDeletionRestartScenarios =
                             $"the due time of reminder {prepared.ReminderId}"
 
                     context.StoppedEdit <- Some(Ok())
-                with
-                | ex -> context.StoppedEdit <- Some(Error ex)
+                with ex ->
+                    context.StoppedEdit <- Some(Error ex)
         }
 
     /// Requires the manifest's workflow to be the DirectoryVersion's release, started at the 1-to-0 crossing's revision.
@@ -1489,8 +1461,8 @@ module internal PhysicalDeletionRestartScenarios =
                 }
 
             match context.StoppedEdit with
-            | Some (Ok ()) -> ()
-            | Some (Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
+            | Some(Ok()) -> ()
+            | Some(Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
             | None -> Assert.Fail("The stopped-server edit did not run.")
 
             // The retry is Grace.Server's own reminder service, which polls every five seconds in hosted runs and deletes a
@@ -1506,9 +1478,7 @@ module internal PhysicalDeletionRestartScenarios =
                         let existsAsync () =
                             let remaining = (deadline - DateTime.UtcNow).TotalSeconds
 
-                            reminderActor
-                                .Exists(generateCorrelationId ())
-                                .WaitAsync(TimeSpan.FromSeconds(Math.Clamp(remaining, 1.0, 30.0)))
+                            reminderActor.Exists(generateCorrelationId ()).WaitAsync(TimeSpan.FromSeconds(Math.Clamp(remaining, 1.0, 30.0)))
 
                         let! first = existsAsync ()
                         let mutable exists = first
@@ -1575,17 +1545,12 @@ type MigratedLookupTests() =
     [<Test>]
     member _.TopOneReadsThroughEmptyPages() =
         task {
-            for pages, expected in
-                [
-                    [ []; [ "match" ]; [ "unused" ] ], Some "match"
-                    [ []; [] ], None
-                ] do
+            for pages, expected in [ [ []; [ "match" ]; [ "unused" ] ], Some "match"; [ []; [] ], None ] do
                 let pending = Collections.Generic.Queue<string list>(pages)
 
                 let! actual =
-                    Grace.Actors.Services.firstQueryRow
-                        (fun () -> pending.Count > 0)
-                        (fun () -> System.Threading.Tasks.Task.FromResult(pending.Dequeue() :> seq<string>))
+                    Grace.Actors.Services.firstQueryRow (fun () -> pending.Count > 0) (fun () ->
+                        System.Threading.Tasks.Task.FromResult(pending.Dequeue() :> seq<string>))
 
                 Assert.That(actual, Is.EqualTo(expected))
                 Assert.That(pages.Length - pending.Count, Is.EqualTo(2))
@@ -1610,8 +1575,8 @@ type MigratedLookupTests() =
             try
                 let! _ = Grace.Actors.Services.foldValidationPages (fun () -> reads <= successfulPages) read List.append []
                 Assert.Fail("A partial read returned successfully.")
-            with
-            | :? TimeoutException -> Assert.That(reads, Is.EqualTo(successfulPages + 1))
+            with :? TimeoutException ->
+                Assert.That(reads, Is.EqualTo(successfulPages + 1))
         }
 
     /// Empty continuations and successful empty exhaustion are ordinary results.
@@ -1648,14 +1613,7 @@ type MigratedLookupTests() =
 
         Assert.That(previous, Is.Empty)
 
-        let actual =
-            select
-                (select
-                    previous
-                    [
-                        { live with ValidationSetId = second }
-                    ])
-                [ live ]
+        let actual = select (select previous [ { live with ValidationSetId = second } ]) [ live ]
 
         Assert.That(
             actual
@@ -1664,10 +1622,7 @@ type MigratedLookupTests() =
             Is.EqualTo([ first; second ])
         )
 
-        let matches =
-            [
-                for _ in 1..501 -> { live with ValidationSetId = Guid.NewGuid() }
-            ]
+        let matches = [ for _ in 1..501 -> { live with ValidationSetId = Guid.NewGuid() } ]
 
         Assert.That(select [] matches |> List.length, Is.EqualTo(501))
 
@@ -1677,10 +1632,7 @@ type MigratedLookupTests() =
         task {
             let repository, id, promotion = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
 
-            let page =
-                [
-                    Grace.Actors.Services.ActorIdValue(id = string id)
-                ]
+            let page = [ Grace.Actors.Services.ActorIdValue(id = string id) ]
 
             /// Exercise the same page boundary as the actor-backed readers.
             let reject matches row =
@@ -1688,8 +1640,8 @@ type MigratedLookupTests() =
                     try
                         let! _ = Grace.Actors.Services.loadValidationPage matches (fun _ -> System.Threading.Tasks.Task.FromResult(Some row)) page
                         Assert.Fail("Invalid state reached aggregation.")
-                    with
-                    | :? InvalidOperationException -> ()
+                    with :? InvalidOperationException ->
+                        ()
                 }
 
             let setMatches = Grace.Actors.Services.matchesValidationSet repository
@@ -1737,10 +1689,7 @@ type MigratedLookupTests() =
             let matches = Grace.Actors.Services.matchesValidationResult repository promotion 1
             let load _ = System.Threading.Tasks.Task.FromResult(Some row)
 
-            let page =
-                [
-                    Grace.Actors.Services.ActorIdValue(id = string id)
-                ]
+            let page = [ Grace.Actors.Services.ActorIdValue(id = string id) ]
 
             let! actual = Grace.Actors.Services.loadValidationPage matches load page
             Assert.That(actual, Is.EqualTo([ row ]))
@@ -1754,7 +1703,7 @@ type MigratedLookupTests() =
             let branch = Guid.NewGuid()
 
             let requirement: Validation.Validation =
-                { Name = "build"; Version = "1"; RequiredForApply = true; ExecutionMode = Validation.ValidationExecutionMode.Synchronous }
+                { Name = "build"; Version = "1"; RequiredForApply = true; ExecutionMode = Validation.ValidationExecutionMode.AsyncCallback }
 
             let ids = [ for _ in 1..501 -> Guid.NewGuid() ]
             let pages = Collections.Generic.Queue<_>(ids |> List.chunkBySize 100)
@@ -1805,7 +1754,7 @@ type MigratedLookupTests() =
         let template = Validation.ValidationResultDto.Default
 
         let required: Validation.Validation =
-            { Name = "Build"; Version = "V1"; ExecutionMode = Validation.ValidationExecutionMode.Synchronous; RequiredForApply = true }
+            { Name = "Build"; Version = "V1"; ExecutionMode = Validation.ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
 
         let passing =
             { template with
@@ -1837,14 +1786,7 @@ type MigratedLookupTests() =
 
         Assert.That(actual, Is.EqualTo([ additional ]))
 
-        Assert.That(
-            check
-                actual
-                [
-                    { passing with ValidationName = "Package" }
-                ],
-            Is.Empty
-        )
+        Assert.That(check actual [ { passing with ValidationName = "Package" } ], Is.Empty)
 
 /// #1401 15A: a reclaim that stopped at its limit continues after a Server restart from the position its reminder
 /// saved. A Save's `wide` directory holds one file and 100 child links: 101 items, so its reclaim walks 202 positions
@@ -1864,7 +1806,9 @@ module internal WideReclaimRestartScenario =
 
     /// Fails preparation with a plain exception, so the shared restart fixture keeps running and this scenario's own
     /// test reports the failure.
-    let private require condition (message: string) = if not condition then invalidOp message
+    let private require condition (message: string) =
+        if not condition then
+            invalidOp message
 
     /// What the tree and the first delivery left, read before the restart.
     type Prepared =
@@ -1900,7 +1844,9 @@ module internal WideReclaimRestartScenario =
 
             for relationship in relationships do
                 let! present = relationshipPresentAsync state relationship
-                if present then count <- count + 1
+
+                if present then
+                    count <- count + 1
 
             return count
         }
@@ -1917,18 +1863,9 @@ module internal WideReclaimRestartScenario =
                 Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
                 use document = JsonDocument.Parse body
 
-                let manifestClass =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("ContentClasses")[0]
+                let manifestClass = document.RootElement.GetProperty("ReturnValue").GetProperty("ContentClasses")[0]
 
-                return
-                    Some(
-                        manifestClass
-                            .GetProperty("RetainedLogicalBytes")
-                            .GetInt64()
-                    )
+                return Some(manifestClass.GetProperty("RetainedLogicalBytes").GetInt64())
         }
 
     /// Saves the tree, expires the Save, reclaims its root, and delivers `wide`'s reclaim once.
@@ -1941,11 +1878,7 @@ module internal WideReclaimRestartScenario =
                 let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
                 let branch = branches |> Seq.head
 
-                for route in
-                    [
-                        "/branch/enableSave"
-                        "/branch/enableCheckpoint"
-                    ] do
+                for route in [ "/branch/enableSave"; "/branch/enableCheckpoint" ] do
                     let enable = Parameters.Branch.EnableFeatureParameters()
                     enable.OwnerId <- ownerId
                     enable.OrganizationId <- organizationId
@@ -2003,10 +1936,7 @@ module internal WideReclaimRestartScenario =
                         relativePath
                         (Services.computeSha256ForDirectoryEntries relativePath entries)
                         (Services.computeBlake3ForDirectory relativePath entries)
-                        (List<DirectoryVersionId>(
-                            children
-                            |> Seq.map (fun child -> child.DirectoryVersionId)
-                        ))
+                        (List<DirectoryVersionId>(children |> Seq.map (fun child -> child.DirectoryVersionId)))
                         (List<FileVersion>(files))
                         (if files.IsEmpty then
                              Constants.InitialDirectorySize
@@ -2026,16 +1956,7 @@ module internal WideReclaimRestartScenario =
                 let checkpointWide = directoryWith (RelativePath "wide") [] [ shared ]
                 let checkpointRoot = directoryWith (RelativePath Constants.RootDirectoryPath) [] [ checkpointWide ]
 
-                do!
-                    BranchServerTestHelpers.saveDirectoryVersionsAsync
-                        repositoryId
-                        (wideChildren
-                         @ [
-                             wide
-                             saveRoot
-                             checkpointWide
-                             checkpointRoot
-                         ])
+                do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId (wideChildren @ [ wide; saveRoot; checkpointWide; checkpointRoot ])
 
                 let createReference (route: string) (root: Grace.Types.Common.DirectoryVersion) =
                     task {
@@ -2120,7 +2041,8 @@ module internal WideReclaimRestartScenario =
                                             ReminderTypes.PhysicalDeletion
                                             farFuture
                                             (ReminderState.DirectoryVersionPhysicalDeletion(
-                                                { DeleteReason = "restart-wide-reclaim"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                                { DeleteReason = "restart-wide-reclaim"; CorrelationId = correlationId; ReclaimPosition = 0 }
+                                                : Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                                             ))
                                             correlationId
 
@@ -2159,17 +2081,15 @@ module internal WideReclaimRestartScenario =
                                             Blake3Hash = saveRoot.Blake3Hash
                                             DeleteReason = "restart-wide-reclaim"
                                             CorrelationId = referenceCorrelationId
-                                        }: Reference.PhysicalDeletionReminderState
+                                        }
+                                        : Reference.PhysicalDeletionReminderState
                                     ))
                                     referenceCorrelationId
 
                             let referenceReminderActor = client.GetGrain<IReminderActor>(referenceReminderId)
                             do! boundedAction (referenceReminderActor.Create referenceReminder referenceCorrelationId)
 
-                            let! expiry =
-                                referenceReminderActor
-                                    .Remind(referenceCorrelationId)
-                                    .WaitAsync(TimeSpan.FromMinutes(2.0))
+                            let! expiry = referenceReminderActor.Remind(referenceCorrelationId).WaitAsync(TimeSpan.FromMinutes(2.0))
 
                             require (Result.isOk expiry) $"The Save's expiry answered {expiry}."
                             do! boundedAction (referenceReminderActor.Delete referenceCorrelationId)
@@ -2177,10 +2097,7 @@ module internal WideReclaimRestartScenario =
                             require rootEdgeGone "The Save's reference-root edge is still present after its expiry."
 
                             // The root's reclaim: one child link, so one delivery clears it and hands `wide` its reclaim.
-                            let! rootAnswer =
-                                rootActor
-                                    .Remind(rootCorrelationId)
-                                    .WaitAsync(TimeSpan.FromMinutes(2.0))
+                            let! rootAnswer = rootActor.Remind(rootCorrelationId).WaitAsync(TimeSpan.FromMinutes(2.0))
 
                             require (Result.isOk rootAnswer) $"The Save's root reclaim answered {rootAnswer}."
                             do! boundedAction (rootActor.Delete rootCorrelationId)
@@ -2188,15 +2105,11 @@ module internal WideReclaimRestartScenario =
                             let! wideBefore = bounded (wideActor.Get wideCorrelationId)
 
                             require
-                                (wideBefore.ReminderTime = farFuture
-                                 && reclaimPosition wideBefore = 0)
+                                (wideBefore.ReminderTime = farFuture && reclaimPosition wideBefore = 0)
                                 $"The root's hand-off replaced `wide`'s reclaim reminder: {serialize wideBefore}."
 
                             // `wide`'s first delivery: the file and 99 child links, the limit, then a retryable answer.
-                            let! firstAnswer =
-                                wideActor
-                                    .Remind(wideCorrelationId)
-                                    .WaitAsync(TimeSpan.FromMinutes(2.0))
+                            let! firstAnswer = wideActor.Remind(wideCorrelationId).WaitAsync(TimeSpan.FromMinutes(2.0))
 
                             let! wideAfter = bounded (wideActor.Get wideCorrelationId)
                             let! edgesLeft = presentCount state wideEdges
@@ -2211,9 +2124,7 @@ module internal WideReclaimRestartScenario =
                                             {
                                                 RepositoryId = repositoryId
                                                 Wide = wide.DirectoryVersionId
-                                                EmptyChildren =
-                                                    emptyChildren
-                                                    |> List.map (fun child -> child.DirectoryVersionId)
+                                                EmptyChildren = emptyChildren |> List.map (fun child -> child.DirectoryVersionId)
                                                 Shared = shared.DirectoryVersionId
                                                 WideEdges = wideEdges
                                                 SharedManifestEdge = sharedManifestEdge
@@ -2222,7 +2133,7 @@ module internal WideReclaimRestartScenario =
                                                 ReminderId = wideReminderId
                                                 FirstAnswer =
                                                     (match firstAnswer with
-                                                     | Ok () -> "Ok"
+                                                     | Ok() -> "Ok"
                                                      | Error error -> error.Error)
                                                 PositionAfterFirstDelivery = reclaimPosition wideAfter
                                                 WideEdgesLeftAfterFirstDelivery = edgesLeft
@@ -2230,8 +2141,8 @@ module internal WideReclaimRestartScenario =
                                     StoppedEdit = None
                                 }
                         })
-            with
-            | ex -> return { Prepared = Error ex; StoppedEdit = None }
+            with ex ->
+                return { Prepared = Error ex; StoppedEdit = None }
         }
 
     /// While Grace.Server is stopped: makes `wide`'s reminder due, keeping its saved position. Never raises; the outcome
@@ -2242,9 +2153,7 @@ module internal WideReclaimRestartScenario =
             | Error _ -> ()
             | Ok prepared ->
                 try
-                    let due =
-                        getCurrentInstant()
-                            .Minus(Duration.FromMinutes(1.0))
+                    let due = getCurrentInstant().Minus(Duration.FromMinutes(1.0))
 
                     let! _ =
                         LibraryActorSnapshots.rewriteFrom<ReminderWrapper>
@@ -2262,8 +2171,8 @@ module internal WideReclaimRestartScenario =
                             $"the due time of reminder {prepared.ReminderId}"
 
                     context.StoppedEdit <- Some(Ok())
-                with
-                | ex -> context.StoppedEdit <- Some(Error ex)
+                with ex ->
+                    context.StoppedEdit <- Some(Error ex)
         }
 
     /// Checks the first delivery, then watches Grace.Server's reminder service continue `wide`'s reclaim after the
@@ -2289,8 +2198,8 @@ module internal WideReclaimRestartScenario =
                 }
 
             match context.StoppedEdit with
-            | Some (Ok ()) -> ()
-            | Some (Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
+            | Some(Ok()) -> ()
+            | Some(Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
             | None -> Assert.Fail("The stopped-server edit did not run.")
 
             let watchStarted = DateTime.UtcNow
@@ -2311,8 +2220,7 @@ module internal WideReclaimRestartScenario =
                             else
                                 let position = reclaimPosition reminder
 
-                                if positions.Count = 0
-                                   || positions[positions.Count - 1] <> position then
+                                if positions.Count = 0 || positions[positions.Count - 1] <> position then
                                     positions.Add position
 
                                 do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
@@ -2332,8 +2240,7 @@ module internal WideReclaimRestartScenario =
             Assert.That(cleared, Is.True, $"`wide`'s reclaim reminder is still stored five minutes after the restart; positions seen: {seen}.")
 
             Assert.That(
-                positions
-                |> Seq.forall (fun position -> position >= 100),
+                positions |> Seq.forall (fun position -> position >= 100),
                 Is.True,
                 $"After the restart the reclaim never starts over: positions seen {seen}."
             )
@@ -2346,13 +2253,15 @@ module internal WideReclaimRestartScenario =
             let childDeadline = DateTime.UtcNow.AddMinutes(3.0)
             let pending = HashSet<DirectoryVersionId>(prepared.EmptyChildren)
 
-            while pending.Count > 0
-                  && DateTime.UtcNow < childDeadline do
+            while pending.Count > 0 && DateTime.UtcNow < childDeadline do
                 for child in List.ofSeq pending do
                     let! record = readDirectoryVersionRecordAsync true state repositoryGuid child
-                    if isCleared record then pending.Remove child |> ignore
 
-                if pending.Count > 0 then do! Task.Delay(TimeSpan.FromSeconds(2.0))
+                    if isCleared record then
+                        pending.Remove child |> ignore
+
+                if pending.Count > 0 then
+                    do! Task.Delay(TimeSpan.FromSeconds(2.0))
 
             Assert.That(pending, Is.Empty, "Every empty child of `wide` is reclaimed.")
 
@@ -2373,8 +2282,7 @@ module internal WideReclaimRestartScenario =
             let! firstUsage = tryReadManifestBytesAsync prepared.RepositoryId
             let mutable usage = firstUsage
 
-            while usage <> Some prepared.SharedManifestSize
-                  && DateTime.UtcNow < usageDeadline do
+            while usage <> Some prepared.SharedManifestSize && DateTime.UtcNow < usageDeadline do
                 do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
                 let! next = tryReadManifestBytesAsync prepared.RepositoryId
                 usage <- next
@@ -2433,8 +2341,8 @@ module internal RestartDurabilityScenario =
                         ReminderFireAt = reminderFireAt
                         ReminderId = reminderId
                     }
-            with
-            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart durable actor preparation failed.", ex))
+            with ex ->
+                return raise (InvalidOperationException("Shared Grace.Server restart durable actor preparation failed.", ex))
         }
 
     /// Confirms the prepared actor state rehydrates and continues correctly after restart.
@@ -2499,20 +2407,11 @@ module private SavedPoints =
         task {
             let! result = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repo directory
 
-            Assert.That(
-                result.DirectoryVersion.Files
-                |> Seq.map (fun file -> file.RelativePath),
-                Does.Contain(path)
-            )
+            Assert.That(result.DirectoryVersion.Files |> Seq.map (fun file -> file.RelativePath), Does.Contain(path))
 
             let! references = BranchServerTestHelpers.getBranchReferencesAsync repo (string branch)
 
-            Assert.That(
-                (references
-                 |> Array.find (fun r -> r.ReferenceId = reference))
-                    .DirectoryId,
-                Is.EqualTo(directory)
-            )
+            Assert.That((references |> Array.find (fun r -> r.ReferenceId = reference)).DirectoryId, Is.EqualTo(directory))
 
             let! state = AspireTestHost.startAsync testUserId
             use client = AspireTestHost.createCosmosClient state
@@ -2540,8 +2439,8 @@ module private SavedPoints =
                     TestContext.Out.WriteLine($"query {kind} count={page.Count} RU={page.RequestCharge}")
 
                 Assert.That(rows.Count, Is.EqualTo(1))
-                let id = rows[ 0 ].GetProperty("id").GetString()
-                Assert.That(rows[ 0 ].GetProperty("GrainType").GetString(), Is.EqualTo(kind))
+                let id = rows[0].GetProperty("id").GetString()
+                Assert.That(rows[0].GetProperty("GrainType").GetString(), Is.EqualTo(kind))
                 Assert.That(id, Is.Not.EqualTo(key))
 
                 for scope, name, value, expected in
@@ -2551,12 +2450,7 @@ module private SavedPoints =
                         repo, "wrong", key, HttpStatusCode.NotFound
                         repo, kind, "wrong", HttpStatusCode.NotFound
                     ] do
-                    let point =
-                        PartitionKeyBuilder()
-                            .Add(scope)
-                            .Add(name)
-                            .Add(value)
-                            .Build()
+                    let point = PartitionKeyBuilder().Add(scope).Add(name).Add(value).Build()
 
                     use! read = container.ReadItemStreamAsync(id, point)
                     let bytes = if read.IsSuccessStatusCode then read.Content.Length else 0L
@@ -2585,7 +2479,9 @@ module internal BranchDeletionResendRestartScenario =
 
     /// Fails preparation with a plain exception, so the shared restart fixture keeps running and the scenario's own
     /// test reports the failure.
-    let private require condition (message: string) = if not condition then invalidOp message
+    let private require condition (message: string) =
+        if not condition then
+            invalidOp message
 
     /// What preparation recorded with Grace.Server running.
     type Prepared =
@@ -2660,7 +2556,7 @@ module internal BranchDeletionResendRestartScenario =
                     )
                         .WithParameter("@grainType", StateName.Reference)
                         .WithParameter("@id", referenceId)
-                    |> queryAsync<string []> state
+                    |> queryAsync<string[]> state
 
                 snapshot.Add((referenceId, rows |> List.collect List.ofArray))
 
@@ -2744,9 +2640,7 @@ module internal BranchDeletionResendRestartScenario =
     /// The time at the start of each log line that contains every fragment, in order.
     let private loggedTimes (logDirectory: string) (fragments: string list) =
         logLines logDirectory
-        |> List.filter (fun line ->
-            fragments
-            |> List.forall (fun (fragment: string) -> line.Contains fragment))
+        |> List.filter (fun line -> fragments |> List.forall (fun (fragment: string) -> line.Contains fragment))
         |> List.map (fun line -> DateTimeOffset.Parse(line.Substring(0, line.IndexOf(' '))))
         |> List.sort
 
@@ -2789,9 +2683,7 @@ module internal BranchDeletionResendRestartScenario =
             parameters.CorrelationId <- correlationId
             let! body = postAsync "/repository/getBranches" parameters correlationId
 
-            return
-                (deserialize<GraceReturnValue<Branch.BranchDto array>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<Branch.BranchDto array>> body).ReturnValue
         }
 
     /// Creates a repository with the ID, and returns its initial Branch.
@@ -2832,9 +2724,7 @@ module internal BranchDeletionResendRestartScenario =
             let! branches =
                 pollAsync (TimeSpan.FromSeconds 60.0) (fun () -> branchesAsync repositoryId) (Array.exists (fun branch -> branch.BranchId = branchId))
 
-            let branch =
-                branches
-                |> Array.tryFind (fun branch -> branch.BranchId = branchId)
+            let branch = branches |> Array.tryFind (fun branch -> branch.BranchId = branchId)
 
             require branch.IsSome $"Branch {branchId} was not listed within 60 seconds."
             return branch.Value
@@ -2914,15 +2804,11 @@ module internal BranchDeletionResendRestartScenario =
                     pollAsync
                         (TimeSpan.FromSeconds 60.0)
                         (fun () -> referenceSnapshotAsync state otherReferenceIds)
-                        (List.forall (fun (_, correlations) ->
-                            correlations
-                            |> List.contains otherDeleteCorrelationId))
+                        (List.forall (fun (_, correlations) -> correlations |> List.contains otherDeleteCorrelationId))
 
                 require
                     (otherReferences
-                     |> List.forall (fun (_, correlations) ->
-                         correlations
-                         |> List.contains otherDeleteCorrelationId))
+                     |> List.forall (fun (_, correlations) -> correlations |> List.contains otherDeleteCorrelationId))
                     $"The other Branch's cascade did not finish within 60 seconds: {otherReferences}."
 
                 return
@@ -2944,16 +2830,14 @@ module internal BranchDeletionResendRestartScenario =
                                 }
                         WhileStopped = None
                     }
-            with
-            | ex -> return { Prepared = Error ex; WhileStopped = None }
+            with ex ->
+                return { Prepared = Error ex; WhileStopped = None }
         }
 
     /// Makes the stored reminder due and returns it as it was stored.
     let private makeDueAsync (state: TestHostState) (reminderId: Guid) =
         task {
-            let due =
-                getCurrentInstant()
-                    .Minus(Duration.FromMinutes(1.0))
+            let due = getCurrentInstant().Minus(Duration.FromMinutes(1.0))
 
             let! stored, _ =
                 LibraryActorSnapshots.rewriteFrom<ReminderWrapper>
@@ -2998,8 +2882,8 @@ module internal BranchDeletionResendRestartScenario =
                                     RefusalBaseline = refusalBaseline
                                 }
                         )
-                with
-                | ex -> context.WhileStopped <- Some(Error ex)
+                with ex ->
+                    context.WhileStopped <- Some(Error ex)
         }
 
     /// Logs one named outcome for Issue #1405 and asserts it.
@@ -3021,8 +2905,8 @@ module internal BranchDeletionResendRestartScenario =
 
             let stopped =
                 match context.WhileStopped with
-                | Some (Ok stopped) -> stopped
-                | Some (Error ex) ->
+                | Some(Ok stopped) -> stopped
+                | Some(Error ex) ->
                     Assert.Fail($"The #1405 stopped-server phase failed: {ex}")
                     Unchecked.defaultof<WhileStopped>
                 | None ->
@@ -3055,37 +2939,20 @@ module internal BranchDeletionResendRestartScenario =
                 (branchCounts.IsEmpty && not reminderStored)
                 $"stored counts={branchCounts}; reminder stored={reminderStored}"
 
-            let kept =
-                [
-                    correlation
-                    "Kept a deleted branch whose References still need its delete"
-                ]
+            let kept = [ correlation; "Kept a deleted branch whose References still need its delete" ]
 
             let refusedAttempts = loggedTimes prepared.LogDirectory (kept @ [ "did not accept it" ])
             let acceptedAttempts = loggedTimes prepared.LogDirectory (kept @ [ "Service Bus accepted it" ])
 
-            let erased =
-                loggedTimes
-                    prepared.LogDirectory
-                    [
-                        correlation
-                        "Deleted physical state for branch"
-                    ]
+            let erased = loggedTimes prepared.LogDirectory [ correlation; "Deleted physical state for branch" ]
 
-            let otherErased =
-                loggedTimes
-                    prepared.LogDirectory
-                    [
-                        prepared.OtherDeleteCorrelationId
-                        "Deleted physical state for branch"
-                    ]
+            let otherErased = loggedTimes prepared.LogDirectory [ prepared.OtherDeleteCorrelationId; "Deleted physical state for branch" ]
 
             let total = refusals prepared.LogDirectory correlation
 
             named
                 "first-resend-after-restart-refused"
-                (total - stopped.RefusalBaseline = 1
-                 && refusedAttempts.Length = 1)
+                (total - stopped.RefusalBaseline = 1 && refusedAttempts.Length = 1)
                 $"refusals since the stop={total - stopped.RefusalBaseline}; refused attempts={refusedAttempts}"
 
             named
@@ -3100,24 +2967,17 @@ module internal BranchDeletionResendRestartScenario =
             // The deferral moves the due time a minute past the refused attempt; the service delivers nothing sooner.
             let laterAttempts =
                 acceptedAttempts @ erased
-                |> List.filter (fun time ->
-                    refusedAttempts.Length = 1
-                    && time > refusedAttempts.Head)
+                |> List.filter (fun time -> refusedAttempts.Length = 1 && time > refusedAttempts.Head)
                 |> List.sort
 
             named
                 "next-attempt-waits-for-the-deferred-due-time"
                 (refusedAttempts.Length = 1
                  && not laterAttempts.IsEmpty
-                 && laterAttempts.Head - refusedAttempts.Head
-                    >= TimeSpan.FromMinutes 1.0)
+                 && laterAttempts.Head - refusedAttempts.Head >= TimeSpan.FromMinutes 1.0)
                 $"refused at {refusedAttempts}; later attempts={laterAttempts}"
 
-            named
-                "resend-accepted-before-erase"
-                (not acceptedAttempts.IsEmpty
-                 && acceptedAttempts.Head < erased.Head)
-                $"accepted at {acceptedAttempts}"
+            named "resend-accepted-before-erase" (not acceptedAttempts.IsEmpty && acceptedAttempts.Head < erased.Head) $"accepted at {acceptedAttempts}"
 
             let! finals = referenceSnapshotAsync state prepared.ReferenceIds
 
@@ -3128,6 +2988,101 @@ module internal BranchDeletionResendRestartScenario =
             named "each-reference-deleted-once" deletedOnce $"References={finals}"
             let! deadLettered = deadLetteredAsync state correlation
             named "restart-nothing-dead-lettered" deadLettered.IsEmpty $"dead-lettered={deadLettered.Length}"
+        }
+
+/// Checks SaveEnabled and its event across the shared restart using API version 2023-10-01.
+module internal BranchSaveRestartScenario =
+    /// Pins each request independently so other scenarios retain their own client defaults.
+    let private postAsync<'T> (route: string) (correlationId: string) (parameters: obj) =
+        task {
+            use request = new HttpRequestMessage(HttpMethod.Post, route)
+            request.Headers.Add(Constants.ServerApiVersionHeaderKey, "2023-10-01")
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            request.Content <- createJsonContent parameters
+            use! response = Client.SendAsync(request)
+            let! body = RestartDurabilityHelpers.requireOkAsync response
+
+            return (deserialize<GraceReturnValue<'T>> body).ReturnValue
+        }
+
+    /// Sends each Save setting change with its own CorrelationId.
+    let private setSaveAsync (repositoryId: string) (branchId: string) enabled =
+        task {
+            let change = Parameters.Branch.EnableFeatureParameters()
+            change.OwnerId <- ownerId
+            change.OrganizationId <- organizationId
+            change.RepositoryId <- repositoryId
+            change.BranchId <- branchId
+            change.Enabled <- enabled
+            change.CorrelationId <- generateCorrelationId ()
+            let! _ = postAsync<string> "/branch/enableSave" change.CorrelationId change
+            return change
+        }
+
+    /// Retains the ordered history before changing SaveEnabled on a child Branch.
+    let private prepareBranchAsync repositoryId (branch: Branch.BranchDto) =
+        task {
+            let branchId = string branch.BranchId
+
+            /// Reads the serialized events in the order returned by the Branch actor.
+            let historyAsync () =
+                let query = BranchServerTestHelpers.getBranchParameters repositoryId branchId
+                postAsync<string array> "/branch/getEvents" query.CorrelationId query
+
+            let! prior = historyAsync ()
+            Assert.That(prior, Is.Not.Empty)
+            let! change = setSaveAsync repositoryId branchId (not branch.SaveEnabled)
+
+            /// Resolve each key independently and check the prior events and the one appended by this command.
+            let verifyAsync () =
+                task {
+                    for id, name in [ branchId, ""; "", branch.BranchName ] do
+                        let query = BranchServerTestHelpers.getBranchParameters repositoryId id
+                        query.BranchName <- name
+                        let! actual = postAsync<Branch.BranchDto> "/branch/get" query.CorrelationId query
+                        Assert.That(actual.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+                        Assert.That(actual.BranchId, Is.EqualTo(branch.BranchId))
+                        Assert.That(actual.BranchName, Is.EqualTo(branch.BranchName))
+                        Assert.That(actual.SaveEnabled, Is.EqualTo(change.Enabled))
+
+                    let! events = historyAsync ()
+                    Assert.That(events.Length, Is.EqualTo(prior.Length + 1))
+                    Assert.That(events |> Array.take prior.Length, Is.EqualTo(prior))
+                    let appended = deserialize<Branch.BranchEvent> events[prior.Length]
+                    Assert.That(appended.Metadata.CorrelationId, Is.EqualTo(change.CorrelationId))
+                    Assert.That(appended.Event, Is.EqualTo(Branch.BranchEventType.EnabledSave change.Enabled))
+                }
+
+            return verifyAsync
+        }
+
+    /// Changes Save in both directions so a reset to either constant fails after the shared restart.
+    let prepareAsync () =
+        task {
+            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-save-setting"
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+            let parent = Seq.head branches
+            let! first = BranchServerTestHelpers.createBranchAsync repositoryId parent "save-setting"
+            Assert.That(first.SaveEnabled, Is.True)
+            let! verifyDisabled = prepareBranchAsync repositoryId first
+
+            let! second = BranchServerTestHelpers.createBranchAsync repositoryId parent "save-setting-enable"
+            let branchId = string second.BranchId
+            let! _ = setSaveAsync repositoryId branchId false
+            let query = BranchServerTestHelpers.getBranchParameters repositoryId branchId
+            let! disabled = postAsync<Branch.BranchDto> "/branch/get" query.CorrelationId query
+            Assert.That(disabled.BranchId, Is.EqualTo(second.BranchId))
+            Assert.That(disabled.SaveEnabled, Is.False)
+            let! verifyEnabled = prepareBranchAsync repositoryId disabled
+
+            /// Checks each Branch against its own history and final command.
+            let verifyBothAsync () =
+                task {
+                    do! verifyDisabled ()
+                    do! verifyEnabled ()
+                }
+
+            return verifyBothAsync
         }
 
 /// Exercises ordinary restart expectations around one deliberate Grace.Server stop/start window.
@@ -3149,6 +3104,7 @@ type SharedGraceServerRestartScenarios() =
     let mutable lostOkContext: PhysicalDeletionRestartScenarios.Context option = None
     let mutable failedPassContext: PhysicalDeletionRestartScenarios.Context option = None
     let mutable wideReclaimContext: WideReclaimRestartScenario.Context option = None
+    let mutable branchSaveAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
     let mutable accessControlAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
     let mutable branchDeletionResendContext: BranchDeletionResendRestartScenario.Context option = None
 
@@ -3165,8 +3121,8 @@ type SharedGraceServerRestartScenarios() =
                 let! beforeRestartHealth = Client.GetAsync("/healthz")
                 let! beforeRestartHealthBody = beforeRestartHealth.Content.ReadAsStringAsync()
                 Assert.That(beforeRestartHealth.StatusCode, Is.EqualTo(HttpStatusCode.OK), beforeRestartHealthBody)
-            with
-            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart server-health preparation failed.", ex))
+            with ex ->
+                return raise (InvalidOperationException("Shared Grace.Server restart server-health preparation failed.", ex))
 
             let! privateSave = PrivateDirectorySave.prepareAsync "RepositoryContributor"
             do! PrivateDirectorySave.verifyAsync privateSave
@@ -3215,8 +3171,14 @@ type SharedGraceServerRestartScenarios() =
             try
                 let! verifyAccessControl = AccessControlRepositoryPartitionScenario.prepareAsync ()
                 accessControlAfterRestart <- Some verifyAccessControl
-            with
-            | ex -> accessControlAfterRestart <- Some(fun () -> System.Threading.Tasks.Task.FromException<unit>(ex))
+            with ex ->
+                accessControlAfterRestart <- Some(fun () -> System.Threading.Tasks.Task.FromException<unit>(ex))
+
+            try
+                let! verifyBranchSave = BranchSaveRestartScenario.prepareAsync ()
+                branchSaveAfterRestart <- Some verifyBranchSave
+            with ex ->
+                branchSaveAfterRestart <- Some(fun () -> System.Threading.Tasks.Task.FromException<unit>(ex))
 
             let! preparedBranchDeletionResend = BranchDeletionResendRestartScenario.prepareAsync ()
             branchDeletionResendContext <- Some preparedBranchDeletionResend
@@ -3245,12 +3207,16 @@ type SharedGraceServerRestartScenarios() =
                                 (RestartDurabilityHelpers.getSharedHostState ())
                                 "SharedGraceServerRestartScenarios.PrepareAndRestartAsync"
                                 prepareWhileStopped
-                    with
-                    | ex -> return raise (InvalidOperationException("Shared Grace.Server restart phase failed.", ex))
+                    with ex ->
+                        return raise (InvalidOperationException("Shared Grace.Server restart phase failed.", ex))
                 }
 
             restartEvidence <- Some observedRestart
         }
+
+    /// Checks both Branch lookups and ordered event history after restart using API version 2023-10-01.
+    [<Test>]
+    member _.V1BranchSaveSettingSurvivesRestartByIdAndName() = (requireContext "v1 Branch Save setting" branchSaveAfterRestart) ()
 
     /// Verifies persisted Branch grants and the paged query after the shared server restart.
     [<Test>]
@@ -3315,9 +3281,7 @@ type SharedGraceServerRestartScenarios() =
     [<Test>]
     member _.LibraryPreparationExpiryPreservesRejectionAndAcceptedReplay() =
         task {
-            do!
-                (requireContext "Library preparation expiry" libraryExpiry)
-                    .VerifyAfterRestartAsync()
+            do! (requireContext "Library preparation expiry" libraryExpiry).VerifyAfterRestartAsync()
 
             let receipt = "Grace.Server.Tests progress: #1145 receipt LibraryPreparationExpiryPreservesRejectionAndAcceptedReplay passed"
             TestContext.Progress.WriteLine(receipt)
@@ -3329,20 +3293,16 @@ type SharedGraceServerRestartScenarios() =
     /// Recovers the retained decision after a real intervening counter add without repeating accounting.
     [<Test>]
     member _.LibraryPendingRecoveryPreservesInterveningCounterAndReceipt() =
-        (requireContext "Library pending recovery" libraryPending)
-            .VerifyAfterRestartAsync()
+        (requireContext "Library pending recovery" libraryPending).VerifyAfterRestartAsync()
 
     /// Replays accepted content and baseline continuation without changing durable accounting snapshots.
     [<Test>]
     member _.LibraryUploadAcceptReadAndRestartReplayUseOneTrackedManifestReference() =
-        (requireContext "Library accepted content" libraryAccepted)
-            .VerifyAfterRestartAsync()
+        (requireContext "Library accepted content" libraryAccepted).VerifyAfterRestartAsync()
 
     /// Holds the change cursor at a missing document and resumes from the retained continuation token.
     [<Test>]
-    member _.LibraryVisibilityGapPreservesChangePageContinuation() =
-        (requireContext "Library change-page visibility gap" libraryGap)
-            .VerifyAfterRestartAsync()
+    member _.LibraryVisibilityGapPreservesChangePageContinuation() = (requireContext "Library change-page visibility gap" libraryGap).VerifyAfterRestartAsync()
 
     /// #1157: a counter's full pending-removal list survives the restart; a new removal is refused, a withheld removal
     /// replays and confirms once without a second decrement, and a drained slot admits a new removal.
@@ -3405,21 +3365,13 @@ type UploadHoldRestartScenario() =
             let a, b = Guid.NewGuid(), Guid.NewGuid()
             let correlation = generateCorrelationId ()
 
-            let bytes =
-                RandomNumberGenerator.GetBytes(
-                    int ManifestEligibilityPolicy.Default.ThresholdBytes
-                    + 4096
-                )
+            let bytes = RandomNumberGenerator.GetBytes(int ManifestEligibilityPolicy.Default.ThresholdBytes + 4096)
 
             let split = bytes.Length / 2
             let shared = StorageManifestUploadHelpers.encodeBlock bytes[.. split - 1]
             let last = StorageManifestUploadHelpers.encodeBlock bytes[split..]
 
-            let blocks =
-                [|
-                    shared, 0L, int64 split
-                    last, int64 split, int64 (bytes.Length - split)
-                |]
+            let blocks = [| shared, 0L, int64 split; last, int64 split, int64 (bytes.Length - split) |]
 
             let manifest = StorageManifestUploadHelpers.manifestForBlocks StoragePoolRouting.defaultStoragePoolId bytes blocks
             let scope id = $"/{id}.mp4"
@@ -3448,9 +3400,7 @@ type UploadHoldRestartScenario() =
                     return
                         histories
                         |> Array.map (Array.fold (fun dto e -> ContentBlockMetadataDto.UpdateDto e dto) ContentBlockMetadataDto.Empty)
-                        |> Array.filter (fun dto ->
-                            dto.UploadHolds.Contains(rid, b)
-                            || dto.RetiredUploadHolds.Contains(rid, b))
+                        |> Array.filter (fun dto -> dto.UploadHolds.Contains(rid, b) || dto.RetiredUploadHolds.Contains(rid, b))
                         |> Array.exactlyOne
                 }
 
@@ -3492,12 +3442,7 @@ type UploadHoldRestartScenario() =
                             (fun w ->
                                 let next = ReminderWrapper()
 
-                                next.Reminder <-
-                                    { w.Reminder with
-                                        ReminderTime =
-                                            (getCurrentInstant ())
-                                                .Minus(Duration.FromMinutes 1L)
-                                    }
+                                next.Reminder <- { w.Reminder with ReminderTime = (getCurrentInstant ()).Minus(Duration.FromMinutes 1L) }
 
                                 next)
                             $"wake {a}"
@@ -3515,8 +3460,7 @@ type UploadHoldRestartScenario() =
             let mutable expired = false
             let mutable observation = "No snapshot read"
 
-            while not expired
-                  && timer.Elapsed < TimeSpan.FromMinutes 2. do
+            while not expired && timer.Elapsed < TimeSpan.FromMinutes 2. do
                 do! Threading.Tasks.Task.Delay 1500
                 let! sessions = LibraryActorSnapshots.read<UploadSessionEvent array> state Grace.Actors.Constants.StateName.UploadSession
                 let! holds = readHolds ()
@@ -3534,9 +3478,7 @@ type UploadHoldRestartScenario() =
 
                 observation <- $"A={a} present={history.IsSome} Expired={sawExpiry} B={b} active={holds.UploadHolds} retired={holds.RetiredUploadHolds}"
 
-                expired <-
-                    sawExpiry
-                    && holds.RetiredUploadHolds.Contains(rid, a)
+                expired <- sawExpiry && holds.RetiredUploadHolds.Contains(rid, a)
 
             Assert.That(expired, Is.True, $"Reminder timeout after {timer.Elapsed} repo={repo} {observation}")
             let! after = readHolds ()

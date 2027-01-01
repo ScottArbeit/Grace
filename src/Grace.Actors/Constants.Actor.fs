@@ -69,9 +69,6 @@ module Constants =
         let PromotionQueue = "PromotionQueueActor"
 
         [<Literal>]
-        let Policy = "PolicyActor"
-
-        [<Literal>]
         let Review = "ReviewActor"
 
         [<Literal>]
@@ -162,9 +159,6 @@ module Constants =
 
         [<Literal>]
         let PromotionQueue = "PromotionQueue"
-
-        [<Literal>]
-        let Policy = "Policy"
 
         [<Literal>]
         let Review = "Review"

@@ -1,5 +1,8 @@
 /storage/getUploadMetadataForFiles:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Gets upload metadata for files.
     description: Gets upload URLs and content-reference metadata for whole-file compatibility uploads.
     operationId: GetUploadMetadataForFiles
@@ -27,6 +30,9 @@
 
 /storage/getUploadUri:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Gets upload URIs for whole-file content.
     description: Compatibility endpoint for uploading repository-scoped WholeFileContent.
     operationId: GetUploadUri
@@ -54,6 +60,9 @@
 
 /storage/getDownloadUri:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Gets a download URI for whole-file content.
     description: >
       Gets an object-specific read-only SAS URI for whole-file bytes only after the server proves the requested
@@ -95,6 +104,9 @@
 
 /storage/getContentBlockUploadUri:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Gets an upload URI for a ContentBlock payload.
     description: Gets an object-storage upload URI without probing whether the ContentBlock already exists.
     operationId: GetContentBlockUploadUri
@@ -126,6 +138,9 @@
 
 /storage/getContentBlockDownloadUri:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Gets a download URI for a ContentBlock payload.
     description: >-
       Gets an object-storage download URI for one ContentBlock in an authorized manifest-backed reconstruction path.
@@ -160,6 +175,9 @@
 
 /storage/discoverContentBlocks:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Discovers reusable ContentBlock candidates.
     description: Returns bounded, non-authoritative candidate windows for key chunks; empty results do not prove absence.
     operationId: DiscoverContentBlocks
@@ -187,6 +205,9 @@
 
 /storage/startManifestUploadSession:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Starts a manifest upload session.
     description: Starts the server-authoritative workflow for one manifest-backed file.
     operationId: StartManifestUploadSession
@@ -214,6 +235,9 @@
 
 /storage/issueDedupeDiscovery:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Issues upload-session dedupe discovery hints.
     description: Records server-issued discovery hints for a started upload session before reuse claims.
     operationId: IssueDedupeDiscovery
@@ -241,6 +265,9 @@
 
 /storage/claimReuseRanges:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Claims reusable ContentBlock ranges.
     description: Claims server-issued candidate ranges after authoritative ContentBlockMetadata validation.
     operationId: ClaimReuseRanges
@@ -268,6 +295,9 @@
 
 /storage/registerContentBlockUpload:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Registers a ContentBlock upload intent.
     description: Records the expected logical range and payload size before uploading a new ContentBlock.
     operationId: RegisterContentBlockUpload
@@ -295,6 +325,9 @@
 
 /storage/confirmContentBlockUpload:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Confirms a ContentBlock upload.
     description: Confirms object-storage placement for a ContentBlock that was uploaded for this manifest session.
     operationId: ConfirmContentBlockUpload
@@ -322,6 +355,9 @@
 
 /storage/finalizeManifestUpload:
   post:
+    tags:
+      - Default
+      - Storage
     summary: Finalizes a manifest upload.
     description: Finalizes the manifest after validating reconstruction, range claims, block presence, file hash, and size.
     operationId: FinalizeManifestUpload

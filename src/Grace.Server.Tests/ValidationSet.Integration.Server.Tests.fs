@@ -71,18 +71,12 @@ module private ValidationSetIntegrationHelpers =
 
         parameters.Rules <-
             [
-                {
-                    EventTypes =
-                        [
-                            AutomationEventType.PromotionSetCreated
-                        ]
-                    BranchNameGlob = "main"
-                }
+                { EventTypes = [ AutomationEventType.PromotionSetCreated ]; BranchNameGlob = "main" }
             ]
 
         parameters.Validations <-
             [
-                { Name = validationName; Version = "1.0"; ExecutionMode = ValidationExecutionMode.Synchronous; RequiredForApply = true }
+                { Name = validationName; Version = "1.0"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
             ]
 
         parameters
@@ -95,13 +89,7 @@ module private ValidationSetIntegrationHelpers =
 
         parameters.Rules <-
             [
-                {
-                    EventTypes =
-                        [
-                            AutomationEventType.ValidationRequested
-                        ]
-                    BranchNameGlob = "release/*"
-                }
+                { EventTypes = [ AutomationEventType.ValidationRequested ]; BranchNameGlob = "release/*" }
             ]
 
         parameters.Validations <-
@@ -192,17 +180,11 @@ type ValidationSetRouteIntegrationTests() =
 
                         let! listed = scan (Grace.Actors.Services.collectValidationSets (fun _ -> true))
 
-                        Assert.That(
-                            listed
-                            |> List.map (fun dto -> dto.ValidationSetId),
-                            Is.EqualTo([ setId ])
-                        )
+                        Assert.That(listed |> List.map (fun dto -> dto.ValidationSetId), Is.EqualTo([ setId ]))
 
                         let! required = scan (Grace.Actors.Services.collectRequirements branch)
 
-                        let actual =
-                            required
-                            |> List.map (fun (_, id, validation) -> id, validation)
+                        let actual = required |> List.map (fun (_, id, validation) -> id, validation)
 
                         Assert.That(actual, Is.EqualTo([ setId, create.Validations.Head ]))
                     }

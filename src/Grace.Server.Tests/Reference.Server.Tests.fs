@@ -42,9 +42,7 @@ module ReferenceServerTestHelpers =
             use! response = Client.PostAsync("/branch/get", createJsonContent parameters)
             let! body = requireOkAsync "/branch/get" response
 
-            return
-                (deserialize<GraceReturnValue<Branch.BranchDto>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<Branch.BranchDto>> body).ReturnValue
         }
 
     /// Creates a child branch, waits until the branch route can read it, and returns it with the ReferenceId the test sent.
@@ -84,11 +82,7 @@ module ReferenceServerTestHelpers =
                 if getResponse.StatusCode = HttpStatusCode.OK then
                     let! body = getResponse.Content.ReadAsStringAsync()
 
-                    branch <-
-                        Some(
-                            (deserialize<GraceReturnValue<Branch.BranchDto>> body)
-                                .ReturnValue
-                        )
+                    branch <- Some((deserialize<GraceReturnValue<Branch.BranchDto>> body).ReturnValue)
                 else
                     do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
 
@@ -141,9 +135,7 @@ module ReferenceServerTestHelpers =
             use! response = Client.PostAsync(route, createJsonContent parameters, cancellationToken)
             let! body = requireOkAsync route response
 
-            return
-                (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body).ReturnValue
         }
 
     /// Names each ReferenceId by its label from `named`, in the given order; an ID not in `named` prints as "unlisted".
@@ -151,10 +143,8 @@ module ReferenceServerTestHelpers =
     let describeReferenceIds (named: (string * ReferenceId) array) (referenceIds: ReferenceId array) =
         referenceIds
         |> Array.map (fun referenceId ->
-            match named
-                  |> Array.tryFind (fun (_, namedId) -> namedId = referenceId)
-                with
-            | Some (label, _) -> label
+            match named |> Array.tryFind (fun (_, namedId) -> namedId = referenceId) with
+            | Some(label, _) -> label
             | None -> "unlisted")
         |> String.concat ", "
 
@@ -172,9 +162,7 @@ module ReferenceServerTestHelpers =
         task {
             let! references = listReferencesAsync route repositoryId branchId maxCount
 
-            return
-                references
-                |> Array.map (fun reference -> reference.ReferenceId)
+            return references |> Array.map (fun reference -> reference.ReferenceId)
         }
 
     /// Waits until an unbounded branch listing holds every expected Reference, so bounded reads test ordering rather than
@@ -187,9 +175,7 @@ module ReferenceServerTestHelpers =
 
             let allVisible () =
                 expected
-                |> Array.forall (fun referenceId ->
-                    visible
-                    |> Array.exists (fun reference -> reference.ReferenceId = referenceId))
+                |> Array.forall (fun referenceId -> visible |> Array.exists (fun reference -> reference.ReferenceId = referenceId))
 
             try
                 while not (allVisible ()) do
@@ -198,8 +184,8 @@ module ReferenceServerTestHelpers =
 
                     if not (allVisible ()) then
                         do! Task.Delay(TimeSpan.FromMilliseconds(250.0), budget.Token)
-            with
-            | :? OperationCanceledException when budget.IsCancellationRequested -> ()
+            with :? OperationCanceledException when budget.IsCancellationRequested ->
+                ()
 
             return visible
         }
@@ -209,9 +195,7 @@ module ReferenceServerTestHelpers =
         task {
             let! references = waitForReferenceDtosAsync repositoryId branchId expected
 
-            return
-                references
-                |> Array.map (fun reference -> reference.ReferenceId)
+            return references |> Array.map (fun reference -> reference.ReferenceId)
         }
 
 /// Covers how hosted Reference list routes choose the newest References before applying their limit.
@@ -237,14 +221,7 @@ type ReferenceServer() =
             // Newest Reference in the same repository partition, on a different branch.
             let! siblingSave = ReferenceServerTestHelpers.createReferenceAsync "/branch/save" repositoryId siblingBranch
 
-            let branchReferences =
-                [|
-                    save1
-                    save2
-                    save3
-                    save4
-                    checkpoint
-                |]
+            let branchReferences = [| save1; save2; save3; save4; checkpoint |]
 
             let! visible = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId branch.BranchId branchReferences
             let! siblingVisible = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId siblingBranch.BranchId [| siblingSave |]
@@ -280,7 +257,7 @@ type ReferenceServer() =
             ReferenceServerTestHelpers.writeBoundedListReceipt $"{scenario} (sibling branch)" named "/branch/getReferences" 1 newestSiblingReference
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     // Every created Reference is visible, oldest first, and the sibling branch's Reference stays out.
                     Assert.That(
                         visible
@@ -408,11 +385,7 @@ type ReferenceServer() =
                     let! _ =
                         container.CreateItemAsync(
                             document,
-                            PartitionKeyBuilder()
-                                .Add(partitionKey)
-                                .Add(document.PartitionKey2)
-                                .Add(document.PartitionKey3)
-                                .Build()
+                            PartitionKeyBuilder().Add(partitionKey).Add(document.PartitionKey2).Add(document.PartitionKey3).Build()
                         )
 
                     return referenceId
@@ -437,8 +410,7 @@ type ReferenceServer() =
             // Every Reference on the Branch, oldest first by recorded time: the Branch's own Reference first, then the seeds.
             let allOldestFirst =
                 Array.append
-                    (existing
-                     |> Array.map (fun reference -> reference.ReferenceId))
+                    (existing |> Array.map (fun reference -> reference.ReferenceId))
                     [|
                         olderSecond
                         wholeSecond
@@ -471,8 +443,7 @@ type ReferenceServer() =
             // then each bounded request and what it returned, in order.
             let named =
                 Array.append
-                    (existing
-                     |> Array.map (fun reference -> "branchRebase", reference.ReferenceId))
+                    (existing |> Array.map (fun reference -> "branchRebase", reference.ReferenceId))
                     [|
                         "olderSecond(B-0.5s)", olderSecond
                         "wholeSecond(B)", wholeSecond
@@ -501,7 +472,7 @@ type ReferenceServer() =
             receipt "/branch/getSaves" 4 saves4
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     // The whole Branch, with the Branch's own Reference in its place, so no limit below can depend on timing.
                     Assert.That(all, Is.EqualTo(allOldestFirst), "getReferences MaxCount 100")
 
@@ -509,58 +480,16 @@ type ReferenceServer() =
                     Assert.That(references1, Is.EqualTo([| newestLater |]), "getReferences MaxCount 1")
                     Assert.That(references2, Is.EqualTo([| newestWhole; newestLater |]), "getReferences MaxCount 2")
 
-                    Assert.That(
-                        references3,
-                        Is.EqualTo(
-                            [|
-                                checkpoint
-                                newestWhole
-                                newestLater
-                            |]
-                        ),
-                        "getReferences MaxCount 3"
-                    )
+                    Assert.That(references3, Is.EqualTo([| checkpoint; newestWhole; newestLater |]), "getReferences MaxCount 3")
 
-                    Assert.That(
-                        references4,
-                        Is.EqualTo(
-                            [|
-                                sevenDigits
-                                checkpoint
-                                newestWhole
-                                newestLater
-                            |]
-                        ),
-                        "getReferences MaxCount 4"
-                    )
+                    Assert.That(references4, Is.EqualTo([| sevenDigits; checkpoint; newestWhole; newestLater |]), "getReferences MaxCount 4")
 
                     Assert.That(saves1, Is.EqualTo([| newestLater |]), "getSaves MaxCount 1")
                     Assert.That(saves2, Is.EqualTo([| newestWhole; newestLater |]), "getSaves MaxCount 2")
 
-                    Assert.That(
-                        saves3,
-                        Is.EqualTo(
-                            [|
-                                sevenDigits
-                                newestWhole
-                                newestLater
-                            |]
-                        ),
-                        "getSaves MaxCount 3"
-                    )
+                    Assert.That(saves3, Is.EqualTo([| sevenDigits; newestWhole; newestLater |]), "getSaves MaxCount 3")
 
-                    Assert.That(
-                        saves4,
-                        Is.EqualTo(
-                            [|
-                                sixDigits
-                                sevenDigits
-                                newestWhole
-                                newestLater
-                            |]
-                        ),
-                        "getSaves MaxCount 4"
-                    ))
+                    Assert.That(saves4, Is.EqualTo([| sixDigits; sevenDigits; newestWhole; newestLater |]), "getSaves MaxCount 4"))
             )
         }
 
@@ -582,14 +511,11 @@ module ReferenceCliTestHelpers =
             startInfo.RedirectStandardError <- true
             startInfo.UseShellExecute <- false
 
-            startInfo.Environment[
-                Constants.EnvironmentVariables.GraceToken
-            ] <- token
+            startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <- token
 
-            startInfo.Environment[
-                Constants.EnvironmentVariables.GraceServerUri
-            ] <- graceServerBaseAddress
+            startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
 
+            Grace.CLI.Tests.TestUserDirectory.addTo startInfo
             startInfo.ArgumentList.Add(cliAssembly)
 
             for argument in arguments do
@@ -597,7 +523,8 @@ module ReferenceCliTestHelpers =
 
             use cliProcess = new Process(StartInfo = startInfo)
 
-            if not (cliProcess.Start()) then invalidOp "Grace CLI process did not start."
+            if not (cliProcess.Start()) then
+                invalidOp "Grace CLI process did not start."
 
             let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
             let standardError = cliProcess.StandardError.ReadToEndAsync()
@@ -605,8 +532,7 @@ module ReferenceCliTestHelpers =
 
             try
                 do! cliProcess.WaitForExitAsync(timeout.Token)
-            with
-            | :? OperationCanceledException ->
+            with :? OperationCanceledException ->
                 cliProcess.Kill(entireProcessTree = true)
                 invalidOp $"Grace CLI timed out: grace {String.Join(' ', arguments)}"
 
@@ -669,7 +595,7 @@ module ReferenceCliTestHelpers =
         }
 
     /// Creates a personal access token for the CLI processes of one test.
-    let createTokenAsync () =
+    let createTokenRecordAsync () =
         task {
             let tokenParameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
             tokenParameters.TokenName <- $"reference-cli-{Guid.NewGuid():N}"
@@ -678,10 +604,29 @@ module ReferenceCliTestHelpers =
             Assert.That(tokenResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /authenticate/token/create")
             let! tokenBody = tokenResponse.Content.ReadAsStringAsync()
 
-            return
-                (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> tokenBody)
-                    .ReturnValue
-                    .Token
+            return (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> tokenBody).ReturnValue
+        }
+
+    /// Preserves the token-only result for existing callers.
+    let createTokenAsync () =
+        task {
+            let! created = createTokenRecordAsync ()
+            return created.Token
+        }
+
+    /// Revokes only the token created by this case, including when a CLI assertion fails.
+    let revokeOnDispose (created: PersonalAccessToken.PersonalAccessTokenCreated) =
+        { new IAsyncDisposable with
+            member _.DisposeAsync() =
+                ValueTask(
+                    task {
+                        let parameters = Parameters.Auth.RevokePersonalAccessTokenParameters()
+                        parameters.TokenId <- created.Summary.TokenId
+                        parameters.CorrelationId <- generateCorrelationId ()
+                        use! response = Client.PostAsync("/authenticate/token/revoke", createJsonContent parameters)
+                        response.EnsureSuccessStatusCode() |> ignore
+                    }
+                )
         }
 
     /// Saves an empty root directory on the branch, so `grace connect` has a Reference to start a working copy from.
@@ -725,12 +670,7 @@ module ReferenceCliTestHelpers =
         }
 
     /// Creates a uniquely named temporary folder for one working copy.
-    let createWorkingCopy () =
-        Directory
-            .CreateDirectory(
-                Path.Combine(Path.GetTempPath(), $"grace-reference-cli-{Guid.NewGuid():N}")
-            )
-            .FullName
+    let createWorkingCopy () = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"grace-reference-cli-{Guid.NewGuid():N}")).FullName
 
     /// Deletes a working copy, leaving it only if something still holds a file in it.
     let deleteWorkingCopy (path: string) =
@@ -742,6 +682,102 @@ module ReferenceCliTestHelpers =
 
 /// Covers saves and bounded Reference lists through the public Grace CLI, run as a separate process.
 type ReferenceCliServer() =
+
+    /// Reads the parent Promotion and the child's Rebase back from the server after each CLI process exits.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Json")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    member _.CliPromotePersistsParentPromotionAndChildRebase(format: string) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = ReferenceServerTestHelpers.createBranchAsync repositoryId main
+            let! _ = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId parent
+            let! seeded = BranchServerTestHelpers.getBranchAsync repositoryId $"{parent.BranchId}"
+            let! receiving = BranchServerTestHelpers.assignLatestSaveAsync repositoryId seeded
+            let! child, seed = ReferenceServerTestHelpers.createBranchWithRebaseReferenceIdAsync repositoryId receiving
+            Assert.That(child.BasedOn.ReferenceId, Is.EqualTo(receiving.LatestPromotion.ReferenceId))
+
+            let! created = ReferenceCliTestHelpers.createTokenRecordAsync ()
+            use _cleanup = ReferenceCliTestHelpers.revokeOnDispose created
+            let token = created.Token
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                do! ReferenceCliTestHelpers.connectAsync token copy repositoryId child seed
+                let run = ReferenceCliTestHelpers.requireGraceAsync token copy
+                let promotionId = Guid.NewGuid()
+                File.WriteAllText(Path.Combine(copy, "promote.txt"), $"{format} {promotionId}")
+                let! _ = run "commit" [| "branch"; "commit"; "--message"; "Prepare Promote"; "--output"; "Json" |]
+                let! source = BranchServerTestHelpers.getBranchAsync repositoryId $"{child.BranchId}"
+                let root = source.LatestCommit.DirectoryId
+                Assert.That(root, Is.Not.EqualTo(DirectoryVersionId.Empty))
+                Assert.That(root, Is.Not.EqualTo(receiving.LatestPromotion.DirectoryId))
+
+                let! result =
+                    run
+                        $"promote {format}"
+                        [|
+                            "branch"
+                            "promote"
+                            "-m"
+                            "text"
+                            "--reference-id"
+                            $"{promotionId}"
+                            "--output"
+                            format
+                        |]
+
+                let output = result.StandardOutput
+
+                match format with
+                | "Json" ->
+                    use document = JsonDocument.Parse(output)
+                    let json = document.RootElement
+                    Assert.That(json.GetProperty("ReturnValue").GetString(), Is.EqualTo("Branch command succeeded."))
+
+                    let returned =
+                        json.GetProperty("Properties").EnumerateArray()
+                        |> Seq.filter (fun property -> property.GetProperty("Key").GetString() = "ReferenceId")
+                        |> Seq.exactlyOne
+
+                    Assert.That(returned.GetProperty("Value").GetGuid(), Is.EqualTo(promotionId))
+                | "Minimal"
+                | "Silent" -> Assert.That(output, Is.Empty)
+                | "Normal" ->
+                    Assert.That(output, Does.Contain("Exit code: 0."))
+                    Assert.That(output, Does.Not.Contain("Finished:"))
+                    Assert.That(output, Does.Not.Contain("Properties:"))
+                | "Verbose" ->
+                    Assert.That(output, Does.Contain("Exit code: 0. Finished:"))
+                    Assert.That(output, Does.Contain("EventTime:"))
+                    Assert.That(output, Does.Contain("CorrelationId:"))
+                    Assert.That(output, Does.Contain("Properties:"))
+                    Assert.That(output, Does.Contain($"\"ReferenceId\": \"{promotionId}\""))
+                | _ -> Assert.Fail($"Unexpected output mode {format}.")
+
+                let! updatedParent = BranchServerTestHelpers.getBranchAsync repositoryId $"{parent.BranchId}"
+                let! promotion = BranchServerTestHelpers.getReferenceAsync repositoryId parent.BranchId promotionId
+                Assert.That(updatedParent.LatestPromotion.ReferenceId, Is.EqualTo(promotionId))
+                Assert.That(promotion.ReferenceId, Is.EqualTo(promotionId))
+                Assert.That(promotion.BranchId, Is.EqualTo(parent.BranchId))
+                Assert.That(promotion.ReferenceType, Is.EqualTo(ReferenceType.Promotion))
+                Assert.That(promotion.DirectoryId, Is.EqualTo(root))
+
+                let rebaseId = Grace.CLI.Command.Branch.buildPromotionRebaseReferenceId promotionId
+                let! updatedChild = BranchServerTestHelpers.getBranchAsync repositoryId $"{child.BranchId}"
+                let! rebase = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId rebaseId
+                Assert.That(updatedChild.BasedOn.ReferenceId, Is.EqualTo(promotionId))
+                Assert.That(rebase.ReferenceId, Is.EqualTo(rebaseId))
+                Assert.That(rebase.BranchId, Is.EqualTo(child.BranchId))
+                Assert.That(rebase.ReferenceType, Is.EqualTo(ReferenceType.Rebase))
+                Assert.That(rebase.DirectoryId, Is.EqualTo(root))
+                Assert.That(rebase.Links |> Seq.contains (ReferenceLinkType.BasedOn promotionId), Is.True)
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
+        }
 
     /// Verifies `grace branch get-references` and `grace branch get-saves` with --max-count return the newest References,
     /// oldest first, for References created in sequence by real `grace branch save` and `grace branch checkpoint` commands.
@@ -788,14 +824,7 @@ type ReferenceCliServer() =
                 let! save4 = create "save" 4
                 let! checkpoint = create "checkpoint" 5
 
-                let created =
-                    [|
-                        save1
-                        save2
-                        save3
-                        save4
-                        checkpoint
-                    |]
+                let created = [| save1; save2; save3; save4; checkpoint |]
 
                 let! visible = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId branch.BranchId created
 
@@ -804,17 +833,7 @@ type ReferenceCliServer() =
                     task {
                         let label = $"{subcommand} --max-count {maxCount}"
 
-                        let! result =
-                            run
-                                label
-                                [|
-                                    "branch"
-                                    subcommand
-                                    "--max-count"
-                                    $"{maxCount}"
-                                    "--output"
-                                    "Json"
-                                |]
+                        let! result = run label [| "branch"; subcommand; "--max-count"; $"{maxCount}"; "--output"; "Json" |]
 
                         let listedBranchId, referenceIds = ReferenceCliTestHelpers.parseReferenceList result.StandardOutput
                         Assert.That(listedBranchId, Is.EqualTo(branch.BranchId), $"[{label}] listed another branch")
@@ -845,13 +864,9 @@ type ReferenceCliServer() =
                     TestContext.Out.WriteLine($"[case] {verdict} {name}: expected [{expectedIds}] actual [{actualIds}]")
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         // Every CLI-created Reference is visible on the branch, in creation order.
-                        Assert.That(
-                            visible
-                            |> Array.filter (fun referenceId -> Array.contains referenceId created),
-                            Is.EqualTo(created)
-                        )
+                        Assert.That(visible |> Array.filter (fun referenceId -> Array.contains referenceId created), Is.EqualTo(created))
 
                         // The limit applies after choosing the newest; each command still returns its References oldest first.
                         for name, expected, actual in cases do
@@ -889,8 +904,7 @@ type ReferenceCliServer() =
                         let relativePath = Path.Combine($"{kind}-{outputMode}", "file.txt")
                         let content = $"Issue 1639 {label}"
 
-                        Directory.CreateDirectory(Path.Combine(copy, $"{kind}-{outputMode}"))
-                        |> ignore
+                        Directory.CreateDirectory(Path.Combine(copy, $"{kind}-{outputMode}")) |> ignore
 
                         File.WriteAllText(Path.Combine(copy, relativePath), content)
                         saved[relativePath] <- content
@@ -914,48 +928,62 @@ type ReferenceCliServer() =
                             // Parsing the whole of stdout fails if anything but the JSON document was printed.
                             use document = JsonDocument.Parse(result.StandardOutput)
 
-                            Assert.That(
-                                document
-                                    .RootElement
-                                    .GetProperty(
-                                        "ReturnValue"
-                                    )
-                                    .ValueKind,
-                                Is.EqualTo(JsonValueKind.String),
-                                label
-                            )
+                            Assert.That(document.RootElement.GetProperty("ReturnValue").ValueKind, Is.EqualTo(JsonValueKind.String), label)
                         else
                             Assert.That(result.StandardOutput.Trim(), Is.Empty, label)
 
-                        let! scan =
-                            run
-                                $"scan after {label}"
-                                [|
-                                    "maintenance"
-                                    "scan"
-                                    "--output"
-                                    "Json"
-                                |]
+                        let! scan = run $"scan after {label}" [| "maintenance"; "scan"; "--output"; "Json" |]
 
                         use scanned = JsonDocument.Parse(scan.StandardOutput)
 
                         Assert.That(
-                            scanned
-                                .RootElement
-                                .GetProperty("ReturnValue")
-                                .GetProperty("Differences")
-                                .GetArrayLength(),
+                            scanned.RootElement.GetProperty("ReturnValue").GetProperty("Differences").GetArrayLength(),
                             Is.Zero,
                             $"{label} left changes that the next save would send again."
                         )
 
                 do! ReferenceCliTestHelpers.connectAsync token received repositoryId branch lastReferenceId
 
-                for KeyValue (relativePath, content) in saved do
+                for KeyValue(relativePath, content) in saved do
                     Assert.That(File.ReadAllText(Path.Combine(received, relativePath)), Is.EqualTo(content), relativePath)
 
                 TestContext.Out.WriteLine($"[case] PASS a second working copy received all {saved.Count} files saved in quiet output modes")
             finally
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
                 ReferenceCliTestHelpers.deleteWorkingCopy received
+        }
+
+    /// Issue #1747: the text of a commit is stored as typed, even when it starts with `--` or follows a colon.
+    [<Test>]
+    member _.CliCommitStoresTheMessageAsTyped() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
+            let! seededReferenceId = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId branch
+            let! token = ReferenceCliTestHelpers.createTokenAsync ()
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                do! ReferenceCliTestHelpers.connectAsync token copy repositoryId branch seededReferenceId
+
+                for message, arguments in
+                    [
+                        "--Force now works on Windows", [| "-m"; "--Force now works on Windows" |]
+                        "Fix Login", [| "--message:Fix Login" |]
+                        "Fix=Login", [| "--message:Fix=Login" |]
+                        // Windows also accepts the option name in any case.
+                        if OperatingSystem.IsWindows() then
+                            "Hello", [| "--Message=Hello" |]
+                    ] do
+                    let referenceId = Guid.NewGuid()
+                    File.WriteAllText(Path.Combine(copy, "file.txt"), message)
+
+                    let! _ = ReferenceCliTestHelpers.requireGraceAsync token copy message [| "commit"; yield! arguments; "--reference-id"; $"{referenceId}" |]
+
+                    let! stored = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId referenceId
+                    TestContext.Out.WriteLine($"[case] typed '{message}', stored '{stored.ReferenceText}'")
+                    Assert.That($"{stored.ReferenceText}", Is.EqualTo(message))
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
         }
