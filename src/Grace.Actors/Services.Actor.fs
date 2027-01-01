@@ -4197,6 +4197,7 @@ module Services =
                             requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
                         )
                     with ex when not cancellationToken.IsCancellationRequested ->
+                        log.LogError(ex, "Could not open the DirectoryVersion hash query. CorrelationId: {CorrelationId}.", correlationId)
                         raise (QueryUnavailableException ex)
 
                 let visitPage (page: FeedResponse<DirectoryVersionEventValue>) =
@@ -4220,6 +4221,7 @@ module Services =
                             let! page = readCosmosPageAsync iterator token
                             return page
                         with ex when not cancellationToken.IsCancellationRequested ->
+                            log.LogError(ex, "Could not read a DirectoryVersion hash query page. CorrelationId: {CorrelationId}.", correlationId)
                             return raise (QueryUnavailableException ex)
                     }
 
@@ -4783,6 +4785,7 @@ module Services =
             try
                 return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
             with ex ->
+                log.LogError(ex, "Could not resolve matching roots through live References. CorrelationId: {CorrelationId}.", correlationId)
                 return raise (QueryUnavailableException ex)
         }
 
