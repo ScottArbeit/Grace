@@ -48,6 +48,17 @@ function Start-Grandchildren {
         Start-Sleep -Milliseconds 100
     }
 
+    # Both started markers are visible. Leave the other modes and the existing output alone.
+    if ($Mode -eq 'spawn' -and $StateDirectory -cmatch '\\(grace-run-bounded-[0-9a-f]{32})\\spawn-state\z') {
+        $ready = [Diagnostics.Stopwatch]::GetTimestamp()
+        try {
+            $map = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Local\$($Matches[1])", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Write)
+            try {
+                $view = $map.CreateViewAccessor(0, 8, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Write)
+                try { $view.Write(0, $ready) } finally { $view.Dispose() }
+            } finally { $map.Dispose() }
+        } catch { } # Leave a missing sample rather than failing the child.
+    }
     Write-FakeOut "Spawned 2 grandchildren."
 }
 

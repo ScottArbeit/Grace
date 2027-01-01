@@ -411,6 +411,8 @@ function Complete-Owned($Run, [string]$Prefix, [int]$WaitSeconds = 120, [string]
         try {
             $finished = $Run.Process.WaitForExit($WaitSeconds * 1000)
             $seconds = $Run.Watch.Elapsed.TotalSeconds
+            # Align the cross-process ticks to the existing watch only after its verdict time has been sampled.
+            if ($Prefix -eq 'SPAWN') { $script:spawnOrigin = [Diagnostics.Stopwatch]::GetTimestamp() - $Run.Watch.ElapsedTicks }
             if ($finished) { $exitCode = $Run.Process.ExitCode }
             $streamsClosed = $finished -and $Run.Stdout.Wait(30000) -and $Run.Stderr.Wait(30000)
             $shimStarted = Test-Path -LiteralPath $Run.StartedFile
@@ -781,11 +783,37 @@ param([switch]$Isolated, [switch]$Validation)
         }
 
         Invoke-Case 'grandchildren that outlive a successful child' {
-            $result = Invoke-Bounded -Case 'spawn' -Prefix 'SPAWN' -ChildArguments @('-Mode', 'spawn') -WrapperOptions @('-GraceSeconds', '2')
-            Use-Evidence $result
-            Assert-ChildExit $result 'SPAWN' 0
-            Assert-AllContained 'SPAWN.teardown' $result.Stdout @('Teardown: stopped 2 owned process(es); 0 remain.')
-            Assert-That 'SPAWN.quick' ($result.Seconds -lt 40) "took $([int]$result.Seconds)s"
+            # Five Int64 slots, in transition order. The existing elapsed seconds supply the sixth observation.
+            $map = $null
+            try {
+                $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew("Local\$([IO.Path]::GetFileName($script:workRoot))", 40)
+            } catch { } # Diagnostics are optional. Always run the case.
+            try {
+                $result = Invoke-Bounded -Case 'spawn' -Prefix 'SPAWN' -ChildArguments @('-Mode', 'spawn') -WrapperOptions @('-GraceSeconds', '2')
+                Use-Evidence $result
+                Assert-ChildExit $result 'SPAWN' 0
+                Assert-AllContained 'SPAWN.teardown' $result.Stdout @('Teardown: stopped 2 owned process(es); 0 remain.')
+                Assert-That 'SPAWN.quick' ($result.Seconds -lt 40) "took $([int]$result.Seconds)s"
+                if ($script:assertions['SPAWN.quick'] -eq 'fail') {
+                    $script:measurements['SPAWN.shimExitMs'] = [math]::Round($result.Seconds * 1000, 3)
+                    if ($map) {
+                        try {
+                            $view = $map.CreateViewAccessor(0, 40, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+                            try {
+                                $offset = 0
+                                foreach ($phase in 'grandchildrenReady', 'childExit', 'initialDrainEnd', 'teardownEnd', 'finalDrainEnd') {
+                                    $tick = $view.ReadInt64($offset)
+                                    if ($tick -gt 0) {
+                                        $ms = [Diagnostics.Stopwatch]::GetElapsedTime($script:spawnOrigin, $tick).TotalMilliseconds
+                                        $script:measurements["SPAWN.${phase}Ms"] = [math]::Round($ms, 3)
+                                    }
+                                    $offset += 8
+                                }
+                            } finally { $view.Dispose() }
+                        } catch { } # Missing samples must not replace the original failure.
+                    }
+                }
+            } finally { if ($map) { $map.Dispose() } }
         }
 
         Invoke-Case 'a hang that reaches the time limit' {
