@@ -54,7 +54,6 @@
         <Compile Include="WorkItemNumber.Actor.fs" />
         <Compile Include="WorkItemNumberCounter.Actor.fs" />
         <Compile Include="WorkItem.Actor.fs" />
-        <Compile Include="Policy.Actor.fs" />
         <Compile Include="Review.Actor.fs" />
         <Compile Include="ValidationSet.Actor.fs" />
         <Compile Include="ValidationResult.Actor.fs" />

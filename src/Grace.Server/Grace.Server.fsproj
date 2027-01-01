@@ -92,7 +92,6 @@
                 <Compile Include="WorkItem.Attachments.Server.fs" />
                 <Compile Include="TextContent.Server.fs" />
                 <Compile Include="WorkItem.Server.fs" />
-                <Compile Include="Policy.Server.fs" />
                 <Compile Include="ReviewModels.Server.fs" />
                 <Compile Include="Review.Server.fs" />
                 <Compile Include="Queue.Server.fs" />
@@ -115,7 +114,6 @@
 		<Compile Include="Auth.Server.fs" />
                 <Compile Include="Reminder.Server.fs" />
                 <Compile Include="ReminderService.Server.fs" />
-                <Compile Include="DerivedComputation.Server.fs" />
                 <Compile Include="Notification.Server.fs" />
 		<Compile Include="Library.Server.fs" />
 		<Compile Include="StorageUsage.Server.fs" />
