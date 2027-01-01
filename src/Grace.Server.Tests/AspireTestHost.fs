@@ -184,9 +184,7 @@ module AspireTestHost =
     /// restarts the server with it off or unset (Issue #1248).
     let mutable private contributorOwnedWorkEnabledAtStart = Some true
 
-    /// The pub-sub provider, Diff container name and APPDATA directory Grace.Server gets at its next start. None leaves one
-    /// out. Hosted runs name no Diff container, so they use Grace.Server's default (Issue #1772). A name in a developer's
-    /// own user secrets still applies unless APPDATA points elsewhere.
+    /// Missing provider and container settings stay unset. Without a synthetic secrets file, use the run's empty APPDATA.
     let private usualStartupSettings: string option * string option * string option = Some "AzureServiceBus", None, None
     let mutable private startupSettings = usualStartupSettings
 
@@ -2100,7 +2098,20 @@ module AspireTestHost =
 
             // Never sweep other runs at startup. The coordinator expires finished results separately.
             logProgress "building Aspire AppHost."
-            let! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+            // AppHost reads its own user secrets inside the test process before it returns the builder.
+            let emptyAppData = Directory.CreateDirectory(Path.Combine(Program.GetIsolatedRunTempDirectory(runId), "appdata")).FullName
+
+            let! builder =
+                task {
+                    let previous = Environment.GetEnvironmentVariable("APPDATA")
+
+                    try
+                        Environment.SetEnvironmentVariable("APPDATA", emptyAppData)
+                        return! DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+                    finally
+                        Environment.SetEnvironmentVariable("APPDATA", previous)
+                }
+
             let descriptionClearPreAppendTestGatePort, _ = startDescriptionClearPreAppendTestGate 0
 
             let graceServerResource: IResourceWithEnvironment =
@@ -2132,7 +2143,7 @@ module AspireTestHost =
                         [
                             Constants.EnvironmentVariables.GracePubSubSystem, pubSubProvider
                             Constants.EnvironmentVariables.DiffContainerName, diffContainerName
-                            "APPDATA", appData
+                            "APPDATA", Some(defaultArg appData emptyAppData)
                         ] do
                         match value with
                         | Some value -> context.EnvironmentVariables[name] <- value
@@ -2767,7 +2778,7 @@ module AspireTestHost =
             do! restartGraceServerAsync state restartContext
         }
 
-    /// Restarts Grace.Server with this pub-sub provider, Diff container name and APPDATA directory. None leaves one out.
+    /// Restarts Grace.Server with this pub-sub provider, Diff container name and APPDATA directory. Omit APPDATA to use the run's empty directory.
     let restartGraceServerWithStartupSettingsAsync (state: TestHostState) pubSubProvider diffContainerName appData (restartContext: string) =
         task {
             startupSettings <- (pubSubProvider, diffContainerName, appData)
