@@ -356,46 +356,50 @@ type NotificationServerTests() =
                 return Some ex.Message
         }
 
-    /// Creates fake hub caller clients that record the group each hub publisher sends to.
-    let groupRecordingCallerClients (observedGroups: ResizeArray<string>) =
+    /// Records the group and callback selected by each server publisher.
+    let recordingPublisherContext (observedGroups: ResizeArray<string>) (calls: ResizeArray<string * Guid * Guid>) =
+        let record name id referenceId =
+            calls.Add(name, id, referenceId)
+            Task.CompletedTask
+
         let client =
             { new IGraceClientConnection with
                 member _.RegisterRepository _ = Task.CompletedTask
                 member _.RegisterParentBranch _ _ = Task.CompletedTask
                 member _.RegisterCurrentBranch _ _ = Task.CompletedTask
                 member _.RegisterLibraryContent _ = Task.CompletedTask
-                member _.NotifyRepository(_, _) = Task.CompletedTask
+                member _.NotifyRepository(id, referenceId) = record "Repository" id referenceId
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
                 member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
                 member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
-                member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
-                member _.NotifyOnCheckpoint(_, _, _, _) = Task.CompletedTask
-                member _.NotifyOnSave(_, _, _, _) = Task.CompletedTask
-                member _.NotifyAutomationEvent _ = Task.CompletedTask
+                member _.NotifyOnCommit(_, _, id, referenceId) = record "Commit" id referenceId
+                member _.NotifyOnCheckpoint(_, _, id, referenceId) = record "Checkpoint" id referenceId
+                member _.NotifyOnSave(_, _, id, referenceId) = record "Save" id referenceId
+                member _.NotifyAutomationEvent envelope = record "Automation" envelope.RepositoryId Guid.Empty
                 member _.ServerToClientMessage _ = Task.CompletedTask
             }
 
-        { new IHubCallerClients<IGraceClientConnection> with
-            member _.All = client
-            member _.AllExcept _ = client
-            member _.Caller = client
-            member _.Client _ = client
-            member _.Clients _ = client
+        let clients =
+            { new IHubClients<IGraceClientConnection> with
+                member _.All = client
+                member _.AllExcept _ = client
+                member _.Client _ = client
+                member _.Clients _ = client
 
-            member _.Group groupName =
-                observedGroups.Add groupName
-                client
+                member _.Group groupName =
+                    observedGroups.Add groupName
+                    client
 
-            member _.GroupExcept(groupName, _) =
-                observedGroups.Add groupName
-                client
+                member _.GroupExcept(_, _) = client
+                member _.Groups _ = client
+                member _.User _ = client
+                member _.Users _ = client
+            }
 
-            member _.Groups _ = client
-            member _.Others = client
-            member _.OthersInGroup _ = client
-            member _.User _ = client
-            member _.Users _ = client
+        { new IHubContext<NotificationHub, IGraceClientConnection> with
+            member _.Clients = clients
+            member _.Groups = Unchecked.defaultof<IGroupManager>
         }
 
     /// Finds SignalR group calls in F# source whose group name is written inline instead of coming from a group-key helper.
@@ -1280,15 +1284,33 @@ type NotificationServerTests() =
                 Assert.That(payload.CorrelationId, Is.EqualTo("corr-current")))
         )
 
-    /// Verifies that clients cannot forge current-branch Reference broadcasts through a public hub method.
+    /// Only the five registration methods are part of the client-to-server SignalR contract.
     [<Test>]
-    member _.NotificationHubDoesNotExposeCurrentBranchBroadcastAsClientInvokableMethod() =
-        let hubMethodNames =
-            typeof<NotificationHub>.GetMethods()
-            |> Array.map (fun methodInfo -> methodInfo.Name)
-            |> Set.ofArray
+    member _.NotificationHubExposesOnlyRegistrationMethods() =
+        let methods =
+            typeof<NotificationHub>.GetMethods(Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.Public)
+            |> Array.filter (fun methodInfo ->
+                let declaringType = methodInfo.GetBaseDefinition().DeclaringType
 
-        Assert.That(hubMethodNames, Does.Not.Contain("NotifyCurrentBranchReference"))
+                not methodInfo.IsSpecialName
+                && not (declaringType.IsAssignableFrom(typeof<Hub<IGraceClientConnection>>)))
+            |> Array.map (fun methodInfo ->
+                match Attribute.GetCustomAttribute(methodInfo, typeof<HubMethodNameAttribute>) with
+                | :? HubMethodNameAttribute as alias -> alias.Name
+                | _ -> methodInfo.Name)
+
+        Assert.That(
+            methods,
+            Is.EquivalentTo(
+                [
+                    "RegisterRepository"
+                    "RegisterLibraryContent"
+                    "RegisterParentBranch"
+                    "RegisterCurrentBranch"
+                    "RegisterCurrentBranchSource"
+                ]
+            )
+        )
 
     /// Only current subscribers who can still read C receive its identity. No parent identity is sent.
     [<Test>]
@@ -2216,7 +2238,7 @@ type NotificationServerTests() =
         let parentLookupIndex =
             commitBranch.IndexOf("let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId", StringComparison.Ordinal)
 
-        let parentNotificationIndex = commitBranch.IndexOf(".NotifyOnCommit(", StringComparison.Ordinal)
+        let parentNotificationIndex = commitBranch.IndexOf("notifyOnCommit ", StringComparison.Ordinal)
 
         Assert.Multiple(
             Action(fun () ->
@@ -2242,7 +2264,7 @@ type NotificationServerTests() =
         Assert.That(saveStart, Is.GreaterThan(checkpointStart), "Checkpoint branch must be bounded by the Save branch.")
 
         let checkpointBranch = notificationSource.Substring(checkpointStart, saveStart - checkpointStart)
-        let parentNotificationIndex = checkpointBranch.IndexOf(".NotifyOnCheckpoint(", StringComparison.Ordinal)
+        let parentNotificationIndex = checkpointBranch.IndexOf("notifyOnCheckpoint ", StringComparison.Ordinal)
         let checkpointDiffIndex = checkpointBranch.IndexOf("let! checkpoints = getCheckpoints repositoryId branchId 2 correlationId", StringComparison.Ordinal)
         let commitDiffIndex = checkpointBranch.IndexOf("match! getLatestCommit repositoryId branchId", StringComparison.Ordinal)
         let currentBranchNotificationIndex = checkpointBranch.IndexOf("do! emitCurrentBranchReference branchDto", StringComparison.Ordinal)
@@ -2323,7 +2345,7 @@ type NotificationServerTests() =
         Assert.That(tagStart, Is.GreaterThan(saveStart), "Save branch must be bounded by non-materialized reference handling.")
 
         let saveBranch = notificationSource.Substring(saveStart, tagStart - saveStart)
-        let parentNotificationIndex = saveBranch.IndexOf(".NotifyOnSave(", StringComparison.Ordinal)
+        let parentNotificationIndex = saveBranch.IndexOf("notifyOnSave ", StringComparison.Ordinal)
         let saveDiffIndex = saveBranch.IndexOf("let! latestTwoSaves = getSaves branchDto.RepositoryId branchId 2 correlationId", StringComparison.Ordinal)
         let preparationIndex = saveBranch.IndexOf("prepareSaveDiff", StringComparison.Ordinal)
         let currentBranchNotificationIndex = saveBranch.IndexOf("do! emitCurrentBranchReference branchDto", StringComparison.Ordinal)
@@ -2723,14 +2745,17 @@ type NotificationServerTests() =
             )
         }
 
-    /// #1244: every hub publisher sends to the kind-named group its registration joins.
+    /// #1244: server callbacks use the registered group and identify the immediate parent, even with three generations.
     [<Test>]
-    member _.HubPublishersSendToKindNamedGroups() =
+    member _.ServerPublishersSendToKindNamedGroups() =
         task {
             let sharedId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e07")
             let observedGroups = ResizeArray<string>()
-            use hub = new NotificationHub()
-            hub.Clients <- groupRecordingCallerClients observedGroups
+            let calls = ResizeArray<string * Guid * Guid>()
+            let hub = recordingPublisherContext observedGroups calls
+            let referenceId = Guid.NewGuid()
+            let child = { Grace.Types.Branch.BranchDto.Default with BranchName = BranchName "child"; ParentBranchId = sharedId }
+            let parent = { Grace.Types.Branch.BranchDto.Default with BranchName = BranchName "parent"; BranchId = sharedId; ParentBranchId = Guid.NewGuid() }
 
             let envelope =
                 AutomationEventEnvelope.Create
@@ -2743,11 +2768,24 @@ type NotificationServerTests() =
                     "actor"
                     "{}"
 
-            do! hub.NotifyRepository(sharedId, Guid.NewGuid())
-            do! hub.NotifyOnSave(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
-            do! hub.NotifyOnCheckpoint(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
-            do! hub.NotifyOnCommit(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
-            do! hub.NotifyAutomationEvent envelope
+            do! Subscriber.notifyRepository hub sharedId referenceId
+            do! Subscriber.notifyOnSave hub child parent referenceId
+            do! Subscriber.notifyOnCheckpoint hub child parent referenceId
+            do! Subscriber.notifyOnCommit hub child parent referenceId
+            do! Subscriber.emitAutomationEvent hub envelope
+
+            Assert.That(
+                calls,
+                Is.EqualTo(
+                    [
+                        "Repository", sharedId, referenceId
+                        "Save", sharedId, referenceId
+                        "Checkpoint", sharedId, referenceId
+                        "Commit", sharedId, referenceId
+                        "Automation", sharedId, Guid.Empty
+                    ]
+                )
+            )
 
             let repositoryGroup = $"repository:{sharedId:N}"
             let parentBranchGroup = $"parent-branch:{sharedId:N}"
