@@ -215,15 +215,10 @@ type ReviewRouteIntegrationTests() =
             Assert.That(attestations.Identity.CandidateId, Is.EqualTo(promotionSetId))
             Assert.That(attestations.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
 
-            let attestationNames =
-                attestations.Attestations
-                |> List.map (fun attestation -> attestation.Name)
-                |> List.toArray
-
-            Assert.That(attestationNames.Length, Is.EqualTo(1))
-            Assert.That(attestationNames[0], Is.EqualTo("ReviewCheckpoint"))
-
-            Assert.That(attestations.Attestations[0].Status, Is.EqualTo(ProjectionSourceStates.Authoritative))
+            Assert.That(attestations.Attestations.Length, Is.EqualTo(1))
+            let checkpoint = List.exactlyOne attestations.Attestations
+            Assert.That(checkpoint.Name, Is.EqualTo("ReviewCheckpoint"))
+            Assert.That(checkpoint.Status, Is.EqualTo(ProjectionSourceStates.Authoritative))
 
             let attestationSourceSections =
                 attestations.SourceStates
@@ -246,7 +241,7 @@ type ReviewRouteIntegrationTests() =
                 |> fun item -> item.Values
 
             Assert.That(entry "PromotionSetId", Is.EqualTo([ promotionSetId ]))
-            Assert.That(entry "LatestCheckpoint", Is.EqualTo([ attestations.Attestations[1].Detail ]))
+            Assert.That(entry "LatestCheckpoint", Is.EqualTo([ checkpoint.Detail ]))
 
             let! _ = ReviewIntegrationHelpers.cancelAsync repositoryId promotionSetId
             let! rerun = ReviewIntegrationHelpers.gateRerunAsync repositoryId promotionSetId
