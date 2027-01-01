@@ -1508,10 +1508,17 @@ module Branch =
         GraceError.Create $"{step}: {error.Error}" error.CorrelationId
         |> withMissingDirectoryVersionIdsFrom error
 
+    /// Stops a save if a step gathered errors about single files, and reports them all.
+    let internal stopSaveOnFileErrors (commandType: string) correlationId (fileErrors: ConcurrentQueue<string>) =
+        if not fileErrors.IsEmpty then
+            let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
+            raise (SaveStopped(GraceError.Create $"No {commandType} was created. {details}" correlationId))
+
     /// Converts a failure that ended a save into the GraceError the command renders.
     let internal saveFailureError (ex: exn) correlationId =
         match ex with
         | SaveStopped error -> error
+        | :? IOException -> GraceError.Create ex.Message correlationId
         | ex -> GraceError.Create $"{ExceptionResponse.Create ex}" correlationId
 
     /// Uploads a save's new DirectoryVersions, using `readSavedTree` when local references are incomplete. A previous root the
@@ -1604,9 +1611,7 @@ module Branch =
     /// Save and Watch share the same admission check as commands that create an implicit Save.
     let internal tryAcquireWorkingTreeCapture = Coordination.Lease.tryAcquireCapture
 
-    /// Saves the working directory's changes and creates one Reference from them. Every output mode runs these same steps.
-    /// Normal and Verbose print progress and errors about single files as they happen. The other modes print only their
-    /// result, so there an error about a single file stops the save before it creates a Reference.
+    /// An incomplete scan stops every output mode before upload or Reference creation.
     let internal createReferenceHandlerWith
         (readLibraries: GraceIds -> CorrelationId -> Task<string array>)
         (recoveryFor: GraceIds -> CorrelationId -> MissingDirectoryVersionRecoveryOperations)
@@ -1643,11 +1648,8 @@ module Branch =
                     let fileErrors = ConcurrentQueue<string>()
                     use _fileErrors = if parseResult |> hasOutput then null else collectFileErrors fileErrors
 
-                    /// Stops the save if a step gathered errors about single files.
-                    let stopOnFileErrors () =
-                        if not fileErrors.IsEmpty then
-                            let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
-                            raise (SaveStopped(GraceError.Create $"No {commandType} was created. {details}" (getCorrelationId parseResult)))
+                    /// Stops this save if a step gathered errors about single files.
+                    let stopOnFileErrors () = stopSaveOnFileErrors commandType (getCorrelationId parseResult) fileErrors
 
                     //let sha256Bytes = SHA256.HashData(Encoding.ASCII.GetBytes(rnd.NextInt64().ToString("x8")))
                     //let sha256Hash = Seq.fold (fun (sb: StringBuilder) currentByte ->
@@ -1712,20 +1714,18 @@ module Branch =
                                         t0.Value <- 100.0
 
                                         t1.StartTask() // Scan for differences.
-                                        let! differences = scanForDifferences previousGraceStatus
+                                        let! differences = stopOnFailedRead stopOnFileErrors (fun () -> scanForDifferences previousGraceStatus)
                                         localDifferences <- differences
                                         //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
-                                        stopOnFileErrors ()
-
-                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
-                                        stopOnFileErrors ()
+                                        let! newFileVersions =
+                                            stopOnFailedRead stopOnFileErrors (fun () -> copyUpdatedFilesToObjectCache t1 previousGraceStatus differences)
                                         //logToAnsiConsole Colors.Verbose $"newFileVersions: {serialize newFileVersions}"
                                         t1.Value <- 100.0
 
                                         t2.StartTask() // Create new directory versions.
 
-                                        let! (updatedGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
-                                        stopOnFileErrors ()
+                                        let! (updatedGraceStatus, newDirectoryVersions) =
+                                            stopOnFailedRead stopOnFileErrors (fun () -> getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
 
                                         newGraceStatus <- updatedGraceStatus
 
@@ -5436,6 +5436,7 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error(GraceError.Create ex.Message (parseResult |> getCorrelationId)))
                 | ReferenceSwitchValidationFailure error ->
                     return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
+                | :? IOException as ex -> return renderOutput parseResult (GraceResult.Error(GraceError.Create ex.Message (getCorrelationId parseResult)))
                 | ex ->
                     logToConsole $"{ExceptionResponse.Create ex}"
                     logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
@@ -7030,23 +7031,21 @@ module Branch =
                     let! changes = scanForDifferences status
                     let correlation = getCorrelationId parseResult
 
-                    if not (wasLastScanForDifferencesSuccessful ()) then
-                        return renderOutput parseResult (Error(GraceError.Create "Could not scan the working directory." correlation))
-                    else
-                        let summary =
-                            if changes.Count = 0 then
-                                "No differences"
-                            else
-                                changes
-                                |> Seq.map (fun change -> string change.RelativePath)
-                                |> String.concat Environment.NewLine
+                    let summary =
+                        if changes.Count = 0 then
+                            "No differences"
+                        else
+                            changes
+                            |> Seq.map (fun change -> string change.RelativePath)
+                            |> String.concat Environment.NewLine
 
-                        if parseResult |> hasOutput && not (parseResult |> json) then
-                            Console.WriteLine(summary)
+                    if parseResult |> hasOutput && not (parseResult |> json) then
+                        Console.WriteLine(summary)
 
-                        return renderOutput parseResult (Ok(GraceReturnValue.Create summary correlation))
+                    return renderOutput parseResult (Ok(GraceReturnValue.Create summary correlation))
                 | None -> return! statusHandlerImpl parseResult
             with
+            | :? IOException as ex -> return renderOutput parseResult (Error(GraceError.Create ex.Message (getCorrelationId parseResult)))
             | :? OperationCanceledException -> return 1
             | ex ->
                 logStatusError (ExceptionResponse.Create ex)

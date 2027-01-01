@@ -2165,7 +2165,7 @@ module BranchCommandTests =
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
     /// Publish the clean tree Watch last observed for the Branch and saved configuration in effect now.
-    let private writeSwitchWatchSnapshot (status: GraceStatus) =
+    let internal writeSwitchWatchSnapshot (status: GraceStatus) =
         let current = Current()
 
         let snapshot =

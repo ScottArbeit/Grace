@@ -19598,6 +19598,150 @@ module WatchTests =
             finally
                 Watch.resetWatchJournalClientsForWatchTests ())
 
+    /// A resync can discover an Add before the writer releases it. Use the real DirectoryVersion build on both passes.
+    [<Test>]
+    let ``resync queues a locked Add and saves it after the writer closes`` () =
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "busy.txt")
+            File.WriteAllText(path, "ready after close")
+            activateWatchIgnoreSnapshot ()
+            let previous = graceStatusTracking [||] [||]
+
+            let savedRoot = (Services.getRootDirectoryVersion previous).ToDirectoryVersion
+
+            let effects = List<string>()
+
+            let clients: Watch.WatchSaveClients =
+                {
+                    BuildUpdatedGraceStatus = fun status changes -> Services.getNewGraceStatusAndDirectoryVersions status changes
+                    Recovery =
+                        {
+                            SaveDirectoryVersions =
+                                fun _ ->
+                                    effects.Add("directories")
+                                    Task.FromResult(Ok())
+                            EnsureLocalFileContent = fun _ -> failwith "Unexpected recovery."
+                            UploadFileVersions = fun _ -> failwith "Unexpected recovery upload."
+                            NewDirectoryVersionId = Guid.NewGuid
+                            GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read."
+                        }
+                    ReadSavedTree = fun _ -> Task.FromResult(Ok [| savedRoot |])
+                    CreateSaveReference =
+                        fun _ _ ->
+                            effects.Add("save")
+                            Task.FromResult(Ok(GraceReturnValue.Create "saved" "resync"))
+                    UpdateObjectCache = fun _ -> Task.FromResult(())
+                    ApplyGraceStatusIncremental =
+                        fun status _ _ ->
+                            let file = (Services.getRootDirectoryVersion status).Files |> Seq.exactlyOne
+
+                            effects.Add(string file.RelativePath)
+                            Task.FromResult(())
+                }
+
+            /// Each attempt starts from the persisted empty root.
+            let read () = Task.FromResult(previous)
+
+            /// Record the actual bytes Watch can open on retry.
+            let upload _ filePath =
+                recordUploadedFileVersion filePath
+                effects.Add("upload")
+                Task.FromResult(())
+
+            /// Run one resync pass with the production status update and local substitutes for publication.
+            let pass () =
+                (Watch.processChangedFilesWithClients
+                    read
+                    read
+                    upload
+                    (fun status _ -> Task.FromResult(Some status))
+                    Watch.scanForDifferencesWithWatchIgnoreSnapshotForWatchTests
+                    (Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests (fun () -> true) clients)
+                    (fun _ _ _ -> Task.FromResult(()))
+                    (fun _ _ -> Task.FromResult(())))
+                    .GetAwaiter()
+                    .GetResult()
+
+            Watch.requestGraceWatchExplicitResyncForWatchTests "locked Add"
+
+            do
+                use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                pass ()
+
+            Watch.currentGraceWatchRuntimeModeForWatchTests ()
+            |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal [| path |]
+
+            Assert.That(effects, Is.Empty)
+            pass ()
+
+            Watch.currentGraceWatchRuntimeModeForWatchTests ()
+            |> should equal Services.GraceWatchRuntimeMode.HealthyIncremental
+
+            Assert.That(Watch.pendingWatchWorkSnapshotForTests().FilesToProcess, Is.Empty)
+
+            effects.ToArray()
+            |> should equal [| "upload"; "directories"; "save"; "busy.txt" |])
+
+    /// When several files are locked, Watch queues the first and saves nothing. The next attempt finds the next locked file.
+    [<Test>]
+    let ``a build with two locked files queues one retry each time`` () =
+        withTempRepo (fun root ->
+            let paths = [ "first.txt"; "second.txt" ] |> List.map (fun name -> Path.Combine(root, name))
+
+            for path in paths do
+                File.WriteAllText(path, "still being written")
+
+            let differences =
+                List<FileSystemDifference>(
+                    [
+                        FileSystemDifference.Create Add FileSystemEntryType.File "first.txt"
+                        FileSystemDifference.Create Add FileSystemEntryType.File "second.txt"
+                    ]
+                )
+
+            let previous = graceStatusTracking [||] [||]
+
+            let clients: Watch.WatchSaveClients =
+                {
+                    BuildUpdatedGraceStatus = fun status changes -> Services.getNewGraceStatusAndDirectoryVersions status changes
+                    Recovery =
+                        {
+                            SaveDirectoryVersions = fun _ -> failwith "Uploaded DirectoryVersions."
+                            EnsureLocalFileContent = fun _ -> failwith "Unexpected recovery."
+                            UploadFileVersions = fun _ -> failwith "Unexpected recovery upload."
+                            NewDirectoryVersionId = Guid.NewGuid
+                            GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read."
+                        }
+                    ReadSavedTree = fun _ -> failwith "Read the saved tree."
+                    CreateSaveReference = fun _ _ -> failwith "Created a Save."
+                    UpdateObjectCache = fun _ -> failwith "Updated the object cache."
+                    ApplyGraceStatusIncremental = fun _ _ _ -> failwith "Updated Grace Status."
+                }
+
+            /// Tries the save, and returns the files waiting for a retry.
+            let attempt () =
+                let result =
+                    (Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests (fun () -> true) clients previous differences "locked files")
+                        .GetAwaiter()
+                        .GetResult()
+
+                Assert.That(result.IsNone, Is.True)
+
+                Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+                |> Seq.sort
+                |> Seq.toArray
+
+            use _second = new FileStream(paths[1], FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            do
+                use _first = new FileStream(paths[0], FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                attempt () |> should equal [| paths[0] |]
+
+            attempt () |> should equal (List.toArray paths))
+
     /// Verifies that scan-derived file uploads keep resync retryable instead of suspending Watch.
     [<Test>]
     let ``resync retries after queued file uploads complete`` () =
@@ -19873,6 +20017,46 @@ module WatchTests =
 
             Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
             |> should equal Array.empty<string>)
+
+    /// A listed edit lost before hashing must keep Watch in recovery, even with another readable edit.
+    [<Test>]
+    let ``resync refuses a partial scan when a tracked edit vanishes before hashing`` () =
+        withTempRepo (fun root ->
+            let missing = Path.Combine(root, "vanished.txt")
+            File.WriteAllText(missing, "edited before removal")
+            File.WriteAllText(Path.Combine(root, "other.txt"), "another edit")
+            let previous = graceStatusTracking [| "vanished.txt"; "other.txt" |] [||]
+            activateWatchIgnoreSnapshot ()
+            Watch.requestGraceWatchExplicitResyncForWatchTests "edit vanished during scan"
+            use _listing = Services.afterCopiedScanListingForTests (fun () -> File.Delete missing)
+            let effects = List<string>()
+
+            /// Supply the tracked snapshot to the production resync pass.
+            let read () = Task.FromResult(previous)
+
+            (Watch.processChangedFilesWithClients
+                read
+                read
+                (fun _ _ ->
+                    effects.Add "upload"
+                    Task.FromResult(()))
+                (fun status _ -> Task.FromResult(Some status))
+                Watch.scanForDifferencesWithWatchIgnoreSnapshotForWatchTests
+                (fun _ _ _ ->
+                    effects.Add "publish"
+                    Task.FromResult(None))
+                (fun _ _ _ ->
+                    effects.Add "apply"
+                    Task.FromResult(()))
+                (fun _ _ -> Task.FromResult(())))
+                .GetAwaiter()
+                .GetResult()
+
+            Assert.That(File.Exists missing, Is.False)
+            Assert.That(effects, Is.Empty)
+
+            Watch.currentGraceWatchRuntimeModeForWatchTests ()
+            |> should equal Services.GraceWatchRuntimeMode.Suspended)
 
     /// Verifies that a swallowed scan failure cannot complete resync as a clean empty scan.
     [<Test>]
