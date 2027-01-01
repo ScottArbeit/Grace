@@ -1,6 +1,5 @@
 namespace Grace.Server.Tests
 
-open Azure.Storage.Blobs
 open Azure.Storage.Blobs.Models
 open Azure.Storage.Blobs.Specialized
 open Grace.Server.Tests.Services
@@ -95,14 +94,6 @@ module RestartDurabilityHelpers =
 
             let! response = Client.PostAsync("/repository/create", createJsonContent parameters)
             let! _ = requireOkAsync response
-
-            let storageConnectionString = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.AzureStorageConnectionString)
-
-            if not (String.IsNullOrWhiteSpace storageConnectionString) then
-                let serviceClient = BlobServiceClient(storageConnectionString)
-                let containerClient = serviceClient.GetBlobContainerClient(repositoryId.ToLowerInvariant())
-                let! _ = containerClient.CreateIfNotExistsAsync()
-                ()
 
             return repositoryId
         }

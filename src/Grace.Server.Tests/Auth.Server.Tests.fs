@@ -15,7 +15,6 @@ open System.Net.Http
 open System.Net.Http.Headers
 
 /// Captures auth info values used by the test suite.
-[<Parallelizable(ParallelScope.All)>]
 type AuthInfo = { GraceUserId: string; Claims: string list; RawClaims: (string * string) list }
 
 /// Covers auth endpoints scenarios.
@@ -202,9 +201,7 @@ type AuthEndpoints() =
 
             let createdId = createdReturn.ReturnValue.Summary.TokenId
 
-            let containsToken =
-                listReturn.ReturnValue
-                |> List.exists (fun token -> token.TokenId = createdId)
+            let containsToken = listReturn.ReturnValue |> List.exists (fun token -> token.TokenId = createdId)
 
             Assert.That(containsToken, Is.True)
 
@@ -217,8 +214,7 @@ type AuthEndpoints() =
             listWithRevoked.IncludeRevoked <- true
             let! revokedResponse = Client.PostAsync("/authenticate/token/list", createJsonContent listWithRevoked)
 
-            revokedResponse.EnsureSuccessStatusCode()
-            |> ignore
+            revokedResponse.EnsureSuccessStatusCode() |> ignore
 
             let! revokedReturn = deserializeContent<GraceReturnValue<PersonalAccessTokenSummary list>> revokedResponse
 
