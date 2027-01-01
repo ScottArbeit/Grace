@@ -139,7 +139,17 @@ module Program =
         let registry = Grace.Actors.RecomputeCompletion.registry
 
         interface IHostedService with
-            member _.StartAsync _ = Task.CompletedTask
+            member _.StartAsync _ =
+                Grace.Actors.RecomputeCompletion.confirmed <- fun instance ->
+                    let receipt = Grace.Actors.RecomputeCompletion.Receipt(completionScope configuration, instance)
+                    receipt.Exists(fun path ->
+                        task {
+                            let name = configuration[getConfigKey EnvironmentVariables.ZipFileContainerName]
+                            let container = Grace.Actors.Context.blobServiceClient.GetBlobContainerClient(name)
+                            let! response = container.GetBlobClient(path).DownloadContentAsync()
+                            return Some(response.Value.Content.ToString())
+                        })
+                Task.CompletedTask
 
             member _.StopAsync token =
                 task {

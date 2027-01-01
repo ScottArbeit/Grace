@@ -339,6 +339,17 @@ module PromotionSet =
                 DeleteReason = String.Empty
             }
 
+    /// Recovery evidence for the currently committed computation.
+    [<RequireQualifiedAccess; GenerateSerializer>]
+    type RecomputeStatus = NotComputing | Running | Unconfirmed | Restartable
+
+    /// Only a confirmed interruption supplies a restart token.
+    [<GenerateSerializer>]
+    type RecomputeStatusDto =
+        { [<Id(0u)>] RecomputeStatus: RecomputeStatus
+          [<Id(1u); System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)>]
+          RestartAttemptId: Guid option }
+
     /// Represents promotion set command.
     [<KnownType("GetKnownTypes")>]
     type PromotionSetCommand =
@@ -352,6 +363,7 @@ module PromotionSet =
             ownership: ResourceOwnership *
             creatorUserId: UserId option
         | UpdateInputPromotions of promotionPointers: PromotionPointer list
+        | RestartRecompute of expectedAttemptId: Guid
         | RecomputeStepsIfStale of reason: string option
         | ResolveConflicts of stepId: PromotionSetStepId * blockedCorrelationId: CorrelationId * resolutions: ConflictResolutionDecision list
         /// `callerUserId` is the authenticated Grace user, recorded as the creator of an ApprovalRequest that Apply saves.

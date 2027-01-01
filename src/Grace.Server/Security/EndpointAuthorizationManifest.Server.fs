@@ -164,6 +164,8 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/promotion-set/get" Authenticated
             endpoint "POST" "/promotion-set/get-events" Authenticated
             endpoint "POST" "/promotion-set/update-input-promotions" Authenticated
+            endpoint "POST" "/promotion-set/recompute-status" Authenticated
+            endpoint "POST" "/promotion-set/restart-recompute" Authenticated
             endpoint "POST" "/promotion-set/recompute" Authenticated
             endpoint "POST" "/promotion-set/apply" Authenticated
             endpoint "POST" "/promotion-set/%O/resolve-conflicts" Authenticated

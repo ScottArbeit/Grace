@@ -18,6 +18,33 @@ open System.Threading.Tasks
 
 /// Exercise shutdown without a host, credentials, or Azure requests.
 type RecomputeCompletionTests() =
+    /// A live coordinator overrides even a positive lookup. A released reservation alone proves nothing.
+    [<Test>]
+    member _.RestartRequiresTheExactReceiptAndAttempt() =
+        task {
+            let registry = RecomputeCompletion.Registry()
+            use active = registry.TryEnter().Value
+            let identity = active.Identity
+            let mutable reads = 0
+            let lookup id =
+                reads <- reads + 1
+                Task.FromResult(id = identity.ProcessId)
+            let inspect = RecomputeCompletion.inspect registry lookup
+            let! running = inspect (Some identity)
+            Assert.That(running.RecomputeStatus, Is.EqualTo(RecomputeStatus.Running))
+            Assert.That(running.RestartAttemptId.IsNone)
+            let! legacy = inspect Option.None
+            Assert.That(legacy.RecomputeStatus, Is.EqualTo(RecomputeStatus.Unconfirmed))
+            Assert.That(reads, Is.Zero)
+            active.Dispose()
+            let! missing = inspect (Some { identity with ProcessId = Guid.NewGuid() })
+            Assert.That(missing.RestartAttemptId.IsNone)
+            let! ready = inspect (Some identity)
+            Assert.That(ready.RecomputeStatus, Is.EqualTo(RecomputeStatus.Restartable))
+            Assert.That(ready.RestartAttemptId.Value, Is.EqualTo(identity.AttemptId))
+            Assert.That(reads, Is.EqualTo(2))
+        }
+
     /// Releasing the last coordinator after cancellation must not write a receipt or reopen admission.
     [<Test>]
     member _.CancelledDrainStaysClosedWithoutWriting() =

@@ -63,15 +63,19 @@ module internal RecomputeCompletion =
         let instance = Guid.NewGuid()
         let drained = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
         let mutable closed = false
-        let mutable count = 0
+        let active = System.Collections.Generic.HashSet<Guid>()
 
         /// Signal only after closing, even if the registry was idle earlier.
         let signal () =
-            if closed && count = 0 then
+            if closed && active.Count = 0 then
                 drained.TrySetResult(()) |> ignore
 
         /// A diagnostic snapshot only. An empty registry does not establish completion until closed.
-        member _.ActiveCount = lock gate (fun () -> count)
+        member _.ActiveCount = lock gate (fun () -> active.Count)
+
+        /// A process match without the exact live reservation is insufficient.
+        member _.Running(identity: RecomputeIdentity) =
+            lock gate (fun () -> identity.ProcessId = instance && active.Contains identity.AttemptId)
 
         /// Reserve before any RecomputeStarted write.
         member _.TryEnter() =
@@ -79,14 +83,15 @@ module internal RecomputeCompletion =
                 if closed then
                     Option.None
                 else
-                    count <- count + 1
+                    let attempt = Guid.NewGuid()
+                    active.Add attempt |> ignore
 
                     let release () =
                         lock gate (fun () ->
-                            count <- count - 1
+                            active.Remove attempt |> ignore
                             signal ())
 
-                    Some(new Reservation({ ProcessId = instance; AttemptId = Guid.NewGuid() }, release)))
+                    Some(new Reservation({ ProcessId = instance; AttemptId = attempt }, release)))
 
         /// Reject future coordinators, including requests queued before shutdown.
         member _.Close() =
@@ -105,6 +110,25 @@ module internal RecomputeCompletion =
 
     /// One registry for the entire Grace Server process, never per activation.
     let registry = Registry()
+
+    /// Fail closed until the server binds its deployment-scoped reader.
+    let mutable confirmed: Guid -> Task<bool> = fun _ -> Task.FromResult false
+
+    /// A missing or malformed identity never authorizes a lookup or restart.
+    let inspect (owner: Registry) (lookup: Guid -> Task<bool>) (identity: RecomputeIdentity option) =
+        task {
+            let unknown = { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = Option.None }
+            match identity with
+            | Some id when owner.Running id -> return { unknown with RecomputeStatus = RecomputeStatus.Running }
+            | Some id when id.ProcessId <> Guid.Empty && id.AttemptId <> Guid.Empty ->
+                try
+                    let! complete = lookup id.ProcessId
+                    if complete then
+                        return { RecomputeStatus = RecomputeStatus.Restartable; RestartAttemptId = Some id.AttemptId }
+                    else return unknown
+                with _ -> return unknown
+            | _ -> return unknown
+        }
 
     /// Exact format shared by the create-only writer and the bounded reader.
     type Receipt(scope: string, instance: Guid) =
@@ -1066,6 +1090,14 @@ module PromotionSet =
         let log = loggerFactory.CreateLogger("PromotionSet.Actor")
 
         let mutable promotionSetDto = PromotionSetDto.Default
+        let mutable interrupted: (RecomputeIdentity * ReferenceId) option = Option.None
+
+        /// Only a committed start at the event tail may be recovered.
+        let captureStart (item: StoredPromotionSetEvent) =
+            match item.Event with
+            | PromotionSetEventType.RecomputeStarted terminal ->
+                System.Text.Json.Serialization.Skippable.toOption item.RecomputeIdentity |> Option.map (fun id -> id, terminal)
+            | _ -> Option.None
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
         let mutable outcomeUnknown = false
@@ -2442,6 +2474,7 @@ module PromotionSet =
 
             // Replay the same stored events used by the live projection.
             promotionSetDto <- state.State |> Seq.fold projectEvent promotionSetDto
+            interrupted <- state.State |> Seq.tryLast |> Option.bind captureStart
 
             committedTerminal <- appliedReference state.State
             Task.CompletedTask
@@ -2513,6 +2546,7 @@ module PromotionSet =
                         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(ex)
 
                     promotionSetDto <- projectEvent promotionSetDto events[index]
+                    interrupted <- captureStart events[index]
 
                     match normalizedEvent.Event with
                     | PromotionSetEventType.Applied id -> committedTerminal <- Some id
@@ -3354,7 +3388,23 @@ module PromotionSet =
                         | _ -> ()
             }
 
+        /// Never expose the process identity or an uncommitted attempt.
+        member private _.InspectRecovery() =
+            task {
+                if promotionSetDto.StepsComputationStatus <> StepsComputationStatus.Computing then
+                    return { RecomputeStatus = RecomputeStatus.NotComputing; RestartAttemptId = Option.None }
+                else
+                    let snapshot = interrupted
+                    let! result = RecomputeCompletion.inspect RecomputeCompletion.registry RecomputeCompletion.confirmed (snapshot |> Option.map fst)
+                    if outcomeUnknown || snapshot <> interrupted then
+                        return { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = Option.None }
+                    else return result
+            }
+
         interface IPromotionSetActor with
+            member this.RecomputeStatus() = this.InspectRecovery()
+            member this.RestartRecompute expected metadata = this.Admit(PromotionSetCommand.RestartRecompute expected, metadata)
+
             /// Only the projection changes after a successful write. Leave the active correlation alone.
             member _.GetForOperation() = Task.FromResult promotionSetDto
 
@@ -3623,6 +3673,21 @@ module PromotionSet =
                                     result
                                     |> Result.map (fun returnValue -> returnValue.enhance (nameof ReferenceId, referenceId))
                             | _ -> return result
+                        | PromotionSetCommand.RestartRecompute expected ->
+                            match interrupted with
+                            | Some(identity, terminal) when identity.AttemptId = expected && not outcomeUnknown && committedTerminal.IsNone ->
+                                let! evidence = this.InspectRecovery()
+                                if evidence.RestartAttemptId <> Some expected then
+                                    return this.BuildError("Recompute termination is unconfirmed.", eventMetadata.CorrelationId)
+                                else
+                                    match RecomputeCompletion.registry.TryEnter() with
+                                    | Option.None -> return this.BuildError(RecomputeCompletion.Stopping, eventMetadata.CorrelationId)
+                                    | Some reservation ->
+                                        use admission = reservation
+                                        match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeFailed("Interrupted before completion.", terminal); Metadata = eventMetadata } with
+                                        | Error e -> return Error e
+                                        | Ok _ -> return! this.RunRecompute(eventMetadata, Option.None, Option.None, admission.Identity)
+                            | _ -> return this.BuildError("The interrupted Recompute attempt is no longer current.", eventMetadata.CorrelationId)
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
                         | PromotionSetCommand.ResolveConflicts(stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))
