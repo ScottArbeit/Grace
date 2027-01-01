@@ -188,7 +188,7 @@ module ManifestContributionAccounting =
         }
 
     /// A failed presence read has no pending write and must not hold the group open.
-    let private whenManifestAbsent (presence: Task<ExactRelationshipPresence>) alreadyPresent (write: unit -> Task<'T>) =
+    let internal whenManifestAbsent (presence: Task<ExactRelationshipPresence>) alreadyPresent (write: unit -> Task<'T>) =
         task {
             match! presence with
             | ExactRelationshipPresence.Present -> return alreadyPresent
@@ -196,18 +196,16 @@ module ManifestContributionAccounting =
         }
 
     /// Runs contribution effects before recording the exact relationship so an unknown counter outcome remains repairable.
-    let ensureDirectoryVersionManifestWith
-        (verify: ExactRelationship -> CancellationToken -> Task<ExactRelationshipPresence>)
+    let internal applyAndRecordManifest
         (applyContribution: unit -> Task)
         (ensurePresent: ExactRelationship -> CancellationToken -> Task<ExactRelationshipWriteOutcome>)
         relationship
         cancellationToken
         =
-        whenManifestAbsent (verify relationship cancellationToken) ExactRelationshipWriteOutcome.AlreadyConverged (fun () ->
-            task {
-                do! applyContribution ()
-                return! ensurePresent relationship cancellationToken
-            })
+        task {
+            do! applyContribution ()
+            return! ensurePresent relationship cancellationToken
+        }
 
     /// Returns the direct finalized manifests currently recorded by one DirectoryVersion actor snapshot.
     let private directManifests correlationId (directoryVersionDto: DirectoryVersionDto) =
@@ -708,11 +706,11 @@ module ManifestContributionAccounting =
         =
         let exactRelationship = ExactRelationship.DirectoryVersionManifest relationship
 
-        task {
-            do! applyManifestContribution relationship manifest metadata
-            let! _ = store.EnsurePresentAsync(exactRelationship, cancellationToken)
-            return ()
-        }
+        applyAndRecordManifest
+            (fun () -> applyManifestContribution relationship manifest metadata)
+            (fun link token -> store.EnsurePresentAsync(link, token))
+            exactRelationship
+            cancellationToken
         :> Task
 
     /// Handles Reference events on the existing subscriber without adding a second queue or dispatcher.

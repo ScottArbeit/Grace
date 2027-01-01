@@ -881,6 +881,27 @@ module RepositoryContentCounter =
                 previous
                 snapshot
 
+        /// A removal can commit before its caller starts the decrement. A newer workflow would supersede it.
+        member private this.CanStartIncrement(metadata: EventMetadata) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                match
+                    counter.PendingRemovals
+                    |> List.tryFindBack (fun change -> change.PreviousCount = 1L && change.CurrentCount = 0L)
+                with
+                | None -> return true
+                | Some removal ->
+                    let workflow = grainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
+                    let! saved = workflow.Get metadata.CorrelationId
+
+                    return
+                        saved.CounterRevision > removal.Revision
+                        || (saved.CounterRevision = removal.Revision
+                            && saved.Direction = ManifestContributionDirection.Decrement
+                            && saved.LifecycleState = ManifestContributionWorkflowLifecycleState.Completed)
+            }
+
         /// Start returns the decision from before range processing. Read the saved result before clearing the increment.
         member private this.FinishFirstFanOut(ranges: ManifestContributionWorkflowRange array, metadata: EventMetadata) : Task<GraceResult<unit>> =
             let grainFactory = this.GrainFactory
@@ -888,8 +909,16 @@ module RepositoryContentCounter =
             task {
                 let completed () = Ok(GraceReturnValue.Create () metadata.CorrelationId)
 
+                let! ready =
+                    if counter.PendingFirstFanOut.IsSome then
+                        this.CanStartIncrement metadata
+                    else
+                        Task.FromResult true
+
                 match counter.PendingFirstFanOut with
                 | None -> return completed ()
+                | Some _ when not ready ->
+                    return Error(graceError metadata.CorrelationId "The previous manifest decrement must finish before the next increment.")
                 | Some pending ->
                     let workflow = grainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
 
@@ -1066,9 +1095,18 @@ module RepositoryContentCounter =
 
                     let command = RepositoryContentCounterCommand.AddReference(operationId, repositoryId, storagePoolId, manifestAddress, logicalSize)
 
-                    match! handleTrackedAdd this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter command metadata with
-                    | Ok decision -> return Ok(GraceReturnValue.Create decision metadata.CorrelationId)
-                    | Error error -> return Error error
+                    let! ready =
+                        if counter.Count = 0L then
+                            this.CanStartIncrement metadata
+                        else
+                            Task.FromResult true
+
+                    if not ready then
+                        return Error(graceError metadata.CorrelationId "The previous manifest decrement must finish before the next increment.")
+                    else
+                        match! handleTrackedAdd this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter command metadata with
+                        | Ok decision -> return Ok(GraceReturnValue.Create decision metadata.CorrelationId)
+                        | Error error -> return Error error
                 }
 
             /// Clears one tracked add after its dependent manifest workflow and receipt have completed.

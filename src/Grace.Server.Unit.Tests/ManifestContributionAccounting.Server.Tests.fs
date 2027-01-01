@@ -27,6 +27,15 @@ module CounterTypes = Grace.Types.RepositoryContentCounter
 module CounterActor = Grace.Actors.RepositoryContentCounter
 module DirectoryVersionActor = Grace.Actors.DirectoryVersion
 
+/// Compose the production read and ordered writes with the fixture's persistence callbacks.
+module ManifestAccountingFixture =
+    /// A failed lookup happens before either effect, just as in the traversal.
+    let ensureDirectoryVersionManifestWith verify applyContribution ensurePresent relationship cancellationToken =
+        whenManifestAbsent (verify relationship cancellationToken) ExactRelationshipWriteOutcome.AlreadyConverged (fun () ->
+            applyAndRecordManifest applyContribution ensurePresent relationship cancellationToken)
+
+open ManifestAccountingFixture
+
 /// A Branch grain reference that Orleans can identify, for a turn-simulating test double.
 type IGatedBranchActor =
     inherit IBranchActor

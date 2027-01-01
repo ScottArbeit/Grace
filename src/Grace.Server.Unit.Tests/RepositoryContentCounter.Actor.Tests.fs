@@ -569,39 +569,37 @@ type RepositoryContentCounterActorTests() =
          |> expectDecision)
             .Counter
 
-    /// The previous decrement has to finish before the workflow can start the next increment.
-    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly); Test>]
-    member _.ResumeDecrementBeforePendingIncrement() =
+    /// A saved removal can be interrupted before its workflow starts or before its last block succeeds.
+    [<TestCase("unstarted")>]
+    [<TestCase("in-progress")>]
+    [<TestCase("library")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ResumeDecrementBeforePendingIncrement(case: string) =
         task {
             let document = ActorTestHarness.counterDocument ()
             let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
-            let mutable decrementInProgress = true
             let ranges: ManifestContributionWorkflowRange array = [| { StoragePoolId = storagePoolId; ContentBlockAddress = "a" } |]
+            let mutable saved = ManifestContributionWorkflowDto.Default
+
+            let decide command =
+                match Grace.Actors.ManifestContributionWorkflow.decideCommand [] saved command (metadata "workflow") with
+                | Error error -> failwith error.Error
+                | Ok decision -> saved <- decision.Workflow
+
+            let start id direction revision =
+                decide (ManifestContributionWorkflowCommand.Start(id, repositoryId, storagePoolId, manifestAddress, direction, ranges, revision))
+
+            let finish id = decide (ManifestContributionWorkflowCommand.RecordRangeSucceeded(id, repositoryId, storagePoolId, manifestAddress, ranges[0]))
 
             let workflow =
-                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo args ->
                     match methodInfo.Name with
                     | "Start" ->
-                        let result: GraceResult<ManifestContributionWorkflowDecision> =
-                            if decrementInProgress then
-                                Error(GraceError.Create "Decrement in progress" "test")
-                            else
-                                Ok Unchecked.defaultof<_>
-
+                        start (unbox args[0]) (unbox args[4]) (unbox args[6])
+                        finish "finish-A"
+                        let result: GraceResult<ManifestContributionWorkflowDecision> = Ok Unchecked.defaultof<_>
                         box (Task.FromResult result)
-                    | "Get" ->
-                        box (
-                            Task.FromResult
-                                { ManifestContributionWorkflowDto.Default with
-                                    RepositoryId = repositoryId
-                                    StoragePoolId = storagePoolId
-                                    ManifestAddress = manifestAddress
-                                    Ranges = ranges
-                                    StartOperationId = Some "reference:A:fanout"
-                                    CounterRevision = 3L
-                                    LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
-                                }
-                        )
+                    | "Get" -> box (Task.FromResult saved)
                     | name -> failwith name)
 
             let factory =
@@ -621,6 +619,16 @@ type RepositoryContentCounterActorTests() =
                         Assert.That(Result.isOk initial, Is.True)
                         let! first = release ()
                         Assert.That(Result.isOk first, Is.True)
+                        start "first" ManifestContributionDirection.Increment 1L
+                        finish "finish-X"
+
+                        if case = "in-progress" then
+                            start "remove" ManifestContributionDirection.Decrement 2L
+
+                        if case = "library" then
+                            let! library = (activate ()).AddTrackedReference "library" repositoryId storagePoolId manifestAddress 2765L (metadata "library")
+                            Assert.That(Result.isError library, Is.True)
+
                         let! blocked = save ()
                         Assert.That(Result.isError blocked, Is.True)
                         let! retry = release ()
@@ -638,7 +646,10 @@ type RepositoryContentCounterActorTests() =
                             )
                         | _ -> Assert.Fail("The earlier decrement must remain replayable.")
 
-                        decrementInProgress <- false
+                        if case <> "in-progress" then
+                            start "remove" ManifestContributionDirection.Decrement 2L
+
+                        finish "finish-remove"
                         let! resumed = save ()
                         Assert.That(Result.isOk resumed, Is.True)
                         let! current = (activate ()).Get "after"
