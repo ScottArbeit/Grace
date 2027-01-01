@@ -600,6 +600,79 @@ type RetireOnFailedSaveSiloTests() =
                 assertSame [ "first" ] (case.Saved()) "The change must be saved."
             })
 
+    /// The server checks a fabricated reader on one silo while the other submits changes to the shared in-memory store.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PathReadFollowsSavedRolesAndRulesAfterFailedChanges() =
+        withSilo (fun reader ->
+            task {
+                use! writer = InProcessSilo.Start(TimeSpan.FromSeconds 30., reader)
+                let organizationId, repositoryId = Guid.NewGuid(), Guid.NewGuid()
+                let resource = Resource.Path(ownerId, organizationId, repositoryId, "/images")
+                let repository = Scope.Repository(ownerId, organizationId, repositoryId)
+                let principal = { PrincipalType = PrincipalType.User; PrincipalId = "test-reader" }
+
+                let assignment =
+                    {
+                        Principal = principal
+                        Scope = repository
+                        RoleId = "RepositoryReader"
+                        Source = "test"
+                        SourceDetail = None
+                        CreatedAt = Constants.DefaultTimestamp
+                    }
+
+                let rules = List<ClaimPermission>()
+                rules.Add { Claim = "test-team"; DirectoryPermission = DirectoryPermission.NoAccess }
+                let deny = RepositoryPermissionCommand.UpsertPathPermission { Path = "/images"; Permissions = rules }
+                let roles = writer.GrainFactory.GetGrain<IAccessControlActor>(getScopeKey repository)
+                let paths = writer.GrainFactory.GetGrain<IRepositoryPermissionActor>(string repositoryId)
+                let evaluator = Grace.Server.Security.GracePermissionEvaluator() :> Grace.Server.Security.IGracePermissionEvaluator
+
+                /// An evaluator error cannot count as a denial.
+                let check step expected =
+                    task {
+                        let! decision = evaluator.CheckAsync([ principal ], Set.singleton "test-team", Operation.PathRead, resource)
+
+                        match decision with
+                        | Grace.Server.Security.CouldNotEvaluate ex -> Assert.Fail $"{step}: {ex.Message}"
+                        | Grace.Server.Security.Decided(Allowed _) -> assertSame expected true step
+                        | Grace.Server.Security.Decided(Denied _) -> assertSame expected false step
+                    }
+
+                /// Exhaust the storage retries, check the old answer, then repeat the identical command and check the new answer.
+                let change (grain: IAddressable) label allowed send =
+                    task {
+                        let id = GrainExtensions.GetGrainId grain
+                        let mutable attempts = 0
+
+                        let refuse key =
+                            if key = id then
+                                attempts <- attempts + 1
+                                failwith "Test storage refused the change."
+
+                        writer.Storage.BeforeWrite <- refuse
+                        writer.Storage.BeforeClear <- refuse
+                        let! failed = send ()
+                        assertFailed label failed
+                        assertSame InProcessSilo.PermissionSaveTries attempts $"{label} must exhaust storage retries."
+                        writer.Storage.BeforeWrite <- ignore
+                        writer.Storage.BeforeClear <- ignore
+                        do! check $"After refused {label}" (not allowed)
+                        let! saved = send ()
+                        assertSucceeded label saved
+                        do! check $"After saved {label}" allowed
+                    }
+
+                do! check "Before assignment" false
+                do! change roles "grant" true (fun () -> outcome (fun () -> roles.Handle (AccessControlCommand.GrantRole assignment) (metadata "grant")))
+                do! change paths "deny" false (fun () -> outcome (fun () -> paths.Handle deny (metadata "deny")))
+                do! change paths "remove" true (fun () -> outcome (fun () -> paths.Handle (removePath "/images") (metadata "remove")))
+
+                do!
+                    change roles "revoke" false (fun () ->
+                        outcome (fun () -> roles.Handle (AccessControlCommand.RevokeRole(principal, assignment.RoleId)) (metadata "revoke")))
+            })
+
     /// A role or path permission stays when its removal could not be saved, both when others remain (a write) and when it is
     /// the last one (a clear). When storage did clear the last one and only the reply was lost, it is gone, and the actor can
     /// save again.
