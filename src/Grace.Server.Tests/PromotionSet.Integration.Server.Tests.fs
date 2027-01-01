@@ -788,7 +788,7 @@ type PromotionSetRouteIntegrationTests() =
                 Assert.That(dto.Steps, Is.Empty)
         }
 
-    /// Computes three additions in submission order and reads the receiving Branch on either side of one Apply.
+    /// Computes three additions in submission order and checks the recorded Applied event against the receiving Branch and terminal Reference.
     [<Test>]
     member _.ThreeInputApplyPublishesTheComputedTree() =
         task {
@@ -915,6 +915,24 @@ type PromotionSetRouteIntegrationTests() =
 
             Assert.That(after.LatestPromotion.DirectoryId, Is.EqualTo(previous))
             do! checkTree "after" after.LatestPromotion.DirectoryId 4
+
+            let! events = PromotionSetIntegrationHelpers.getEventsAsync repositoryId setId
+            use log = JsonDocument.Parse events
+
+            let recordedId =
+                log.RootElement.GetProperty("ReturnValue").EnumerateArray()
+                |> Seq.choose (fun e ->
+                    match e.GetProperty("Event").Deserialize<PromotionSetEventType>(Constants.JsonSerializerOptions) with
+                    | PromotionSetEventType.Applied id -> Some id
+                    | _ -> Option.None)
+                |> Seq.exactlyOne
+
+            Assert.That(recordedId, Is.EqualTo(after.LatestPromotion.ReferenceId))
+            let! terminal = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId recordedId
+            Assert.That(terminal.ReferenceId, Is.EqualTo(recordedId))
+            Assert.That(terminal.BranchId, Is.EqualTo(branch.BranchId))
+            Assert.That(terminal.DirectoryId, Is.EqualTo(previous))
+            TestContext.Out.WriteLine($"set={setId} Applied={recordedId} terminalRoot={terminal.DirectoryId}")
 
             // Read this fixture's cumulative roots through /directory/get after Apply.
             for index, step in List.indexed computed.Steps do
