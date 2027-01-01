@@ -1065,6 +1065,21 @@ module Diff =
                     return 1
             }
 
+    /// Prints the BLAKE3 failure in the requested format and returns the command's exit code.
+    let internal renderBlake3Error (parseResult: ParseResult) (error: GraceError) =
+        if parseResult |> json then
+            Error error |> renderOutput parseResult
+        elif quietComparison parseResult then
+            reportComparisonError parseResult error.Error
+            1
+        else
+            logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {error.Error}"
+
+            if parseResult |> verbose then
+                logToAnsiConsole Colors.Verbose (serialize error)
+
+            1
+
     /// Compare both explicit BLAKE3 hashes even when the caller suppresses output.
     type Blake3Handler() =
         inherit AsynchronousCommandLineAction()
@@ -1107,19 +1122,7 @@ module Diff =
                                     printDiffResults returnValue.ReturnValue
 
                                 return 0
-                        | Error error ->
-                            if parseResult |> json then
-                                return Error error |> renderOutput parseResult
-                            elif quietComparison parseResult then
-                                reportComparisonError parseResult error.Error
-                                return 1
-                            else
-                                logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {Markup.Escape(error.Error)}"
-
-                                if parseResult |> verbose then
-                                    logToAnsiConsole Colors.Verbose (serialize error)
-
-                                return 1
+                        | Error error -> return renderBlake3Error parseResult error
                     else
                         return 0
                 | Error error -> return (Error error) |> renderOutput parseResult
