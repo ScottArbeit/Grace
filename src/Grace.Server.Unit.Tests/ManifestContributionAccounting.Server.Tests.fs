@@ -80,9 +80,7 @@ type ManifestContributionAccountingServerTests() =
                 fileContentHash,
                 4L,
                 storagePoolId,
-                [
-                    ContentBlock.Create(contentBlockAddress, 0L, 4L)
-                ]
+                [ ContentBlock.Create(contentBlockAddress, 0L, 4L) ]
             )
 
         { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
@@ -279,7 +277,10 @@ type ManifestContributionAccountingServerTests() =
                 GetReference =
                     fun _ _ _ ->
                         effects.Add "reference-read"
-                        if rootWritten.Value then failStep "recheck-read"
+
+                        if rootWritten.Value then
+                            failStep "recheck-read"
+
                         reads.Value <- reads.Value + 1
 
                         Task.FromResult(if isLive reads.Value then liveCheckpoint () else ReferenceDto.Default)
@@ -398,8 +399,8 @@ type ManifestContributionAccountingServerTests() =
 
                         match! CounterActor.handleTrackedRemoval emptyRecentResults persist None counter.Value command metadata cancellationToken with
                         | Error error -> return failwith error.Error
-                        | Ok (CounterTypes.RepositoryContentCounterRemoval.AtCapacity _) -> return DirectoryVersionActor.CounterAtCapacity
-                        | Ok (CounterTypes.RepositoryContentCounterRemoval.Removed _) ->
+                        | Ok(CounterTypes.RepositoryContentCounterRemoval.AtCapacity _) -> return DirectoryVersionActor.CounterAtCapacity
+                        | Ok(CounterTypes.RepositoryContentCounterRemoval.Removed _) ->
                             loseOnce "remove"
                             return DirectoryVersionActor.Released
                     }
@@ -414,7 +415,7 @@ type ManifestContributionAccountingServerTests() =
                                 counter.Value
                                 (DirectoryVersionActor.manifestReleaseOperationId relationship)
                                 metadata
-                            with
+                        with
                         | Error error -> failwith error.Error
                         | Ok _ -> loseOnce "confirm"
                     }
@@ -547,19 +548,18 @@ type ManifestContributionAccountingServerTests() =
         let failed = ref false
 
         let bump (counts: Dictionary<'K, int>) key =
-            counts[key] <- (match counts.TryGetValue key with
-                            | true, value -> value
-                            | _ -> 0)
-                           + 1
+            counts[key] <-
+                (match counts.TryGetValue key with
+                 | true, value -> value
+                 | _ -> 0)
+                + 1
 
         let effect name relationship =
             bump pass name
             bump seen name
             log.Add((name, relationship))
 
-            if name = failOnce
-               && seen[name] = failAt
-               && not failed.Value then
+            if name = failOnce && seen[name] = failAt && not failed.Value then
                 failed.Value <- true
                 raise (TimeoutException $"{name} reply lost")
 
@@ -613,10 +613,8 @@ type ManifestContributionAccountingServerTests() =
 
     /// How many confirmations and child hand-offs were made again for an item that already had one.
     let repeatedEffects (reclaim: BatchedReclaim) =
-        (reclaim.Confirmed.Values
-         |> Seq.sumBy (fun count -> count - 1))
-        + (reclaim.Scheduled.Values
-           |> Seq.sumBy (fun count -> count - 1))
+        (reclaim.Confirmed.Values |> Seq.sumBy (fun count -> count - 1))
+        + (reclaim.Scheduled.Values |> Seq.sumBy (fun count -> count - 1))
 
     /// A delivery's count of an effect, zero when it didn't happen.
     let deliveryCount (delivery: ReclaimDelivery) name =
@@ -682,8 +680,8 @@ type ManifestContributionAccountingServerTests() =
                         let answer = Error(DirectoryVersionActor.reclaimError outcome metadata.CorrelationId)
                         let deferred = Grace.Actors.Reminder.deferredReminder reminder answer
                         reminder <- if restart then afterRestart deferred else deferred
-                with
-                | :? TimeoutException -> deliveries.Add { Disposition = "Interrupted"; Counts = Dictionary(reclaim.Pass) }
+                with :? TimeoutException ->
+                    deliveries.Add { Disposition = "Interrupted"; Counts = Dictionary(reclaim.Pass) }
 
             Assert.That(finished, Is.True, "The reclaim clears.")
             return deliveries
@@ -700,8 +698,7 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(deliveryCount delivery "release", Is.LessThanOrEqualTo limit, "A delivery releases at most the limit of manifests.")
 
             Assert.That(
-                deliveryCount delivery "confirm"
-                + deliveryCount delivery "schedule-child",
+                deliveryCount delivery "confirm" + deliveryCount delivery "schedule-child",
                 Is.LessThanOrEqualTo limit,
                 "A delivery makes at most the limit of confirmations and hand-offs."
             )
@@ -729,7 +726,9 @@ type ManifestContributionAccountingServerTests() =
                 | _ -> "schedule-child"
 
             let last = lastIndex followUp edge
-            if last < 0 then Assert.Fail($"{edge} gets its {followUp}.")
+
+            if last < 0 then
+                Assert.Fail($"{edge} gets its {followUp}.")
 
             if last <= lastIndex "edge-delete" edge then
                 Assert.Fail($"{edge}'s {followUp} follows its last removal.")
@@ -796,9 +795,7 @@ type ManifestContributionAccountingServerTests() =
     /// The events a stored DirectoryVersion document holds, or none when it was cleared.
     let storedDirectoryVersionEvents (document: StoredGrainDocument<List<DirectoryVersionEvent>>) =
         match document.Document with
-        | Some stored ->
-            unbox<List<DirectoryVersionEvent>> stored
-            |> Seq.toList
+        | Some stored -> unbox<List<DirectoryVersionEvent>> stored |> Seq.toList
         | None -> []
 
     /// A stored Reference grain document holding the given events.
@@ -819,12 +816,12 @@ type ManifestContributionAccountingServerTests() =
     let invokeOn (target: obj) (methodInfo: System.Reflection.MethodInfo) (arguments: obj array) =
         try
             methodInfo.Invoke(target, arguments)
-        with
-        | :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+        with :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) ->
+            raise ex.InnerException
 
     /// A manifest contribution workflow that accepts every start.
     let acceptingWorkflow correlationId =
-        ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo _ ->
             match methodInfo.Name with
             | "Start" ->
                 box (
@@ -850,9 +847,10 @@ type ManifestContributionAccountingServerTests() =
     /// The canonical key of the edge from one Reference to the current root.
     let cosmosRowKey holder =
         match
-            ExactRelationshipKey.create
-                (ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = holder })
-            with
+            ExactRelationshipKey.create (
+                ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = holder }
+            )
+        with
         | Ok key -> key
         | Error error -> invalidOp error
 
@@ -1025,14 +1023,7 @@ type ManifestContributionAccountingServerTests() =
 
             Assert.That(
                 effectOrder |> Seq.toArray,
-                Is.EqualTo<string array>(
-                    [|
-                        "exact-root"
-                        "deletion-check"
-                        "manifest"
-                        "lifecycle"
-                    |]
-                ),
+                Is.EqualTo<string array>([| "exact-root"; "deletion-check"; "manifest"; "lifecycle" |]),
                 "The root's deletion state is read again immediately before the manifest mutation."
             )
 
@@ -1076,9 +1067,12 @@ type ManifestContributionAccountingServerTests() =
                     dto
 
             let directories =
-                dict [ currentDirectoryVersionId, directory currentDirectoryVersionId [ childId ]
-                       childId, directory childId [ grandchildId ]
-                       grandchildId, directory grandchildId [] ]
+                dict
+                    [
+                        currentDirectoryVersionId, directory currentDirectoryVersionId [ childId ]
+                        childId, directory childId [ grandchildId ]
+                        grandchildId, directory grandchildId []
+                    ]
 
             let edges = HashSet<ExactRelationship>()
             let recording, effects, _ = lateRootAccounting edges (fun _ -> true) String.Empty
@@ -1408,13 +1402,7 @@ type ManifestContributionAccountingServerTests() =
 
             Assert.That(
                 effectsBeforeTraversal effects,
-                Is.EqualTo<string array>(
-                    [|
-                        "reference-read"
-                        "edge-read"
-                        "reference-read"
-                    |]
-                ),
+                Is.EqualTo<string array>([| "reference-read"; "edge-read"; "reference-read" |]),
                 "A duplicate delivery adds only the read after it finds the root edge present."
             )
 
@@ -1462,14 +1450,7 @@ type ManifestContributionAccountingServerTests() =
 
                 Assert.That(
                     effects.ToArray(),
-                    Is.EqualTo<string array>(
-                        [|
-                            "reference-read"
-                            "edge-read"
-                            "reference-read"
-                            "reclaim-request"
-                        |]
-                    ),
+                    Is.EqualTo<string array>([| "reference-read"; "edge-read"; "reference-read"; "reclaim-request" |]),
                     "A replay for a gone Reference writes no edge and repeats only the reclaim request."
                 )
 
@@ -1520,7 +1501,8 @@ type ManifestContributionAccountingServerTests() =
 
             let isLive = if when' = "in-delivery" then fun read -> read <> 3 else fun read -> read >= 3
 
-            if when' = "on-replay" then edges.Add checkpointRootEdge |> ignore
+            if when' = "on-replay" then
+                edges.Add checkpointRootEdge |> ignore
 
             let dependencies, effects, reclaims = lateRootAccounting edges isLive String.Empty
             do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
@@ -1543,17 +1525,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies, effects, reclaims = lateRootAccounting edges (fun _ -> false) String.Empty
             do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
 
-            Assert.That(
-                effects.ToArray(),
-                Is.EqualTo<string array>(
-                    [|
-                        "reference-read"
-                        "edge-read"
-                        "reference-read"
-                        "reclaim-request"
-                    |]
-                )
-            )
+            Assert.That(effects.ToArray(), Is.EqualTo<string array>([| "reference-read"; "edge-read"; "reference-read"; "reclaim-request" |]))
 
             Assert.That(edges, Is.Empty)
             Assert.That(reclaims.ToArray(), Is.EqualTo([| expectedCheckpointReclaim |]))
@@ -1702,12 +1674,7 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(effectOrder[2], Is.EqualTo("directory-version-manifest"))
             Assert.That(effectOrder[3], Is.EqualTo("parent-child"), "Shared child contents must converge before its first incoming edge.")
 
-            Assert.That(
-                effectOrder
-                |> Seq.filter ((=) "parent-child")
-                |> Seq.length,
-                Is.EqualTo(4)
-            )
+            Assert.That(effectOrder |> Seq.filter ((=) "parent-child") |> Seq.length, Is.EqualTo(4))
         }
 
     /// Only a terminal empty page proves absence. An incomplete read must reach the caller as an error.
@@ -1980,16 +1947,7 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(exactWritesBeforeLifecycleCompleted, Is.EqualTo(1))
             Assert.That(manifestWritesBeforeLifecycleCompleted, Is.EqualTo(1))
 
-            Assert.That(
-                effectOrderBeforeLifecycleCompleted,
-                Is.EqualTo<string array>(
-                    [|
-                        "exact-root"
-                        "manifest"
-                        "lifecycle"
-                    |]
-                )
-            )
+            Assert.That(effectOrderBeforeLifecycleCompleted, Is.EqualTo<string array>([| "exact-root"; "manifest"; "lifecycle" |]))
         }
 
     /// Verifies a failed lifecycle effect does not roll back already-converged Reference accounting.
@@ -2029,16 +1987,7 @@ type ManifestContributionAccountingServerTests() =
             let operation = handleReferenceCreatedWith dependencies CancellationToken.None (staleCreatedEvent ReferenceType.Commit)
             let! _ = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(fun () -> operation))
 
-            Assert.That(
-                effectOrder |> Seq.toArray,
-                Is.EqualTo<string array>(
-                    [|
-                        "exact-root"
-                        "manifest"
-                        "lifecycle"
-                    |]
-                )
-            )
+            Assert.That(effectOrder |> Seq.toArray, Is.EqualTo<string array>([| "exact-root"; "manifest"; "lifecycle" |]))
 
             Assert.That(exactWrites.Count, Is.EqualTo(1))
         }
@@ -2119,7 +2068,7 @@ type ManifestContributionAccountingServerTests() =
             let expectedReminderId = Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryId referenceId
 
             match durableReminder with
-            | Some (struct (reminderId, schedule, correlationId)) ->
+            | Some(struct (reminderId, schedule, correlationId)) ->
                 Assert.That(reminderId, Is.EqualTo(expectedReminderId))
                 Assert.That(schedule, Is.EqualTo(firstSchedule))
                 Assert.That(correlationId, Is.EqualTo(delivery.Metadata.CorrelationId))
@@ -2190,7 +2139,8 @@ type ManifestContributionAccountingServerTests() =
             let applyContribution () =
                 contributionAttempts <- contributionAttempts + 1
 
-                if durableCount = 0 then durableCount <- 1
+                if durableCount = 0 then
+                    durableCount <- 1
 
                 if contributionAttempts = 1 then
                     Task.FromException(TimeoutException("counter response lost"))
@@ -2282,13 +2232,7 @@ type ManifestContributionAccountingServerTests() =
                 ExactRelationship.ParentChild
                     { RepositoryId = repositoryId; ParentDirectoryVersionId = currentDirectoryVersionId; ChildDirectoryVersionId = childDirectoryVersionId }
 
-            let present =
-                HashSet<ExactRelationship>(
-                    [|
-                        manifestRelationship
-                        childRelationship
-                    |]
-                )
+            let present = HashSet<ExactRelationship>([| manifestRelationship; childRelationship |])
 
             let calls = ResizeArray<string>()
             let mutable releaseAttempts = 0
@@ -2582,11 +2526,7 @@ type ManifestContributionAccountingServerTests() =
                     |> box
                 | Error error -> invalidOp error
 
-            let container =
-                RecordingCosmosContainer (fun _ ->
-                    [
-                        Ok(retainedEdges |> Array.map queryRow)
-                    ])
+            let container = RecordingCosmosContainer(fun _ -> [ Ok(retainedEdges |> Array.map queryRow) ])
 
             let store = CosmosExactRelationshipStore(container) :> IExactRelationshipStore
             let calls = ResizeArray<string>()
@@ -2633,10 +2573,7 @@ type ManifestContributionAccountingServerTests() =
             let rows =
                 match case with
                 | "missing-partition-key" -> [| missingPartitionKey |]
-                | "missing-id" ->
-                    [|
-                        cosmosQueryRow $"""{{"PartitionKey":"{key.PartitionKey}"}}"""
-                    |]
+                | "missing-id" -> [| cosmosQueryRow $"""{{"PartitionKey":"{key.PartitionKey}"}}""" |]
                 | "empty-row" -> [| cosmosQueryRow "{}" |]
                 | "non-canonical-key" ->
                     [|
@@ -2682,32 +2619,17 @@ type ManifestContributionAccountingServerTests() =
             let edge holder =
                 ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = holder }
 
-            let both =
-                [|
-                    validRow referenceId
-                    validRow secondReferenceId
-                |]
+            let both = [| validRow referenceId; validRow secondReferenceId |]
 
             let pages, maximumCount, expected =
                 match case with
-                | "valid-rows" ->
-                    [ Ok both ],
-                    5,
-                    [|
-                        edge referenceId
-                        edge secondReferenceId
-                    |]
+                | "valid-rows" -> [ Ok both ], 5, [| edge referenceId; edge secondReferenceId |]
                 | "valid-rows-past-the-read-bound" -> [ Ok both ], 1, [| edge referenceId |]
                 | "valid-page-with-more" -> [ Ok [| both[0] |]; Ok [| both[1] |] ], 1, [| edge referenceId |]
                 | "empty-page-with-more" -> [ Ok Array.empty; Ok both ], 1, Array.empty
                 | "empty-last-page" -> [ Ok Array.empty ], 1, Array.empty
                 | "empty-partition" -> [], 1, Array.empty
-                | "read-canceled" ->
-                    [
-                        Error(OperationCanceledException() :> exn)
-                    ],
-                    1,
-                    Array.empty
+                | "read-canceled" -> [ Error(OperationCanceledException() :> exn) ], 1, Array.empty
                 | _ -> [ Error(TimeoutException() :> exn) ], 1, Array.empty
 
             let container = RecordingCosmosContainer(fun _ -> pages)
@@ -2716,13 +2638,11 @@ type ManifestContributionAccountingServerTests() =
             try
                 let! page = store.EnumerateAsync(incomingRootPartition, readBound maximumCount, None, CancellationToken.None)
 
-                let token =
-                    page.ContinuationToken
-                    |> Option.defaultValue "none"
+                let token = page.ContinuationToken |> Option.defaultValue "none"
 
                 return $"rows={page.Relationships.Length} exact={page.Relationships = expected} token={token} reads={container.PagesRead}"
-            with
-            | ex -> return $"threw={ex.GetType().Name} reads={container.PagesRead}"
+            with ex ->
+                return $"threw={ex.GetType().Name} reads={container.PagesRead}"
         }
 
     /// #1158: an unreachable DirectoryVersion is condemned before anything is released, and each child edge is removed
@@ -2778,12 +2698,7 @@ type ManifestContributionAccountingServerTests() =
 
             Assert.That(
                 retryCalls,
-                Is.EqualTo<string array>(
-                    [|
-                        "confirm"
-                        $"schedule-child:{childDirectoryVersionId}"
-                    |]
-                ),
+                Is.EqualTo<string array>([| "confirm"; $"schedule-child:{childDirectoryVersionId}" |]),
                 "A condemned retry skips the check and the condemn, and repeats each confirmation and hand-off, which are idempotent."
             )
         }
@@ -2819,9 +2734,7 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(reads, Is.EqualTo(Array.append (edges.ToArray()) (edges.ToArray())), "Each edge is read once to work and once to verify.")
 
             Assert.That(
-                deliveries
-                |> Seq.map (fun delivery -> delivery.Disposition)
-                |> Seq.toArray,
+                deliveries |> Seq.map (fun delivery -> delivery.Disposition) |> Seq.toArray,
                 Is.EqualTo(Array.append (Array.create (deliveries.Count - 1) "BatchLimitReached") [| "ReadyToClear" |])
             )
 
@@ -2847,8 +2760,7 @@ type ManifestContributionAccountingServerTests() =
             let present = HashSet<ExactRelationship>(edges)
 
             for child in neverWritten.Split(',') |> Array.map int do
-                present.Remove edges[fileCount + child - 1]
-                |> ignore
+                present.Remove edges[fileCount + child - 1] |> ignore
 
             let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
             let! deliveries = deliverReclaimUntilClear reclaim dto false ignore
@@ -2883,17 +2795,16 @@ type ManifestContributionAccountingServerTests() =
                 let present = HashSet<ExactRelationship>(edges)
 
                 for child in neverWritten do
-                    present.Remove edges[fileCount + child - 1]
-                    |> ignore
+                    present.Remove edges[fileCount + child - 1] |> ignore
 
                 let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize failOnce failAt
                 let! deliveries = deliverReclaimUntilClear reclaim dto false ignore
 
-                interrupted <-
-                    deliveries
-                    |> Seq.exists (fun delivery -> delivery.Disposition = "Interrupted")
+                interrupted <- deliveries |> Seq.exists (fun delivery -> delivery.Disposition = "Interrupted")
 
-                if interrupted then windows <- windows + 1
+                if interrupted then
+                    windows <- windows + 1
+
                 assertEachDeliveryWithinTheLimit deliveries
                 Assert.That(present, Is.Empty, $"Interrupted at {failOnce} #{failAt}.")
                 Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, $"Interrupted at {failOnce} #{failAt}: every child is handed its reclaim.")
@@ -2912,22 +2823,30 @@ type ManifestContributionAccountingServerTests() =
     [<TestCase(1,
                34,
                true,
-               ExpectedResult = "BatchLimitReached;BatchLimitReached;OutgoingRelationshipStillPresent;BatchLimitReached;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
+               ExpectedResult =
+                   "BatchLimitReached;BatchLimitReached;OutgoingRelationshipStillPresent;BatchLimitReached;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
     [<TestCase(3,
                150,
                true,
-               ExpectedResult = "BatchLimitReached;BatchLimitReached;BatchLimitReached;OutgoingRelationshipStillPresent;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
+               ExpectedResult =
+                   "BatchLimitReached;BatchLimitReached;BatchLimitReached;OutgoingRelationshipStillPresent;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
     [<TestCase(1, 150, false, ExpectedResult = "BatchLimitReached;BatchLimitReached;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
     member _.AnEdgeWrittenAgainDuringReclaimIsFoundBeforeTheDirectoryClears(afterDelivery: int, item: int, writtenAtStart: bool) =
         task {
             let fileCount, childCount = 30, 171
             let dto, edges = wideDirectoryVersion fileCount childCount
             let present = HashSet<ExactRelationship>(edges)
-            if not writtenAtStart then present.Remove edges[item] |> ignore
+
+            if not writtenAtStart then
+                present.Remove edges[item] |> ignore
+
             let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
             let returning = edges[item]
 
-            let! deliveries = deliverReclaimUntilClear reclaim dto false (fun delivery -> if delivery = afterDelivery then present.Add returning |> ignore)
+            let! deliveries =
+                deliverReclaimUntilClear reclaim dto false (fun delivery ->
+                    if delivery = afterDelivery then
+                        present.Add returning |> ignore)
 
             assertEachDeliveryWithinTheLimit deliveries
             Assert.That(present, Is.Empty, "The edge written again is gone before the directory clears.")
@@ -2942,12 +2861,7 @@ type ManifestContributionAccountingServerTests() =
 
             Assert.That(lastSweep, Is.EqualTo(edges.ToArray()), "Every edge is verified, in order, after the last one is removed.")
 
-            return
-                String.Join(
-                    ";",
-                    deliveries
-                    |> Seq.map (fun delivery -> delivery.Disposition)
-                )
+            return String.Join(";", deliveries |> Seq.map (fun delivery -> delivery.Disposition))
         }
 
     /// #1401 7A: the batch limit is a Server setting. Unset or blank uses 100; anything but a positive integer is a
@@ -3038,12 +2952,15 @@ type ManifestContributionAccountingServerTests() =
                 )
 
             let directoryDocuments =
-                dict [ currentDirectoryVersionId,
-                       directoryVersionDocument [ {
-                                                      Event = DirectoryVersionEventType.Created (currentDirectoryVersionDto ()).DirectoryVersion
-                                                      Metadata = metadata
-                                                  } ]
-                       parentDirectoryVersionId, directoryVersionDocument [] ]
+                dict
+                    [
+                        currentDirectoryVersionId,
+                        directoryVersionDocument
+                            [
+                                { Event = DirectoryVersionEventType.Created (currentDirectoryVersionDto ()).DirectoryVersion; Metadata = metadata }
+                            ]
+                        parentDirectoryVersionId, directoryVersionDocument []
+                    ]
 
             let storedReference = referenceDocument []
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
@@ -3053,14 +2970,12 @@ type ManifestContributionAccountingServerTests() =
             let activateCounter () = ActorTestHarness.activateCounter counterDocument emptyRecentResults counterKey factory.Value
 
             let counter =
-                ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor> (fun methodInfo arguments ->
-                    if methodInfo.Name = "RemoveTrackedReference"
-                       && failNextRelease.Value then
+                ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor>(fun methodInfo arguments ->
+                    if methodInfo.Name = "RemoveTrackedReference" && failNextRelease.Value then
                         failNextRelease.Value <- false
                         raise (TimeoutException "The release was interrupted after the condemn.")
 
-                    if methodInfo.Name = "CompleteRelationshipChange"
-                       && failNextConfirm.Value then
+                    if methodInfo.Name = "CompleteRelationshipChange" && failNextConfirm.Value then
                         failNextConfirm.Value <- false
                         raise (TimeoutException "The release's confirmation was interrupted.")
 
@@ -3076,30 +2991,23 @@ type ManifestContributionAccountingServerTests() =
                     factory.Value
                     ignore
 
-                (grain.OnActivateAsync CancellationToken.None)
-                    .GetAwaiter()
-                    .GetResult()
+                (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                 grain :> IDirectoryVersionActor
 
             /// Load the latest committed events into a new activation.
-            let activateDirectoryVersion directoryVersionId =
-                activateWithState
-                    directoryVersionId
-                    (directoryDocuments[directoryVersionId]
-                        .Activate())
+            let activateDirectoryVersion directoryVersionId = activateWithState directoryVersionId (directoryDocuments[directoryVersionId].Activate())
 
             /// Delivers the root's reclaim reminder to a fresh activation, as the reminder service would.
             let reclaimRoot () =
-                (activateDirectoryVersion currentDirectoryVersionId)
-                    .ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
+                (activateDirectoryVersion currentDirectoryVersionId).ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
 
             // Reuse the activation only when simulating a failed write on that activation.
             let directoryVersion (directoryVersionId: DirectoryVersionId) =
-                ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo arguments ->
                     let target =
                         match heldRoot.Value with
-                        | Some (held: IDirectoryVersionActor) when directoryVersionId = currentDirectoryVersionId -> held
+                        | Some(held: IDirectoryVersionActor) when directoryVersionId = currentDirectoryVersionId -> held
                         | _ -> activateDirectoryVersion directoryVersionId
 
                     invokeOn target methodInfo arguments)
@@ -3186,8 +3094,7 @@ type ManifestContributionAccountingServerTests() =
                                 fun () ->
                                     reads <- reads + 1
 
-                                    if reads = 1
-                                       && case = "competing-condemn-failed-read" then
+                                    if reads = 1 && case = "competing-condemn-failed-read" then
                                         raise (TimeoutException "Recovery read failed.")
 
                             if competing then
@@ -3207,7 +3114,9 @@ type ManifestContributionAccountingServerTests() =
                             Assert.That(winner, Is.Not.EqualTo original)
                             Assert.That(doc.Writes, Is.EqualTo 1)
                             Assert.That(doc.RejectedWrites, Is.EqualTo(if competing then 1 else 0))
-                            if lag then doc.StaleReads <- 1
+
+                            if lag then
+                                doc.StaleReads <- 1
 
                             if case = "competing-condemn-failed-read" then
                                 let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> deliver () :> Task))
@@ -3231,7 +3140,7 @@ type ManifestContributionAccountingServerTests() =
 
                             match recovered with
                             | Error error -> Assert.Fail($"B failed to recover: {error.Error}")
-                            | Ok () -> ()
+                            | Ok() -> ()
 
                             Assert.That(reads, Is.EqualTo(if lag || case = "competing-condemn-failed-read" then 2 else 1))
 
@@ -3272,13 +3181,13 @@ type ManifestContributionAccountingServerTests() =
                             // After B reads no holder, A wins with SetRecursiveSize. In held cases a separate ReferenceRoot edge
                             // supplies the holder. Together they stand in for a committed root change. No Decision 36A pin is involved.
                             afterIncomingRead.Value <-
-                                Some (fun () ->
+                                Some(fun () ->
                                     task {
-                                        if held then present.Add holder |> ignore
+                                        if held then
+                                            present.Add holder |> ignore
 
                                         let! kept =
-                                            (activateDirectoryVersion currentDirectoryVersionId)
-                                                .Handle
+                                            (activateDirectoryVersion currentDirectoryVersionId).Handle
                                                 (DirectoryVersionCommand.SetRecursiveSize 7L)
                                                 (EventMetadata.New "writer-A" "unit-test")
 
@@ -3349,8 +3258,8 @@ type ManifestContributionAccountingServerTests() =
                                     try
                                         let! answered = held.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
                                         return Result.isOk answered
-                                    with
-                                    | _ -> return false
+                                    with _ ->
+                                        return false
                                 }
 
                             Assert.That(completed, Is.False, "A reclaim whose condemn reply was lost doesn't complete.")
@@ -3379,8 +3288,8 @@ type ManifestContributionAccountingServerTests() =
                                     try
                                         let! answered = held.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
                                         return Result.isOk answered
-                                    with
-                                    | _ -> return false
+                                    with _ ->
+                                        return false
                                 }
 
                             let! first = attempt ()
@@ -3427,8 +3336,7 @@ type ManifestContributionAccountingServerTests() =
                                         (List<FileVersion>())
 
                                 let! saved =
-                                    (activateDirectoryVersion parentDirectoryVersionId)
-                                        .Handle
+                                    (activateDirectoryVersion parentDirectoryVersionId).Handle
                                         (DirectoryVersionCommand.Create(
                                             parent.DirectoryVersion,
                                             { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = repositoryId }
@@ -3442,9 +3350,11 @@ type ManifestContributionAccountingServerTests() =
                                 // The interrupted reclaim's retry completes it.
                                 let! reclaimed = reclaimRoot ()
                                 Assert.That(Result.isOk reclaimed, Is.True, $"The retried reclaim answered {reclaimed}.")
-                            elif case = "condemn-reply-lost-before-the-root-check"
-                                 || case = "condemn-reply-lost-then-stale-read-before-the-root-check"
-                                 || case = "condemn-write-failed-then-release-interrupted" then
+                            elif
+                                case = "condemn-reply-lost-before-the-root-check"
+                                || case = "condemn-reply-lost-then-stale-read-before-the-root-check"
+                                || case = "condemn-write-failed-then-release-interrupted"
+                            then
                                 // A later activation reads what storage holds, and the reclaim's retry completes it.
                                 heldRoot.Value <- None
                                 let! reclaimed = reclaimRoot ()
@@ -3542,7 +3452,7 @@ type ManifestContributionAccountingServerTests() =
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
 
             let reminderFor (reminderId: Guid) =
-                ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<IReminderActor>(fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "GetOrAdd" ->
                         let reminder = unbox<ReminderDto> arguments[0]
@@ -3558,7 +3468,7 @@ type ManifestContributionAccountingServerTests() =
                     | name -> failwith $"Unexpected reminder call {name}.")
 
             let branch =
-                ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "MarkForRecompute" ->
                         effects.Add "mark-branch"
@@ -3566,11 +3476,11 @@ type ManifestContributionAccountingServerTests() =
                     | name -> failwith $"Unexpected branch call {name}.")
 
             let directoryVersion =
-                ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ -> failwith $"Unexpected DirectoryVersion call {methodInfo.Name}.")
+                ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo _ -> failwith $"Unexpected DirectoryVersion call {methodInfo.Name}.")
 
             // The Repository was never deleted, so it holds no expiry.
             let repository =
-                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IRepositoryActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "GetExpiryHold" -> box (Task.FromResult<Instant option> None)
                     | name -> failwith $"Unexpected Repository call {name}.")
@@ -3652,7 +3562,7 @@ type ManifestContributionAccountingServerTests() =
 
                         let deleteLogical () =
                             let deleteMetadata = EventMetadata.New $"{correlationId}-delete" "unit-test"
-                            deleteMetadata.Properties[ "RepositoryLogicalDeleteDays" ] <- "30.00"
+                            deleteMetadata.Properties["RepositoryLogicalDeleteDays"] <- "30.00"
                             grain.Handle (ReferenceCommand.DeleteLogical(true, "Branch is being deleted.")) deleteMetadata
 
                         let! reminderTarget =
@@ -3664,7 +3574,7 @@ type ManifestContributionAccountingServerTests() =
                                     let! a = activateReference ()
                                     let delete = ReferenceCommand.DeleteLogical(true, "Branch is being deleted.")
                                     let winner = EventMetadata.New "writer-A" "unit-test"
-                                    winner.Properties[ "RepositoryLogicalDeleteDays" ] <- "30.00"
+                                    winner.Properties["RepositoryLogicalDeleteDays"] <- "30.00"
                                     let! committed = a.Handle delete winner
                                     Assert.That(Result.isOk committed, Is.True, $"A answered {committed}.")
                                     let! rejected = deleteLogical ()
@@ -3676,7 +3586,7 @@ type ManifestContributionAccountingServerTests() =
 
                                         match! grain.ReceiveReminderAsync reminder with
                                         | Error error -> Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true")
-                                        | Ok () -> Assert.Fail("The deletion reminder finished before reading the winning delete.")
+                                        | Ok() -> Assert.Fail("The deletion reminder finished before reading the winning delete.")
 
                                         Assert.That(present.Contains rootEdge, Is.True)
                                         Assert.That(scheduled, Is.Empty)
@@ -3718,7 +3628,7 @@ type ManifestContributionAccountingServerTests() =
 
                                         match! grain.ReceiveReminderAsync reminder with
                                         | Error error -> Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true")
-                                        | Ok () -> Assert.Fail("The expiry finished before reading the delete.")
+                                        | Ok() -> Assert.Fail("The expiry finished before reading the delete.")
 
                                         Assert.That(storedReference.StaleReads, Is.Zero, "The read reached the older record.")
                                         Assert.That(present.Contains rootEdge, Is.True)
@@ -3756,8 +3666,8 @@ type ManifestContributionAccountingServerTests() =
                             task {
                                 try
                                     return! reminderTarget.ReceiveReminderAsync reminder
-                                with
-                                | ex -> return Error(GraceError.Create $"The reminder threw {ex.GetType().Name}: {ex.Message}" correlationId)
+                                with ex ->
+                                    return Error(GraceError.Create $"The reminder threw {ex.GetType().Name}: {ex.Message}" correlationId)
                             }
 
                         answered.Value <- Some result
@@ -3840,7 +3750,10 @@ type ManifestContributionAccountingServerTests() =
                 [ root; child ]
                 |> List.map (fun dto ->
                     dto.DirectoryVersion.DirectoryVersionId,
-                    directoryVersionDocument [ { Event = DirectoryVersionEventType.Created dto.DirectoryVersion; Metadata = metadata } ])
+                    directoryVersionDocument
+                        [
+                            { Event = DirectoryVersionEventType.Created dto.DirectoryVersion; Metadata = metadata }
+                        ])
 
             let baseHash, accumulatedHash, incomingHash = String.replicate 64 "1", String.replicate 64 "2", String.replicate 64 "3"
             let baseRootId, accumulatedRootId, incomingRootId = Guid.NewGuid(), Guid.NewGuid(), currentDirectoryVersionId
@@ -3850,7 +3763,7 @@ type ManifestContributionAccountingServerTests() =
                 dict (
                     storeTree baseRootId baseHash
                     @ storeTree accumulatedRootId accumulatedHash
-                      @ incomingTree
+                    @ incomingTree
                 )
 
             let rootEdge holder = ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = incomingRootId; ReferenceId = holder }
@@ -3867,25 +3780,28 @@ type ManifestContributionAccountingServerTests() =
             let exactRelationships = inMemoryExactStore present
 
             let storedReference =
-                referenceDocument [ {
-                                        Event =
-                                            ReferenceEventType.Created(
-                                                referenceId,
-                                                ownerId,
-                                                organizationId,
-                                                repositoryId,
-                                                branchId,
-                                                incomingRootId,
-                                                Sha256Hash $"sha-{incomingRootId:N}",
-                                                Blake3Hash $"b3-{incomingRootId:N}",
-                                                ReferenceType.Promotion,
-                                                ReferenceText "submitted",
-                                                [],
-                                                System.Text.Json.Serialization.Skippable.Skip
-                                            )
-                                        Metadata = metadata
-                                    }
-                                    { Event = ReferenceEventType.LogicalDeleted(true, "Branch is being deleted."); Metadata = metadata } ]
+                referenceDocument
+                    [
+                        {
+                            Event =
+                                ReferenceEventType.Created(
+                                    referenceId,
+                                    ownerId,
+                                    organizationId,
+                                    repositoryId,
+                                    branchId,
+                                    incomingRootId,
+                                    Sha256Hash $"sha-{incomingRootId:N}",
+                                    Blake3Hash $"b3-{incomingRootId:N}",
+                                    ReferenceType.Promotion,
+                                    ReferenceText "submitted",
+                                    [],
+                                    System.Text.Json.Serialization.Skippable.Skip
+                                )
+                            Metadata = metadata
+                        }
+                        { Event = ReferenceEventType.LogicalDeleted(true, "Branch is being deleted."); Metadata = metadata }
+                    ]
 
             let reclaims = Queue<ReminderDto>()
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
@@ -3893,12 +3809,7 @@ type ManifestContributionAccountingServerTests() =
 
             /// Every call loads the stored document into a new activation, as it would after a restart.
             let activateDirectoryVersion (directoryVersionId: DirectoryVersionId) =
-                let grain =
-                    DirectoryVersionActor.DirectoryVersionActor(
-                        directoryDocuments[directoryVersionId]
-                            .Activate(),
-                        exactRelationships
-                    )
+                let grain = DirectoryVersionActor.DirectoryVersionActor(directoryDocuments[directoryVersionId].Activate(), exactRelationships)
 
                 ActorTestHarness.attachGrain
                     grain
@@ -3906,9 +3817,7 @@ type ManifestContributionAccountingServerTests() =
                     factory.Value
                     ignore
 
-                (grain.OnActivateAsync CancellationToken.None)
-                    .GetAwaiter()
-                    .GetResult()
+                (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                 grain :> IDirectoryVersionActor
 
@@ -3935,15 +3844,14 @@ type ManifestContributionAccountingServerTests() =
 
                     if grainInterface = typeof<IDirectoryVersionActor> then
                         box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId (activateDirectoryVersion key))
-                    elif grainInterface = typeof<IPromotionSetActor>
-                         && key = promotionSetId then
+                    elif grainInterface = typeof<IPromotionSetActor> && key = promotionSetId then
                         box promotionSet
                     elif grainInterface = typeof<IBranchActor> then
                         box (
                             ActorTestHarness.turnGated<IGatedBranchActor>
                                 turns
                                 grainId
-                                (ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                                (ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
                                     match methodInfo.Name with
                                     | "MarkForRecompute" -> box Task.CompletedTask
                                     | name -> failwith $"Unexpected branch call {name}."))
@@ -3953,7 +3861,7 @@ type ManifestContributionAccountingServerTests() =
                             ActorTestHarness.turnGated<IGatedReminderActor>
                                 turns
                                 grainId
-                                (ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo arguments ->
+                                (ActorTestHarness.dispatchProxy<IReminderActor>(fun methodInfo arguments ->
                                     match methodInfo.Name with
                                     | "GetOrAdd" ->
                                         let reminder = unbox<ReminderDto> arguments[0]
@@ -4016,9 +3924,9 @@ type ManifestContributionAccountingServerTests() =
                     context.Request.Method <- "POST"
                     context.Request.Path <- PathString "/promotion-set/get"
                     context.Request.ContentType <- "application/json"
-                    context.Items[ Constants.CorrelationId ] <- "inspect"
+                    context.Items[Constants.CorrelationId] <- "inspect"
 
-                    context.Items[ nameof GraceIds ] <-
+                    context.Items[nameof GraceIds] <-
                         { GraceIds.Default with
                             OwnerId = ownerId
                             OwnerIdString = string ownerId
@@ -4041,7 +3949,7 @@ type ManifestContributionAccountingServerTests() =
                     let body = Text.Encoding.UTF8.GetString(output.ToArray())
                     Assert.That(context.Response.StatusCode, Is.EqualTo 200, body)
                     let response = deserialize<GraceReturnValue<PromotionSet.PromotionSetDto>> body
-                    return deserialize<PromotionSet.ConflictInspection> (serialize response.Properties["ConflictInspection"])
+                    return deserialize<PromotionSet.ConflictInspection>(serialize response.Properties["ConflictInspection"])
                 }
 
             /// Requires the complete inventory, with the hash each recorded root held.
@@ -4085,11 +3993,10 @@ type ManifestContributionAccountingServerTests() =
                                         ))
                                     stored
                                         "submit"
-                                        (PromotionSet.PromotionSetEventType.InputPromotionsUpdated [ {
-                                                                                                         BranchId = branchId
-                                                                                                         ReferenceId = referenceId
-                                                                                                         DirectoryVersionId = incomingRootId
-                                                                                                     } ])
+                                        (PromotionSet.PromotionSetEventType.InputPromotionsUpdated
+                                            [
+                                                { BranchId = branchId; ReferenceId = referenceId; DirectoryVersionId = incomingRootId }
+                                            ])
                                 ]
 
                             // Replay assigns the step ID that the blocked computation names.
@@ -4165,9 +4072,7 @@ type ManifestContributionAccountingServerTests() =
                                     |> List.map fst
                                     |> List.find (fun id -> reminder.ActorId.EndsWith($"{id:N}", StringComparison.OrdinalIgnoreCase))
 
-                                let! reclaimed =
-                                    (activateDirectoryVersion directoryVersionId)
-                                        .ReceiveReminderAsync reminder
+                                let! reclaimed = (activateDirectoryVersion directoryVersionId).ReceiveReminderAsync reminder
 
                                 Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
                                 delivered.Add directoryVersionId
@@ -4229,7 +4134,10 @@ type ManifestContributionAccountingServerTests() =
                 }
 
             let document =
-                directoryVersionDocument [ { Event = DirectoryVersionEventType.Created (currentDirectoryVersionDto ()).DirectoryVersion; Metadata = metadata } ]
+                directoryVersionDocument
+                    [
+                        { Event = DirectoryVersionEventType.Created (currentDirectoryVersionDto ()).DirectoryVersion; Metadata = metadata }
+                    ]
 
             let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
 
@@ -4246,9 +4154,7 @@ type ManifestContributionAccountingServerTests() =
 
                         do! grain.OnActivateAsync CancellationToken.None
 
-                        let! result =
-                            (grain :> IDirectoryVersionActor)
-                                .ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
+                        let! result = (grain :> IDirectoryVersionActor).ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
 
                         Assert.That(Result.isOk result, Is.True, $"The reclaim answered {result}.")
                     })
@@ -4329,12 +4235,7 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(waiting, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.WaitingForManifestCounterCapacity))
             Assert.That(counter.Value, Is.EqualTo(fullCounter), "A full counter refuses before any change.")
 
-            Assert.That(
-                present.Contains manifestEdge
-                && present.Contains childEdge,
-                Is.True,
-                "Deletion stops before removing any edge."
-            )
+            Assert.That(present.Contains manifestEdge && present.Contains childEdge, Is.True, "Deletion stops before removing any edge.")
 
             // Another DirectoryVersion's release is confirmed, which frees one slot.
             counter.Value <-
@@ -4387,16 +4288,12 @@ type ManifestContributionAccountingServerTests() =
             // The counter holds this DirectoryVersion's add, plus 128 other holders already released and unconfirmed.
             let fullCounter =
                 let withHolders =
-                    [
-                        1 .. CounterTypes.MaximumPendingRemovals
-                    ]
+                    [ 1 .. CounterTypes.MaximumPendingRemovals ]
                     |> List.fold
                         (fun counter index -> addHolder counter $"holder-{index}")
                         (addHolder CounterTypes.RepositoryContentCounterDto.Default "own-add")
 
-                [
-                    1 .. CounterTypes.MaximumPendingRemovals
-                ]
+                [ 1 .. CounterTypes.MaximumPendingRemovals ]
                 |> List.fold (fun counter index -> releaseHolder counter $"holder-{index}:remove") withHolders
 
             let counterDocument = ActorTestHarness.counterDocument ()
@@ -4445,7 +4342,7 @@ type ManifestContributionAccountingServerTests() =
 
                         task {
                             match holdNextQuery.Value with
-                            | Some (reached, release) ->
+                            | Some(reached, release) ->
                                 holdNextQuery.Value <- None
                                 reached.TrySetResult() |> ignore
                                 do! release.Task
@@ -4481,7 +4378,8 @@ type ManifestContributionAccountingServerTests() =
                     ReminderTypes.PhysicalDeletion
                     metadata.Timestamp
                     (ReminderState.DirectoryVersionPhysicalDeletion(
-                        { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                        { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }
+                        : Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                     ))
                     correlationId
 
@@ -4545,9 +4443,7 @@ type ManifestContributionAccountingServerTests() =
 
                     document.BeforeCommit <-
                         fun wrapper ->
-                            if case = "lost-deferral-write"
-                               && isDeferral wrapper
-                               && loseDeferral.Value then
+                            if case = "lost-deferral-write" && isDeferral wrapper && loseDeferral.Value then
                                 loseDeferral.Value <- false
                                 raise (TimeoutException "The deferral write never reached storage.")
 
@@ -4556,13 +4452,14 @@ type ManifestContributionAccountingServerTests() =
                             writeSequence.Value <- writeSequence.Value + 1L
                             lastWrite[reminderId] <- writeSequence.Value
 
-                            if case.StartsWith "lost-deferral-reply"
-                               && isDeferral wrapper then
+                            if case.StartsWith "lost-deferral-reply" && isDeferral wrapper then
                                 deferralCommits.Value <- deferralCommits.Value + 1
 
                                 if deferralCommits.Value = lostDeferral then
                                     // With failing reloads, every reload fails until the test lets one succeed.
-                                    if failingReloads then reloadsFail.Value <- true
+                                    if failingReloads then
+                                        reloadsFail.Value <- true
+
                                     raise (TimeoutException "The deferral write committed, but its reply was lost.")
 
                     reminderDocuments[reminderId] <- document
@@ -4585,7 +4482,7 @@ type ManifestContributionAccountingServerTests() =
             let workflowStarts = ResizeArray<int64>()
 
             let workflow =
-                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "Start" ->
                         workflowStarts.Add(unbox<int64> arguments[6])
@@ -4628,16 +4525,14 @@ type ManifestContributionAccountingServerTests() =
                     let grain = DirectoryVersionActor.DirectoryVersionActor(directoryDocument.Activate(), exactRelationships)
                     ActorTestHarness.attachGrain grain directoryGrainId factory.Value ignore
 
-                    (grain.OnActivateAsync CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult()
+                    (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                     directoryActivation.Value <- Some(grain :> IDirectoryVersionActor)
                     grain :> IDirectoryVersionActor
 
             // Loses the reply of the call that deletes the DirectoryVersion, once, after the deletion committed.
             let directoryVersion =
-                ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo arguments ->
                     let target = activateDirectoryVersion ()
 
                     match methodInfo.Name with
@@ -4646,9 +4541,11 @@ type ManifestContributionAccountingServerTests() =
                             task {
                                 let! result = target.ReceiveReminderAsync(unbox<ReminderDto> arguments[0])
 
-                                if loseDeletionReply.Value
-                                   && Result.isOk result
-                                   && directoryDocument.Document.IsNone then
+                                if
+                                    loseDeletionReply.Value
+                                    && Result.isOk result
+                                    && directoryDocument.Document.IsNone
+                                then
                                     loseDeletionReply.Value <- false
                                     return raise (TimeoutException "The DirectoryVersion deleted itself, but its reply was lost.")
                                 else
@@ -4658,8 +4555,8 @@ type ManifestContributionAccountingServerTests() =
                     | _ ->
                         try
                             methodInfo.Invoke(target, arguments)
-                        with
-                        | :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException)
+                        with :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) ->
+                            raise ex.InnerException)
 
             factory.Value <-
                 ActorTestHarness.grainFactory (fun grainInterface key ->
@@ -4678,7 +4575,7 @@ type ManifestContributionAccountingServerTests() =
                         let reminderId = unbox<Guid> key
 
                         let reminder =
-                            ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo arguments ->
+                            ActorTestHarness.dispatchProxy<IReminderActor>(fun methodInfo arguments ->
                                 let grain =
                                     match reminderActivations.TryGetValue reminderId with
                                     | true, activation when reuseReminderActivations -> activation
@@ -4691,17 +4588,15 @@ type ManifestContributionAccountingServerTests() =
                                             factory.Value
                                             ignore
 
-                                        (grain.OnActivateAsync CancellationToken.None)
-                                            .GetAwaiter()
-                                            .GetResult()
+                                        (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                                         reminderActivations[reminderId] <- grain
                                         grain
 
                                 try
                                     methodInfo.Invoke(grain, arguments)
-                                with
-                                | :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException)
+                                with :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) ->
+                                    raise ex.InnerException)
 
                         box (
                             ActorTestHarness.turnGated<IGatedReminderActor>
@@ -4722,12 +4617,12 @@ type ManifestContributionAccountingServerTests() =
                         task {
                             try
                                 return! reminder.Remind correlationId
-                            with
-                            | ex -> return Error(GraceError.Create ex.Message correlationId)
+                            with ex ->
+                                return Error(GraceError.Create ex.Message correlationId)
                         }
 
                     match outcome with
-                    | Ok () ->
+                    | Ok() ->
                         do! reminder.Delete correlationId
                         return true
                     | Error error ->
@@ -4769,9 +4664,7 @@ type ManifestContributionAccountingServerTests() =
                     release.TrySetResult() |> ignore
                     let! delivered = Task.WhenAll(firstDelivery, secondDelivery)
 
-                    return
-                        Map.ofList [ first, delivered[0]
-                                     second, delivered[1] ]
+                    return Map.ofList [ first, delivered[0]; second, delivered[1] ]
                 }
 
             // A pass while the counter is full: every delivered DirectoryVersion reminder stays stored, deferred past now,
@@ -4798,22 +4691,19 @@ type ManifestContributionAccountingServerTests() =
                 ActorTestHarness.withActorContext factory.Value (fun () ->
                     task {
                         let create (reminder: ReminderDto) =
-                            (Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy reminder.ReminderId correlationId)
-                                .Create
-                                reminder
-                                correlationId
+                            (Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy reminder.ReminderId correlationId).Create reminder correlationId
 
                         do! create originalReminder
 
-                        if overlapping then do! create leftoverReminder
-                        if case = "batch-of-one" then do! create unrelatedReminder
+                        if overlapping then
+                            do! create leftoverReminder
+
+                        if case = "batch-of-one" then
+                            do! create unrelatedReminder
 
                         let deletionReminders =
                             if overlapping then
-                                [
-                                    originalReminder.ReminderId
-                                    leftoverReminder.ReminderId
-                                ]
+                                [ originalReminder.ReminderId; leftoverReminder.ReminderId ]
                             else
                                 [ originalReminder.ReminderId ]
 
@@ -4883,8 +4773,8 @@ type ManifestContributionAccountingServerTests() =
                                     try
                                         do! reminder.Delete correlationId
                                         return false
-                                    with
-                                    | _ -> return true
+                                    with _ ->
+                                        return true
                                 }
 
                             Assert.That(deleteFailed, Is.True, "Deleting on uncertain state fails instead of completing.")
@@ -4938,17 +4828,11 @@ type ManifestContributionAccountingServerTests() =
                         Assert.That(callsAfterDeletion.Value, Is.Zero, "A reminder for a deleted DirectoryVersion completes without touching storage.")
                         Assert.That(directoryTurns.TimedOut, Is.Zero, "No delivery waited on a grain that waited on it.")
 
-                        Assert.That(
-                            reminderTurns.Values
-                            |> Seq.sumBy (fun turns -> turns.TimedOut),
-                            Is.Zero
-                        )
+                        Assert.That(reminderTurns.Values |> Seq.sumBy (fun turns -> turns.TimedOut), Is.Zero)
 
                         Assert.That(
                             SimulatedGrainTurns.CrossTurnCalls
-                            |> Seq.filter (fun (caller, callee) ->
-                                caller = directoryTurns.Name
-                                && callee.StartsWith "reminder/")
+                            |> Seq.filter (fun (caller, callee) -> caller = directoryTurns.Name && callee.StartsWith "reminder/")
                             |> Seq.toList,
                             Is.Empty,
                             "The DirectoryVersion never calls a reminder from its turn."
@@ -5077,8 +4961,8 @@ type ManifestContributionAccountingServerTests() =
             let invokeOn (target: obj) (methodInfo: System.Reflection.MethodInfo) (arguments: obj array) =
                 try
                     methodInfo.Invoke(target, arguments)
-                with
-                | :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+                with :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) ->
+                    raise ex.InnerException
 
             // Every release decision the counter answered, in order.
             let removals = ResizeArray<CounterTypes.RepositoryContentCounterDecision>()
@@ -5092,7 +4976,7 @@ type ManifestContributionAccountingServerTests() =
 
             // The real counter grain, on a fresh activation for each call; the confirmation fault is injected here.
             let counter =
-                ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor>(fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "RemoveTrackedReference" ->
                         box (
@@ -5110,15 +4994,8 @@ type ManifestContributionAccountingServerTests() =
                                 return result
                             }
                         )
-                    | "CompleteRelationshipChange" when
-                        case = "confirmation-fails-before-commit"
-                        && faultPending ()
-                        ->
-                        box (lostConfirmation ())
-                    | "CompleteRelationshipChange" when
-                        case = "confirmation-reply-lost"
-                        && faultPending ()
-                        ->
+                    | "CompleteRelationshipChange" when case = "confirmation-fails-before-commit" && faultPending () -> box (lostConfirmation ())
+                    | "CompleteRelationshipChange" when case = "confirmation-reply-lost" && faultPending () ->
                         box (
                             task {
                                 let! committed =
@@ -5133,32 +5010,28 @@ type ManifestContributionAccountingServerTests() =
             let workflowCalls = ref 0
 
             let workflow =
-                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo _ ->
                     workflowCalls.Value <- workflowCalls.Value + 1
                     failwith $"A 2-to-1 release must not call the workflow ({methodInfo.Name}).")
 
             let directoryActivations = ref 0
 
             let directoryVersion =
-                ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo arguments ->
                     let grain = DirectoryVersionActor.DirectoryVersionActor(directoryDocument.Activate(), exactRelationships)
                     ActorTestHarness.attachGrain grain directoryGrainId factory.Value ignore
 
-                    (grain.OnActivateAsync CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult()
+                    (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                     directoryActivations.Value <- directoryActivations.Value + 1
                     invokeOn grain methodInfo arguments)
 
             let reminder =
-                ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<IReminderActor>(fun methodInfo arguments ->
                     let grain = Grace.Actors.Reminder.ReminderActor(reminderDocument.Activate())
                     ActorTestHarness.attachGrain grain reminderGrainId factory.Value ignore
 
-                    (grain.OnActivateAsync CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult()
+                    (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                     invokeOn grain methodInfo arguments)
 
@@ -5197,12 +5070,12 @@ type ManifestContributionAccountingServerTests() =
                         task {
                             try
                                 return! proxy.Remind correlationId
-                            with
-                            | ex -> return Error(GraceError.Create ex.Message correlationId)
+                            with ex ->
+                                return Error(GraceError.Create ex.Message correlationId)
                         }
 
                     match outcome with
-                    | Ok () ->
+                    | Ok() ->
                         do! proxy.Delete correlationId
                         return true
                     | Error error ->
@@ -5224,15 +5097,12 @@ type ManifestContributionAccountingServerTests() =
                                 ReminderTypes.PhysicalDeletion
                                 metadata.Timestamp
                                 (ReminderState.DirectoryVersionPhysicalDeletion(
-                                    { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                    { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }
+                                    : Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                                 ))
                                 correlationId
 
-                        do!
-                            (Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy reminderId correlationId)
-                                .Create
-                                physicalDeletion
-                                correlationId
+                        do! (Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy reminderId correlationId).Create physicalDeletion correlationId
 
                         // The interrupted delivery.
                         let! firstDelivered = deliver ()
@@ -5245,7 +5115,7 @@ type ManifestContributionAccountingServerTests() =
 
                                 match atFault.Value with
                                 | None -> Assert.Fail("The fault never fired, so the delivery was not interrupted.")
-                                | Some (storedAtFault, edgeAtFault) ->
+                                | Some(storedAtFault, edgeAtFault) ->
                                     Assert.That(storedAtFault.Count, Is.EqualTo 1L, "The counter durably decremented 2 to 1 before the fault.")
 
                                     Assert.That(
@@ -5270,8 +5140,7 @@ type ManifestContributionAccountingServerTests() =
                                         Assert.That(edgeAtFault, Is.False, "The edge was removed before the confirmation.")
 
                                         Assert.That(
-                                            confirmedBeforeLoss.Value
-                                            |> Option.map Result.isOk,
+                                            confirmedBeforeLoss.Value |> Option.map Result.isOk,
                                             Is.EqualTo(Some true),
                                             "The counter answered the lost confirmation Ok."
                                         )
@@ -5293,11 +5162,7 @@ type ManifestContributionAccountingServerTests() =
                                     removals
                                     |> Seq.map (fun decision -> decision.WasIdempotentReplay, decision.Intents)
                                     |> Seq.toList,
-                                    Is.EqualTo(
-                                        [
-                                            false, ([]: CounterTypes.RepositoryContentCounterIntent list)
-                                        ]
-                                    ),
+                                    Is.EqualTo([ false, ([]: CounterTypes.RepositoryContentCounterIntent list) ]),
                                     "The release was applied, not replayed, and a 2-to-1 release carries no zero-crossing intent."
                                 )
                             }
@@ -5321,8 +5186,7 @@ type ManifestContributionAccountingServerTests() =
                         Assert.That(final.Revision, Is.EqualTo(initialCounter.Revision + 2L), "Only the release and the add moved the revision.")
 
                         Assert.That(
-                            final.LastCompletedChange
-                            |> Option.map (fun change -> change.OperationId),
+                            final.LastCompletedChange |> Option.map (fun change -> change.OperationId),
                             Is.EqualTo(Some interveningAddId),
                             "The retry recorded no new change over the intervening add."
                         )

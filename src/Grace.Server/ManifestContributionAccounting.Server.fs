@@ -33,12 +33,7 @@ module ManifestContributionAccounting =
         member val public PartitionKey = String.Empty with get, set
 
     /// Addresses one edge within its canonical relationship partition.
-    let private relationshipKey (scope: string) (id: string) =
-        PartitionKeyBuilder()
-            .Add(scope)
-            .Add("ExactRelationship")
-            .Add(id)
-            .Build()
+    let private relationshipKey (scope: string) (id: string) = PartitionKeyBuilder().Add(scope).Add("ExactRelationship").Add(id).Build()
 
     /// Creates the exact JSON property names required by the shared Cosmos container.
     let internal createExactRelationshipWriteDocument itemId partitionKey =
@@ -70,8 +65,7 @@ module ManifestContributionAccounting =
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.EnsurePresent relationship "changed"
 
                         return ExactRelationshipWriteOutcome.Changed
-                    with
-                    | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.Conflict ->
+                    with :? CosmosException as ex when ex.StatusCode = HttpStatusCode.Conflict ->
                         ManifestContributionTelemetry.recordRelationship
                             ManifestContributionRelationshipOperation.EnsurePresent
                             relationship
@@ -95,8 +89,7 @@ module ManifestContributionAccounting =
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.EnsureAbsent relationship "changed"
 
                         return ExactRelationshipWriteOutcome.Changed
-                    with
-                    | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
+                    with :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.EnsureAbsent relationship "already_converged"
 
                         return ExactRelationshipWriteOutcome.AlreadyConverged
@@ -164,8 +157,7 @@ module ManifestContributionAccounting =
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.Verify relationship "present"
 
                         return ExactRelationshipPresence.Present
-                    with
-                    | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
+                    with :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.Verify relationship "absent"
 
                         return ExactRelationshipPresence.Absent
@@ -365,14 +357,15 @@ module ManifestContributionAccounting =
     let handleReferenceCreatedWith (dependencies: ManifestContributionAccountingDependencies) cancellationToken (referenceEvent: ReferenceEvent) =
         task {
             match referenceEvent.Event with
-            | ReferenceEventType.Created (eventReferenceId, eventOwnerId, eventOrganizationId, eventRepositoryId, _, eventDirectoryVersionId, _, _, _, _, _, _) ->
+            | ReferenceEventType.Created(eventReferenceId, eventOwnerId, eventOrganizationId, eventRepositoryId, _, eventDirectoryVersionId, _, _, _, _, _, _) ->
                 let correlationId = referenceEvent.Metadata.CorrelationId
                 let! currentReference = dependencies.GetReference eventRepositoryId eventReferenceId correlationId
 
-                if currentReference.ReferenceId = eventReferenceId
-                   && currentReference.RepositoryId = eventRepositoryId
-                   && currentReference.DirectoryId
-                      <> DirectoryVersionId.Empty then
+                if
+                    currentReference.ReferenceId = eventReferenceId
+                    && currentReference.RepositoryId = eventRepositoryId
+                    && currentReference.DirectoryId <> DirectoryVersionId.Empty
+                then
                     let referenceRoot =
                         ExactRelationship.ReferenceRoot
                             {
@@ -594,9 +587,11 @@ module ManifestContributionAccounting =
 
                                 let! currentChild = dependencies.GetDirectoryVersion currentReference.RepositoryId childDirectoryVersionId correlationId
 
-                                if referenceStillRetained
-                                   && isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId currentParent
-                                   && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId currentChild then
+                                if
+                                    referenceStillRetained
+                                    && isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId currentParent
+                                    && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId currentChild
+                                then
                                     let relationship =
                                         ExactRelationship.ParentChild
                                             {
@@ -611,21 +606,23 @@ module ManifestContributionAccounting =
                         // has its physical-deletion reminder.
                         let! latestReference = dependencies.GetReference currentReference.RepositoryId currentReference.ReferenceId correlationId
 
-                        if isSameReference currentReference.RepositoryId currentReference.ReferenceId currentReference.DirectoryId latestReference
-                           && latestReference.DeletedAt.IsNone then
+                        if
+                            isSameReference currentReference.RepositoryId currentReference.ReferenceId currentReference.DirectoryId latestReference
+                            && latestReference.DeletedAt.IsNone
+                        then
                             do!
                                 dependencies.EnsureAutomaticPhysicalDeletionReminder
                                     currentReference.RepositoryId
                                     currentReference.ReferenceId
                                     correlationId
                                     cancellationToken
-                else
-                // A delivery that finds its Reference gone may follow one that wrote this edge and was interrupted
-                // before it could remove the edge or ask for reclaim. The event names that Reference's root, which
-                // never changes, so remove that exact edge and ask for reclaim again. The stable reminder id makes a
-                // repeat harmless, and a reclaim that finds the root still held or already cleared changes nothing.
-                if eventDirectoryVersionId
-                   <> DirectoryVersionId.Empty then
+                else if
+                    // A delivery that finds its Reference gone may follow one that wrote this edge and was interrupted
+                    // before it could remove the edge or ask for reclaim. The event names that Reference's root, which
+                    // never changes, so remove that exact edge and ask for reclaim again. The stable reminder id makes a
+                    // repeat harmless, and a reclaim that finds the root still held or already cleared changes nothing.
+                    eventDirectoryVersionId <> DirectoryVersionId.Empty
+                then
                     let referenceRoot =
                         ExactRelationship.ReferenceRoot
                             { RepositoryId = eventRepositoryId; RootDirectoryVersionId = eventDirectoryVersionId; ReferenceId = eventReferenceId }

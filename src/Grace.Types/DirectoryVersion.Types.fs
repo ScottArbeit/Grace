@@ -106,7 +106,8 @@ module DirectoryVersion =
                 |> Seq.map (fun directoryVersionId -> directoryVersionId.ToString())
                 |> Seq.toArray
 
-            if ids.Length > 0 then graceError.Properties[ PropertyName ] <- ids
+            if ids.Length > 0 then
+                graceError.Properties[PropertyName] <- ids
 
             graceError
 
@@ -120,10 +121,7 @@ module DirectoryVersion =
         let rec private idsFromValue (value: obj) : DirectoryVersionId seq =
             match value with
             | null -> Seq.empty
-            | :? Guid as directoryVersionId ->
-                tryParseId (directoryVersionId.ToString())
-                |> Option.toList
-                :> seq<_>
+            | :? Guid as directoryVersionId -> tryParseId (directoryVersionId.ToString()) |> Option.toList :> seq<_>
             | :? string as text -> tryParseId text |> Option.toList :> seq<_>
             | :? System.Text.Json.JsonElement as element ->
                 match element.ValueKind with
@@ -134,20 +132,12 @@ module DirectoryVersion =
                     :> seq<_>
                 | System.Text.Json.JsonValueKind.String -> idsFromValue (box (element.GetString()))
                 | _ -> Seq.empty
-            | :? System.Collections.IEnumerable as items ->
-                items
-                |> Seq.cast<obj>
-                |> Seq.collect idsFromValue
-                |> Seq.toArray
-                :> seq<_>
+            | :? System.Collections.IEnumerable as items -> items |> Seq.cast<obj> |> Seq.collect idsFromValue |> Seq.toArray :> seq<_>
             | _ -> Seq.empty
 
         /// Returns the missing DirectoryVersionIds a GraceError carries, or an empty array when it carries none.
         let get (graceError: GraceError) : DirectoryVersionId array =
-            if
-                isNull (box graceError)
-                || isNull graceError.Properties
-            then
+            if isNull (box graceError) || isNull graceError.Properties then
                 Array.empty
             else
                 let mutable value = null

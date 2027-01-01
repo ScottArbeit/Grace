@@ -215,9 +215,7 @@ module RepositoryContentCounter =
                 RepositoryContentCounterLifecycleState.Referenced
 
         /// Projects the latest operation identity for existing callers without persisting another field.
-        member this.LastOperationId =
-            this.LastCompletedChange
-            |> Option.map (fun change -> change.OperationId)
+        member this.LastOperationId = this.LastCompletedChange |> Option.map (fun change -> change.OperationId)
 
         /// Represents the deterministic default instance used when callers need an initialized contract value.
         static member Default =
@@ -258,16 +256,14 @@ module RepositoryContentCounter =
                 counter
                 |> RepositoryContentCounterDto.WithPendingMeterChanges(
                     counter.PendingMeterChanges
-                    @ [
-                        { Revision = revision; LogicalBytesDelta = delta; RecordedAt = recordedAt }
-                    ]
+                    @ [ { Revision = revision; LogicalBytesDelta = delta; RecordedAt = recordedAt } ]
                 )
 
         /// Creates the DTO shape used to carry partial updates without mutating the persisted aggregate directly. A zero
         /// crossing records its storage meter change at `recordedAt`, the counter's own clock reading.
         static member UpdateDto (recordedAt: Instant) counterEvent current =
             match counterEvent.Event with
-            | RepositoryContentCounterEventType.ReferenceAdded (operationId, repositoryId, storagePoolId, manifestAddress, logicalSize) ->
+            | RepositoryContentCounterEventType.ReferenceAdded(operationId, repositoryId, storagePoolId, manifestAddress, logicalSize) ->
                 let nextCount = current.Count + 1L
 
                 { current with
@@ -362,9 +358,7 @@ module RepositoryContentCounter =
 
     /// The counter grain's persisted state: one `RepositoryContentCounterDto`, stored as that document.
     and [<System.Text.Json.Serialization.JsonConverter(typeof<RepositoryContentCounterStateJsonConverter>)>] RepositoryContentCounterState
-        (
-            counter: RepositoryContentCounterDto
-        ) =
+        (counter: RepositoryContentCounterDto) =
 
         /// Starts an activation with no stored document at the default counter.
         new() = RepositoryContentCounterState(RepositoryContentCounterDto.Default)
