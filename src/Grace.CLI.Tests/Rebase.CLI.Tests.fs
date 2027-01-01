@@ -1581,7 +1581,8 @@ module RebaseTests =
                 match scenario with
                 | "vanished-edit" ->
                     Assert.That(error, Does.Contain "a.txt")
-                    Assert.That(calls, Is.Empty)
+                    // Rebase caches the parent edit before scanning local files. No upload, Save or Rebase may follow.
+                    Assert.That(calls.ToArray(), Is.EqualTo [| "download" |])
                     Assert.That(saves, Is.Empty)
                     Assert.That((disk = working.Remove "a.txt"), Is.True)
                     Assert.That(final.RootDirectoryId, Is.EqualTo initial.RootDirectoryId)
