@@ -9,6 +9,8 @@ open Grace.Types.Artifact
 open Grace.Types.Common
 open Grace.Types.Review
 open Grace.Types.Validation
+open Microsoft.AspNetCore.Authentication
+open Microsoft.Extensions.Logging.Abstractions
 open NUnit.Framework
 open Orleans
 open System
@@ -55,6 +57,9 @@ type AttributionStorageTests() =
 
                     Assert.That(created.CreatedBy, Is.EqualTo(expected), "Artifact.CreatedBy")
 
+                    let! savedArtifact = artifact.Get "read-artifact"
+                    Assert.That(savedArtifact.Value.CreatedBy, Is.EqualTo(expected), "Artifact.Get")
+
                     let define = Attribution.createValidationSet principal { ValidationSetDto.Default with ValidationSetId = id }
                     do! send (validationSet.Handle define (metadata ()))
 
@@ -66,6 +71,9 @@ type AttributionStorageTests() =
                     | ValidationSetEventType.Created dto -> Assert.That(dto.CreatedBy, Is.EqualTo(expected), "ValidationSet.CreatedBy")
                     | _ -> Assert.Fail("Expected ValidationSet creation.")
 
+                    let! savedSet = validationSet.Get "read-set"
+                    Assert.That(savedSet.Value.CreatedBy, Is.EqualTo(expected), "ValidationSet.Get")
+
                     let record = Attribution.recordValidationResult principal { ValidationResultDto.Default with ValidationResultId = id }
                     do! send (result.Handle record (metadata ()))
 
@@ -75,6 +83,10 @@ type AttributionStorageTests() =
 
                     let (ValidationResultEventType.Recorded dto) = recorded.Event
                     Assert.That(dto.OnBehalfOf, Is.EqualTo([ UserId expected ]), "ValidationResult.OnBehalfOf")
+
+                    // The read projection also includes the event principal.
+                    let! savedResult = result.Get "read-result"
+                    Assert.That(savedResult.Value.OnBehalfOf, Does.Contain(expected), "ValidationResult.Get")
 
                     let finding =
                         {
@@ -103,7 +115,8 @@ type AttributionStorageTests() =
                         Assert.That(actor, Is.EqualTo(expected), "FindingResolved")
                     | _ -> Assert.Fail("Expected a saved resolution.")
 
-                    // Replay the saved events in a new activation to check the persisted finding, independent of the writer's cache.
+                    // GetNotes loses ReviewNotes fields in the Orleans reply (ActorMessageSerializationTests.knownLosses).
+                    // Replay the committed events in a fresh actor to check the stored resolver independently.
                     let document = StoredGrainDocument<List<ReviewEvent>>(box, unbox, fun () -> List<ReviewEvent>())
                     document.Document <- Some(box saved)
                     let reloaded = Grace.Actors.Review.ReviewActor(document.Activate())
@@ -117,7 +130,20 @@ type AttributionStorageTests() =
                 ActorTestHarness.withActorContext factory (fun () ->
                     task {
                         let mapped = Claim(PrincipalMapper.GraceUserIdClaim, "example-person")
-                        do! verify (ClaimsPrincipal(ClaimsIdentity([| mapped |]))) "example-person"
+                        // Start after validation. Neither projection needs a token, permissions or group membership.
+                        let claims =
+                            PersonalAccessTokenAuth.toAuthenticationClaims { TokenId = Guid.NewGuid(); UserId = "pat-person"; Claims = []; GroupIds = [] }
+
+                        let pat = ClaimsPrincipal(ClaimsIdentity(claims, PersonalAccessTokenAuth.SchemeName))
+                        Assert.That(pat.Identity.Name, Is.Null)
+                        do! verify pat "pat-person"
+
+                        let subject = ClaimsPrincipal(ClaimsIdentity([| Claim("sub", "sign-in-person") |], "Bearer"))
+                        let transform = GraceClaimsTransformation(NullLogger<GraceClaimsTransformation>.Instance) :> IClaimsTransformation
+                        let! signIn = transform.TransformAsync subject
+                        Assert.That(signIn.Identity.Name, Is.Null)
+                        do! verify signIn "sign-in-person"
+
                         do! verify (ClaimsPrincipal(ClaimsIdentity([| mapped; Claim(ClaimTypes.Name, "Example Name") |]))) "Example Name"
                         do! verify (ClaimsPrincipal(ClaimsIdentity([| mapped; Claim(ClaimTypes.Name, " ") |]))) "example-person"
                         do! verify (ClaimsPrincipal(ClaimsIdentity([| Claim(ClaimTypes.Name, "Name Only") |]))) "Name Only"
