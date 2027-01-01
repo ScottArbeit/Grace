@@ -55,7 +55,11 @@ module ValidationCommandTests =
 
         try
             Console.SetOut writer
-            AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput writer))
+            // Keep GitHub Actions from inserting color codes between the label and its value.
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput writer, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
             action ()
             writer.ToString()
         finally
@@ -283,7 +287,7 @@ module ValidationCommandTests =
 
         exitCode, output, sentId
 
-    /// Renders a successful fake response for the supplied status and output mode.
+    /// Passes the status on the command line and returns the exit code and output after a fake success.
     let private recordOutput mode status extraArgs =
         let parseResult =
             [ "validation-result"; "record" ] @ recordArgs "--status" status @ extraArgs
