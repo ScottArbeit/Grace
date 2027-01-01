@@ -42,6 +42,11 @@ module Services =
         else
             result
 
+    /// Keeps the approval record as a JSON object when Grace serializes an Apply error.
+    let internal withApprovalSummary (summary: Grace.Types.Webhooks.PromotionSetApprovalSummary) (error: GraceError) =
+        error.Properties["ApprovalSummary"] <- summary
+        error
+
     /// A custom PooledObjectPolicy for IncrementalHash.
     type IncrementalHashPolicy() =
         interface IPooledObjectPolicy<IncrementalHash> with

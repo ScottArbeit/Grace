@@ -7,7 +7,6 @@ open FSharp.Control
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
-open Grace.Server.DerivedComputation
 open Grace.Server.Security
 open Grace.Shared
 open Grace.Shared.Authorization
@@ -793,103 +792,6 @@ module Notification =
 
             this.RegisterCurrentBranchCore(repositoryId, branchId, parsedProcessId)
 
-        /// Broadcasts repository-scoped notifications to clients registered for the repository group.
-        member this.NotifyRepository((repositoryId: RepositoryId), (referenceId: ReferenceId)) =
-            task {
-                log.LogInformation(
-                    "{CurrentInstant}: Node: {HostName}; Notifying clients in RepositoryId group: {RepositoryId} of ReferenceId: {ReferenceId}.",
-                    getCurrentInstantExtended (),
-                    getMachineName,
-                    repositoryId,
-                    referenceId
-                )
-
-                do! this.Clients.Group(repositoryGroupKey repositoryId).NotifyRepository(repositoryId, referenceId)
-            }
-            :> Task
-
-        /// Broadcasts a save notification to clients watching the affected repository or branch.
-        member this.NotifyOnSave((branchName: BranchName), (parentBranchName: BranchName), (parentBranchId: BranchId), (referenceId: ReferenceId)) =
-            task {
-                log.LogInformation(
-                    "{CurrentInstant}: Node: {HostName}; Notifying clients with ParentBranch '{ParentBranchName}' ({ParentBranchId}) of save ReferenceId: {ReferenceId} in branch '{BranchName}'.",
-                    getCurrentInstantExtended (),
-                    getMachineName,
-                    parentBranchName,
-                    parentBranchId,
-                    referenceId,
-                    branchName
-                )
-
-                do! this.Clients.Group(parentBranchGroupKey parentBranchId).NotifyOnSave(branchName, parentBranchName, parentBranchId, referenceId)
-
-                ()
-            }
-            :> Task
-
-        /// Broadcasts a checkpoint notification to clients watching the affected repository or branch.
-        member this.NotifyOnCheckpoint((branchName: BranchName), (parentBranchName: BranchName), (parentBranchId: BranchId), (referenceId: ReferenceId)) =
-            task {
-                log.LogInformation(
-                    "{CurrentInstant}: Node: {HostName}; Notifying clients with ParentBranch '{ParentBranchName}' ({ParentBranchId}) of checkpoint ReferenceId: {ReferenceId} in branch '{branchName}'.",
-                    getCurrentInstantExtended (),
-                    getMachineName,
-                    parentBranchName,
-                    parentBranchId,
-                    referenceId,
-                    branchName
-                )
-
-                do! this.Clients.Group(parentBranchGroupKey parentBranchId).NotifyOnCheckpoint(branchName, parentBranchName, parentBranchId, referenceId)
-            }
-            :> Task
-
-        /// Broadcasts a commit notification to clients watching the affected repository or branch.
-        member this.NotifyOnCommit((branchName: BranchName), (parentBranchName: BranchName), (parentBranchId: BranchId), (referenceId: ReferenceId)) =
-            task {
-                log.LogInformation(
-                    "{CurrentInstant}: Node: {HostName}; Notifying clients with ParentBranch '{ParentBranchName}' ({ParentBranchId}) of commit ReferenceId: {ReferenceId} in branch '{branchName}'.",
-                    getCurrentInstantExtended (),
-                    getMachineName,
-                    parentBranchName,
-                    parentBranchId,
-                    referenceId,
-                    branchName
-                )
-
-                do! this.Clients.Group(parentBranchGroupKey parentBranchId).NotifyOnCommit(branchName, parentBranchName, parentBranchId, referenceId)
-            }
-            :> Task
-
-        /// Sends a typed notification payload to connected SignalR clients.
-        member this.ServerToClientMessage(message: string) =
-            task {
-                if not <| isNull (this.Clients) then
-                    do! this.Clients.All.ServerToClientMessage(message)
-                else
-                    logToConsole $"No SignalR clients connected."
-            }
-            :> Task
-
-        /// Broadcasts an automation event notification to registered SignalR clients.
-        member this.NotifyAutomationEvent(envelope: AutomationEventEnvelope) =
-            task {
-                if not <| isNull (this.Clients) then
-                    let groupKey =
-                        if envelope.RepositoryId = RepositoryId.Empty then
-                            String.Empty
-                        else
-                            repositoryGroupKey envelope.RepositoryId
-
-                    if String.IsNullOrWhiteSpace groupKey then
-                        do! this.Clients.All.NotifyAutomationEvent(envelope)
-                    else
-                        do! this.Clients.Group(groupKey).NotifyAutomationEvent(envelope)
-                else
-                    logToConsole $"No SignalR clients connected."
-            }
-            :> Task
-
     /// An accepted Add or Remove has committed. A lost hint is covered by polling and a replay can safely repeat it.
     let internal notifyLibraryCatalogChanged (clients: unit -> IHubClients<IGraceClientConnection>) repositoryId outcome =
         task {
@@ -1110,7 +1012,10 @@ module Notification =
                 | _ -> ()
             | _ -> ()
 
-        /// Processes one Service Bus delivery through exactly one truthful settlement intent.
+        /// The receiving silo has closed Recompute admission. Allow the broker lock to expire without consuming retries immediately.
+        exception private RecomputeStopping
+
+        /// Process one delivery. A shutdown refusal leaves it unsettled for redelivery.
         let internal processGraceEventWith
             (dependencies: GraceEventSettlementDependencies)
             (metadata: GraceEventMessageMetadata)
@@ -1157,6 +1062,7 @@ module Notification =
                         }
 
                     match handlerError with
+                    | Some(:? RecomputeStopping) -> ()
                     | None ->
                         cancellationToken.ThrowIfCancellationRequested()
 
@@ -1277,6 +1183,7 @@ module Notification =
 
                         match! promotionSetActorProxy.Recompute (Some reason) metadata with
                         | Ok _ -> ()
+                        | Error error when error.Error = Grace.Actors.RecomputeCompletion.Stopping -> return raise RecomputeStopping
                         | Error graceError ->
                             log.LogWarning(
                                 "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to recompute PromotionSetId {PromotionSetId}: {GraceError}",
@@ -1286,7 +1193,7 @@ module Notification =
                                 promotionSetId,
                                 graceError
                             )
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while triggering recompute for PromotionSetId {PromotionSetId}.",
@@ -1319,7 +1226,7 @@ module Notification =
                         do! triggerPromotionSetRecompute repositoryId promotionSetId reason correlationId
 
                     return isPresent && outcome.IsSome && not isApplied
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while reading queued PromotionSetId {PromotionSetId}.",
@@ -1355,7 +1262,7 @@ module Notification =
                             let! isWaiting = recomputeQueuedPromotionSet repositoryId queuedPromotionSetIds[index] reason correlationId
                             foundWaiting <- isWaiting
                             index <- index + 1
-                with ex ->
+                with ex when not (ex :? RecomputeStopping) ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Exception while scheduling queue recompute for target branch {BranchId}.",
@@ -1444,8 +1351,34 @@ module Notification =
                 | ReferenceLinkType.PromotionSetTerminal promotionSetId -> Some promotionSetId
                 | _ -> None)
 
-        /// Implements emit automation event for the server request pipeline.
-        let private emitAutomationEvent (hubContext: IHubContext<NotificationHub, IGraceClientConnection>) (envelope: AutomationEventEnvelope) =
+        /// Sends a Reference to clients registered for its Repository.
+        let internal notifyRepository (hubContext: IHubContext<NotificationHub, IGraceClientConnection>) repositoryId referenceId =
+            hubContext.Clients.Group(repositoryGroupKey repositoryId).NotifyRepository(repositoryId, referenceId)
+
+        /// The child identifies the parent group. The parent supplies its display name.
+        let private notifyParent
+            (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
+            (branch: Branch.BranchDto)
+            (parent: Branch.BranchDto)
+            referenceId
+            send
+            =
+            let clients = hubContext.Clients.Group(parentBranchGroupKey branch.ParentBranchId)
+            send clients (branch.BranchName, parent.BranchName, branch.ParentBranchId, referenceId)
+
+        /// Sends the Save to watchers of the immediate parent Branch.
+        let internal notifyOnSave hubContext branch parent referenceId = notifyParent hubContext branch parent referenceId (fun clients -> clients.NotifyOnSave)
+
+        /// Sends the Checkpoint to watchers of the immediate parent Branch.
+        let internal notifyOnCheckpoint hubContext branch parent referenceId =
+            notifyParent hubContext branch parent referenceId (fun clients -> clients.NotifyOnCheckpoint)
+
+        /// Sends the Commit to watchers of the immediate parent Branch.
+        let internal notifyOnCommit hubContext branch parent referenceId =
+            notifyParent hubContext branch parent referenceId (fun clients -> clients.NotifyOnCommit)
+
+        /// Sends a server automation event to its Repository or to all clients for an unscoped event.
+        let internal emitAutomationEvent (hubContext: IHubContext<NotificationHub, IGraceClientConnection>) (envelope: AutomationEventEnvelope) =
             task {
                 if not <| isNull hubContext then
                     let groupKey =
@@ -1636,7 +1569,6 @@ module Notification =
                 | OwnerEvent _
                 | ReferenceEvent _
                 | RepositoryEvent _
-                | PolicyEvent _
                 | ApprovalRequestEvent _
                 | LibraryContentAvailableEvent _ -> NotPubliclyProjected
 
@@ -1649,7 +1581,6 @@ module Notification =
             | OwnerEvent event -> Some event.Metadata
             | ReferenceEvent event -> Some event.Metadata
             | RepositoryEvent event -> Some event.Metadata
-            | PolicyEvent event -> Some event.Metadata
             | QueueEvent event -> Some event.Metadata
             | PromotionSetEvent event -> Some event.Metadata
             | ReviewEvent event -> Some event.Metadata
@@ -1772,7 +1703,57 @@ module Notification =
                 | _ -> return None
             }
 
-        /// Implements emit validation requested events for the server request pipeline.
+        /// Request work for matching rules. Only a caller reporting the outcome can satisfy a required validation.
+        let internal requestValidations
+            (read: RepositoryId -> (ValidationSetDto -> bool) -> CorrelationId -> Task<ValidationSetDto list>)
+            (emit: AutomationEventEnvelope -> Task<unit>)
+            (sourceEnvelope: AutomationEventEnvelope)
+            (repositoryId, branchId: BranchId, branchName, promotionSetId: PromotionSetId option, stepsComputationAttempt: int option)
+            =
+            task {
+                let correlationId = sourceEnvelope.CorrelationId
+
+                /// Select rules matching both the event and the Branch before retaining a set.
+                let eligible (validationSet: ValidationSetDto) =
+                    validationSet.Rules
+                    |> List.exists (fun rule ->
+                        rule.EventTypes |> List.contains sourceEnvelope.EventType
+                        && matchesBranchGlob branchName rule.BranchNameGlob)
+
+                let! matchingValidationSets = read repositoryId eligible correlationId
+
+                for validationSet in matchingValidationSets do
+                    for validation in validationSet.Validations do
+                        match validation.ExecutionMode with
+                        | ValidationExecutionMode.AsyncCallback ->
+                            let payload =
+                                {|
+                                    validationSetId = validationSet.ValidationSetId
+                                    promotionSetId = promotionSetId
+                                    stepsComputationAttempt = stepsComputationAttempt
+                                    targetBranchId = branchId
+                                    targetBranchName = branchName
+                                    validationName = validation.Name
+                                    validationVersion = validation.Version
+                                    sourceEventType = sourceEnvelope.EventType
+                                |}
+
+                            let validationRequestedEnvelope =
+                                AutomationEventEnvelope.Create
+                                    AutomationEventType.ValidationRequested
+                                    (getCurrentInstant ())
+                                    correlationId
+                                    validationSet.OwnerId
+                                    validationSet.OrganizationId
+                                    validationSet.RepositoryId
+                                    $"{validationSet.ValidationSetId}"
+                                    (serialize payload)
+
+                            do! emit validationRequestedEnvelope
+
+            }
+
+        /// Resolve the Branch before requesting its validations.
         let private emitValidationRequestedEvents
             (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
             (sourceEnvelope: AutomationEventEnvelope)
@@ -1785,84 +1766,7 @@ module Notification =
 
                 match context with
                 | None -> ()
-                | Some(repositoryId, branchId, branchName, promotionSetId, stepsComputationAttempt) ->
-                    /// Select rules matching both the event and the Branch before retaining a set.
-                    let eligible (validationSet: ValidationSetDto) =
-                        validationSet.Rules
-                        |> List.exists (fun rule ->
-                            rule.EventTypes |> List.contains sourceEnvelope.EventType
-                            && matchesBranchGlob branchName rule.BranchNameGlob)
-
-                    let! matchingValidationSets = getValidationSets repositoryId eligible correlationId
-
-                    for validationSet in matchingValidationSets do
-                        for validation in validationSet.Validations do
-                            match validation.ExecutionMode with
-                            | ValidationExecutionMode.AsyncCallback ->
-                                let payload =
-                                    {|
-                                        validationSetId = validationSet.ValidationSetId
-                                        promotionSetId = promotionSetId
-                                        stepsComputationAttempt = stepsComputationAttempt
-                                        targetBranchId = branchId
-                                        targetBranchName = branchName
-                                        validationName = validation.Name
-                                        validationVersion = validation.Version
-                                        sourceEventType = sourceEnvelope.EventType
-                                    |}
-
-                                let validationRequestedEnvelope =
-                                    AutomationEventEnvelope.Create
-                                        AutomationEventType.ValidationRequested
-                                        (getCurrentInstant ())
-                                        correlationId
-                                        validationSet.OwnerId
-                                        validationSet.OrganizationId
-                                        validationSet.RepositoryId
-                                        $"{validationSet.ValidationSetId}"
-                                        (serialize payload)
-
-                                do! emitAutomationEvent hubContext validationRequestedEnvelope
-                            | ValidationExecutionMode.Synchronous ->
-                                let validationResultId = Guid.NewGuid()
-                                let validationResultActorProxy = ValidationResult.CreateActorProxy validationResultId repositoryId correlationId
-                                let metadata = EventMetadata.New correlationId GraceSystemUser
-                                metadata.Properties[nameof RepositoryId] <- $"{repositoryId}"
-                                metadata.Properties["ActorId"] <- $"{validationResultId}"
-
-                                let validationResultDto =
-                                    { ValidationResultDto.Default with
-                                        ValidationResultId = validationResultId
-                                        OwnerId = validationSet.OwnerId
-                                        OrganizationId = validationSet.OrganizationId
-                                        RepositoryId = repositoryId
-                                        ValidationSetId = Some validationSet.ValidationSetId
-                                        PromotionSetId = promotionSetId
-                                        StepsComputationAttempt = stepsComputationAttempt
-                                        ValidationName = validation.Name
-                                        ValidationVersion = validation.Version
-                                        Output =
-                                            {
-                                                Status = ValidationStatus.Pass
-                                                Summary = $"Synchronous validation '{validation.Name}' recorded automatically from {sourceEnvelope.EventType}."
-                                                ArtifactIds = []
-                                            }
-                                        OnBehalfOf = [ UserId GraceSystemUser ]
-                                        CreatedAt = getCurrentInstant ()
-                                    }
-
-                                match! validationResultActorProxy.Handle (ValidationResultCommand.Record validationResultDto) metadata with
-                                | Ok _ -> ()
-                                | Error graceError ->
-                                    log.LogWarning(
-                                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed recording synchronous validation result for ValidationSetId {ValidationSetId}. Error: {GraceError}",
-                                        getCurrentInstantExtended (),
-                                        getMachineName,
-                                        correlationId,
-                                        validationSet.ValidationSetId,
-                                        graceError
-                                    )
-
+                | Some branch -> do! requestValidations getValidationSets (emitAutomationEvent hubContext) sourceEnvelope branch
             }
 
         /// Reads a property the Branch recorded on one of its events.
@@ -2362,10 +2266,7 @@ module Notification =
                                 let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
 
                                 if referenceAllowsPublicNotification && not <| isNull hubContext then
-                                    do!
-                                        hubContext.Clients
-                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
-                                            .NotifyOnCommit(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
+                                    do! notifyOnCommit hubContext branchDto parentBranchDto referenceId
                                 elif isNull hubContext then
                                     log.LogWarning("No SignalR hub context available; cannot notify clients of commit.")
                         | ReferenceType.Checkpoint ->
@@ -2388,10 +2289,7 @@ module Notification =
                                 let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
 
                                 if referenceAllowsPublicNotification && not <| isNull hubContext then
-                                    do!
-                                        hubContext.Clients
-                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
-                                            .NotifyOnCheckpoint(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
+                                    do! notifyOnCheckpoint hubContext branchDto parentBranchDto referenceId
 
                         | ReferenceType.Save ->
                             let! branchDto = getBranchDto branchId repositoryId correlationId
@@ -2406,10 +2304,7 @@ module Notification =
                                 let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId
 
                                 if referenceAllowsPublicNotification && not <| isNull hubContext then
-                                    do!
-                                        hubContext.Clients
-                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
-                                            .NotifyOnSave(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
+                                    do! notifyOnSave hubContext branchDto parentBranchDto referenceId
                                 elif isNull hubContext then
                                     log.LogWarning("No SignalR hub context available; cannot notify clients of save.")
 
@@ -2418,24 +2313,13 @@ module Notification =
                         | ReferenceType.External -> ()
 
                         if referenceAllowsPublicNotification then
-                            do! hubContext.Clients.Group(repositoryGroupKey repositoryId).NotifyRepository(repositoryId, referenceId)
+                            do! notifyRepository hubContext repositoryId referenceId
                     | _ -> ()
                 | RepositoryEvent repositoryEvent ->
                     let correlationId = repositoryEvent.Metadata.CorrelationId
 
                     logToConsole
                         $"Received RepositoryEvent: {getDiscriminatedUnionFullName repositoryEvent.Event} {Environment.NewLine}{repositoryEvent.Metadata}"
-                | PolicyEvent policyEvent ->
-                    let correlationId = policyEvent.Metadata.CorrelationId
-
-                    log.LogInformation(
-                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Received PolicyEvent notification.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        correlationId
-                    )
-
-                    do! DerivedComputation.handlePolicyEvent policyEvent
                 | WorkItemEvent workItemEvent ->
                     let correlationId = workItemEvent.Metadata.CorrelationId
 
@@ -2619,6 +2503,7 @@ module Notification =
                                             do! handleEventWithPublication publication graceEvent
                                         with
                                         | :? OperationCanceledException as ex -> return raise ex
+                                        | :? RecomputeStopping as ex -> return raise ex
                                         | ex ->
                                             subscriptionLog.LogError(
                                                 ex,

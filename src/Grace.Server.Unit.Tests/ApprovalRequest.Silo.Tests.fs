@@ -79,9 +79,8 @@ type ApprovalRequestSerializationTests() =
     member _.RequestDecisionAndCommandSurviveOrleansCopyAndRoundTrip() =
         let services = ServiceCollection()
 
-        services.AddSerializer (fun builder ->
-            builder.AddAssembly(Reflection.Assembly.Load "Grace.Orleans.CodeGen")
-            |> ignore
+        services.AddSerializer(fun builder ->
+            builder.AddAssembly(Reflection.Assembly.Load "Grace.Orleans.CodeGen") |> ignore
 
             builder.AddNodaTimeSerializers() |> ignore
 
@@ -110,8 +109,8 @@ type ApprovalRequestSerializationTests() =
                 let received =
                     try
                         $"%A{transfer ()}"
-                    with
-                    | ex -> $"{ex.GetType().Name}: {ex.Message}"
+                    with ex ->
+                        $"{ex.GetType().Name}: {ex.Message}"
 
                 Assert.That(received, Is.EqualTo $"%A{value}", $"{name} {path}")
 
@@ -155,9 +154,9 @@ type ApprovalRequestSiloTests() =
                     )
                 )
 
-            context.Items[ Constants.CorrelationId ] <- generateCorrelationId ()
+            context.Items[Constants.CorrelationId] <- generateCorrelationId ()
 
-            context.Items[ nameof GraceIds ] <-
+            context.Items[nameof GraceIds] <-
                 { GraceIds.Default with
                     OwnerId = ownerId
                     OwnerIdString = string ownerId
@@ -219,7 +218,7 @@ type ApprovalRequestSiloTests() =
 
             let branchCreated: BranchEvent =
                 let metadata = EventMetadata.New "branch-created" Constants.GraceSystemUser
-                metadata.Properties[ "basedOnReferenceDto" ] <- serialize earlier
+                metadata.Properties["basedOnReferenceDto"] <- serialize earlier
 
                 {
                     Event =
@@ -239,12 +238,7 @@ type ApprovalRequestSiloTests() =
                     Metadata = metadata
                 }
 
-            storage.Seed(
-                grains
-                    .GetGrain<IBranchActor>(branchId)
-                    .GetGrainId(),
-                List<BranchEvent>([ branchCreated ])
-            )
+            storage.Seed(grains.GetGrain<IBranchActor>(branchId).GetGrainId(), List<BranchEvent>([ branchCreated ]))
 
             let step =
                 {
@@ -263,7 +257,12 @@ type ApprovalRequestSiloTests() =
             let promotionSet = grains.GetGrain<IPromotionSetActor> promotionSetId
 
             let setEvent event : StoredPromotionSetEvent =
-                { Event = event; BlockedDetails = Skippable.Skip; Metadata = EventMetadata.New (generateCorrelationId ()) "author" }
+                {
+                    Event = event
+                    RecomputeIdentity = Skippable.Skip
+                    BlockedDetails = Skippable.Skip
+                    Metadata = EventMetadata.New (generateCorrelationId ()) "author"
+                }
 
             storage.Seed(
                 promotionSet.GetGrainId(),
@@ -306,10 +305,7 @@ type ApprovalRequestSiloTests() =
                     Scope.System, []
                     Scope.Owner ownerId, []
                     Scope.Organization(ownerId, organizationId), []
-                    repositoryScope,
-                    [
-                        grant applier "RepositoryAdmin" repositoryScope
-                    ]
+                    repositoryScope, [ grant applier "RepositoryAdmin" repositoryScope ]
                     branchScope,
                     [
                         grant "alice" "BranchApprovalResponder" branchScope
@@ -318,12 +314,7 @@ type ApprovalRequestSiloTests() =
                 ] do
                 let state: Grace.Actors.AccessControl.AccessControlState = { Assignments = assignments }
 
-                storage.Seed(
-                    grains
-                        .GetGrain<IAccessControlActor>(Grace.Actors.AccessControl.getScopeKey scope)
-                        .GetGrainId(),
-                    state
-                )
+                storage.Seed(grains.GetGrain<IAccessControlActor>(Grace.Actors.AccessControl.getScopeKey scope).GetGrainId(), state)
 
             let policy =
                 { ApprovalPolicy.Default with
@@ -360,14 +351,14 @@ type ApprovalRequestSiloTests() =
 
                 let dto = { DirectoryVersionDto.Default with DirectoryVersion = root }
 
-                ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult dto)
                     | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let repositoryGrain =
-                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IRepositoryActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" ->
                         box (
@@ -391,14 +382,16 @@ type ApprovalRequestSiloTests() =
                         box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> (turns "directory") (grainId "directoryversion" id) (directoryGrain id))
                     elif grain = typeof<IRepositoryActor> then
                         box (ActorTestHarness.turnGated<IGatedRepositoryActor> (turns "repository") (grainId "repository" repositoryId) repositoryGrain)
-                    elif [
-                             typeof<IApprovalRequestActor>
-                             typeof<IBranchActor>
-                             typeof<IReferenceActor>
-                             typeof<IPromotionSetActor>
-                             typeof<IPromotionQueueActor>
-                         ]
-                         |> List.contains grain then
+                    elif
+                        [
+                            typeof<IApprovalRequestActor>
+                            typeof<IBranchActor>
+                            typeof<IReferenceActor>
+                            typeof<IPromotionSetActor>
+                            typeof<IPromotionQueueActor>
+                        ]
+                        |> List.contains grain
+                    then
                         box (grains.GetGrain(grain, unbox<Guid> key))
                     else
                         failwith $"Unexpected grain {grain.Name} {key}.")
@@ -407,7 +400,7 @@ type ApprovalRequestSiloTests() =
 
             /// Answers the Branch's Promotion queries from committed documents, newest first.
             let container =
-                Grace.Server.Unit.Tests.RecordingReferenceContainer (fun query _ ->
+                Grace.Server.Unit.Tests.RecordingReferenceContainer(fun query _ ->
                     let types = RecordedReferenceStorage.queriedTypes query
 
                     if
@@ -439,31 +432,21 @@ type ApprovalRequestSiloTests() =
             // Only CreatedBy names the Grace user. Events keep the name the server records for every other request.
             let eventPrincipal = applierName |> Option.defaultValue "http"
 
-            let storedSetEvents () =
-                storage
-                    .Stored<List<StoredPromotionSetEvent>>(
-                        promotionSet.GetGrainId()
-                    )
-                    .Value
+            let storedSetEvents () = storage.Stored<List<StoredPromotionSetEvent>>(promotionSet.GetGrainId()).Value
 
-            let setEvents () =
-                storedSetEvents ()
-                |> Seq.map (fun stored -> stored.Event)
-                |> Seq.toArray
+            let setEvents () = storedSetEvents () |> Seq.map (fun stored -> stored.Event) |> Seq.toArray
 
             let creates = ConcurrentQueue<SiloAddress * GrainId>()
 
             // Apply asks for broker acceptance of each Created event. Without a broker, take the actor's best-effort path.
             InProcessSilo.Incoming <-
-                Func<_, _> (fun context ->
-                    if context.Grain :? IReferenceActor
-                       && context.MethodName = "Handle" then
+                Func<_, _>(fun context ->
+                    if context.Grain :? IReferenceActor && context.MethodName = "Handle" then
                         (context.Request.GetArgument(1) :?> EventMetadata)
                             .Properties.Remove(Grace.Actors.Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty)
                         |> ignore
 
-                    if context.Grain :? IApprovalRequestActor
-                       && context.MethodName = "Create" then
+                    if context.Grain :? IApprovalRequestActor && context.MethodName = "Create" then
                         creates.Enqueue((context.TargetContext.Address.SiloAddress, context.SourceId.Value))
 
                     context.Invoke())
@@ -494,9 +477,7 @@ type ApprovalRequestSiloTests() =
                             Assert.That(createSource, Is.EqualTo(promotionSet.GetGrainId()))
 
                             let! statistics =
-                                grains
-                                    .GetGrain<IManagementGrain>(0L)
-                                    .GetDetailedGrainStatistics(null, silos |> Array.map (fun silo -> silo.Address))
+                                grains.GetGrain<IManagementGrain>(0L).GetDetailedGrainStatistics(null, silos |> Array.map (fun silo -> silo.Address))
 
                             Assert.That(
                                 statistics
@@ -532,11 +513,7 @@ type ApprovalRequestSiloTests() =
                             let expected = { expected with ApprovalRequestId = ApprovalStore.buildGeneratedApprovalRequestId expected }
 
                             let requestEvents () =
-                                storage.Stored<List<ApprovalRequestEvent>>(
-                                    grains
-                                        .GetGrain<IApprovalRequestActor>(expected.ApprovalRequestId)
-                                        .GetGrainId()
-                                )
+                                storage.Stored<List<ApprovalRequestEvent>>(grains.GetGrain<IApprovalRequestActor>(expected.ApprovalRequestId).GetGrainId())
                                 |> Option.map Seq.toArray
                                 |> Option.defaultValue Array.empty
 
@@ -623,8 +600,7 @@ type ApprovalRequestSiloTests() =
                     let elapsed = Diagnostics.Stopwatch.StartNew()
 
                     // Orleans ignores a hint that names a silo the caller does not know yet.
-                    while silos
-                          |> Array.exists (fun silo -> not (silo.KnownSilos.SetEquals addresses)) do
+                    while silos |> Array.exists (fun silo -> not (silo.KnownSilos.SetEquals addresses)) do
                         if elapsed.Elapsed > TimeSpan.FromSeconds 30.0 then
                             Assert.Fail "The silos did not see each other."
 
@@ -632,25 +608,14 @@ type ApprovalRequestSiloTests() =
 
                     do! applyWithApproval silos first (if acrossSilos then second else first) applier (Option.ofObj applierName)
 
-                    return
-                        addresses
-                        |> Array.map (fun address -> address.Endpoint.Port)
+                    return addresses |> Array.map (fun address -> address.Endpoint.Port)
                 }
 
             let listening =
-                Net
-                    .NetworkInformation
-                    .IPGlobalProperties
-                    .GetIPGlobalProperties()
-                    .GetActiveTcpListeners()
+                Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
                 |> Array.map (fun endpoint -> endpoint.Port)
 
-            Assert.That(
-                ports
-                |> Array.filter (fun port -> Array.contains port listening),
-                Is.Empty,
-                "Both silos must stop listening."
-            )
+            Assert.That(ports |> Array.filter (fun port -> Array.contains port listening), Is.Empty, "Both silos must stop listening.")
 
             TestContext.Out.WriteLine($"Silo ports {ports[0]} and {ports[1]} stopped listening.")
         }

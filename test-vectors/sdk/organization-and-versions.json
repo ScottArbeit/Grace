@@ -1,0 +1,122 @@
+{
+  "UpdatedOrganization": {
+    "Class": "OrganizationDto",
+    "OrganizationId": "17570000-0000-4000-8000-000000000002",
+    "OrganizationName": "sample-clock",
+    "OwnerId": "17570000-0000-4000-8000-000000000001",
+    "OrganizationType": "public",
+    "Description": "",
+    "SearchVisibility": "visible",
+    "CreatedAt": "2026-07-01T09:00:00Z",
+    "UpdatedAt": "2026-07-02T10:11:12.345Z",
+    "DeletedAt": null,
+    "DeleteReason": ""
+  },
+  "EmptyDirectory": {
+    "Class": "DirectoryVersion",
+    "DirectoryVersionId": "17570000-0000-4000-8000-000000000004",
+    "OwnerId": "17570000-0000-4000-8000-000000000001",
+    "OrganizationId": "17570000-0000-4000-8000-000000000002",
+    "RepositoryId": "17570000-0000-4000-8000-000000000003",
+    "RelativePath": "vacant",
+    "Sha256Hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "Blake3Hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "Directories": [],
+    "Files": [],
+    "Size": 0,
+    "CreatedAt": "2026-07-01T09:00:00Z"
+  },
+  "MixedDirectory": {
+    "Class": "DirectoryVersion",
+    "DirectoryVersionId": "17570000-0000-4000-8000-000000000005",
+    "OwnerId": "17570000-0000-4000-8000-000000000001",
+    "OrganizationId": "17570000-0000-4000-8000-000000000002",
+    "RepositoryId": "17570000-0000-4000-8000-000000000003",
+    "RelativePath": "notes",
+    "Sha256Hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "Blake3Hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "Directories": [],
+    "Files": [
+      {
+        "Class": "FileVersion",
+        "RelativePath": "notes/readme.txt",
+        "Sha256Hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Blake3Hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Size": 17,
+        "CreatedAt": "2026-07-01T09:00:00Z",
+        "BlobUri": "",
+        "ContentReference": {
+          "Class": "FileContentReference",
+          "ReferenceType": "wholeFileContent",
+          "Manifest": null
+        },
+        "GetObjectFileName": "readme_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt",
+        "RelativeDirectory": "notes"
+      },
+      {
+        "Class": "FileVersion",
+        "RelativePath": "notes/blank.txt",
+        "Sha256Hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "Blake3Hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "CreatedAt": "2026-07-01T09:00:00Z",
+        "BlobUri": "",
+        "ContentReference": {
+          "Class": "FileContentReference",
+          "ReferenceType": "wholeFileContent",
+          "Manifest": null
+        },
+        "GetObjectFileName": "blank_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt",
+        "RelativeDirectory": "notes"
+      }
+    ],
+    "Size": 17,
+    "CreatedAt": "2026-07-01T09:00:00Z"
+  },
+  "Text": {
+    "Class": "FileVersion",
+    "RelativePath": "notes/readme.txt",
+    "Sha256Hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "Blake3Hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "Size": 17,
+    "CreatedAt": "2026-07-01T09:00:00Z",
+    "BlobUri": "",
+    "ContentReference": {
+      "Class": "FileContentReference",
+      "ReferenceType": "wholeFileContent",
+      "Manifest": null
+    },
+    "GetObjectFileName": "readme_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt",
+    "RelativeDirectory": "notes"
+  },
+  "EmptyText": {
+    "Class": "FileVersion",
+    "RelativePath": "notes/blank.txt",
+    "Sha256Hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "Blake3Hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "CreatedAt": "2026-07-01T09:00:00Z",
+    "BlobUri": "",
+    "ContentReference": {
+      "Class": "FileContentReference",
+      "ReferenceType": "wholeFileContent",
+      "Manifest": null
+    },
+    "GetObjectFileName": "blank_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt",
+    "RelativeDirectory": "notes"
+  },
+  "ZeroBinary": {
+    "Class": "FileVersion",
+    "RelativePath": "notes/zero.bin",
+    "Sha256Hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "Blake3Hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "IsBinary": true,
+    "CreatedAt": "2026-07-01T09:00:00Z",
+    "BlobUri": "",
+    "ContentReference": {
+      "Class": "FileContentReference",
+      "ReferenceType": "wholeFileContent",
+      "Manifest": null
+    },
+    "GetObjectFileName": "zero_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.bin",
+    "RelativeDirectory": "notes"
+  }
+}

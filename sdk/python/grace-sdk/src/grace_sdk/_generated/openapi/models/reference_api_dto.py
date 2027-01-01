@@ -43,7 +43,7 @@ class ReferenceApiDto(BaseModel):
     blake3_hash: Annotated[str, Field(strict=True)] = Field(description="Lowercase 64-character BLAKE3 version hash persisted on new version graph DTOs.", alias="Blake3Hash")
     reference_type: ReferenceType = Field(alias="ReferenceType")
     reference_text: StrictStr = Field(alias="ReferenceText")
-    links: List[StrictStr] = Field(alias="Links")
+    links: List[Dict[str, UUID]] = Field(alias="Links")
     created_at: datetime = Field(alias="CreatedAt")
     updated_at: Optional[datetime] = Field(default=None, alias="UpdatedAt")
     deleted_at: Optional[datetime] = Field(default=None, alias="DeletedAt")

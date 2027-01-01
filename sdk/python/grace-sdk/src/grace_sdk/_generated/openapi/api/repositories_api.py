@@ -1223,7 +1223,7 @@ class RepositoriesApi:
     ) -> RepositoryBranchesReturnValue:
         """List branches by branch id.
 
-        Gets branches in the repository by branch ids.
+        Supply 1 to 1000 BranchIds. Repeated IDs count toward the limit.
 
         :param get_branches_by_branch_id_parameters: (required)
         :type get_branches_by_branch_id_parameters: GetBranchesByBranchIdParameters
@@ -1294,7 +1294,7 @@ class RepositoriesApi:
     ) -> ApiResponse[RepositoryBranchesReturnValue]:
         """List branches by branch id.
 
-        Gets branches in the repository by branch ids.
+        Supply 1 to 1000 BranchIds. Repeated IDs count toward the limit.
 
         :param get_branches_by_branch_id_parameters: (required)
         :type get_branches_by_branch_id_parameters: GetBranchesByBranchIdParameters
@@ -1365,7 +1365,7 @@ class RepositoriesApi:
     ) -> RESTResponseType:
         """List branches by branch id.
 
-        Gets branches in the repository by branch ids.
+        Supply 1 to 1000 BranchIds. Repeated IDs count toward the limit.
 
         :param get_branches_by_branch_id_parameters: (required)
         :type get_branches_by_branch_id_parameters: GetBranchesByBranchIdParameters
@@ -1510,7 +1510,7 @@ class RepositoriesApi:
     ) -> RepositoryReferencesReturnValue:
         """List references by reference id.
 
-        Gets references in the repository by reference ids.
+        Supply 1 to 1000 ReferenceIds. Repeated IDs count toward the limit.
 
         :param get_references_by_reference_id_parameters: (required)
         :type get_references_by_reference_id_parameters: GetReferencesByReferenceIdParameters
@@ -1581,7 +1581,7 @@ class RepositoriesApi:
     ) -> ApiResponse[RepositoryReferencesReturnValue]:
         """List references by reference id.
 
-        Gets references in the repository by reference ids.
+        Supply 1 to 1000 ReferenceIds. Repeated IDs count toward the limit.
 
         :param get_references_by_reference_id_parameters: (required)
         :type get_references_by_reference_id_parameters: GetReferencesByReferenceIdParameters
@@ -1652,7 +1652,7 @@ class RepositoriesApi:
     ) -> RESTResponseType:
         """List references by reference id.
 
-        Gets references in the repository by reference ids.
+        Supply 1 to 1000 ReferenceIds. Repeated IDs count toward the limit.
 
         :param get_references_by_reference_id_parameters: (required)
         :type get_references_by_reference_id_parameters: GetReferencesByReferenceIdParameters

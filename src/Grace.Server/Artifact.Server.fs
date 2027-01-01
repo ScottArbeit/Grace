@@ -144,7 +144,6 @@ module Artifact =
                                     Some(Sha256Hash parameters.Sha256)
                             BlobPath = blobPath
                             CreatedAt = createdAt
-                            CreatedBy = UserId(Attribution.recordedActor context.User)
                             WorkItemId =
                                 if String.IsNullOrWhiteSpace parameters.WorkItemId then
                                     None
@@ -155,7 +154,7 @@ module Artifact =
                     let metadata = createMetadata context
                     let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
 
-                    match! artifactActorProxy.Handle (ArtifactCommand.Create(ArtifactCreated.FromMetadata artifactDto)) metadata with
+                    match! artifactActorProxy.Handle (Attribution.createArtifact context.User artifactDto) metadata with
                     | Error graceError -> return! context |> result400BadRequest graceError
                     | Ok _ ->
                         let response: ArtifactCreateResult = { ArtifactId = artifactId; UploadUri = uploadUri; BlobPath = blobPath }

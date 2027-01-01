@@ -40,9 +40,12 @@ class ReferenceDto(BaseModel):
     blake3_hash: Annotated[str, Field(strict=True)] = Field(description="Lowercase 64-character BLAKE3 version hash persisted on new version graph DTOs.", alias="Blake3Hash")
     reference_type: ReferenceType = Field(alias="ReferenceType")
     reference_text: StrictStr = Field(alias="ReferenceText")
+    links: Optional[List[Dict[str, UUID]]] = Field(default=None, alias="Links")
     created_by: Optional[StrictStr] = Field(default=None, alias="CreatedBy")
+    updated_at: Optional[datetime] = Field(default=None, alias="UpdatedAt")
+    deleted_at: Optional[datetime] = Field(default=None, alias="DeletedAt")
     created_at: datetime = Field(alias="CreatedAt")
-    __properties: ClassVar[List[str]] = ["Class", "ReferenceId", "BranchId", "DirectoryId", "Sha256Hash", "Blake3Hash", "ReferenceType", "ReferenceText", "CreatedBy", "CreatedAt"]
+    __properties: ClassVar[List[str]] = ["Class", "ReferenceId", "BranchId", "DirectoryId", "Sha256Hash", "Blake3Hash", "ReferenceType", "ReferenceText", "Links", "CreatedBy", "UpdatedAt", "DeletedAt", "CreatedAt"]
 
     @field_validator('sha256_hash')
     def sha256_hash_validate_regular_expression(cls, value):
@@ -103,6 +106,21 @@ class ReferenceDto(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # set to None if created_by (nullable) is None
+        # and model_fields_set contains the field
+        if self.created_by is None and "created_by" in self.model_fields_set:
+            _dict['CreatedBy'] = None
+
+        # set to None if updated_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.updated_at is None and "updated_at" in self.model_fields_set:
+            _dict['UpdatedAt'] = None
+
+        # set to None if deleted_at (nullable) is None
+        # and model_fields_set contains the field
+        if self.deleted_at is None and "deleted_at" in self.model_fields_set:
+            _dict['DeletedAt'] = None
+
         return _dict
 
     @classmethod
@@ -123,7 +141,10 @@ class ReferenceDto(BaseModel):
             "Blake3Hash": obj.get("Blake3Hash"),
             "ReferenceType": obj.get("ReferenceType"),
             "ReferenceText": obj.get("ReferenceText"),
+            "Links": obj.get("Links"),
             "CreatedBy": obj.get("CreatedBy"),
+            "UpdatedAt": obj.get("UpdatedAt"),
+            "DeletedAt": obj.get("DeletedAt"),
             "CreatedAt": obj.get("CreatedAt")
         })
         return _obj

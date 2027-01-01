@@ -180,6 +180,7 @@ Assert-Pattern $containerAppModule 'maxReplicas:\s*1' 'Grace Server must keep ex
 Assert-Pattern $containerAppModule "external:\s*true" 'Grace Server must expose external HTTPS ingress.'
 Assert-Pattern $containerAppModule 'targetPort:\s*5000' 'Grace Server ingress must target its documented HTTP port.'
 Assert-Pattern $containerAppModule 'registries:\s*\[[\s\S]*identity:\s*identityId' 'Grace Server must use its managed identity for registry pulls.'
+Assert-PatternAbsent $containerAppModule "name:\s*'grace__debug_environment'" 'Production must use normal Orleans membership and Azure Table retry timings.'
 Assert-Pattern $containerAppModule "name:\s*'AZURE_CLIENT_ID'" 'Grace Server must select its user-assigned identity at runtime.'
 Assert-Pattern $containerAppModule "name:\s*'grace__auth__oidc__authority',\s*value:\s*oidcAuthority" 'Grace Server must receive its OIDC authority from the deployment.'
 Assert-Pattern $containerAppModule "name:\s*'grace__auth__oidc__audience',\s*value:\s*oidcAudience" 'Grace Server must receive its OIDC audience from the deployment.'

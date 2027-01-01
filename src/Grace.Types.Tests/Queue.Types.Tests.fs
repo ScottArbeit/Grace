@@ -1,6 +1,5 @@
 namespace Grace.Types.Tests
 
-open Grace.Types.Policy
 open Grace.Types.Queue
 open Grace.Types.Common
 open NodaTime
@@ -26,11 +25,10 @@ type QueueTypesTests() =
     member _.PromotionQueueDtoUpdatesDeterministically() =
         let branchId = Guid.NewGuid()
         let promotionSetId = Guid.NewGuid()
-        let snapshotId = PolicySnapshotId "policy"
 
         let events: PromotionQueueEvent list =
             [
-                { Event = PromotionQueueEventType.Initialized(branchId, snapshotId); Metadata = metadata (Instant.FromUtc(2025, 1, 1, 0, 0)) }
+                { Event = PromotionQueueEventType.Initialized branchId; Metadata = metadata (Instant.FromUtc(2025, 1, 1, 0, 0)) }
                 { Event = PromotionQueueEventType.PromotionSetEnqueued promotionSetId; Metadata = metadata (Instant.FromUtc(2025, 1, 1, 0, 1)) }
                 { Event = PromotionQueueEventType.RunningPromotionSetSet(Some promotionSetId); Metadata = metadata (Instant.FromUtc(2025, 1, 1, 0, 2)) }
                 { Event = PromotionQueueEventType.Paused; Metadata = metadata (Instant.FromUtc(2025, 1, 1, 0, 3)) }

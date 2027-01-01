@@ -14,7 +14,6 @@ open Grace.Shared.Parameters.Review
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Utilities
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Queue
 open Grace.Types.Review
@@ -343,18 +342,8 @@ module Review =
         result.SourceStates <- buildCandidateProjectionSourceStates queue.IsSome reviewNotes.IsSome
         result
 
-    /// Produces report attestation rows that show whether policy snapshot and checkpoint context were available.
-    let internal buildCandidateAttestationEntries (policySnapshotId: string option) (latestCheckpoint: ReviewCheckpoint option) =
-        let policyAttestation = CandidateAttestation(Name = "PolicySnapshot")
-
-        match policySnapshotId with
-        | Option.Some snapshotId ->
-            policyAttestation.Status <- ProjectionSourceStates.Authoritative
-            policyAttestation.Detail <- $"Policy snapshot '{snapshotId}' is available."
-        | Option.None ->
-            policyAttestation.Status <- ProjectionSourceStates.NotAvailable
-            policyAttestation.Detail <- "Policy snapshot context is unavailable for this candidate."
-
+    /// Produces report attestation details that show whether a checkpoint was available.
+    let internal buildCandidateAttestationEntries (latestCheckpoint: ReviewCheckpoint option) =
         let checkpointAttestation = CandidateAttestation(Name = "ReviewCheckpoint")
 
         match latestCheckpoint with
@@ -368,8 +357,6 @@ module Review =
 
         let diagnostics =
             [
-                if policySnapshotId.IsNone then
-                    "Policy snapshot context is unavailable for this candidate."
                 if latestCheckpoint.IsNone then
                     "Review checkpoint context is unavailable for this candidate."
             ]
@@ -377,13 +364,6 @@ module Review =
         let sourceStates =
             [
                 ReviewModels.createProjectionSourceStateMetadata "identity" ProjectionSourceStates.Authoritative "Resolved from candidate identity projection."
-                ReviewModels.createProjectionSourceStateMetadata
-                    "policy"
-                    (if policySnapshotId.IsSome then
-                         ProjectionSourceStates.Authoritative
-                     else
-                         ProjectionSourceStates.NotAvailable)
-                    "Resolved from Policy.GetCurrent."
                 ReviewModels.createProjectionSourceStateMetadata
                     "checkpoint"
                     (if latestCheckpoint.IsSome then
@@ -393,7 +373,7 @@ module Review =
                     "Resolved from Review.GetCheckpoints."
             ]
 
-        [ policyAttestation; checkpointAttestation ], diagnostics, sourceStates
+        [ checkpointAttestation ], diagnostics, sourceStates
 
     /// Implements finding severity rank for the server request pipeline.
     let private findingSeverityRank (severity: FindingSeverity) =
@@ -822,25 +802,6 @@ module Review =
 
         report
 
-    /// Gets try get current policy snapshot id data needed by the server flow.
-    let private tryGetCurrentPolicySnapshotId (context: HttpContext) (targetBranchId: BranchId) =
-        task {
-            let graceIds = getGraceIds context
-            let correlationId = getCorrelationId context
-            let actorProxy = Policy.CreateActorProxy targetBranchId graceIds.RepositoryId correlationId
-            let! currentPolicy = actorProxy.GetCurrent correlationId
-
-            return
-                currentPolicy
-                |> Option.bind (fun policy ->
-                    let snapshotId = string policy.PolicySnapshotId
-
-                    if String.IsNullOrWhiteSpace(snapshotId) then
-                        Option.None
-                    else
-                        Option.Some snapshotId)
-        }
-
     /// Implements enrich candidate return value for the server request pipeline.
     let private enrichCandidateReturnValue (context: HttpContext) (parameters: #ReviewParameters) (returnValue: GraceReturnValue<'T>) =
         let graceIds = getGraceIds context
@@ -1134,54 +1095,24 @@ module Review =
                 return Ok(createCandidateActionResult identity "retry" [] [ result.ReturnValue ])
             | Ok _ ->
                 let queueActorProxy = PromotionQueue.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
-                let mutable appliedOperations = [ "PromotionSet.RecomputeStepsIfStale" ]
+                let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
 
-                let! queueExists = queueActorProxy.Exists correlationId
-
-                if not queueExists then
-                    let policyActorProxy = Policy.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
-                    let! policySnapshot = policyActorProxy.GetCurrent correlationId
-
-                    match policySnapshot with
-                    | Option.Some snapshot ->
-                        let snapshotId = string snapshot.PolicySnapshotId
-
-                        if String.IsNullOrWhiteSpace(snapshotId) then
-                            return
-                                Error(
-                                    StatusCodes.Status400BadRequest,
-                                    GraceError.Create "Candidate retry requires queue initialization, but policy snapshot context is unavailable." correlationId
-                                )
-                        else
-                            // The queue handles each CorrelationId once, so Initialize can't share the one Enqueue uses.
-                            let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
-
-                            match!
-                                queueActorProxy.Handle
-                                    (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId))
-                                    initializeMetadata
-                            with
-                            | Error error -> return Error(StatusCodes.Status400BadRequest, error)
-                            | Ok _ ->
-                                appliedOperations <- appliedOperations @ [ "Queue.Initialize" ]
-
-                                match! queueActorProxy.Handle (PromotionQueueCommand.Enqueue promotionSet.PromotionSetId) metadata with
-                                | Ok _ ->
-                                    appliedOperations <- appliedOperations @ [ "Queue.Enqueue" ]
-                                    return Ok(createCandidateActionResult identity "retry" appliedOperations [])
-                                | Error error -> return Error(StatusCodes.Status400BadRequest, error)
-                    | Option.None ->
-                        return
-                            Error(
-                                StatusCodes.Status400BadRequest,
-                                GraceError.Create "Candidate retry requires queue initialization, but no policy snapshot is currently available." correlationId
-                            )
-                else
+                match! queueActorProxy.InitializeForRoute promotionSet.TargetBranchId initializeMetadata with
+                | Error error -> return Error(StatusCodes.Status400BadRequest, error)
+                | Ok initialization ->
                     match! queueActorProxy.Handle (PromotionQueueCommand.Enqueue promotionSet.PromotionSetId) metadata with
-                    | Ok _ ->
-                        appliedOperations <- appliedOperations @ [ "Queue.Enqueue" ]
-                        return Ok(createCandidateActionResult identity "retry" appliedOperations [])
                     | Error error -> return Error(StatusCodes.Status400BadRequest, error)
+                    | Ok _ ->
+                        // Only the call that persisted Initialized reports the operation.
+                        let appliedOperations =
+                            [
+                                "PromotionSet.RecomputeStepsIfStale"
+                                if initialization.Properties.ContainsKey(nameof PromotionQueueEventType) then
+                                    "Queue.Initialize"
+                                "Queue.Enqueue"
+                            ]
+
+                        return Ok(createCandidateActionResult identity "retry" appliedOperations [])
         }
 
     /// Implements execute candidate cancel for the server request pipeline.
@@ -1345,7 +1276,7 @@ module Review =
                         |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
-    /// Gets candidate attestation state from policy and review checkpoint contexts.
+    /// Reports whether the candidate has a review checkpoint.
     let GetCandidateAttestations: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -1364,23 +1295,16 @@ module Review =
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
                     | Ok(identity, promotionSet) ->
-                        let! reviewNotes, checkpoints = getReviewStateForPromotionSet context promotionSet.PromotionSetId
-
-                        let policySnapshotFromNotes =
-                            reviewNotes
-                            |> Option.map (fun notes -> string notes.PolicySnapshotId)
-                            |> Option.filter (fun snapshotId -> not <| String.IsNullOrWhiteSpace snapshotId)
-
-                        let! policySnapshotFromActor = tryGetCurrentPolicySnapshotId context promotionSet.TargetBranchId
-
-                        let policySnapshotId = policySnapshotFromNotes |> Option.orElse policySnapshotFromActor
+                        let actorProxy = Review.CreateActorProxy promotionSet.PromotionSetId graceIds.RepositoryId correlationId
+                        let! checkpoints = actorProxy.GetCheckpoints correlationId
 
                         let latestCheckpoint =
                             checkpoints
+                            |> Seq.toList
                             |> List.sortByDescending (fun checkpoint -> checkpoint.Timestamp)
                             |> List.tryHead
 
-                        let attestations, diagnostics, sourceStates = buildCandidateAttestationEntries policySnapshotId latestCheckpoint
+                        let attestations, diagnostics, sourceStates = buildCandidateAttestationEntries latestCheckpoint
 
                         let result = CandidateAttestationsResult()
                         result.Identity <- identity
@@ -1601,7 +1525,6 @@ module Review =
                     [|
                         Guid.isValidAndNotEmptyGuid parameters.PromotionSetId ReviewError.InvalidPromotionSetId
                         Guid.isValidAndNotEmptyGuid parameters.ReviewedUpToReferenceId ReviewError.InvalidReferenceId
-                        String.isNotEmpty parameters.PolicySnapshotId ReviewError.InvalidPolicySnapshotId
                     |]
 
                 /// Credit the mapped Grace user even when the authenticated identity has no display name.
@@ -1617,7 +1540,6 @@ module Review =
                             ReviewCheckpointId = Guid.NewGuid()
                             PromotionSetId = Option.Some promotionSetId
                             ReviewedUpToReferenceId = Guid.Parse(parameters.ReviewedUpToReferenceId)
-                            PolicySnapshotId = PolicySnapshotId parameters.PolicySnapshotId
                             Reviewer = UserId reviewer
                             Timestamp = getCurrentInstant ()
                         }
@@ -1644,8 +1566,6 @@ module Review =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: ResolveFindingParameters) =
-                    let principal = Attribution.recordedActor context.User
-
                     let resolutionState =
                         discriminatedUnionFromString<FindingResolutionState> parameters.ResolutionState
                         |> Option.get
@@ -1656,7 +1576,7 @@ module Review =
                         else
                             Option.Some parameters.Note
 
-                    ReviewCommand.ResolveFinding(Guid.Parse(parameters.FindingId), resolutionState, UserId principal, note)
+                    Attribution.resolveFinding context.User (Guid.Parse(parameters.FindingId)) resolutionState note
                     |> returnValueTask
 
                 context.Items["Command"] <- nameof ResolveFinding

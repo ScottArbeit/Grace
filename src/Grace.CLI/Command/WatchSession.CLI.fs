@@ -9,6 +9,12 @@ open System.Threading.Tasks
 /// The rules take their effects as arguments, so tests can run every order in memory.
 module internal WatchSession =
 
+    /// The isolated CLI test startup hook can request normal cancellation in its own foreground Watch child.
+    let mutable internal cancellationForTests = CancellationToken.None
+
+    /// Observes a Reference created directly from Watch without a scan or a recovery retry in this test child.
+    let mutable internal referenceFromWatchForTests: Guid -> Guid -> unit = fun _ _ -> ()
+
     /// Describes what one look at the Watch lock file showed.
     type LockObservation =
         /// A running Watch holds the lock open.
@@ -48,8 +54,8 @@ module internal WatchSession =
                 fun path ->
                     try
                         Some(new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) :> IDisposable)
-                    with
-                    | :? IOException as ex when isSharingViolation ex -> None
+                    with :? IOException as ex when isSharingViolation ex ->
+                        None
         }
 
     /// Holds the effects of starting Watch. TryOpenStatus opens the status file so that no other process can open it.
@@ -93,9 +99,7 @@ module internal WatchSession =
                     // A command that is checking the lock can block this for a moment.
                     let! watchLock = retry attempts operations.Pause operations.TryTakeLock
 
-                    return
-                        watchLock
-                        |> Option.map (fun watchLock -> watchLock, previous)
+                    return watchLock |> Option.map (fun watchLock -> watchLock, previous)
         }
 
     /// Looks at the lock before reading the status. In the other order, a command could read the status of a Watch that has
@@ -109,10 +113,7 @@ module internal WatchSession =
 
     /// Reports whether a command may use a status instead of scanning. The caller reads its configuration before the lock.
     /// An empty ConfigurationVersionId never matches.
-    let mayUseStatus watchIsRunning (selected: Guid) (published: Guid) =
-        watchIsRunning
-        && selected <> Guid.Empty
-        && selected = published
+    let mayUseStatus watchIsRunning (selected: Guid) (published: Guid) = watchIsRunning && selected <> Guid.Empty && selected = published
 
     /// Reports whether a running Watch may count a status it just wrote as published. An empty ConfigurationVersionId matches
     /// here, because a configuration saved before versions existed has none. Commands must call mayUseStatus instead.
@@ -148,7 +149,9 @@ module internal WatchSession =
         /// Moves an existing hold to a newer value. Does nothing when nothing is held.
         member _.Renew(version: Guid) =
             cell.Value
-            |> Option.iter (fun held -> if held.Value.IsSome then held.Value <- Some version)
+            |> Option.iter (fun held ->
+                if held.Value.IsSome then
+                    held.Value <- Some version)
 
     /// Moves Watch to the new Branch after its old status was retired, or returns the reason to move on the next timer tick.
     /// Waiting for that tick is safe even if the old file stays open, because its ConfigurationVersionId no longer matches.
@@ -157,7 +160,7 @@ module internal WatchSession =
             try
                 activate ()
                 None
-            with
-            | ex -> Some $"The new Branch configuration could not be loaded: {ex.Message}"
+            with ex ->
+                Some $"The new Branch configuration could not be loaded: {ex.Message}"
         else
             Some "Grace Watch is waiting to move to the new Branch because another program has the Watch status file open."

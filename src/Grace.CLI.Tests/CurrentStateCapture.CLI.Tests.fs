@@ -1121,6 +1121,230 @@ module CurrentStateCaptureCliTests =
             GetDirectoryVersion = fun _ -> Task.FromResult(Error(GraceError.Create "Not used by these tests." "current-state-tests"))
         }
 
+    /// A failed scan must stop implicit Save before it copies files or uses an older Reference.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``capture refuses unreadable edits and additions before copying`` (tracked: bool) =
+        withTempRepo (fun root _ ->
+            let path = Path.Combine(root, "locked.txt")
+
+            if tracked then
+                File.WriteAllText(path, "original")
+
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            File.WriteAllText(path, "changed and longer")
+            use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            let operations =
+                { defaultOperations (branch true ReferenceDto.Default) with
+                    ReadGraceStatus = fun () -> Task.FromResult(status)
+                    ScanForDifferences = scanForDifferences
+                    CopyUpdatedFilesToObjectCache = fun _ -> failwith "Copied after an incomplete scan."
+                    CreateSaveReference = fun _ _ -> failwith "Created a partial Save."
+                }
+
+            match (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId).GetAwaiter().GetResult() with
+            | Error error -> Assert.That(error.Error, Does.Contain("locked.txt"))
+            | Ok _ -> Assert.Fail("Capture succeeded with an unreadable file."))
+
+    /// A file can become unreadable between the scan and the second read that builds DirectoryVersions.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``building DirectoryVersions refuses a file locked after scanning`` (tracked: bool) =
+        withTempRepo (fun root _ ->
+            let path = Path.Combine(root, "late.txt")
+
+            if tracked then
+                File.WriteAllText(path, "original")
+
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            File.WriteAllText(path, "changed and longer")
+
+            let differences = (scanForDifferences status).GetAwaiter().GetResult()
+
+            use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            let error =
+                Assert.Catch<IOException>(fun () ->
+                    (getNewGraceStatusAndDirectoryVersions status differences).GetAwaiter().GetResult()
+                    |> ignore)
+
+            Assert.That(error.Message, Does.Contain("late.txt")))
+
+    /// A copy failure must include the underlying filesystem reason even when the command collects diagnostics.
+    [<Test>]
+    let ``capture copy retains the operating system error`` () =
+        withTempRepo (fun root configuration ->
+            // Grace refuses to copy files for a storage provider it can't upload to.
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            let path = Path.Combine(root, "edit.txt")
+
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            File.WriteAllText(path, "changed")
+
+            let changes = (scanForDifferences status).GetAwaiter().GetResult()
+
+            File.Delete(path)
+            let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
+            use _collect = collectFileErrors errors
+
+            let failure =
+                Assert.Catch<IOException>(fun () ->
+                    (copyUpdatedFilesToObjectCacheWithoutProgress changes).GetAwaiter().GetResult()
+                    |> ignore)
+
+            Assert.That(failure.Message, Does.Contain("edit.txt"))
+            Assert.That(failure.InnerException, Is.Not.Null)
+            Assert.That(failure.Message, Does.Contain(failure.InnerException.Message)))
+
+    /// Changes two indexed files, makes both fail in one step of a save, and returns the step's error. A quiet save gathers file errors.
+    let private failOnTwoChangedFiles (step: string) (quiet: bool) =
+        let mutable failure: exn = null
+
+        withTempRepo (fun root configuration ->
+            // Grace refuses to copy files for a storage provider it can't upload to.
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            let paths = [ "first.txt"; "second.txt" ] |> List.map (fun name -> Path.Combine(root, name))
+
+            for path in paths do
+                File.WriteAllText(path, "original")
+
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            for path in paths do
+                File.WriteAllText(path, "changed and longer")
+
+            /// Finds the changed files, and fails while they are held open.
+            let scan () = scanForDifferences status
+
+            let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
+            use _collect = if quiet then collectFileErrors errors else null
+
+            /// Runs a step the way `grace branch save` does.
+            let run (action: unit -> Task<'T>) =
+                try
+                    (stopOnFailedRead (fun () -> Grace.CLI.Command.Branch.stopSaveOnFileErrors "save" correlationId errors) action).GetAwaiter().GetResult()
+                    |> ignore
+                with ex ->
+                    failure <- ex
+
+            if step = "scan" then
+                let held =
+                    paths
+                    |> List.map (fun path -> new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+
+                try
+                    run scan
+                finally
+                    for file in held do
+                        file.Dispose()
+
+                // The same scan must find both files once they can be read.
+                Assert.That(scan().GetAwaiter().GetResult().Count, Is.EqualTo(2))
+            elif step = "build" then
+                let differences = scan().GetAwaiter().GetResult()
+
+                let held =
+                    paths
+                    |> List.map (fun path -> new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+
+                try
+                    run (fun () -> getNewGraceStatusAndDirectoryVersions status differences)
+                finally
+                    for file in held do
+                        file.Dispose()
+            else
+                // A missing file fails the copy at once. A locked one would be retried for minutes.
+                let differences = scan().GetAwaiter().GetResult()
+
+                for path in paths do
+                    File.Delete(path)
+
+                run (fun () -> copyUpdatedFilesToObjectCacheWithoutProgress differences))
+
+        failure
+
+    /// A quiet save prints only its result, so that one error has to say that nothing was created and name every file.
+    [<TestCase("scan")>]
+    [<TestCase("copy")>]
+    [<TestCase("build")>]
+    let ``quiet save names every changed file that failed`` (step: string) =
+        match Grace.CLI.Command.Branch.saveFailureError (failOnTwoChangedFiles step true) correlationId with
+        | error ->
+            Assert.That(error.Error, Does.StartWith("No save was created."))
+
+            Assert.That(error.Error, Does.Contain("first.txt").And.Contain("second.txt"))
+
+    /// Normal output gathers nothing, so the step's own error names every file.
+    [<TestCase("scan")>]
+    [<TestCase("copy")>]
+    [<TestCase("build")>]
+    let ``normal save names every changed file that failed`` (step: string) =
+        let failure = failOnTwoChangedFiles step false
+        Assert.That(failure, Is.InstanceOf<IOException>())
+
+        Assert.That(failure.Message, Does.Contain("first.txt").And.Contain("second.txt"))
+
+    /// The new index shares its LocalDirectoryVersions with the earlier Grace Status, so a build that fails on a later file must not
+    /// have applied an earlier one. The same Grace Status must then work once the file can be read.
+    [<Test>]
+    let ``a failed build leaves the earlier Grace Status unchanged`` () =
+        withTempRepo (fun root _ ->
+            for name in [ "first.txt"; "second.txt" ] do
+                File.WriteAllText(Path.Combine(root, name), "original")
+
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            for name in [ "first.txt"; "second.txt"; "third.txt" ] do
+                File.WriteAllText(Path.Combine(root, name), "changed and longer")
+
+            let differences =
+                [
+                    FileSystemDifference.Create Change FileSystemEntryType.File "first.txt"
+                    FileSystemDifference.Create Add FileSystemEntryType.File "third.txt"
+                    FileSystemDifference.Create Change FileSystemEntryType.File "second.txt"
+                ]
+
+            /// Reads the root's size and files.
+            let contents (graceStatus: GraceStatus) =
+                let directoryVersion = getRootDirectoryVersion graceStatus
+
+                directoryVersion.Size,
+                directoryVersion.Files
+                |> Seq.map (fun file -> $"{file.RelativePath} {file.Sha256Hash}")
+                |> Seq.sort
+                |> Seq.toList
+
+            /// Builds the new DirectoryVersions from the same Grace Status each time.
+            let build () = (getNewGraceStatusAndDirectoryVersions status differences).GetAwaiter().GetResult()
+
+            let before = contents status
+
+            do
+                use _held = new FileStream(Path.Combine(root, "second.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+                Assert.Catch<IOException>(fun () -> build () |> ignore) |> ignore
+
+            Assert.That((contents status = before), Is.True, $"{contents status}")
+            let updated, _ = build ()
+            Assert.That(contents updated |> snd |> List.length, Is.EqualTo(3)))
+
+    /// A directory removed after the parent listed it cannot contribute an empty subtree.
+    [<Test>]
+    let ``rebuilding status refuses a directory that disappeared`` () =
+        withTempRepo (fun _ _ ->
+            let previous = Dictionary<RelativePath, LocalDirectoryVersion>()
+
+            let error =
+                Assert.Catch<IOException>(fun () ->
+                    (collectDirectoriesAndFiles (RelativePath "vanished") previous GraceStatus.Default parseResult).GetAwaiter().GetResult()
+                    |> ignore)
+
+            Assert.That(error.Message, Does.Contain("vanished")))
+
     /// Exercise the Annotate handler and current state capture together. All status and Reference operations run in memory.
     let private runBranchAnnotate (configuration: GraceConfiguration) localReference lookup selectors =
         configuration.BranchId <- currentBranchId

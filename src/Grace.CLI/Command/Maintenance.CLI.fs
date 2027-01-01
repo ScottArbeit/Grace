@@ -433,7 +433,6 @@ module Maintenance =
                                 progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure directory versions are uploaded to Grace Server.[/]", autoStart = false)
 
                             // Read the existing Grace status file.
-                            t0.Increment(0.0)
                             let! previousGraceStatus = operations.ReadStatus()
                             t0.Increment(100.0)
 
@@ -663,8 +662,9 @@ module Maintenance =
 
                 let! graceIds = getDirectoryWriteIds parseResult
                 return! runUpdateIndex (updateIndexOperations parseResult graceIds) parseResult
-            with ex ->
-                return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
+            with
+            | :? IOException as ex -> return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ex.Message}"
+            | ex -> return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
         }
 
     /// Executes the update index command by binding ParseResult values to the SDK request and CLI output contract.
@@ -679,8 +679,17 @@ module Maintenance =
     type Scan() =
         inherit AsynchronousCommandLineAction()
 
-        /// Runs the asynchronous scan action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
+        /// Report a failed read after progress closes, without printing counts from an incomplete scan.
+        override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
+            task {
+                try
+                    return! this.Run(parseResult)
+                with :? IOException as ex ->
+                    return renderMaintenanceError parseResult ex.Message
+            }
+
+        /// Compute all differences and DirectoryVersions before rendering the scan.
+        member private _.Run(parseResult: ParseResult) : Tasks.Task<int> =
             task {
                 if parseResult |> verbose then
                     printParseResult parseResult

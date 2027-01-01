@@ -145,9 +145,9 @@ module Branch =
 /// Record synthetic DirectoryVersion uploads.
 module DirectoryVersion =
     /// Accept the rebuilt root in memory.
-    let SaveDirectoryVersions _ : Task<GraceResult<unit>> =
+    let SaveDirectoryVersions _ : Task<GraceResult<string>> =
         requests.Add UploadDirectories
-        Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+        Task.FromResult(Ok(GraceReturnValue.Create "saved" "selectors"))
 
 namespace Grace.Shared.Client
 
@@ -182,16 +182,14 @@ module Services =
     /// Supply a stable request identifier.
     let getCorrelationId _ = "selectors"
 
-    let mutable private fileErrors: System.Collections.Concurrent.ConcurrentQueue<string> option = None
-
-    /// Route synthetic read errors to the current comparison until it finishes.
-    let collectFileErrors errors =
-        let previous = fileErrors
-        fileErrors <- Some errors
-
+    /// Scan failures fault the task directly. This comparison has no other file diagnostics.
+    let collectFileErrors (_: System.Collections.Concurrent.ConcurrentQueue<string>) =
         { new System.IDisposable with
-            member _.Dispose() = fileErrors <- previous
+            member _.Dispose() = ()
         }
+
+    /// Let a failed step's own error reach the handler, because this comparison gathers no file errors to report instead.
+    let stopOnFailedRead (_: unit -> unit) (step: unit -> Task<'T>) = step ()
 
     /// Supply the current root only when the synthetic Watch is running.
     let getGraceWatchStatus () =
@@ -222,9 +220,9 @@ module Services =
             unexpected ()
 
         if rejectRead then
-            fileErrors |> Option.iter (fun errors -> errors.Enqueue "Unreadable edit")
-
-        Task.FromResult(Option.defaultWith unexpected editPending)
+            Task.FromException<bool>(System.IO.IOException("Unreadable edit"))
+        else
+            Task.FromResult(Option.defaultWith unexpected editPending)
 
     /// Supply a changed file without using an object cache.
     let copyUpdatedFilesToObjectCache _ _ changed =
@@ -237,39 +235,43 @@ module Services =
     /// Rebuild only the root containing the edit.
     let getNewGraceStatusAndDirectoryVersions status changed =
         if changed then
-            Task.FromResult({ status with RootDirectoryId = rootId }, List [ DirectoryVersion(DirectoryVersionId = rootId) ])
+            Task.FromResult({ status with RootDirectoryId = rootId }, List [ LocalDirectoryVersion(DirectoryVersionId = rootId) ])
         else
-            Task.FromResult(status, List<DirectoryVersion>())
+            Task.FromResult(status, List<LocalDirectoryVersion>())
 
     /// Record only uploads with a payload.
-    let uploadFilesToObjectStorage (parameters: Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters) : Task<GraceResult<unit>> =
+    let uploadFilesToObjectStorage (parameters: Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters) : Task<GraceResult<FileVersion array>> =
         if parameters.FileVersions.Length > 0 then
             requests.Add UploadFiles
 
-        Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+        Task.FromResult(Ok(GraceReturnValue.Create parameters.FileVersions "selectors"))
 
     /// Prepare the in-memory batch.
     let directoryWriteParameters _ _ = SaveDirectoryVersionsParameters()
     /// The stand-in needs no previously uploaded files.
-    let getSavedDirectoryVersionsForSave _ _ _ _ : Task<GraceResult<unit>> = Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+    let getSavedDirectoryVersionsForSave _ _ _ _ : Task<Result<DirectoryVersion array, GraceError>> = Task.FromResult(Ok Array.empty)
     /// The selector stand-in stores only root identities.
     let retainSavedReferences _ _ = ()
+
     /// Preserve the rebuilt root.
-    let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ versions = versions
+    let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ (versions: List<LocalDirectoryVersion>) =
+        versions.ConvertAll(fun version -> version.ToDirectoryVersion)
+
     /// The test compares roots by ID.
     let syncGraceStatusRootDirectoryHash status = status
     /// Pass the actual selected root to the Save.
-    let getRootDirectoryVersion (status: GraceStatus) = status.RootDirectoryId
+    let getRootDirectoryVersion (status: GraceStatus) = LocalDirectoryVersion(DirectoryVersionId = status.RootDirectoryId)
 
     /// Make a successful Save immediately visible to the next lookup.
-    let createSaveReference id _ _ : Task<GraceResult<unit>> =
+    let createSaveReference (root: LocalDirectoryVersion) _ _ : Task<GraceResult<string>> =
+        let id = root.DirectoryVersionId
         requests.Add(CreateSave id)
 
         if rejectSave then
             Task.FromResult(Error(GraceError.Create "Save refused" "selectors"))
         else
             latestSave <- Some id
-            Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+            Task.FromResult(Ok(GraceReturnValue.Create "saved" "selectors"))
 
     /// A second scan now sees the same working files and recorded root.
     let applyGraceStatusIncremental (status: GraceStatus) _ _ =
