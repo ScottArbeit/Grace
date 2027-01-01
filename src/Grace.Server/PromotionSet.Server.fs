@@ -836,17 +836,28 @@ module PromotionSet =
                 let ids = getGraceIds context
                 let correlation = getCorrelationId context
                 let! parameters = context |> parse<RecomputeStatusParameters>
+
                 match RequiredInputs.parseId parameters.PromotionSetId QueueError.InvalidPromotionSetId with
-                | Error error -> return! context |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) correlation)
+                | Error error ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) correlation)
                 | Ok id ->
                     let actor = PromotionSet.CreateActorProxy id ids.RepositoryId correlation
                     let! dto = actor.GetForOperation()
+
                     let! visible =
-                        if dto.PromotionSetId = PromotionSetId.Empty then Task.FromResult false
-                        else canObserveRequestedPromotionSet context ids.RepositoryId dto
+                        if dto.PromotionSetId = PromotionSetId.Empty then
+                            Task.FromResult false
+                        else
+                            canObserveRequestedPromotionSet context ids.RepositoryId dto
+
                     let! status =
-                        if visible then actor.RecomputeStatus()
-                        else Task.FromResult { RecomputeStatus = Grace.Types.PromotionSet.RecomputeStatus.NotComputing; RestartAttemptId = Option.None }
+                        if visible then
+                            actor.RecomputeStatus()
+                        else
+                            Task.FromResult { RecomputeStatus = Grace.Types.PromotionSet.RecomputeStatus.NotComputing; RestartAttemptId = Option.None }
+
                     return! context |> result200Ok (GraceReturnValue.Create status correlation)
             }
 
@@ -872,9 +883,12 @@ module PromotionSet =
                         context
                         |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
                 | Ok _ when parameters.ExpectedAttemptId = Guid.Empty ->
-                    return! context |> result400BadRequest (GraceError.Create "ExpectedAttemptId is required." (getCorrelationId context))
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create "ExpectedAttemptId is required." (getCorrelationId context))
                 | Ok promotionSetId ->
-                    return! processCommand context parameters validations promotionSetId true (PromotionSetCommand.RestartRecompute parameters.ExpectedAttemptId)
+                    return!
+                        processCommand context parameters validations promotionSetId true (PromotionSetCommand.RestartRecompute parameters.ExpectedAttemptId)
             }
 
     /// Requests server-side recomputation for a promotion set.

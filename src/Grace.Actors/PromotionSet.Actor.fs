@@ -74,8 +74,7 @@ module internal RecomputeCompletion =
         member _.ActiveCount = lock gate (fun () -> active.Count)
 
         /// A process match without the exact live reservation is insufficient.
-        member _.Running(identity: RecomputeIdentity) =
-            lock gate (fun () -> identity.ProcessId = instance && active.Contains identity.AttemptId)
+        member _.Running(identity: RecomputeIdentity) = lock gate (fun () -> identity.ProcessId = instance && active.Contains identity.AttemptId)
 
         /// Reserve before any RecomputeStarted write.
         member _.TryEnter() =
@@ -118,15 +117,19 @@ module internal RecomputeCompletion =
     let inspect (owner: Registry) (lookup: Guid -> Task<bool>) (identity: RecomputeIdentity option) =
         task {
             let unknown = { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = Option.None }
+
             match identity with
             | Some id when owner.Running id -> return { unknown with RecomputeStatus = RecomputeStatus.Running }
             | Some id when id.ProcessId <> Guid.Empty && id.AttemptId <> Guid.Empty ->
                 try
                     let! complete = lookup id.ProcessId
+
                     if complete then
                         return { RecomputeStatus = RecomputeStatus.Restartable; RestartAttemptId = Some id.AttemptId }
-                    else return unknown
-                with _ -> return unknown
+                    else
+                        return unknown
+                with _ ->
+                    return unknown
             | _ -> return unknown
         }
 
@@ -349,6 +352,19 @@ module PromotionSet =
     type private RecomputeFailure =
         | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option * details: BlockedDetails
         | Failed of reason: string
+
+    /// Check the total time once before starting a step. An expired budget must skip even the first Reference read.
+    let internal hydrateWithinRecomputeBudget
+        (elapsedMilliseconds: int64)
+        (limitMilliseconds: int)
+        (correlationId: CorrelationId)
+        (hydrate: unit -> Task<Result<PromotionSetStep, GraceError>>)
+        =
+        if elapsedMilliseconds > int64 limitMilliseconds then
+            let reason = $"Recompute exceeded total time budget ({elapsedMilliseconds} ms > {limitMilliseconds} ms)."
+            Task.FromResult(Error(GraceError.Create reason correlationId))
+        else
+            hydrate ()
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
 
@@ -1096,7 +1112,8 @@ module PromotionSet =
         let captureStart (item: StoredPromotionSetEvent) =
             match item.Event with
             | PromotionSetEventType.RecomputeStarted terminal ->
-                System.Text.Json.Serialization.Skippable.toOption item.RecomputeIdentity |> Option.map (fun id -> id, terminal)
+                System.Text.Json.Serialization.Skippable.toOption item.RecomputeIdentity
+                |> Option.map (fun id -> id, terminal)
             | _ -> Option.None
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
@@ -1129,6 +1146,9 @@ module PromotionSet =
         let maxTotalTimeMilliseconds = getIntEnvironmentSetting "grace__promotionset__recompute__max_total_time_ms" 300000
 
         let maxFilesPerStep = getIntEnvironmentSetting "grace__promotionset__recompute__max_files_per_step" 20000
+
+        /// In-process tests can advance this activation's total budget clock without changing process-wide settings.
+        member val internal RecomputeBudgetOverride: (int * (unit -> int64)) option = Option.None with get, set
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -2747,17 +2767,17 @@ module PromotionSet =
                                             Option.Some(Failed($"Recompute exceeded configured step budget ({orderedSteps.Length} > {maxStepsPerRecompute})."))
 
                                     while index < orderedSteps.Length && recomputeFailure.IsNone do
-                                        if recomputeStopwatch.ElapsedMilliseconds > int64 maxTotalTimeMilliseconds then
-                                            recomputeFailure <-
-                                                Option.Some(
-                                                    Failed(
-                                                        $"Recompute exceeded total time budget ({recomputeStopwatch.ElapsedMilliseconds} ms > {maxTotalTimeMilliseconds} ms)."
-                                                    )
-                                                )
+                                        let struct (limitMilliseconds, elapsedMilliseconds) =
+                                            match this.RecomputeBudgetOverride with
+                                            | Some(limit, elapsed) -> struct (limit, elapsed ())
+                                            | Option.None -> struct (maxTotalTimeMilliseconds, recomputeStopwatch.ElapsedMilliseconds)
 
                                         let currentStep = orderedSteps[index]
                                         let stepStopwatch = Stopwatch.StartNew()
-                                        let! hydratedStepResult = this.HydrateStepProvenance currentStep
+
+                                        let! hydratedStepResult =
+                                            hydrateWithinRecomputeBudget elapsedMilliseconds limitMilliseconds metadata.CorrelationId (fun () ->
+                                                this.HydrateStepProvenance currentStep)
 
                                         match hydratedStepResult with
                                         | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
@@ -3396,9 +3416,11 @@ module PromotionSet =
                 else
                     let snapshot = interrupted
                     let! result = RecomputeCompletion.inspect RecomputeCompletion.registry RecomputeCompletion.confirmed (snapshot |> Option.map fst)
+
                     if outcomeUnknown || snapshot <> interrupted then
                         return { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = Option.None }
-                    else return result
+                    else
+                        return result
             }
 
         interface IPromotionSetActor with
@@ -3677,6 +3699,7 @@ module PromotionSet =
                             match interrupted with
                             | Some(identity, terminal) when identity.AttemptId = expected && not outcomeUnknown && committedTerminal.IsNone ->
                                 let! evidence = this.InspectRecovery()
+
                                 if evidence.RestartAttemptId <> Some expected then
                                     return this.BuildError("Recompute termination is unconfirmed.", eventMetadata.CorrelationId)
                                 else
@@ -3684,7 +3707,14 @@ module PromotionSet =
                                     | Option.None -> return this.BuildError(RecomputeCompletion.Stopping, eventMetadata.CorrelationId)
                                     | Some reservation ->
                                         use admission = reservation
-                                        match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeFailed("Interrupted before completion.", terminal); Metadata = eventMetadata } with
+
+                                        match!
+                                            this.ApplyEvent
+                                                {
+                                                    Event = PromotionSetEventType.RecomputeFailed("Interrupted before completion.", terminal)
+                                                    Metadata = eventMetadata
+                                                }
+                                        with
                                         | Error e -> return Error e
                                         | Ok _ -> return! this.RunRecompute(eventMetadata, Option.None, Option.None, admission.Identity)
                             | _ -> return this.BuildError("The interrupted Recompute attempt is no longer current.", eventMetadata.CorrelationId)

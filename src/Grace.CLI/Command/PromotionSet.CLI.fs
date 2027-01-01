@@ -69,8 +69,7 @@ module PromotionSetCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let expectedAttemptId =
-            new Option<Guid>("--expected-attempt-id", Required = true, Description = "Attempt returned by recompute-status.")
+        let expectedAttemptId = new Option<Guid>("--expected-attempt-id", Required = true, Description = "Attempt returned by recompute-status.")
 
         let reason =
             new Option<string>(
@@ -1164,7 +1163,9 @@ module PromotionSetCommand =
                         if not (parseResult |> json) && not (parseResult |> silent) then
                             let status = returnValue.ReturnValue
                             AnsiConsole.MarkupLine(Markup.Escape(string status.RecomputeStatus))
-                            status.RestartAttemptId |> Option.iter (fun id -> AnsiConsole.MarkupLine($"Restart attempt ID: {id:D}"))
+
+                            status.RestartAttemptId
+                            |> Option.iter (fun id -> AnsiConsole.MarkupLine($"Restart attempt ID: {id:D}"))
 
                         return Ok returnValue
                     | Error error -> return Error error

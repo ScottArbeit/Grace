@@ -26,9 +26,11 @@ type RecomputeCompletionTests() =
             use active = registry.TryEnter().Value
             let identity = active.Identity
             let mutable reads = 0
+
             let lookup id =
                 reads <- reads + 1
-                Task.FromResult(id = identity.ProcessId)
+                Task.FromResult((id = identity.ProcessId))
+
             let inspect = RecomputeCompletion.inspect registry lookup
             let! running = inspect (Some identity)
             Assert.That(running.RecomputeStatus, Is.EqualTo(RecomputeStatus.Running))
