@@ -52,12 +52,10 @@ module ApprovalStore =
 
     /// Implements request is complete for the server request pipeline.
     let private requestIsComplete (request: ApprovalRequestDto) =
-        request.ApprovalRequestId
-        <> ApprovalRequestId.Empty
+        request.ApprovalRequestId <> ApprovalRequestId.Empty
         && (isNull (box request.Scope) |> not)
         && (isNull (box request.Status) |> not)
-        && (String.IsNullOrWhiteSpace request.RequiredResponder
-            |> not)
+        && (String.IsNullOrWhiteSpace request.RequiredResponder |> not)
 
     /// Implements usable events for the server request pipeline.
     let private usableEvents (events: IReadOnlyList<ApprovalRequestEvent>) =
@@ -96,8 +94,7 @@ module ApprovalStore =
         policies.Values
         |> Seq.filter (fun policy ->
             scopeMatches scope policy.Scope
-            && (includeDeleted
-                || policy.Status <> ApprovalPolicyStatus.Deleted))
+            && (includeDeleted || policy.Status <> ApprovalPolicyStatus.Deleted))
         |> Seq.toArray
         :> IReadOnlyList<ApprovalPolicyDto>
 
@@ -268,23 +265,22 @@ module ApprovalStore =
                 let actor = ActorProxy.ApprovalRequest.CreateActorProxy requestToCreate.ApprovalRequestId requestToCreate.Scope.RepositoryId correlationId
 
                 match!
-                    actor.CreateGenerated
-                        (
-                            requestToCreate.ApprovalRequestId,
-                            requestToCreate.ApprovalPolicyId,
-                            requestToCreate.ApprovalPolicyVersion,
-                            requestToCreate.Subject,
-                            requestToCreate.Scope.OwnerId,
-                            requestToCreate.Scope.OrganizationId,
-                            requestToCreate.Scope.RepositoryId,
-                            requestToCreate.Scope.TargetBranchId,
-                            requestToCreate.Scope.PromotionSetId,
-                            requestToCreate.Scope.StepsComputationAttempt,
-                            requestToCreate.RequiredResponder,
-                            $"{requestToCreate.CreatedBy}",
-                            metadata correlationId $"{requestToCreate.CreatedBy}"
-                        )
-                    with
+                    actor.CreateGenerated(
+                        requestToCreate.ApprovalRequestId,
+                        requestToCreate.ApprovalPolicyId,
+                        requestToCreate.ApprovalPolicyVersion,
+                        requestToCreate.Subject,
+                        requestToCreate.Scope.OwnerId,
+                        requestToCreate.Scope.OrganizationId,
+                        requestToCreate.Scope.RepositoryId,
+                        requestToCreate.Scope.TargetBranchId,
+                        requestToCreate.Scope.PromotionSetId,
+                        requestToCreate.Scope.StepsComputationAttempt,
+                        requestToCreate.RequiredResponder,
+                        $"{requestToCreate.CreatedBy}",
+                        metadata correlationId $"{requestToCreate.CreatedBy}"
+                    )
+                with
                 | Error error -> return Error error
                 | Ok result ->
                     let indexActor = ActorProxy.ApprovalRequest.CreateIndexActorProxy requestToCreate.Scope correlationId
@@ -338,8 +334,7 @@ module ApprovalStore =
                 match request with
                 | Some approvalRequest when
                     scopeMatches scope approvalRequest.Scope
-                    && (includeTerminal
-                        || not approvalRequest.Status.IsTerminal)
+                    && (includeTerminal || not approvalRequest.Status.IsTerminal)
                     ->
                     requests.Add approvalRequest
                 | _ -> ()
@@ -367,50 +362,40 @@ module ApprovalCommon =
     let tryParseGuid value =
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace value |> not
-           && Guid.TryParse(value, &parsed)
-           && parsed <> Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace value |> not
+            && Guid.TryParse(value, &parsed)
+            && parsed <> Guid.Empty
+        then
             Some parsed
         else
             None
 
     /// Computes scope from policy parameters data used by Grace Server.
     let scopeFromPolicyParameters (parameters: ApprovalPolicyParameters) =
-        let ownerId =
-            tryParseGuid parameters.OwnerId
-            |> Option.defaultValue OwnerId.Empty
+        let ownerId = tryParseGuid parameters.OwnerId |> Option.defaultValue OwnerId.Empty
 
         let organizationId =
             tryParseGuid parameters.OrganizationId
             |> Option.defaultValue OrganizationId.Empty
 
-        let repositoryId =
-            tryParseGuid parameters.RepositoryId
-            |> Option.defaultValue RepositoryId.Empty
+        let repositoryId = tryParseGuid parameters.RepositoryId |> Option.defaultValue RepositoryId.Empty
 
-        let targetBranchId =
-            tryParseGuid parameters.TargetBranchId
-            |> Option.defaultValue BranchId.Empty
+        let targetBranchId = tryParseGuid parameters.TargetBranchId |> Option.defaultValue BranchId.Empty
 
         { ApprovalScope.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; TargetBranchId = targetBranchId }
 
     /// Computes scope from request parameters data used by Grace Server.
     let scopeFromRequestParameters (parameters: ApprovalRequestParameters) =
-        let ownerId =
-            tryParseGuid parameters.OwnerId
-            |> Option.defaultValue OwnerId.Empty
+        let ownerId = tryParseGuid parameters.OwnerId |> Option.defaultValue OwnerId.Empty
 
         let organizationId =
             tryParseGuid parameters.OrganizationId
             |> Option.defaultValue OrganizationId.Empty
 
-        let repositoryId =
-            tryParseGuid parameters.RepositoryId
-            |> Option.defaultValue RepositoryId.Empty
+        let repositoryId = tryParseGuid parameters.RepositoryId |> Option.defaultValue RepositoryId.Empty
 
-        let targetBranchId =
-            tryParseGuid parameters.TargetBranchId
-            |> Option.defaultValue BranchId.Empty
+        let targetBranchId = tryParseGuid parameters.TargetBranchId |> Option.defaultValue BranchId.Empty
 
         { ApprovalScope.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; TargetBranchId = targetBranchId }
 
@@ -502,8 +487,7 @@ module ApprovalPolicy =
             context.Request.EnableBuffering()
             let! parameters = context.BindJsonAsync<'T>()
 
-            context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-            |> ignore
+            context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
             return
                 tryParseGuid parameters.ApprovalPolicyId
@@ -529,10 +513,7 @@ module ApprovalPolicy =
                 let approvalPolicyId = Guid.NewGuid()
 
                 match! buildPolicy context approvalPolicyId 1 ApprovalPolicyStatus.Disabled parameters with
-                | Error message ->
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context message)
+                | Error message -> return! context |> Services.result400BadRequest (error context message)
                 | Ok policy ->
                     return!
                         context
@@ -559,9 +540,10 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<ShowApprovalPolicyParameters> context
 
-                match tryParseGuid parameters.ApprovalPolicyId
-                      |> Option.bind ApprovalStore.tryGetPolicy
-                    with
+                match
+                    tryParseGuid parameters.ApprovalPolicyId
+                    |> Option.bind ApprovalStore.tryGetPolicy
+                with
                 | Some policy ->
                     return!
                         context
@@ -575,9 +557,10 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<UpdateApprovalPolicyParameters> context
 
-                match tryParseGuid parameters.ApprovalPolicyId
-                      |> Option.bind ApprovalStore.tryGetPolicy
-                    with
+                match
+                    tryParseGuid parameters.ApprovalPolicyId
+                    |> Option.bind ApprovalStore.tryGetPolicy
+                with
                 | None -> return! Services.result404NotFound context
                 | Some existing ->
                     let requestedScope = scopeFromPolicyParameters parameters
@@ -588,10 +571,7 @@ module ApprovalPolicy =
                             |> Services.result400BadRequest (error context "Approval policy scope cannot be changed.")
                     else
                         match! buildPolicy context existing.ApprovalPolicyId (existing.Version + 1) existing.Status parameters with
-                        | Error message ->
-                            return!
-                                context
-                                |> Services.result400BadRequest (error context message)
+                        | Error message -> return! context |> Services.result400BadRequest (error context message)
                         | Ok policy ->
                             return!
                                 context
@@ -613,9 +593,10 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<ApprovalPolicyParameters> context
 
-                match tryParseGuid parameters.ApprovalPolicyId
-                      |> Option.bind ApprovalStore.tryGetPolicy
-                    with
+                match
+                    tryParseGuid parameters.ApprovalPolicyId
+                    |> Option.bind ApprovalStore.tryGetPolicy
+                with
                 | None -> return! Services.result404NotFound context
                 | Some policy ->
                     return!
@@ -648,7 +629,7 @@ module ApprovalPolicy =
                     |> Seq.filter (fun policy ->
                         policy.Status = ApprovalPolicyStatus.Enabled
                         && (String.IsNullOrWhiteSpace parameters.Subject
-                            || policy.Subject = parameters.Subject))
+                            || String.Equals(policy.Subject, parameters.Subject, StringComparison.OrdinalIgnoreCase)))
                     |> Seq.toArray
                     :> IReadOnlyList<Grace.Types.Webhooks.ApprovalPolicy>
 
