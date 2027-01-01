@@ -687,7 +687,7 @@ module ReferenceCliTestHelpers =
         | :? IOException
         | :? UnauthorizedAccessException -> ()
 
-/// Covers saves and bounded Reference lists through the public Grace CLI, run as a separate process.
+/// Covers public CLI Saves and Reference lists in child processes and hash switches in-process.
 type ReferenceCliServer() =
 
     /// Exercise both public hash switches against the same 200 stored References in fresh working trees.
