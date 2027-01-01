@@ -1052,7 +1052,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                         ActorTestHarness.toCosmosGrainDocument (
                             List<PromotionQueueEvent>(
                                 [
-                                    seed (Initialized(branchId, String.replicate 64 "a"))
+                                    seed (Initialized branchId)
                                     seed (PromotionSetEnqueued appliedSetId)
                                     if this.WaitingSets.IsEmpty then
                                         seed (PromotionSetEnqueued otherSetId)

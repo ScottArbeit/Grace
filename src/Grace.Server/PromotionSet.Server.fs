@@ -741,7 +741,7 @@ module PromotionSet =
                 /// Implements validations for the server request pipeline.
                 let validations (_: GetPromotionSetParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let validationResults = validations parameters
@@ -772,7 +772,7 @@ module PromotionSet =
                 /// Implements validations for the server request pipeline.
                 let validations (_: GetPromotionSetEventsParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let validationResults = validations parameters

@@ -5,7 +5,6 @@ open Grace.Shared.Utilities
 open Grace.Types.Artifact
 open Grace.Types.Automation
 open Grace.Types.Events
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Queue
 open Grace.Types.Reference
@@ -139,12 +138,9 @@ module EventingPublisher =
         envelope
             eventType
             metadata
-            (tryGetOwnerId metadata
-             |> Option.defaultValue OwnerId.Empty)
-            (tryGetOrganizationId metadata
-             |> Option.defaultValue OrganizationId.Empty)
-            (tryGetRepositoryId metadata
-             |> Option.defaultValue RepositoryId.Empty)
+            (tryGetOwnerId metadata |> Option.defaultValue OwnerId.Empty)
+            (tryGetOrganizationId metadata |> Option.defaultValue OrganizationId.Empty)
+            (tryGetRepositoryId metadata |> Option.defaultValue RepositoryId.Empty)
             actorId
             (serialize operationResult)
         |> Some
@@ -164,8 +160,7 @@ module EventingPublisher =
                     envelope
                         eventType
                         promotionSetEvent.Metadata
-                        (tryGetOwnerId promotionSetEvent.Metadata
-                         |> Option.defaultValue OwnerId.Empty)
+                        (tryGetOwnerId promotionSetEvent.Metadata |> Option.defaultValue OwnerId.Empty)
                         (tryGetOrganizationId promotionSetEvent.Metadata
                          |> Option.defaultValue OrganizationId.Empty)
                         (tryGetRepositoryId promotionSetEvent.Metadata
@@ -235,8 +230,7 @@ module EventingPublisher =
                             queueEvent.Metadata
                             OwnerId.Empty
                             OrganizationId.Empty
-                            (tryGetRepositoryId queueEvent.Metadata
-                             |> Option.defaultValue RepositoryId.Empty)
+                            (tryGetRepositoryId queueEvent.Metadata |> Option.defaultValue RepositoryId.Empty)
                             (tryGetActorId queueEvent.Metadata "PromotionQueue")
                             (serialize queueEvent))
             | ReviewEvent reviewEvent ->
@@ -270,9 +264,11 @@ module EventingPublisher =
                     |> Some
             | ReferenceEvent referenceEvent ->
                 match referenceEvent.Event with
-                | ReferenceEventType.Created (referenceId, ownerId, organizationId, repositoryId, branchId, _, _, _, referenceType, _, links, _) ->
-                    if referenceType = ReferenceType.Promotion
-                       && metadataAllowsPublicProjection referenceEvent.Metadata then
+                | ReferenceEventType.Created(referenceId, ownerId, organizationId, repositoryId, branchId, _, _, _, referenceType, _, links, _) ->
+                    if
+                        referenceType = ReferenceType.Promotion
+                        && metadataAllowsPublicProjection referenceEvent.Metadata
+                    then
                         match tryGetTerminalPromotionSetId links with
                         | Some promotionSetId ->
                             createPromotionSetAppliedEnvelope referenceEvent.Metadata ownerId organizationId repositoryId branchId promotionSetId referenceId
@@ -280,16 +276,19 @@ module EventingPublisher =
                         | Option.None -> Option.None
                     else
                         Option.None
-                | ReferenceEventType.Revealed (_, _, _, previousVisibility, newVisibility) ->
-                    if previousVisibility = ResourceVisibility.Private
-                       && newVisibility = ResourceVisibility.Public then
-                        match tryGetOwnerId referenceEvent.Metadata,
-                              tryGetOrganizationId referenceEvent.Metadata,
-                              tryGetRepositoryId referenceEvent.Metadata,
-                              tryGetBranchId referenceEvent.Metadata,
-                              tryGetPromotionSetId referenceEvent.Metadata,
-                              tryGetTerminalPromotionReferenceId referenceEvent.Metadata
-                            with
+                | ReferenceEventType.Revealed(_, _, _, previousVisibility, newVisibility) ->
+                    if
+                        previousVisibility = ResourceVisibility.Private
+                        && newVisibility = ResourceVisibility.Public
+                    then
+                        match
+                            tryGetOwnerId referenceEvent.Metadata,
+                            tryGetOrganizationId referenceEvent.Metadata,
+                            tryGetRepositoryId referenceEvent.Metadata,
+                            tryGetBranchId referenceEvent.Metadata,
+                            tryGetPromotionSetId referenceEvent.Metadata,
+                            tryGetTerminalPromotionReferenceId referenceEvent.Metadata
+                        with
                         | Some ownerId, Some organizationId, Some repositoryId, Some branchId, Some promotionSetId, Some terminalPromotionReferenceId ->
                             createPromotionSetAppliedEnvelope
                                 referenceEvent.Metadata
@@ -306,7 +305,7 @@ module EventingPublisher =
                 | _ -> Option.None
             | WorkItemEvent workItemEvent ->
                 match workItemEvent.Event with
-                | WorkItemEventType.Created (_, _, _, _, _, _, Some _)
+                | WorkItemEventType.Created(_, _, _, _, _, _, Some _)
                 | WorkItemEventType.DescriptionSet _
                 | WorkItemEventType.DescriptionCleared _
                 | WorkItemEventType.CommentAdded _ -> Option.None
@@ -329,7 +328,6 @@ module EventingPublisher =
                             (tryGetActorId workItemEvent.Metadata "WorkItem")
                             (serialize workItemEvent)
                         |> Some
-            | PolicyEvent _
             | ApprovalRequestEvent _
             | OwnerEvent _
             | BranchEvent _

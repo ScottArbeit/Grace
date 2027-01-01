@@ -58,14 +58,11 @@ type ReviewProjectionTests() =
         Review.buildReviewReport identity promotionSet snapshot reviewNotes checkpoints
 
     /// Finds one section of a report.
-    let findSection sectionName (report: ReviewModels.ReviewReportResult) =
-        report.Sections
-        |> List.find (fun section -> section.Section = sectionName)
+    let findSection sectionName (report: ReviewModels.ReviewReportResult) = report.Sections |> List.find (fun section -> section.Section = sectionName)
 
     /// Reads the values of one entry in the blocking section.
     let blockingValues key report =
-        (findSection ReviewModels.ReviewReportSections.BlockingReasonsAndNextActions report)
-            .Entries
+        (findSection ReviewModels.ReviewReportSections.BlockingReasonsAndNextActions report).Entries
         |> List.find (fun entry -> entry.Key = key)
         |> fun entry -> entry.Values
 
@@ -214,8 +211,7 @@ type ReviewProjectionTests() =
 
         let snapshot = Review.buildCandidateProjectionSnapshot identity promotionSet Option.None Option.None
 
-        snapshot.RequiredActions
-        |> should equal [ "ConfirmValidationSummary" ]
+        snapshot.RequiredActions |> should equal [ "ConfirmValidationSummary" ]
 
         snapshot.Diagnostics
         |> should
@@ -229,14 +225,7 @@ type ReviewProjectionTests() =
 
         snapshot.SourceStates
         |> List.map (fun source -> source.Section)
-        |> should
-            equal
-            [
-                "identity"
-                "promotionSet"
-                "queue"
-                "review"
-            ]
+        |> should equal [ "identity"; "promotionSet"; "queue"; "review" ]
 
     /// Verifies that review metadata inherits private PromotionSet visibility before automation publication.
     [<Test>]
@@ -294,25 +283,18 @@ type ReviewProjectionTests() =
     /// Verifies that build Candidate Attestation Entries Marks Missing Sources As Not Available.
     [<Test>]
     member _.BuildCandidateAttestationEntriesMarksMissingSourcesAsNotAvailable() =
-        let attestations, diagnostics, sourceStates = Review.buildCandidateAttestationEntries Option.None Option.None
+        let attestations, diagnostics, sourceStates = Review.buildCandidateAttestationEntries Option.None
 
-        Assert.That(attestations.Length, Is.EqualTo(2))
-        Assert.That(attestations[0].Name, Is.EqualTo("PolicySnapshot"))
+        Assert.That(attestations.Length, Is.EqualTo(1))
+        Assert.That(attestations[0].Name, Is.EqualTo("ReviewCheckpoint"))
         Assert.That(attestations[0].Status, Is.EqualTo(ProjectionSourceStates.NotAvailable))
-        Assert.That(attestations[1].Name, Is.EqualTo("ReviewCheckpoint"))
-        Assert.That(attestations[1].Status, Is.EqualTo(ProjectionSourceStates.NotAvailable))
 
         diagnostics
-        |> should
-            equal
-            [
-                "Policy snapshot context is unavailable for this candidate."
-                "Review checkpoint context is unavailable for this candidate."
-            ]
+        |> should equal [ "Review checkpoint context is unavailable for this candidate." ]
 
         sourceStates
         |> List.map (fun source -> source.Section)
-        |> should equal [ "identity"; "policy"; "checkpoint" ]
+        |> should equal [ "identity"; "checkpoint" ]
 
     /// Verifies that a fully reviewed candidate has no blockers while the work-item section still explains the missing lookup.
     [<Test>]
@@ -340,7 +322,6 @@ type ReviewProjectionTests() =
                 ReviewCheckpointId = Guid.NewGuid()
                 PromotionSetId = Option.None
                 ReviewedUpToReferenceId = Guid.NewGuid()
-                PolicySnapshotId = "policy"
                 Reviewer = UserId "reviewer"
                 Timestamp = Instant.FromUtc(2026, 7, 9, 0, 0)
             }
@@ -348,17 +329,11 @@ type ReviewProjectionTests() =
         let report = buildReport QueueState.Running (Some reviewNotes) [ checkpoint ]
 
         blockingValues "Blockers" report
-        |> should
-            equal
-            [
-                "Info|blocking-reasons-and-next-actions|No blockers detected."
-            ]
+        |> should equal [ "Info|blocking-reasons-and-next-actions|No blockers detected." ]
 
-        blockingValues "NextActions" report
-        |> should equal [ "No action required." ]
+        blockingValues "NextActions" report |> should equal [ "No action required." ]
 
-        (findSection ReviewModels.ReviewReportSections.WorkItemLinksAndArtifacts report)
-            .Diagnostics
+        (findSection ReviewModels.ReviewReportSections.WorkItemLinksAndArtifacts report).Diagnostics
         |> should equal workItemDiagnostics
 
     /// Verifies that a paused queue ranks above missing review context, and that each missing source is still a blocker.
@@ -386,6 +361,5 @@ type ReviewProjectionTests() =
                 "grace review report show --candidate 33333333-3333-3333-3333-333333333333"
             ]
 
-        (findSection ReviewModels.ReviewReportSections.WorkItemLinksAndArtifacts report)
-            .Diagnostics
+        (findSection ReviewModels.ReviewReportSections.WorkItemLinksAndArtifacts report).Diagnostics
         |> should equal workItemDiagnostics
