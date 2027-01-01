@@ -141,9 +141,10 @@ module Organization =
         if doNotSwitch then
             Ok()
         else
-            match Grace.CLI.Command.Owner.getReturnedId (nameof OwnerId) request.OwnerId returnValue,
-                  Grace.CLI.Command.Owner.getReturnedId (nameof OrganizationId) request.OrganizationId returnValue
-                with
+            match
+                Grace.CLI.Command.Owner.getReturnedId (nameof OwnerId) request.OwnerId returnValue,
+                Grace.CLI.Command.Owner.getReturnedId (nameof OrganizationId) request.OrganizationId returnValue
+            with
             | Error message, _
             | _, Error message -> Error message
             | Ok ownerId, Ok organizationId ->
@@ -204,7 +205,7 @@ module Organization =
                             let doNotSwitch = parseResult.GetValue(Options.doNotSwitch)
 
                             match saveCreatedOrganization doNotSwitch Current updateConfigurationForCommand parameters returnValue with
-                            | Ok () -> ()
+                            | Ok() -> ()
                             | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
                         | Error _ -> ()
 
