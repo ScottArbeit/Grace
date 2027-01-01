@@ -32,15 +32,13 @@ pub struct GetReferencesByReferenceIdParameters {
     pub repository_id: Option<uuid::Uuid>,
     #[serde(rename = "RepositoryName", skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
-    #[serde(rename = "ReferenceIds", skip_serializing_if = "Option::is_none")]
-    pub reference_ids: Option<Vec<uuid::Uuid>>,
-    #[serde(rename = "MaxCount", skip_serializing_if = "Option::is_none")]
-    pub max_count: Option<i32>,
+    #[serde(rename = "ReferenceIds")]
+    pub reference_ids: Vec<uuid::Uuid>,
 }
 
 impl GetReferencesByReferenceIdParameters {
     /// Parameters for the /repository/getReferencesByReferenceId endpoint.
-    pub fn new() -> GetReferencesByReferenceIdParameters {
+    pub fn new(reference_ids: Vec<uuid::Uuid>) -> GetReferencesByReferenceIdParameters {
         GetReferencesByReferenceIdParameters {
             correlation_id: None,
             principal: None,
@@ -50,8 +48,7 @@ impl GetReferencesByReferenceIdParameters {
             organization_name: None,
             repository_id: None,
             repository_name: None,
-            reference_ids: None,
-            max_count: None,
+            reference_ids,
         }
     }
 }

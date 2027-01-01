@@ -30,26 +30,11 @@ class ContentBlockReuseRangeHint(BaseModel):
     Server-issued hint used to claim a reusable ContentBlock range.
     """ # noqa: E501
     storage_pool_id: Optional[StrictStr] = Field(default=None, description="StoragePool-wide CAS scope identifier. Public clients treat this as server-provided placement evidence and must not use it to select storage accounts, containers, buckets, prefixes, or write authorization directly.", alias="StoragePoolId")
-    manifest_address: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Lowercase 64-character BLAKE3-derived FileManifest address.", alias="ManifestAddress")
     content_block_address: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Lowercase 64-character BLAKE3-derived ContentBlock address.", alias="ContentBlockAddress")
     ordinal_start: Optional[StrictInt] = Field(default=None, alias="OrdinalStart")
     ordinal_count: Optional[StrictInt] = Field(default=None, alias="OrdinalCount")
     metadata_version: Optional[StrictInt] = Field(default=None, alias="MetadataVersion")
-    protected_chunk_addresses: Optional[List[StrictStr]] = Field(default=None, alias="ProtectedChunkAddresses")
-    __properties: ClassVar[List[str]] = ["StoragePoolId", "ManifestAddress", "ContentBlockAddress", "OrdinalStart", "OrdinalCount", "MetadataVersion", "ProtectedChunkAddresses"]
-
-    @field_validator('manifest_address')
-    def manifest_address_validate_regular_expression(cls, value):
-        """Validates the regular expression"""
-        if value is None:
-            return value
-
-        if not isinstance(value, str):
-            value = str(value)
-
-        if not re.match(r"^[a-f0-9]{64}$", value):
-            raise ValueError(r"must validate the regular expression /^[a-f0-9]{64}$/")
-        return value
+    __properties: ClassVar[List[str]] = ["StoragePoolId", "ContentBlockAddress", "OrdinalStart", "OrdinalCount", "MetadataVersion"]
 
     @field_validator('content_block_address')
     def content_block_address_validate_regular_expression(cls, value):
@@ -116,11 +101,9 @@ class ContentBlockReuseRangeHint(BaseModel):
 
         _obj = cls.model_validate({
             "StoragePoolId": obj.get("StoragePoolId"),
-            "ManifestAddress": obj.get("ManifestAddress"),
             "ContentBlockAddress": obj.get("ContentBlockAddress"),
             "OrdinalStart": obj.get("OrdinalStart"),
             "OrdinalCount": obj.get("OrdinalCount"),
-            "MetadataVersion": obj.get("MetadataVersion"),
-            "ProtectedChunkAddresses": obj.get("ProtectedChunkAddresses")
+            "MetadataVersion": obj.get("MetadataVersion")
         })
         return _obj

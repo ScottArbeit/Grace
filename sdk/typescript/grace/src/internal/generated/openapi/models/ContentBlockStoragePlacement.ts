@@ -42,7 +42,7 @@ export interface ContentBlockStoragePlacement {
      * @type {string}
      * @memberof ContentBlockStoragePlacement
      */
-    ETag?: string;
+    ETag?: string | null;
 }
 
 /**

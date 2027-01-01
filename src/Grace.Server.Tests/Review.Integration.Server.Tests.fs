@@ -50,12 +50,12 @@ module private ReviewIntegrationHelpers =
             use document = JsonDocument.Parse(body)
             let mutable returnValue = Unchecked.defaultof<JsonElement>
 
-            if (document.RootElement.TryGetProperty("ReturnValue", &returnValue)
-                || document.RootElement.TryGetProperty("returnValue", &returnValue))
-               && returnValue.ValueKind = JsonValueKind.Object then
-                return
-                    deserialize<GraceReturnValue<'T>> body
-                    |> fun value -> value.ReturnValue
+            if
+                (document.RootElement.TryGetProperty("ReturnValue", &returnValue)
+                 || document.RootElement.TryGetProperty("returnValue", &returnValue))
+                && returnValue.ValueKind = JsonValueKind.Object
+            then
+                return deserialize<GraceReturnValue<'T>> body |> fun value -> value.ReturnValue
             else
                 return deserialize<'T> body
         }
@@ -125,12 +125,7 @@ module private ReviewIntegrationHelpers =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-            Assert.That(
-                body,
-                Does
-                    .Contain("ReturnValue")
-                    .Or.Contain("returnValue")
-            )
+            Assert.That(body, Does.Contain("ReturnValue").Or.Contain("returnValue"))
 
             return ()
         }
@@ -176,7 +171,7 @@ module private ReviewIntegrationHelpers =
     /// Defines retry behavior for the surrounding tests used by the server integration review Integration scenario.
     let retryAsync repositoryId candidateId =
         let parameters = candidateScoped (CandidateProjectionParameters()) repositoryId candidateId
-        postBadRequestContainsAsync<CandidateProjectionParameters> "/review/candidate/retry" parameters "no policy snapshot is currently available."
+        postOkReturnAsync<CandidateActionResult, CandidateProjectionParameters> "/review/candidate/retry" parameters
 
     /// Defines cancel behavior for the surrounding tests used by the server integration review Integration scenario.
     let cancelAsync repositoryId candidateId =
@@ -208,10 +203,7 @@ type ReviewRouteIntegrationTests() =
             Assert.That(identity.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
             Assert.That(identity.Identity.IdentityMode, Is.EqualTo(CandidateIdentityModes.DirectPromotionSetProjection))
 
-            let identitySourceSections =
-                identity.SourceStates
-                |> List.map (fun state -> state.Section)
-                |> List.toArray
+            let identitySourceSections = identity.SourceStates |> List.map (fun state -> state.Section) |> List.toArray
 
             Assert.That(identitySourceSections, Does.Contain("identity"))
 
@@ -223,28 +215,9 @@ type ReviewRouteIntegrationTests() =
             Assert.That(snapshot.PromotionSetStatus, Is.EqualTo("Ready"))
             Assert.That(snapshot.StepsComputationStatus, Is.EqualTo("NotComputed"))
 
-            Assert.That(
-                snapshot.RequiredActions,
-                Is.EqualTo(
-                    [
-                        "RetryComputation"
-                        "ConfirmValidationSummary"
-                    ]
-                )
-            )
+            Assert.That(snapshot.RequiredActions, Is.EqualTo([ "RetryComputation"; "ConfirmValidationSummary" ]))
 
-            Assert.That(
-                snapshot.SourceStates
-                |> List.map (fun source -> source.Section),
-                Is.EqualTo(
-                    [
-                        "identity"
-                        "promotionSet"
-                        "queue"
-                        "review"
-                    ]
-                )
-            )
+            Assert.That(snapshot.SourceStates |> List.map (fun source -> source.Section), Is.EqualTo([ "identity"; "promotionSet"; "queue"; "review" ]))
 
             do! ReviewIntegrationHelpers.checkpointAsync repositoryId promotionSetId reviewedUpToReferenceId policySnapshotId
 
@@ -287,11 +260,7 @@ type ReviewRouteIntegrationTests() =
             let! report = ReviewIntegrationHelpers.reviewReportAsync repositoryId promotionSetId
             Assert.That(report.SectionOrder, Is.EqualTo(ReviewModels.ReviewReportSections.Ordered))
 
-            Assert.That(
-                report.Sections
-                |> List.map (fun section -> section.Section),
-                Is.EqualTo(report.SectionOrder)
-            )
+            Assert.That(report.Sections |> List.map (fun section -> section.Section), Is.EqualTo(report.SectionOrder))
 
             let entry key =
                 report.Sections
@@ -302,7 +271,6 @@ type ReviewRouteIntegrationTests() =
             Assert.That(entry "PromotionSetId", Is.EqualTo([ promotionSetId ]))
             Assert.That(entry "LatestCheckpoint", Is.EqualTo([ attestations.Attestations[1].Detail ]))
 
-            let! _ = ReviewIntegrationHelpers.retryAsync repositoryId promotionSetId
             let! _ = ReviewIntegrationHelpers.cancelAsync repositoryId promotionSetId
             let! rerun = ReviewIntegrationHelpers.gateRerunAsync repositoryId promotionSetId
             Assert.That(rerun.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
@@ -310,4 +278,18 @@ type ReviewRouteIntegrationTests() =
             Assert.That(rerun.AppliedOperations, Is.EqualTo([ "PromotionSet.RecomputeStepsIfStale" ]))
 
             return ()
+        }
+
+    /// Retry starts a fresh Branch's queue without the snapshot used by review checkpoints.
+    [<Test>]
+    member _.RetryStartsQueueWithoutPolicySnapshot() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! branch = QueueIntegrationTestHelpers.createIsolatedBranchAsync repositoryId
+            let branchId = string branch.BranchId
+            let! promotionSetId = ReviewIntegrationHelpers.createPromotionSetAsync repositoryId branchId
+            let! retry = ReviewIntegrationHelpers.retryAsync repositoryId promotionSetId
+            Assert.That(retry.AppliedOperations, Is.EqualTo([ "PromotionSet.RecomputeStepsIfStale"; "Queue.Initialize"; "Queue.Enqueue" ]))
+            let! queue = QueueIntegrationTestHelpers.getQueueAsync repositoryId branchId
+            Assert.That(queue.PromotionSetIds, Is.EqualTo([ Guid.Parse promotionSetId ]))
         }

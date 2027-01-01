@@ -19,11 +19,13 @@
 		<AssemblyName>grace</AssemblyName>
 	</PropertyGroup>
 	<ItemGroup>
+		<Compile Include="..\Grace.Shared\Client\RepositorySearch.Shared.fs" Link="RepositorySearch.Shared.fs" />
 		<Compile Include="Log.CLI.fs" />
 		<Compile Include="Text.CLI.fs" />
 		<Compile Include="ArgumentText.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdateContracts.CLI.fs" />
 		<Compile Include="Command\ConnectZipStaging.CLI.fs" />
+		<Compile Include="../Grace.Shared/ReferenceCursor.Shared.fs" Link="ReferenceCursor.Shared.fs" />
 		<Compile Include="LocalStateDb.CLI.fs" />
 		<Compile Include="Library\LibraryOperation.CLI.fs" />
 		<Compile Include="Library\LibraryConflictCopyMove.CLI.fs" />
