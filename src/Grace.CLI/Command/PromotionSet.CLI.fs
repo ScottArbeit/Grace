@@ -1165,6 +1165,7 @@ module PromotionSetCommand =
                             AnsiConsole.MarkupLine(Markup.Escape(string status.RecomputeStatus))
 
                             status.RestartAttemptId
+                            |> System.Text.Json.Serialization.Skippable.toOption
                             |> Option.iter (fun id -> AnsiConsole.MarkupLine($"Restart attempt ID: {id:D}"))
 
                         return Ok returnValue

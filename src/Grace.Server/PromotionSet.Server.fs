@@ -856,7 +856,11 @@ module PromotionSet =
                         if visible then
                             actor.RecomputeStatus()
                         else
-                            Task.FromResult { RecomputeStatus = Grace.Types.PromotionSet.RecomputeStatus.NotComputing; RestartAttemptId = Option.None }
+                            Task.FromResult
+                                {
+                                    RecomputeStatus = Grace.Types.PromotionSet.RecomputeStatus.NotComputing
+                                    RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip
+                                }
 
                     return! context |> result200Ok (GraceReturnValue.Create status correlation)
             }

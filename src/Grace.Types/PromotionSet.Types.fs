@@ -353,8 +353,8 @@ module PromotionSet =
         {
             [<Id(0u)>]
             RecomputeStatus: RecomputeStatus
-            [<Id(1u); System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)>]
-            RestartAttemptId: Guid option
+            [<Id(1u)>]
+            RestartAttemptId: System.Text.Json.Serialization.Skippable<Guid>
         }
 
     /// Represents promotion set command.

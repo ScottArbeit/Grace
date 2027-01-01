@@ -116,7 +116,7 @@ module internal RecomputeCompletion =
     /// A missing or malformed identity never authorizes a lookup or restart.
     let inspect (owner: Registry) (lookup: Guid -> Task<bool>) (identity: RecomputeIdentity option) =
         task {
-            let unknown = { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = Option.None }
+            let unknown = { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
 
             match identity with
             | Some id when owner.Running id -> return { unknown with RecomputeStatus = RecomputeStatus.Running }
@@ -125,7 +125,8 @@ module internal RecomputeCompletion =
                     let! complete = lookup id.ProcessId
 
                     if complete then
-                        return { RecomputeStatus = RecomputeStatus.Restartable; RestartAttemptId = Some id.AttemptId }
+                        return
+                            { RecomputeStatus = RecomputeStatus.Restartable; RestartAttemptId = System.Text.Json.Serialization.Skippable.Include id.AttemptId }
                     else
                         return unknown
                 with _ ->
@@ -3412,13 +3413,13 @@ module PromotionSet =
         member private _.InspectRecovery() =
             task {
                 if promotionSetDto.StepsComputationStatus <> StepsComputationStatus.Computing then
-                    return { RecomputeStatus = RecomputeStatus.NotComputing; RestartAttemptId = Option.None }
+                    return { RecomputeStatus = RecomputeStatus.NotComputing; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
                 else
                     let snapshot = interrupted
                     let! result = RecomputeCompletion.inspect RecomputeCompletion.registry RecomputeCompletion.confirmed (snapshot |> Option.map fst)
 
                     if outcomeUnknown || snapshot <> interrupted then
-                        return { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = Option.None }
+                        return { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
                     else
                         return result
             }
@@ -3700,7 +3701,10 @@ module PromotionSet =
                             | Some(identity, terminal) when identity.AttemptId = expected && not outcomeUnknown && committedTerminal.IsNone ->
                                 let! evidence = this.InspectRecovery()
 
-                                if evidence.RestartAttemptId <> Some expected then
+                                if
+                                    System.Text.Json.Serialization.Skippable.toOption evidence.RestartAttemptId
+                                    <> Some expected
+                                then
                                     return this.BuildError("Recompute termination is unconfirmed.", eventMetadata.CorrelationId)
                                 else
                                     match RecomputeCompletion.registry.TryEnter() with

@@ -831,6 +831,88 @@ type PromotionSetSerializationTests() =
                                 | Error error -> Assert.That(error.Error, Does.Contain("already computing"))
                                 | Ok _ -> Assert.Fail("Accepted replacement inputs while computing.")
 
+                                // Inspect the saved start, then change the evidence before the explicit command.
+                                let identity =
+                                    saved[4].RecomputeIdentity
+                                    |> System.Text.Json.Serialization.Skippable.toOption
+                                    |> Option.get
+
+                                let previous = Grace.Actors.RecomputeCompletion.confirmed
+                                let mutable available = true
+                                let mutable lookups = 0
+
+                                let restart token correlation =
+                                    reloaded.Handle (PromotionSetCommand.RestartRecompute token) (EventMetadata.New correlation "tester")
+
+                                try
+                                    Grace.Actors.RecomputeCompletion.confirmed <-
+                                        fun processId ->
+                                            lookups <- lookups + 1
+                                            Task.FromResult(available && processId = identity.ProcessId)
+
+                                    let! competing = activate ()
+                                    let! inspected = reloaded.RecomputeStatus()
+
+                                    Assert.That(
+                                        System.Text.Json.Serialization.Skippable.toOption inspected.RestartAttemptId,
+                                        Is.EqualTo(Some identity.AttemptId)
+                                    )
+
+                                    let! stale = restart (Guid.NewGuid()) "stale"
+                                    Assert.That(Result.isError stale, Is.True)
+                                    Assert.That(lookups, Is.EqualTo(1))
+                                    available <- false
+                                    let! denied = restart identity.AttemptId "unconfirmed"
+                                    Assert.That(Result.isError denied, Is.True)
+                                    Assert.That(document.Writes, Is.EqualTo(writes))
+                                    available <- true
+                                    let! _ = restart identity.AttemptId "confirmed"
+                                    let history = document.Activate().State
+                                    Assert.That(lookups, Is.EqualTo(3))
+                                    Assert.That(history.Count, Is.EqualTo(8))
+
+                                    match history[5].Event, history[6].Event with
+                                    | RecomputeFailed(_, oldBase), RecomputeStarted newBase -> Assert.That(newBase, Is.EqualTo(oldBase))
+                                    | _ -> Assert.Fail("Expected the interrupted outcome before a new start.")
+
+                                    Assert.That(history[7].Event, Is.EqualTo(state[3].Event))
+                                    let! repeated = restart identity.AttemptId "repeated"
+                                    Assert.That(Result.isError repeated, Is.True)
+                                    Assert.That(document.Writes, Is.EqualTo(writes + 3))
+
+                                    let nextId =
+                                        history[6].RecomputeIdentity
+                                        |> System.Text.Json.Serialization.Skippable.toOption
+                                        |> Option.get
+
+                                    Assert.That(nextId.AttemptId, Is.Not.EqualTo(identity.AttemptId))
+
+                                    // The competing snapshot had the same start, but its conditional append must lose.
+                                    document.EnforceEtag <- true
+
+                                    let! lost =
+                                        competing.Handle (PromotionSetCommand.RestartRecompute identity.AttemptId) (EventMetadata.New "competing" "tester")
+
+                                    Assert.That(Result.isError lost, Is.True)
+                                    Assert.That(document.RejectedWrites, Is.EqualTo(1))
+                                    Assert.That(document.Writes, Is.EqualTo(writes + 3))
+
+                                    // Restore the interrupted fixture. Losing the failure reply must not start work.
+                                    document.Document <- before
+                                    let! uncertain = activate ()
+                                    document.AfterCommit <- fun _ -> raise (TimeoutException("lost failure reply"))
+
+                                    let! unknown =
+                                        uncertain.Handle (PromotionSetCommand.RestartRecompute identity.AttemptId) (EventMetadata.New "lost-failure" "tester")
+
+                                    Assert.That(Result.isError unknown, Is.True)
+                                    Assert.That(document.Writes, Is.EqualTo(writes + 4))
+                                    Assert.That(document.Activate().State.Count, Is.EqualTo(6))
+                                finally
+                                    document.AfterCommit <- ignore
+                                    document.EnforceEtag <- false
+                                    Grace.Actors.RecomputeCompletion.confirmed <- previous
+
                         for label, command in commands do
                             document.Document <- baseline
                             let! subject = activate ()

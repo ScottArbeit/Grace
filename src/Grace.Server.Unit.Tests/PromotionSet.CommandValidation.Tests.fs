@@ -18,6 +18,24 @@ open System.Threading.Tasks
 
 /// Exercise shutdown without a host, credentials, or Azure requests.
 type RecomputeCompletionTests() =
+    /// The CLI must receive the restart token exactly when termination is confirmed.
+    [<Test>]
+    member _.StatusWireIncludesOnlyTheRestartableToken() =
+        for status in
+            [
+                RecomputeStatus.Running
+                RecomputeStatus.Unconfirmed
+                RecomputeStatus.NotComputing
+                RecomputeStatus.Restartable
+            ] do
+            let ready = status = RecomputeStatus.Restartable
+            let id = if ready then Some(Guid.NewGuid()) else Option.None
+            let value = { RecomputeStatus = status; RestartAttemptId = System.Text.Json.Serialization.Skippable.ofOption id }
+            let json = System.Text.Json.JsonSerializer.Serialize(value, Constants.JsonSerializerOptions)
+            Assert.That(json.Contains("RestartAttemptId"), Is.EqualTo(ready))
+            let decoded = System.Text.Json.JsonSerializer.Deserialize<RecomputeStatusDto>(json, Constants.JsonSerializerOptions)
+            Assert.That(decoded, Is.EqualTo(value))
+
     /// A live coordinator overrides even a positive lookup. A released reservation alone proves nothing.
     [<Test>]
     member _.RestartRequiresTheExactReceiptAndAttempt() =
@@ -34,16 +52,16 @@ type RecomputeCompletionTests() =
             let inspect = RecomputeCompletion.inspect registry lookup
             let! running = inspect (Some identity)
             Assert.That(running.RecomputeStatus, Is.EqualTo(RecomputeStatus.Running))
-            Assert.That(running.RestartAttemptId.IsNone)
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption running.RestartAttemptId).IsNone)
             let! legacy = inspect Option.None
             Assert.That(legacy.RecomputeStatus, Is.EqualTo(RecomputeStatus.Unconfirmed))
             Assert.That(reads, Is.Zero)
             active.Dispose()
             let! missing = inspect (Some { identity with ProcessId = Guid.NewGuid() })
-            Assert.That(missing.RestartAttemptId.IsNone)
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption missing.RestartAttemptId).IsNone)
             let! ready = inspect (Some identity)
             Assert.That(ready.RecomputeStatus, Is.EqualTo(RecomputeStatus.Restartable))
-            Assert.That(ready.RestartAttemptId.Value, Is.EqualTo(identity.AttemptId))
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption ready.RestartAttemptId).Value, Is.EqualTo(identity.AttemptId))
             Assert.That(reads, Is.EqualTo(2))
         }
 
