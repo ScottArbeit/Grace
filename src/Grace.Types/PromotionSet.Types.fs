@@ -368,9 +368,10 @@ module PromotionSet =
         | ModelResolutionFailed of stepId: PromotionSetStepId
         | ModelResolutionReturnedNoContent of stepId: PromotionSetStepId
         | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
+        | StoredVersionRequired of stepId: PromotionSetStepId
+        | ProposalRejected of stepId: PromotionSetStepId * filePath: RelativePath
         | SavedProposalWriteFailed of stepId: PromotionSetStepId
         | SavedProposalUnavailable of stepId: PromotionSetStepId
-        | StoredVersionRequired of stepId: PromotionSetStepId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetBlockedReason>()
@@ -388,6 +389,8 @@ module PromotionSet =
             | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
             | SavedProposalUnavailable stepId -> $"The saved conflict proposal is unavailable at step {stepId}. Supply override content."
             | SavedProposalWriteFailed stepId -> $"Grace could not save the reviewed file at step {stepId}. Inspect the conflict and retry."
+            | ProposalRejected(stepId, filePath) ->
+                $"The reviewer rejected the proposal for {filePath} at step {stepId}. Supply override content to resolve the conflict."
             | StoredVersionRequired stepId -> $"Choose an existing Accumulated or Incoming version for each conflicting path at step {stepId}."
 
     /// Represents promotion set event type.

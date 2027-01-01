@@ -20,11 +20,8 @@ open Grace.Types.DirectoryVersion
 open Grace.Types.Annotation
 open Grace.Types.Reference
 open Grace.Types.Common
-open NodaTime
-open NodaTime.TimeZones
 open Spectre.Console
 open Spectre.Console.Json
-open Spectre.Console.Rendering
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -33,17 +30,14 @@ open System.CommandLine.Invocation
 open System.CommandLine.Parsing
 open System.Globalization
 open System.IO
-open System.IO.Enumeration
 open System.Linq
 open System.Threading
 open System.Security.Cryptography
 open System.Threading.Tasks
 open System.Text
-open System.Text.Json
 open Grace.Shared.Parameters
 open Grace.Shared.Client
 open System.Text.RegularExpressions
-open System.CommandLine.Completions
 
 /// Groups the branch command parser, handlers, and output helpers.
 module Branch =
@@ -69,26 +63,6 @@ module Branch =
         guidBytes[6] <- (guidBytes[6] &&& 0x0Fuy) ||| 0x50uy
         guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
         Guid(guidBytes)
-
-    /// Executes the common parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type CommonParameters() =
-        inherit ParameterBase()
-        /// Stores a parsed command value for handler execution.
-        member val public BranchId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public BranchName: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OwnerId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OwnerName: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OrganizationId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OrganizationName: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public RepositoryId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public RepositoryName: string = String.Empty with get, set
 
     /// Defines the options parsed by the branch command handlers.
     module private Options =
@@ -432,59 +406,11 @@ module Branch =
     //let listDirectories = new Option<bool>("--listDirectories", Required = false, Description = "Show directories when listing contents. [default: false]")
     //let listFiles = new Option<bool>("--listFiles", Required = false, Description = "Show files when listing contents. Implies --listDirectories. [default: false]")
 
-    /// Validates must be avalid guid and adds a parser error when the command input is not acceptable.
-    let mustBeAValidGuid (parseResult: ParseResult) (parameters: CommonParameters) (option: Option) (value: string) (error: BranchError) =
-        let mutable guid = Guid.Empty
-
-        if
-            parseResult.GetResult(option) <> null
-            && not <| String.IsNullOrEmpty(value)
-            && (Guid.TryParse(value, &guid) = false || guid = Guid.Empty)
-        then
-            Error(GraceError.Create (getErrorMessage error) (getCorrelationId parseResult))
-        else
-            Ok(parseResult, parameters)
-
-    /// Validates must be avalid grace name and adds a parser error when the command input is not acceptable.
-    let mustBeAValidGraceName (parseResult: ParseResult) (parameters: CommonParameters) (option: Option) (value: string) (error: BranchError) =
-        if
-            parseResult.GetResult(option) <> null
-            && not <| Constants.GraceNameRegex.IsMatch(value)
-        then
-            Error(GraceError.Create (getErrorMessage error) (getCorrelationId parseResult))
-        else
-            Ok(parseResult, parameters)
-
     /// Validates one of these options must be provided and adds a parser error when the command input is not acceptable.
     let oneOfTheseOptionsMustBeProvided (parseResult: ParseResult) (options: Option array) (error: BranchError) =
         match options |> Array.tryFind (fun opt -> not <| isNull (parseResult.GetResult(opt))) with
         | Some opt -> Ok(parseResult)
         | None -> Error(GraceError.Create (getErrorMessage error) (getCorrelationId parseResult))
-
-    /// Adjusts parameters to account for whether Id's or Name's were specified by the user, or should be taken from default values.
-    let normalizeIdsAndNames<'T when 'T :> CommonParameters> (parseResult: ParseResult) (parameters: 'T) =
-        if
-            parseResult.GetResult(Options.ownerId).Implicit
-            && not <| isNull (parseResult.GetResult(Options.ownerName))
-            && not <| parseResult.GetResult(Options.ownerName).Implicit
-        then
-            parameters.OwnerId <- String.Empty
-
-        if
-            parseResult.GetResult(Options.organizationId).Implicit
-            && not <| isNull (parseResult.GetResult(Options.organizationName))
-            && not <| parseResult.GetResult(Options.organizationName).Implicit
-        then
-            parameters.OrganizationId <- String.Empty
-
-        if
-            parseResult.GetResult(Options.repositoryId).Implicit
-            && not <| isNull (parseResult.GetResult(Options.repositoryName))
-            && not <| parseResult.GetResult(Options.repositoryName).Implicit
-        then
-            parameters.RepositoryId <- String.Empty
-
-        parameters
 
     /// Refuses a blank message or one longer than 2048 characters. Only a command that doesn't require a message can leave it out.
     let internal CommonValidations (parseResult: ParseResult) =
@@ -3058,14 +2984,8 @@ module Branch =
 
                                 match eventsResult with
                                 | Ok eventsValue ->
-                                    let sb = StringBuilder()
-
                                     for line in eventsValue.ReturnValue do
-                                        sb.AppendLine($"{Markup.Escape(line)},") |> ignore
                                         AnsiConsole.MarkupLine $"[{Colors.Verbose}]{Markup.Escape(line)}[/]"
-
-                                    if sb.Length > 0 then
-                                        sb.Remove(sb.Length - 1, 1) |> ignore
 
                                     AnsiConsole.WriteLine()
                                     return 0
@@ -5500,7 +5420,7 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
                 | ex ->
                     logToConsole $"{ExceptionResponse.Create ex}"
-                    logToAnsiConsole Colors.Error (Markup.Escape($"{ExceptionResponse.Create ex}"))
+                    logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
                     logToAnsiConsole Colors.Important $"CorrelationId: {(parseResult |> getCorrelationId)}"
                     return -1
             }
@@ -6699,25 +6619,6 @@ module Branch =
         let horizontalLineChar = "-"
         let separator = "-"
 
-        // Now that I have the current and parent branch, I can get the details for the latest
-        // promotion, latest commit, latest checkpoint, and latest save.
-        let latestSave = branchDto.LatestSave
-        let latestCheckpoint = branchDto.LatestCheckpoint
-        let latestCommit = branchDto.LatestCommit
-        let latestParentBranchPromotion = parentBranchDto.LatestPromotion
-        let basedOn = branchDto.BasedOn
-
-        let longestAgoLength =
-            [
-                latestSave
-                latestCheckpoint
-                latestCommit
-                latestParentBranchPromotion
-                basedOn
-            ]
-            |> Seq.map (fun b -> (ago b.CreatedAt).Length)
-            |> Seq.max
-
         /// Coordinates permissions behavior for this CLI command path.
         let permissions (branchDto: BranchDto) =
             let sb = stringBuilderPool.Get()
@@ -6787,13 +6688,6 @@ module Branch =
             else
                 $"[{Colors.Important}] Parent branch:[/] {parentBranchDto.BranchName} [{Colors.Deemphasized}]{separator} Allows {permissions parentBranchDto} [/]"
 
-        let commitReferenceTable =
-            let sortedReferences =
-                [| latestCommit; latestCheckpoint |]
-                |> Array.sortByDescending (fun r -> r.CreatedAt)
-
-            (createReferenceTable parseResult sortedReferences).Expand()
-
         let outerTable = Table(Border = TableBorder.None, ShowHeaders = false).AddColumns(column1)
 
         let branchTable = Table(ShowHeaders = false, Border = TableBorder.None, Expand = true)
@@ -6837,6 +6731,9 @@ module Branch =
         AnsiConsole.Write(outerTable)
 
         0
+
+    /// Logs a Branch status failure. The logger escapes the text, so it is passed as typed.
+    let internal logStatusError error = logToAnsiConsole Colors.Error $"{error}"
 
     /// Routes the status handler command from parsed options through validation, the SDK call, and result rendering.
     let private statusHandlerImpl (parseResult: ParseResult) =
@@ -6894,7 +6791,7 @@ module Branch =
                 return renderBranchStatus parseResult branchDto parentBranchDto mostRecentReferences parentBranchReferencesState
             | Error error, _
             | _, Error error ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                logStatusError error
                 return -1
         }
 
@@ -6928,7 +6825,7 @@ module Branch =
             with
             | :? OperationCanceledException -> return 1
             | ex ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{ExceptionResponse.Create ex}"))
+                logStatusError (ExceptionResponse.Create ex)
                 return -1
         }
 

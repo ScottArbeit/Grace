@@ -1,6 +1,8 @@
 namespace Grace.Server.Tests
 
 open Azure.Storage
+open Grace.Server.Security
+open Giraffe
 open Azure.Storage.Blobs
 open Grace.Actors.Interfaces
 open Grace.Actors.PromotionSet
@@ -122,6 +124,7 @@ type FileTexts = Map<string, string>
 /// One Repository whose real PromotionSet and DirectoryVersion grains run over JSON documents and in-memory blobs. The
 /// Repository, References and receiving Branch are stand-ins, because recomputing only reads them.
 type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResolutionModelRequest -> ConflictResolutionModelResponse) =
+    let mutable active = Unchecked.defaultof<IPromotionSetActor>
     let promotionSetId, branchId = Guid.NewGuid(), Guid.NewGuid()
 
     let mutable repository =
@@ -178,6 +181,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
 
     /// Simulate a restart with the saved events but no report metadata in the test repository.
     member _.ForgetReports() = artifacts.Clear()
+
+    /// Scores each proposal separately when a test needs mixed confidence in one step.
+    member val ScoreProposal: string -> float = fun _ -> 0.9 with get, set
 
     /// Seed the raw Artifact separately from the compressed file that the actor must save.
     member _.SupplyOverride(bytes: byte array) =
@@ -471,7 +477,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
             ActorTestHarness.grainFactory (fun kind key ->
                 let key = unbox<Guid> key
 
-                if kind = typeof<IDirectoryVersionActor> then
+                if kind = typeof<IPromotionSetActor> && key = promotionSetId then
+                    box active
+                elif kind = typeof<IDirectoryVersionActor> then
                     box (this.DirectoryVersionGrain(key, factory.Value))
                 else
                     standIn key kind)
@@ -490,7 +498,15 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
                             | Some ours, Some theirs -> Some $"resolved {ours} {theirs}"
                             | _ -> Option.None
 
-                        Task.FromResult(Ok { ProposedContent = resolution; ShouldDelete = resolution.IsNone; Confidence = 0.9; Explanation = Option.None })
+                        Task.FromResult(
+                            Ok
+                                {
+                                    ProposedContent = resolution
+                                    ShouldDelete = resolution.IsNone
+                                    Confidence = this.ScoreProposal request.FilePath
+                                    Explanation = Option.None
+                                }
+                        )
             }
 
         /// Answers the newest DirectoryVersion for a path, and no Promotions, so the Branch's BasedOn supplies main.
@@ -551,13 +567,88 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
                     Grace.Actors.Context.setHostServiceProvider previousServices
             })
 
+    /// Submit a serialized decision list through the real handler with a public PromotionSet and no admin rights.
+    member _.ResolveThroughHttp(actor: IPromotionSetActor, id: string, stepId: Guid, blockedId: string, decisions, expectedStatus: int) =
+        task {
+            use activity = new Diagnostics.Activity("resolve")
+            activity.Start() |> ignore
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route lookup"
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected visibility lookup"
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected assignment lookup"
+
+                    member _.CheckAsync(_, _, op, resource) =
+                        Assert.That(op, Is.EqualTo Grace.Types.Authorization.Operation.RepositoryAdmin)
+
+                        Assert.That(
+                            resource,
+                            Is.EqualTo(Grace.Types.Authorization.Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId))
+                        )
+
+                        Task.FromResult(Decided(Grace.Types.Authorization.Denied "Not an administrator"))
+                }
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Request.Method <- "POST"
+            context.Request.Path <- PathString $"/promotion-set/{promotionSetId}/resolve-conflicts"
+            context.Request.ContentType <- "application/json"
+            context.Items[Constants.CorrelationId] <- id
+
+            context.Items[nameof GraceIds] <-
+                { GraceIds.Default with
+                    OwnerId = repository.OwnerId
+                    OrganizationId = repository.OrganizationId
+                    RepositoryId = repository.RepositoryId
+                    OwnerIdString = string repository.OwnerId
+                    OrganizationIdString = string repository.OrganizationId
+                    RepositoryIdString = string repository.RepositoryId
+                    CorrelationId = id
+                }
+
+            let parameters =
+                Parameters.PromotionSet.ResolvePromotionSetConflictsParameters(
+                    PromotionSetId = string promotionSetId,
+                    StepId = string stepId,
+                    BlockedCorrelationId = blockedId,
+                    Decisions = decisions
+                )
+
+            use input = new MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+            use output = new MemoryStream()
+            context.Request.Body <- input
+            context.Response.Body <- output
+            let! _ = Grace.Server.PromotionSet.ResolveConflicts promotionSetId earlyReturn context
+            Assert.That(context.Response.StatusCode, Is.EqualTo expectedStatus)
+            let body = Encoding.UTF8.GetString(output.ToArray())
+            let! current = actor.Get "read"
+
+            if expectedStatus = 400 then
+                let error = Utilities.deserialize<GraceError> body
+                Assert.That(error.Error, Is.EqualTo(ProposalRejected(stepId, "A.txt").Message))
+                Assert.That(error.CorrelationId, Is.EqualTo id)
+                return Error error, current
+            else
+                return Ok(Utilities.deserialize<GraceReturnValue<string>> body), current
+        }
+
     /// Starts a PromotionSet activation from its saved events, as a restart does.
     member _.ActivatePromotionSet(factory: IGrainFactory) =
         task {
             let actor = PromotionSetActor(promotionSetDocument.Activate())
             ActorTestHarness.attachGrain actor (GrainId.Create("promotionset", string promotionSetId)) factory ignore
             do! actor.OnActivateAsync CancellationToken.None
-            return actor :> IPromotionSetActor
+            active <- actor :> IPromotionSetActor
+            return active
         }
 
 /// One Promotion in a generated case: its tree and the Promotion its own change starts from.
@@ -982,4 +1073,125 @@ type PromotionSetRecomputeTreesTests() =
 
             for outcome in [ "blocked"; "save rejected"; "NoConflicts"; "AutoResolved" ] do
                 Assert.That(outcomes.GetValueOrDefault outcome, Is.GreaterThan 5, $"Too few cases reached '{outcome}'.")
+        }
+
+    /// Reject A above the threshold and accept B below it. Only this attempt carries those decisions.
+    [<TestCase(true, true, TestName = "RejectedProposalViaHttpWithExactOverride")>]
+    [<TestCase(true, false, TestName = "RejectedProposalCanBeReplacedWithExplicitContent")>]
+    [<TestCase(false, false, TestName = "PlainRecomputeForgetsRejectionAndAcceptance")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RejectedProposalBlocksReview(useOverride: bool, viaHttp: bool) =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts true
+            let calls = ConcurrentQueue<string>()
+            let mutable scoreB = 0.25
+
+            repository.ScoreProposal <-
+                fun path ->
+                    calls.Enqueue path
+                    if path = "B.txt" then scoreB else 0.9
+
+            /// Change both files on each side of the same base.
+            let promote basedOn side =
+                let tree = Map.ofList [ "A.txt", $"{side} A"; "B.txt", $"{side} B" ]
+                repository.Promote(repository.SaveTree(tree, true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) "incoming"
+
+            let inputs =
+                PromotionSetCommand.UpdateInputPromotions
+                    [
+                        { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+                    ]
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        /// Replay saved events before each command and count only this attempt's proposals.
+                        let run id command =
+                            task {
+                                calls.Clear()
+                                let! actor = repository.ActivatePromotionSet factory
+
+                                match command with
+                                | PromotionSetCommand.ResolveConflicts(stepId, blocked, decisions) when viaHttp ->
+                                    return! repository.ResolveThroughHttp(actor, id, stepId, blocked, decisions, if id = "review" then 400 else 200)
+                                | _ ->
+                                    let! answer = actor.Handle command (EventMetadata.New id "alice")
+                                    let! current = actor.Get "read"
+                                    return answer, current
+                            }
+
+                        /// Require a new saved block for the reviewed step, even when the previous attempt also blocked.
+                        let block (id: string) (answer: GraceResult<string>, current: PromotionSetDto) =
+                            Assert.That(current.Status, Is.EqualTo PromotionSetStatus.Blocked, id)
+                            Assert.That(Result.isError answer, Is.True, id)
+                            let last = repository.PromotionSetDocument.Activate().State |> Seq.last
+                            Assert.That(last.Metadata.CorrelationId, Is.EqualTo id)
+                            let details = last.BlockedDetails |> Skippable.toOption |> Option.get
+                            Assert.That(details.StepId, Is.EqualTo (List.exactlyOne current.Steps).StepId)
+
+                            match last.Event with
+                            | PromotionSetEventType.Blocked(reason, _) -> details.StepId, reason
+                            | other -> failwith $"Expected a saved block, got %A{other}."
+
+                        let! initial = run "initial" inputs
+                        let stepId, reason = block "initial" initial
+                        let below = ConfidenceBelowThreshold(stepId, 0.25, 0.5)
+                        Assert.That(reason, Is.EqualTo below)
+                        Assert.That(calls.ToArray(), Is.EquivalentTo [| "A.txt"; "B.txt" |])
+
+                        let acceptB = { FilePath = "B.txt"; Accepted = true; OverrideContentArtifactId = Option.None; SelectedVersion = Skippable.Skip }
+                        let rejectA = { FilePath = "A.txt"; Accepted = false; OverrideContentArtifactId = Option.None; SelectedVersion = Skippable.Skip }
+                        let! review = run "review" (PromotionSetCommand.ResolveConflicts(stepId, "initial", [ rejectA; acceptB ]))
+                        let reviewedStep, rejection = block "review" review
+                        Assert.That(reviewedStep, Is.EqualTo stepId)
+                        Assert.That(rejection, Is.EqualTo(ProposalRejected(stepId, "A.txt")))
+                        Assert.That(calls.ToArray(), Does.Not.Contain "A.txt")
+                        Assert.That(rejection.Message, Does.Contain "A.txt")
+                        Assert.That(rejection.Message, Does.Contain("reject").IgnoreCase)
+
+                        let overrideText = "reviewer's A\n"
+
+                        let! completed =
+                            task {
+                                if useOverride then
+                                    let replaceA =
+                                        { rejectA with
+                                            Accepted = true
+                                            OverrideContentArtifactId = Some(repository.SupplyOverride(Encoding.UTF8.GetBytes overrideText))
+                                        }
+
+                                    return! run "override" (PromotionSetCommand.ResolveConflicts(stepId, "review", [ replaceA; acceptB ]))
+                                else
+                                    let plain = PromotionSetCommand.RecomputeStepsIfStale Option.None
+                                    let! retry = run "plain" plain
+                                    let _, retryReason = block "plain" retry
+                                    Assert.That(retryReason, Is.EqualTo below)
+                                    Assert.That(calls.ToArray(), Is.EquivalentTo [| "A.txt"; "B.txt" |])
+                                    scoreB <- 0.95
+                                    return! run "automatic" plain
+                            }
+
+                        let answer, current = completed
+                        Assert.That(Result.isOk answer, Is.True, $"%A{answer}")
+                        Assert.That(current.Status, Is.EqualTo PromotionSetStatus.Ready)
+                        let step = List.exactlyOne current.Steps
+
+                        if useOverride then
+                            let file =
+                                (repository.Saved step.AppliedDirectoryVersionId).Files
+                                |> Seq.find (fun f -> f.RelativePath = "A.txt")
+
+                            Assert.That(repository.ReadTextBytes file, Is.EqualTo(Encoding.UTF8.GetBytes overrideText))
+
+                        let expectedA = if useOverride then overrideText else "resolved main A incoming A"
+                        let expected = Map.ofList [ "A.txt", expectedA; "B.txt", "resolved main B incoming B" ]
+                        Assert.That(repository.SavedFiles step.AppliedDirectoryVersionId, Is.EqualTo(repository.ExpectedFiles expected))
+                    }
+                    :> Task)
         }

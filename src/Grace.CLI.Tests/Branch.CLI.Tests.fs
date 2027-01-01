@@ -4482,6 +4482,44 @@ module BranchCommandTests =
 
         System.Text.RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
 
+    /// A failed status read logs the complete GraceError, including its properties, with each bracket printed once.
+    [<Test>]
+    let ``branch status prints brackets once in an error and its properties`` () =
+        let error = GraceError.Create "Cannot read app/[id].tsx." correlationId
+        error.enhance ("Path", "app/[[copy]]/my%20file") |> ignore
+
+        let output = captureWideText (fun () -> Branch.logStatusError error)
+
+        output |> should contain "Error: Cannot read app/[id].tsx."
+        output |> should contain "Path: app/[[copy]]/my%20file"
+        output |> should contain $"CorrelationId: {correlationId}"
+
+    /// An exception during status keeps a message that contains a closing markup tag.
+    [<Test>]
+    let ``branch status prints brackets once in an exception message`` () =
+        let response = ExceptionResponse.Create(InvalidOperationException("Status failed [id] [/]"))
+        let output = captureWideText (fun () -> Branch.logStatusError response)
+
+        output |> should contain "Message: Status failed [id] [/]"
+
+    /// Both switch failure paths show the original message and include details only in Verbose mode.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``switch prints bracketed errors without changing the exit code`` (mode: string) =
+        let parseResult = parse [| "--output"; mode; "branch"; "switch"; "--to-branch-name"; "main" |]
+
+        let error = GraceError.Create "Cannot switch to [id] [/] my%20file." correlationId
+
+        let output = captureWideText (fun () -> Branch.reportSwitchError parseResult error |> should equal -1)
+
+        if mode = "Verbose" then
+            output |> should contain "Error: Cannot switch to [id] [/] my%20file."
+
+            output |> should contain $"CorrelationId: {correlationId}"
+        else
+            output.TrimEnd() |> should equal "Cannot switch to [id] [/] my%20file."
+
     /// Verifies that list-contents prints brackets in a RelativePath and a file name as typed.
     [<Test>]
     let ``list contents prints square brackets in paths and file names`` () =

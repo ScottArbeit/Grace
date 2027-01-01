@@ -7,10 +7,12 @@ open Grace.SDK
 open Grace.Shared
 open Grace.Types.Common
 open NUnit.Framework
+open Spectre.Console
 open System
 open System.IO
 open System.Text.Json
 open System.Text.Json.Nodes
+open System.Threading.Tasks
 
 /// Groups review command coverage for the CLI test project.
 [<NonParallelizable>]
@@ -77,6 +79,174 @@ module ReviewCommandTests =
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
+
+    let private checkpointPromotionSetId = Guid.NewGuid()
+    let private checkpointReferenceId = Guid.NewGuid()
+    let private checkpointAccepted: GraceResult<string> = Ok(GraceReturnValue.Create "Review command succeeded." "corr-review")
+    let private checkpointRejected: GraceResult<string> = Error(GraceError.Create "Checkpoint rejected." "corr-review")
+
+    /// Runs the checkpoint handler and shared renderer with explicit IDs and an in-memory reply.
+    let private runCheckpoint (outputArguments: string array) (reply: GraceResult<string>) =
+        let arguments =
+            [|
+                "review"
+                "checkpoint"
+                "--promotion-set"
+                checkpointPromotionSetId.ToString("N")
+                "--reference-id"
+                checkpointReferenceId.ToString("N")
+            |]
+
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds (Array.append outputArguments arguments))
+        parseResult.Errors.Count |> should equal 0
+        let requests = ResizeArray<Parameters.Review.ReviewCheckpointParameters>()
+
+        /// Records the request so a duplicate or a change to either ID fails the test.
+        let send parameters =
+            requests.Add(parameters)
+            Task.FromResult reply
+
+        let originalOut = Console.Out
+        let originalConsole = AnsiConsole.Console
+        use output = new StringWriter()
+
+        try
+            Console.SetOut output
+
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
+            AnsiConsole.Console.Profile.Width <- 200
+            let result = ReviewCommand.checkpointHandler send parseResult
+
+            let exitCode = result.GetAwaiter().GetResult() |> Common.renderOutput parseResult
+
+            requests.Count |> should equal 1
+
+            requests[0].PromotionSetId |> should equal (checkpointPromotionSetId.ToString())
+
+            requests[0].ReviewedUpToReferenceId
+            |> should equal (checkpointReferenceId.ToString())
+
+
+            exitCode, output.ToString()
+        finally
+            Console.SetOut originalOut
+            AnsiConsole.Console <- originalConsole
+
+    /// Checks that only a recorded checkpoint names the PromotionSet and the last Reference reviewed.
+    [<Test>]
+    let ``review checkpoint prints one confirmation or one error`` ([<Values("Normal", "Minimal")>] format: string) =
+        let arguments = [| "--output"; format |]
+        let exitCode, confirmation = runCheckpoint arguments checkpointAccepted
+        exitCode |> should equal 0
+
+        confirmation.TrimEnd()
+        |> should equal $"Recorded checkpoint for PromotionSet {checkpointPromotionSetId} through Reference {checkpointReferenceId}."
+
+        let rejectedExitCode, error = runCheckpoint arguments checkpointRejected
+        rejectedExitCode |> should equal -1
+
+        error.TrimEnd() |> should equal "Checkpoint rejected."
+
+    /// Checks that a checkpoint never adds human text to Silent or JSON output, including a failed field selection.
+    [<Test>]
+    let ``review checkpoint preserves Silent and machine readable output`` ([<Values(true, false)>] accepted: bool) =
+        let reply, expectedExitCode, field, message =
+            if accepted then
+                checkpointAccepted, 0, "ReturnValue", "Review command succeeded."
+            else
+                checkpointRejected, -1, "Error", "Checkpoint rejected."
+
+        let silentExitCode, silentOutput = runCheckpoint [| "--output"; "Silent" |] reply
+        silentExitCode |> should equal expectedExitCode
+        silentOutput |> should equal String.Empty
+
+        let jsonExitCode, jsonOutput = runCheckpoint [| "--output"; "Json" |] reply
+        jsonExitCode |> should equal expectedExitCode
+        use json = JsonDocument.Parse(jsonOutput)
+
+        json.RootElement.GetProperty(field).GetString() |> should equal message
+
+        // The checkpoint reply is a string, so selecting a field returns a JSON error even after a successful request.
+        for format in [ "Normal"; "Verbose" ] do
+            let selectExitCode, selectOutput = runCheckpoint [| "--output"; format; "--select"; "Status" |] reply
+
+            selectExitCode |> should equal -1
+            use selected = JsonDocument.Parse(selectOutput)
+
+            let error = selected.RootElement.GetProperty("Error").GetString()
+
+            if accepted then
+                error |> should contain "Status"
+            else
+                error |> should equal message
+
+    /// Exercises the resolve handler and shared renderer with an accepted in-memory reply.
+    [<TestCase("--approve", "Approved", "approved")>]
+    [<TestCase("--request-changes", "NeedsChanges", "needs changes")>]
+    let ``accepted resolution identifies the finding and decision`` (flag: string) (state: string) (description: string) =
+        let findingId = Guid.NewGuid()
+        let promotionSetId = Guid.NewGuid()
+
+        /// Captures both plain and styled output for a single resolution.
+        let run mode expectedExit =
+            let args =
+                [|
+                    "review"
+                    "resolve"
+                    "--promotion-set"
+                    string promotionSetId
+                    "--finding-id"
+                    string findingId
+                    flag
+                |]
+
+            let parsed = GraceCommand.fullRootCommand.Value.Parse(withIds (Array.append mode args))
+            parsed.Errors.Count |> should equal 0
+            let requests = ResizeArray<Parameters.Review.ResolveFindingParameters>()
+
+            /// Records the request without contacting Grace Server.
+            let send parameters =
+                requests.Add parameters
+                Task.FromResult(Ok(GraceReturnValue.Create "Recorded" "corr-review"))
+
+            use output = new StringWriter()
+            let stdout = Console.Out
+            let console = AnsiConsole.Console
+
+            try
+                Console.SetOut output
+
+                let settings =
+                    AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+                AnsiConsole.Console <- AnsiConsole.Create settings
+                AnsiConsole.Console.Profile.Width <- 200
+                let result = ReviewCommand.resolveHandler send parsed
+                let exitCode = result.GetAwaiter().GetResult() |> Common.renderOutput parsed
+                requests.Count |> should equal 1
+                requests[0].FindingId |> should equal (string findingId)
+                requests[0].PromotionSetId |> should equal (string promotionSetId)
+                requests[0].ResolutionState |> should equal state
+                exitCode |> should equal expectedExit
+                output.ToString()
+            finally
+                AnsiConsole.Console <- console
+                Console.SetOut stdout
+
+        let confirmation = $"Finding {findingId} {description}."
+        (run [||] 0).TrimEnd() |> should equal confirmation
+        (run [| "--output"; "Minimal" |] 0).TrimEnd() |> should equal confirmation
+        run [| "--output"; "Silent" |] 0 |> should equal String.Empty
+        use json = JsonDocument.Parse(run [| "--output"; "Json" |] 0)
+
+        json.RootElement.GetProperty("ReturnValue").GetString()
+        |> should equal "Recorded"
+        // An accepted string reply has no Status field. The renderer must emit only its JSON selection error.
+        use selected = JsonDocument.Parse(run [| "--output"; "Verbose"; "--select"; "Status" |] -1)
+        selected.RootElement.GetProperty("Error").GetString() |> should contain "Status"
 
     /// Verifies that review resolve requires resolution state.
     [<Test>]
