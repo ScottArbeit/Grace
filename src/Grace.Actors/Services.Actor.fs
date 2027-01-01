@@ -4767,7 +4767,12 @@ module Services =
 
     /// Returns root directory version resolution by hash query data from Services storage or actor state. When several
     /// root DirectoryVersions carry the exact full hash pair asked for, the unique live Reference target among them is chosen.
-    let getRootDirectoryVersionResolutionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
+    let getRootDirectoryVersionResolutionByHashQuery
+        (repositoryId: RepositoryId)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        (correlationId: CorrelationId)
+        =
         task {
             let! resolution =
                 if
