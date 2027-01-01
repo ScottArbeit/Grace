@@ -1346,7 +1346,9 @@ module WorkItem =
                                 .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
-                            return! context |> result200Ok graceReturnValue
+                            return!
+                                context
+                                |> result200Ok (CreateWorkItemResult.FromSuccess workItemId graceReturnValue)
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
