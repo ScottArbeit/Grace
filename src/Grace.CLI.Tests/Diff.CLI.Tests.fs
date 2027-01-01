@@ -681,6 +681,27 @@ type DiffWithReferenceCommandTests() =
                 if refusedRoute <> "/diff/getdiff" then
                     Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
 
+    /// Normal output prints the server's refusal as typed, with single brackets and percent signs, at each step that can be refused.
+    [<TestCase("promotion", "/branch/get")>]
+    [<TestCase("commit", "/branch/getcommits")>]
+    [<TestCase("commit", "/diff/getdiff")>]
+    member _.``Normal output prints a rejected request as typed``(verb: string, refusedRoute: string) =
+        // The console wraps at spaces, so the expected text has none.
+        let path = "app/[id]/my%20file.tsx"
+
+        withServer
+            (fun route ->
+                if route = refusedRoute then
+                    Some(400, serialize (GraceError.Create $"Cannot read {path}" "server"))
+                else
+                    None)
+            (fun _ requests ->
+                let exitCode, output, error = run [| "diff"; verb; "--output"; "Normal" |]
+                Assert.That(exitCode, Is.EqualTo 1, output + error)
+                Assert.That(routes requests, Does.Contain refusedRoute)
+                Assert.That(output, Does.Contain path)
+                Assert.That(output, Does.Not.Contain "[[id]]"))
+
     /// A Branch without a Reference of the requested type has nothing to compare with.
     [<Test>]
     member _.``JSON output reports that no Reference was found``() =
