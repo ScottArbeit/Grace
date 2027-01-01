@@ -82,6 +82,15 @@ module RepositoryInitConfigurationTests =
         run.Error |> should contain reason
         run.Sent |> should be Empty
 
+    /// Only a positive IsEmpty reply lets init continue to its storage checks.
+    [<Test>]
+    let ``repository init accepts an empty Repository`` () =
+        let response = Ok(GraceReturnValue.Create true "corr-empty")
+
+        Repository.checkInitResponse "corr-empty" response
+        |> Result.isOk
+        |> should equal true
+
     /// Without any ID or name, init uses the Repository that the current directory is connected to.
     [<Test>]
     let ``init uses the current directory's Repository`` () =

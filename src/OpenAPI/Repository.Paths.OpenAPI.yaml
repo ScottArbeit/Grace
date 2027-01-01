@@ -446,7 +446,7 @@
             examples:
               listRepositoryBranches:
                 summary: List repository branches
-                value: &repositoryListBranchesExample
+                value:
                   <<: *repositoryBaseExample
                   IncludeDeleted: false
                   MaxCount: 50
@@ -467,7 +467,7 @@
       tags:
         - Repositories
       summary: List references by reference id.
-      description: Gets references in the repository by reference ids.
+      description: Supply 1 to 1000 ReferenceIds. Repeated IDs count toward the limit.
       operationId: ListRepositoryReferencesByReferenceId
       requestBody:
         required: true
@@ -482,7 +482,6 @@
                   <<: *repositoryBaseExample
                   ReferenceIds:
                     - c8f9bac8-d489-46c7-917f-b36b7d9efa9a
-                  MaxCount: 50
       responses:
         '200':
           $ref: './Repository.Components.OpenAPI.yaml#/RepositoryReferencesResponse'
@@ -500,7 +499,7 @@
       tags:
         - Repositories
       summary: List branches by branch id.
-      description: Gets branches in the repository by branch ids.
+      description: Supply 1 to 1000 BranchIds. Repeated IDs count toward the limit.
       operationId: ListRepositoryBranchesByBranchId
       requestBody:
         required: true
@@ -512,7 +511,8 @@
               listRepositoryBranchesByBranchId:
                 summary: List branches by id
                 value:
-                  <<: *repositoryListBranchesExample
+                  <<: *repositoryBaseExample
+                  IncludeDeleted: false
                   BranchIds:
                     - de7bf47d-23ae-4599-af68-68a317ea390d
       responses:

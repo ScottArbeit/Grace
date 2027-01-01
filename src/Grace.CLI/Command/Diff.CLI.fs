@@ -346,9 +346,31 @@ module Diff =
             return built
         }
 
+    /// Operations used to prepare a Save and compare it with a Checkpoint without requiring a server in tests.
+    type internal ReferenceDiffOperations =
+        {
+            UploadFiles: GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>
+            ReadSavedTree: GraceStatus -> seq<LocalDirectoryVersion> -> FileVersion array -> CorrelationId -> Task<Result<DirectoryVersion array, GraceError>>
+            SaveDirectories: SaveDirectoryVersionsParameters -> Task<GraceResult<string>>
+            CreateSave: LocalDirectoryVersion -> string -> CorrelationId -> Task<GraceResult<string>>
+            GetCheckpoints: GetReferencesParameters -> Task<GraceResult<ReferenceDto array>>
+            GetDiff: GetDiffParameters -> Task<GraceResult<DiffDto>>
+        }
+
+    /// Uses the same SDK operations for every production invocation.
+    let private referenceDiffOperations =
+        {
+            UploadFiles = uploadFilesToObjectStorage
+            ReadSavedTree = getSavedDirectoryVersionsForSave
+            SaveDirectories = DirectoryVersion.SaveDirectoryVersions
+            CreateSave = createSaveReference
+            GetCheckpoints = Branch.GetCheckpoints
+            GetDiff = Diff.GetDiff
+        }
+
     /// Builds and runs the diff request for a specific reference type. JSON output runs the same steps as Normal and prints one
     /// document, either the server's DiffDto envelope or the first error.
-    let private runDiffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
+    let internal runDiffToReferenceTypeWith (operations: ReferenceDiffOperations) (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
             if parseResult |> verbose then
                 printParseResult parseResult
@@ -463,7 +485,7 @@ module Diff =
                                                              |> Seq.toArray)
                                                     )
 
-                                                let! uploadResult = uploadFilesToObjectStorage getUploadMetadataForFilesParameters
+                                                let! uploadResult = operations.UploadFiles getUploadMetadataForFilesParameters
 
                                                 let uploadedFileVersions =
                                                     match uploadResult with
@@ -481,7 +503,7 @@ module Diff =
                                                         let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                         let! savedDirectoryVersionsResult =
-                                                            getSavedDirectoryVersionsForSave
+                                                            operations.ReadSavedTree
                                                                 previousGraceStatus
                                                                 newDirectoryVersions
                                                                 uploadedFileVersions
@@ -501,7 +523,7 @@ module Diff =
                                                                 savedDirectoryVersions
                                                                 newDirectoryVersions
 
-                                                        match! DirectoryVersion.SaveDirectoryVersions saveParameters with
+                                                        match! operations.SaveDirectories saveParameters with
                                                         | Ok returnValue -> retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                                         | Error error ->
                                                             raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
@@ -517,7 +539,7 @@ module Diff =
 
                                                     (task {
                                                         match!
-                                                            createSaveReference
+                                                            operations.CreateSave
                                                                 (getRootDirectoryVersion updatedGraceStatus)
                                                                 $"Created during `grace diff {(getDiscriminatedUnionCaseName referenceType).ToLowerInvariant()}` operation."
                                                                 (getCorrelationId parseResult)
@@ -555,7 +577,7 @@ module Diff =
                                         task {
                                             match referenceType with
                                             | Commit -> return! Branch.GetCommits getReferencesParameters
-                                            | Checkpoint -> return! Branch.GetCheckpoints getReferencesParameters
+                                            | Checkpoint -> return! operations.GetCheckpoints getReferencesParameters
                                             | Save -> return! Branch.GetSaves getReferencesParameters
                                             | Tag ->
                                                 getReferencesParameters.TagName <- parseResult.GetValue(Options.tag)
@@ -644,7 +666,7 @@ module Diff =
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
-                                        let! getDiffResult = Diff.GetDiff(getDiffParameters)
+                                        let! getDiffResult = operations.GetDiff getDiffParameters
 
                                         match getDiffResult with
                                         | Ok returnValue -> fetchedDiff.Value <- Some returnValue
@@ -687,7 +709,7 @@ module Diff =
     let private diffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
             try
-                return! runDiffToReferenceType parseResult referenceType
+                return! runDiffToReferenceTypeWith referenceDiffOperations parseResult referenceType
             with
             | ex when referenceType = Tag && quietComparison parseResult ->
                 reportComparisonError parseResult (ex.GetBaseException().Message)

@@ -46,6 +46,7 @@
         <Compile Include="DirectoryVersion.Actor.fs" />
         <Compile Include="Reference.Actor.fs" />
         <Compile Include="BranchRelationships.Actor.fs" />
+        <Compile Include="../Grace.Shared/ReferenceCursor.Shared.fs" Link="ReferenceCursor.Shared.fs" />
         <Compile Include="Branch.Actor.fs" />
         <Compile Include="BranchName.Actor.fs" />
         

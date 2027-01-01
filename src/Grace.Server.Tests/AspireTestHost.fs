@@ -2070,6 +2070,9 @@ module AspireTestHost =
 
             Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", runId)
 
+            // Grace.Server could inherit this one from the shell that runs the tests.
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DiffContainerName, null)
+
             Environment.SetEnvironmentVariable("ASPIRE_RESOURCE_MODE", "Local")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAuthority, "https://auth.grace.test")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAudience, "https://api.grace.test")
@@ -2115,6 +2118,11 @@ module AspireTestHost =
                     match contributorOwnedWorkEnabledAtStart with
                     | Some enabled -> context.EnvironmentVariables[name] <- (if enabled then "true" else "false")
                     | None -> context.EnvironmentVariables.Remove(name) |> ignore)
+                // Leave the Diff container unnamed, so hosted tests use Grace.Server's default. A name in a developer's own
+                // user secrets still applies.
+                .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
+                    context.EnvironmentVariables.Remove(Constants.EnvironmentVariables.DiffContainerName)
+                    |> ignore)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
@@ -2187,6 +2195,9 @@ module AspireTestHost =
 
             if not (String.Equals(injectedDescriptionClearPreAppendTestGatePort, string descriptionClearPreAppendTestGatePort, StringComparison.Ordinal)) then
                 invalidOp "The Grace.Server test resource did not retain its generated description-clear test gate port."
+
+            if env.ContainsKey Constants.EnvironmentVariables.DiffContainerName then
+                invalidOp "The Aspire settings for Grace.Server name a Diff container, so hosted tests would not use the default."
 
             for line in FixtureDiagnostics.describeStartupEnvironment env do
                 Console.WriteLine(line)
