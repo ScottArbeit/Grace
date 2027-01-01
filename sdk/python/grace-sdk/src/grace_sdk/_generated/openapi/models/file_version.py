@@ -20,7 +20,7 @@ import json
 
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from grace_sdk._generated.openapi.models.file_content_reference import FileContentReference
 from typing import Optional, Set
@@ -35,8 +35,8 @@ class FileVersion(BaseModel):
     relative_path: StrictStr = Field(alias="RelativePath")
     sha256_hash: Annotated[str, Field(strict=True)] = Field(description="Lowercase 64-character SHA-256 version hash persisted on version DTOs.", alias="Sha256Hash")
     blake3_hash: Annotated[str, Field(strict=True)] = Field(description="Lowercase 64-character BLAKE3 version hash persisted on new version graph DTOs.", alias="Blake3Hash")
-    is_binary: StrictBool = Field(alias="IsBinary")
-    size: StrictInt = Field(alias="Size")
+    is_binary: Optional[StrictBool] = Field(default=False, alias="IsBinary")
+    size: Optional[StrictInt] = Field(default=0, alias="Size")
     created_at: datetime = Field(alias="CreatedAt")
     blob_uri: StrictStr = Field(alias="BlobUri")
     content_reference: FileContentReference = Field(alias="ContentReference")
@@ -120,8 +120,8 @@ class FileVersion(BaseModel):
             "RelativePath": obj.get("RelativePath"),
             "Sha256Hash": obj.get("Sha256Hash"),
             "Blake3Hash": obj.get("Blake3Hash"),
-            "IsBinary": obj.get("IsBinary"),
-            "Size": obj.get("Size"),
+            "IsBinary": obj.get("IsBinary") if obj.get("IsBinary") is not None else False,
+            "Size": obj.get("Size") if obj.get("Size") is not None else 0,
             "CreatedAt": obj.get("CreatedAt"),
             "BlobUri": obj.get("BlobUri"),
             "ContentReference": FileContentReference.from_dict(obj["ContentReference"]) if obj.get("ContentReference") is not None else None

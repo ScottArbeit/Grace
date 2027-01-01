@@ -15,7 +15,6 @@ open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.Organization
 open Grace.Types.Owner
 open Grace.Types.PersonalAccessToken
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Review
 open Grace.Types.Queue
@@ -438,23 +437,6 @@ module Interfaces =
             eventMetadata: EventMetadata ->
                 Task<GraceResult<string>>
 
-    /// Defines the operations for the Policy actor.
-    [<Interface>]
-    type IPolicyActor =
-        inherit IGrainWithGuidKey
-
-        /// Returns the current policy snapshot.
-        abstract member GetCurrent: correlationId: CorrelationId -> Task<PolicySnapshot option>
-
-        /// Returns all policy snapshots.
-        abstract member GetSnapshots: correlationId: CorrelationId -> Task<IReadOnlyList<PolicySnapshot>>
-
-        /// Returns policy acknowledgements.
-        abstract member GetAcknowledgements: correlationId: CorrelationId -> Task<IReadOnlyList<PolicyAcknowledgement>>
-
-        /// Validates incoming commands and converts them to events that are stored in the database.
-        abstract member Handle: command: PolicyCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
-
     /// Defines the operations for the Review actor.
     [<Interface>]
     type IReviewActor =
@@ -487,7 +469,7 @@ module Interfaces =
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<PromotionQueueEvent>>
 
         /// Initializes the queue from route-supplied primitive parameters.
-        abstract member InitializeForRoute: targetBranchId: BranchId -> policySnapshotId: string -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
+        abstract member InitializeForRoute: targetBranchId: BranchId -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 
         /// Enqueues a promotion set from route-supplied primitive parameters.
         abstract member EnqueueForRoute: promotionSetId: PromotionSetId -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
