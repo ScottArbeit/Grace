@@ -993,11 +993,25 @@ type ReferenceCliServer() =
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
         }
 
-/// Verifies immediate Linux restart independently of the age of the abandoned status file.
+/// Shares the owned-child restart sequence while retaining the Linux test's existing full name.
 type LinuxWatchRestartServer() =
-    /// Interrupts only the foreground Watch child started here and verifies a new snapshot from its replacement.
+    /// Verify a replacement snapshot immediately after interrupting the Linux child.
     [<Test; NonParallelizable; Platform("Linux")>]
-    member _.WatchRestartsImmediatelyAfterOwnedChildExit() =
+    member this.WatchRestartsImmediatelyAfterOwnedChildExit() = this.RunRestart(false)
+
+    /// Verify immediate Commit and restart only in a separately selected Windows run.
+    [<Test; NonParallelizable; Platform("Win"); Explicit("Requires isolated owned Watch interruption")>]
+    member this.WindowsCommitAndRestartAfterOwnedWatchExit() =
+        if
+            not (OperatingSystem.IsWindows())
+            || Environment.GetEnvironmentVariable "GRACE_1648_INTERRUPT_OWNED_WATCH" <> "1"
+        then
+            invalidOp "Expected an opted-in Windows interruption run."
+
+        this.RunRestart(true)
+
+    /// Use a fresh materialized copy after each Commit so Watch sees the matching remote-event boundary.
+    member private _.RunRestart(checkCommit: bool) =
         task {
             Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
 
@@ -1012,13 +1026,25 @@ type LinuxWatchRestartServer() =
             use _cleanup = ReferenceCliTestHelpers.revokeOnDispose created
             let token = created.Token
             let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+            let writer = Path.Combine(copy, "w")
+            let baseline = Path.Combine(copy, "b")
+            let readback = Path.Combine(copy, "r")
             let mutable watchActive = false
 
             try
-                do! ReferenceCliTestHelpers.connectAsync token copy repository branch seed
+                let initialCopy = if checkCommit then writer else copy
+
+                if checkCommit then
+                    if readback.Length > 214 then
+                        invalidOp "Expected a short disposable root."
+
+                    for path in [ writer; baseline; readback ] do
+                        Directory.CreateDirectory path |> ignore
+
+                do! ReferenceCliTestHelpers.connectAsync token initialCopy repository branch seed
 
                 /// Only a live foreground child and a usable snapshot from its own copy count as ready.
-                let runWatch previous =
+                let runWatch copy previous =
                     task {
                         let timer = Stopwatch.StartNew()
                         use child = Process.Start(ReferenceCliTestHelpers.graceStartInfo token copy [| "watch" |])
@@ -1079,8 +1105,39 @@ type LinuxWatchRestartServer() =
 
                     }
 
-                let! initial = runWatch None
-                let! replacement = runWatch (Some initial)
+                if checkCommit then
+                    /// Identify each Commit independently of Branch history ordering.
+                    let commit path =
+                        task {
+                            let id = Guid.NewGuid()
+
+                            let! _ =
+                                ReferenceCliTestHelpers.requireGraceAsync
+                                    token
+                                    path
+                                    "commit"
+                                    [| "branch"; "commit"; "--message"; string id; "--reference-id"; string id |]
+
+                            return id
+                        }
+
+                    File.WriteAllText(Path.Combine(writer, "tracked.txt"), "before")
+                    let! before = commit writer
+                    do! ReferenceCliTestHelpers.connectAsync token baseline repository branch before
+                    Assert.That(File.ReadAllText(Path.Combine(baseline, "tracked.txt")), Is.EqualTo("before"))
+                    Assert.That(File.Exists(Path.Combine(baseline, "added.txt")), Is.False)
+                    let! _ = runWatch baseline None
+                    File.WriteAllText(Path.Combine(baseline, "tracked.txt"), "edited")
+                    File.WriteAllText(Path.Combine(baseline, "added.txt"), "added")
+                    let! after = commit baseline
+                    do! ReferenceCliTestHelpers.connectAsync token readback repository branch after
+                    Assert.That(File.ReadAllText(Path.Combine(readback, "tracked.txt")), Is.EqualTo("edited"))
+                    Assert.That(File.ReadAllText(Path.Combine(readback, "added.txt")), Is.EqualTo("added"))
+                    printfn "Verified edited and added files from Commit %O." after
+
+                let restartCopy = if checkCommit then readback else copy
+                let! initial = runWatch restartCopy None
+                let! replacement = runWatch restartCopy (Some initial)
                 Assert.That(replacement, Is.Not.EqualTo(initial))
             finally
                 if not watchActive then
