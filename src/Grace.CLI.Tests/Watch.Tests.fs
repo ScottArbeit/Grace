@@ -24431,6 +24431,147 @@ module WatchTests =
         ({ ReferenceId = referenceId; Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied; Decision = None }
         : Watch.CurrentBranchMaterializationCoordinatorOutcome)
 
+    /// Replay the draft Save and merged Save after Rebase has already installed the merged files.
+    [<Test; Category("CurrentBranchCursorReplay")>]
+    let AutomaticRebaseReplaysDistinctDraftAndMergedRoots () =
+        withTempRepo (fun root ->
+            let current = Current()
+            let token = CancellationToken.None
+            use gate = new SemaphoreSlim(1, 1)
+            Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
+            let ipc = writeLiveWatchStatusFile ()
+            let draft = cacheRemoteFileVersion root "draft.txt" "my draft"
+            let parent = cacheRemoteFileVersion root "parent.txt" "promoted"
+            let draftTree = remoteDirectoryVersion (Guid.NewGuid()) Constants.RootDirectoryPath [||] [| draft |]
+            let mergedTree = remoteDirectoryVersion (Guid.NewGuid()) Constants.RootDirectoryPath [||] [| draft; parent |]
+
+            let files =
+                [| "draft.txt"; "parent.txt" |]
+                |> Array.map (localFileVersionFromWorkingTree root)
+
+            let local =
+                LocalDirectoryVersion.CreateWithHashes
+                    mergedTree.DirectoryVersionId
+                    current.OwnerId
+                    current.OrganizationId
+                    current.RepositoryId
+                    Constants.RootDirectoryPath
+                    mergedTree.Sha256Hash
+                    mergedTree.Blake3Hash
+                    (List<DirectoryVersionId>())
+                    (List<LocalFileVersion>(files))
+                    (draft.Size + parent.Size)
+                    DateTime.UtcNow
+
+            let status = graceStatusFromRootDirectory local
+            (Services.writeGraceStatusFile status).GetAwaiter().GetResult()
+            Watch.setGraceStatusForWatchTests status
+
+            let snapshot =
+                { liveWatchStatus status.RootDirectoryId with
+                    RootDirectorySha256Hash = status.RootDirectorySha256Hash
+                    RootDirectoryBlake3Hash = status.RootDirectoryBlake3Hash
+                }
+
+            File.WriteAllText(ipc, serialize snapshot)
+
+            /// Give each Save its own identity and replay position.
+            let saved cursor (tree: DirectoryVersion) =
+                let payload =
+                    { CurrentBranchReferenceNotification.Default with
+                        RepositoryId = current.RepositoryId
+                        BranchId = current.BranchId
+                        ReferenceId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Save
+                        DirectoryId = tree.DirectoryVersionId
+                        Sha256Hash = tree.Sha256Hash
+                        Blake3Hash = tree.Blake3Hash
+                        CorrelationId = cursor
+                    }
+
+                { ReferenceReplayEventDto.Default with EventCursor = cursor; Reference = payload }
+
+            let first = saved "draft" draftTree
+            let merged = saved "merged" mergedTree
+            let draftPath = Path.Combine(root, "draft.txt")
+            let parentPath = Path.Combine(root, "parent.txt")
+            let announcements = ResizeArray<string>()
+
+            /// Observe the committed boundary independently of the coordinator.
+            let read () = LocalStateDb.readRemoteReferenceBoundary current.GraceStatusFile current.RepositoryId current.BranchId
+
+            let completion =
+                Watch.AutomaticRebaseCompletion(
+                    gate,
+                    fun () ->
+                        let boundary = (read ()).Result.Value
+                        announcements.Add boundary.EventCursor
+                        Assert.That(boundary.DirectoryId, Is.EqualTo mergedTree.DirectoryVersionId)
+                        Assert.That(File.ReadAllText draftPath, Is.EqualTo "my draft")
+                        Assert.That(File.ReadAllText parentPath, Is.EqualTo "promoted")
+                        File.WriteAllText(draftPath, "edited on success")
+                )
+
+            /// Only the remote metadata is synthetic. Both file versions are already cached.
+            let processReference sameRootOnly (payload: CurrentBranchReferenceNotification) cursor =
+                let tree =
+                    if payload.ReferenceId = first.Reference.ReferenceId then
+                        draftTree
+                    else
+                        mergedTree
+
+                let metadata _ =
+                    let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = tree }
+                    Task.FromResult(Ok(GraceReturnValue.Create (Seq.singleton dto) cursor))
+
+                let apply reference prior =
+                    Watch.applyCurrentBranchReferenceWithClients
+                        metadata
+                        (fun _ -> failwith "Unexpected manifest")
+                        (fun _ _ _ -> failwith "Unexpected download")
+                        reference
+                        prior
+                        cursor
+                        token
+
+                task {
+                    let! result =
+                        Watch.processReplayWithRootCheckForWatchTests
+                            sameRootOnly
+                            Services.inspectGraceWatchStatus
+                            Watch.requestGraceWatchExplicitResyncForWatchTests
+                            apply
+                            payload
+
+                    return Option.get result
+                }
+
+            let clients: Watch.CurrentBranchReferenceReplayClients =
+                {
+                    ReadBoundary = read
+                    ResolveMissingBoundary = fun _ -> failwith "Missing original cursor"
+                    Replay =
+                        fun prior ->
+                            Assert.That(prior.EventCursor, Is.EqualTo "branch-event-v1:1")
+                            Task.FromResult(Ok(replayReturnValue prior [| first; merged |] merged.EventCursor))
+                    ProcessReference = processReference
+                    AcknowledgeCursor = Watch.acknowledgeCurrentBranchReferenceReplayCursorForWatchTests
+                }
+
+            let rebase completed =
+                completed (current.RepositoryId, current.BranchId, merged.Reference.ReferenceId, false)
+                Task.FromResult(0)
+
+            Assert.That(completion.Run(rebase, ignore, token).Result, Is.Zero)
+            let result = completion.Replay((fun () -> true), clients, token).Result
+            Assert.That(result.ScannedThroughAcknowledged, Is.True)
+            Assert.That(result.AcknowledgedEventCount, Is.EqualTo 2)
+            Assert.That(announcements, Is.EqualTo [| merged.EventCursor |])
+            Assert.That((read ()).Result.Value.EventCursor, Is.EqualTo merged.EventCursor)
+            Assert.That(Services.readGraceStatusFile().Result.RootDirectoryId, Is.EqualTo mergedTree.DirectoryVersionId)
+            Assert.That(File.ReadAllText draftPath, Is.EqualTo "edited on success")
+            Assert.That(File.ReadAllText parentPath, Is.EqualTo "promoted"))
+
     /// An edit made as soon as Watch announces success must survive replay of the merged Save.
     [<TestCase(false, false, false);
       TestCase(true, false, false);
