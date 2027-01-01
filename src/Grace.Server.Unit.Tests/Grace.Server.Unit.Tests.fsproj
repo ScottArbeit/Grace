@@ -103,6 +103,7 @@
     <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
     <Compile Include="PhysicalDeletionGuard.Tests.fs" />
+    <Compile Include="IncompleteQuery.Server.Tests.fs" />
     <Compile Include="OrganizationRecordedOwner.Unit.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
     <Compile Include="ManifestContributionDiagnosis.Server.Tests.fs" />
