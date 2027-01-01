@@ -9901,17 +9901,34 @@ module Watch =
             applyGraceStatusIncrementalClient
             updateGraceWatchInterprocessFileClient
 
-    /// Drain local file work while the working tree is available for capture.
+    /// A Working Directory Update can select a Branch without deleting the legacy transition marker.
+    /// Check under the capture lease so a switch cannot finish between this read and the Save.
     let private processAvailableFiles () =
-        processChangedFilesWithGuardedClients
-            readGraceStatusMeta
-            readGraceStatusFile
-            copyFileToObjectDirectoryAndUploadToStorageWhile
-            updateGraceStatus
-            scanForDifferencesWithWatchIgnoreSnapshot
-            updateGraceStatusFromDifferences
-            applyGraceStatusIncrementalAndRecordRevision
-            updateGraceWatchInterprocessFile
+        let cached = Current()
+
+        match tryInspectDirectoryConfiguration cached.RootDirectory with
+        | Ok inspection when
+            inspection.Configuration.RepositoryId = cached.RepositoryId
+            && String.Equals(inspection.Configuration.RootDirectory, cached.RootDirectory, watchPathComparison)
+            ->
+            if inspection.Configuration.BranchId <> cached.BranchId then
+                localCurrentBranchReferenceEchoLedger.Clear()
+                clearSignalRBranchSubscriptionForTransition ()
+                deferTransitionConfigurationReload "The working directory switched Branches before Watch captured local changes."
+
+            // The pending reload runs before candidate processing. Resync reads the selected Branch's Grace Status.
+            processChangedFilesWithGuardedClients
+                readGraceStatusMeta
+                readGraceStatusFile
+                copyFileToObjectDirectoryAndUploadToStorageWhile
+                updateGraceStatus
+                scanForDifferencesWithWatchIgnoreSnapshot
+                updateGraceStatusFromDifferences
+                applyGraceStatusIncrementalAndRecordRevision
+                updateGraceWatchInterprocessFile
+        | _ ->
+            logToAnsiConsole Colors.Important "Grace Watch is waiting to confirm the working directory configuration before saving changes."
+            Task.FromResult(())
 
     /// Keep the working-directory lease through the final status write, then release it before replay.
     let processChangedFiles () = withWorkingTreeCapture () processAvailableFiles
