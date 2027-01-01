@@ -249,6 +249,10 @@ type ManifestContributionAccountingServerTests() =
                 member _.EnumerateAsync(_, _, _, _) = Task.FromResult { Relationships = Array.empty; ContinuationToken = None }
 
                 member _.VerifyAsync(relationship, _) =
+                    match relationship with
+                    | ExactRelationship.DirectoryVersionManifest _ -> failStep "manifest-read"
+                    | _ -> ()
+
                     effects.Add "edge-read"
 
                     Task.FromResult(
@@ -1106,6 +1110,9 @@ type ManifestContributionAccountingServerTests() =
     [<TestCase("batches")>]
     [<TestCase("child-read")>]
     [<TestCase("size")>]
+    [<TestCase("single-size")>]
+    [<TestCase("condemn-size")>]
+    [<TestCase("manifest-read")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.OutgoingAccountingSurvivesRestart(case: string) =
         task {
@@ -1130,7 +1137,8 @@ type ManifestContributionAccountingServerTests() =
             document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<DirectoryVersionEvent>([ created ]))))
             document.EnforceEtag <- true
             let present = HashSet<ExactRelationship>()
-            let recording, _, _ = lateRootAccounting present (fun _ -> true) String.Empty
+            let recording, _, _ = lateRootAccounting present (fun _ -> true) case
+            let mutable admittingActor: IDirectoryVersionActor option = None
             let factory = ActorTestHarness.grainFactory (fun kind _ -> failwith $"Unexpected cleanup effect {kind.Name}")
 
             let activate () =
@@ -1158,12 +1166,16 @@ type ManifestContributionAccountingServerTests() =
             let mutable writes = 0
             let mutable interrupted = false
 
-            if case = "size" then
+            if case = "size" || case = "single-size" || case = "condemn-size" then
                 document.BeforeCommit <-
                     fun events ->
                         for entry in events do
                             match entry.Event with
-                            | AccountingGroup(_, keys) when keys.Length > 2 ->
+                            | DirectoryVersionEventType.LogicalDeleted _ when case = "condemn-size" ->
+                                raise (
+                                    Microsoft.Azure.Cosmos.CosmosException("synthetic size rejection", Net.HttpStatusCode.RequestEntityTooLarge, 0, "test", 0.0)
+                                )
+                            | AccountingGroup(_, keys) when keys.Length > 2 || case = "single-size" ->
                                 raise (
                                     Microsoft.Azure.Cosmos.CosmosException("synthetic size rejection", Net.HttpStatusCode.RequestEntityTooLarge, 0, "test", 0.0)
                                 )
@@ -1181,6 +1193,7 @@ type ManifestContributionAccountingServerTests() =
                         fun repo _ keys correlation ->
                             task {
                                 let! grain = activate ()
+                                admittingActor <- Some grain
                                 let! id = grain.BeginAccountingGroup repo keys correlation
 
                                 return
@@ -1205,7 +1218,19 @@ type ManifestContributionAccountingServerTests() =
                                 Assert.That(keys |> Array.map ExactRelationshipKey.tryParse, Is.EqualTo parsed)
                                 writes <- writes + 1
 
-                                if case <> "batches" && case <> "size" && case <> "child-read" then
+                                if case = "condemn-size" then
+                                    present.Clear()
+                                    let! grain = activate ()
+
+                                    try
+                                        let! _ = grain.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId "delete")
+                                        Assert.Fail "A rejected deletion marker must fail the reminder."
+                                    with :? InvalidOperationException ->
+                                        ()
+
+                                    let! current = grain.Get "after-rejection"
+                                    Assert.That(current.DeletedAt.IsNone, Is.True)
+                                elif case <> "batches" && case <> "size" && case <> "child-read" then
                                     present.Clear()
                                     let! restarted = activate ()
                                     let! deferred = restarted.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId "delete")
@@ -1236,11 +1261,25 @@ type ManifestContributionAccountingServerTests() =
                     task {
                         try
                             do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
-                        with :? TimeoutException ->
+                        with
+                        | :? TimeoutException -> interrupted <- true
+                        | :? Microsoft.Azure.Cosmos.CosmosException when case = "single-size" ->
+                            let! readBack = admittingActor.Value.Get "after-rejection"
+                            Assert.That(readBack.DirectoryVersion.DirectoryVersionId, Is.EqualTo currentDirectoryVersionId)
                             interrupted <- true
 
-                        Assert.That(interrupted, Is.EqualTo(case <> "complete" && case <> "batches" && case <> "size"))
-                        Assert.That(writes, Is.EqualTo(if case = "lost-registration" then 0 else fileCount))
+                        Assert.That(
+                            interrupted,
+                            Is.EqualTo(
+                                case <> "complete"
+                                && case <> "batches"
+                                && case <> "size"
+                                && case <> "condemn-size"
+                            )
+                        )
+
+                        let noWrite = List.contains case [ "lost-registration"; "single-size"; "manifest-read" ]
+                        Assert.That(writes, Is.EqualTo(if noWrite then 0 else fileCount))
 
                         if case = "batches" || case = "size" then
                             Assert.That(document.Writes, Is.EqualTo 4)

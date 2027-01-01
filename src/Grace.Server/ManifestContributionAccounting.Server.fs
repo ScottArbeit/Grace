@@ -187,6 +187,14 @@ module ManifestContributionAccounting =
             ScheduleRootReclaim: RepositoryId -> ReferenceId -> DirectoryVersionId -> OwnerId -> OrganizationId -> CorrelationId -> Task
         }
 
+    /// A failed presence read has no pending write and must not hold the group open.
+    let private whenManifestAbsent (presence: Task<ExactRelationshipPresence>) alreadyPresent (write: unit -> Task<'T>) =
+        task {
+            match! presence with
+            | ExactRelationshipPresence.Present -> return alreadyPresent
+            | ExactRelationshipPresence.Absent -> return! write ()
+        }
+
     /// Runs contribution effects before recording the exact relationship so an unknown counter outcome remains repairable.
     let ensureDirectoryVersionManifestWith
         (verify: ExactRelationship -> CancellationToken -> Task<ExactRelationshipPresence>)
@@ -195,13 +203,11 @@ module ManifestContributionAccounting =
         relationship
         cancellationToken
         =
-        task {
-            match! verify relationship cancellationToken with
-            | ExactRelationshipPresence.Present -> return ExactRelationshipWriteOutcome.AlreadyConverged
-            | ExactRelationshipPresence.Absent ->
+        whenManifestAbsent (verify relationship cancellationToken) ExactRelationshipWriteOutcome.AlreadyConverged (fun () ->
+            task {
                 do! applyContribution ()
                 return! ensurePresent relationship cancellationToken
-        }
+            })
 
     /// Returns the direct finalized manifests currently recorded by one DirectoryVersion actor snapshot.
     let private directManifests correlationId (directoryVersionDto: DirectoryVersionDto) =
@@ -535,9 +541,23 @@ module ManifestContributionAccounting =
                                                     DirectoryVersionId = directoryVersionId
                                                 }
 
+                                            let presence =
+                                                dependencies.ExactRelationships.VerifyAsync(
+                                                    ExactRelationship.DirectoryVersionManifest relationship,
+                                                    cancellationToken
+                                                )
+
                                             do!
-                                                writes.Run(fun () ->
-                                                    dependencies.EnsureDirectoryVersionManifest relationship manifest referenceEvent.Metadata cancellationToken)
+                                                whenManifestAbsent presence () (fun () ->
+                                                    task {
+                                                        do!
+                                                            writes.Run(fun () ->
+                                                                dependencies.EnsureDirectoryVersionManifest
+                                                                    relationship
+                                                                    manifest
+                                                                    referenceEvent.Metadata
+                                                                    cancellationToken)
+                                                    })
 
                                         manifestIndex <- manifestIndex + 1
 
@@ -678,7 +698,7 @@ module ManifestContributionAccounting =
         }
         :> Task
 
-    /// Ensures one direct manifest relationship using current durable counter and exact relationship state.
+    /// Apply the counter before writing a relationship already verified absent by the caller.
     let internal ensureDirectoryVersionManifest
         (store: IExactRelationshipStore)
         (relationship: DirectoryVersionManifestRelationship)
@@ -688,12 +708,11 @@ module ManifestContributionAccounting =
         =
         let exactRelationship = ExactRelationship.DirectoryVersionManifest relationship
 
-        ensureDirectoryVersionManifestWith
-            (fun relationship cancellationToken -> store.VerifyAsync(relationship, cancellationToken))
-            (fun () -> applyManifestContribution relationship manifest metadata)
-            (fun relationship cancellationToken -> store.EnsurePresentAsync(relationship, cancellationToken))
-            exactRelationship
-            cancellationToken
+        task {
+            do! applyManifestContribution relationship manifest metadata
+            let! _ = store.EnsurePresentAsync(exactRelationship, cancellationToken)
+            return ()
+        }
         :> Task
 
     /// Handles Reference events on the existing subscriber without adding a second queue or dispatcher.

@@ -47,24 +47,27 @@ module internal DirectoryVersionWrite =
     /// Provider fields safe to record in the actor log.
     type Diagnostic = { Status: System.Net.HttpStatusCode; SubStatus: int; ActivityId: Guid option; RequestCharge: float }
 
-    // GraceActorStorage is shared. Only creation and group admission opt in to size diagnostics.
+    // GraceActorStorage is shared. Creation and writes with temporary groups opt in to size diagnostics.
     let private currentReport = AsyncLocal<(Diagnostic -> unit) option>()
 
     /// Restore the caller's scope before the actor updates its DTO or publishes the event.
-    let write event report (save: unit -> Task) =
+    let writeWithDiagnostics report (save: unit -> Task) =
+        task {
+            let previous = currentReport.Value
+            currentReport.Value <- Some report
+
+            try
+                do! save ()
+            finally
+                currentReport.Value <- previous
+        }
+        :> Task
+
+    /// Ordinary updates without temporary groups keep their original error handling.
+    let write event report save =
         match event with
         | Created _
-        | AccountingGroup _ ->
-            task {
-                let previous = currentReport.Value
-                currentReport.Value <- Some report
-
-                try
-                    do! save ()
-                finally
-                    currentReport.Value <- previous
-            }
-            :> Task
+        | AccountingGroup _ -> writeWithDiagnostics report save
         | _ -> save ()
 
     /// Orleans preserves an existing WrappedException. Carry the reason without SDK text or headers.
@@ -99,6 +102,12 @@ module internal DirectoryVersionWrite =
         | :? SizeRejection -> true
         | :? AggregateException as errors when errors.InnerExceptions.Count = 1 -> isSizeRejection errors.InnerException
         | _ -> false
+
+    /// The in-process store can report the SDK rejection directly.
+    let isDefiniteSizeRejection (ex: exn) =
+        match ex with
+        | :? Microsoft.Azure.Cosmos.CosmosException as rejected -> rejected.StatusCode = System.Net.HttpStatusCode.RequestEntityTooLarge
+        | _ -> isSizeRejection ex
 
     /// Check for an embedded manifest without walking its blocks or requiring a content reference.
     let private hasManifest (file: FileVersion) =
@@ -1707,7 +1716,19 @@ module DirectoryVersion =
                             diagnostic.RequestCharge
                         )
 
-                    do! DirectoryVersionWrite.write directoryVersionEvent.Event report (fun () -> state.WriteStateAsync())
+                    let hasGroups = this.HasOutstandingAccounting
+
+                    try
+                        if hasGroups then
+                            do! DirectoryVersionWrite.writeWithDiagnostics report (fun () -> state.WriteStateAsync())
+                        else
+                            do! DirectoryVersionWrite.write directoryVersionEvent.Event report (fun () -> state.WriteStateAsync())
+                    with ex when hasGroups && DirectoryVersionWrite.isDefiniteSizeRejection ex ->
+                        // A rejected append must not prevent the group from finishing and freeing space.
+                        state.State.RemoveAt(state.State.Count - 1)
+                        stateWrite <- StateWriteOutcome.Known
+                        raise ex
+
                     stateWrite <- StateWriteOutcome.Known
 
                     // Update the Dto with the event.
@@ -1780,16 +1801,14 @@ module DirectoryVersion =
                             try
                                 do! DirectoryVersionWrite.write group ignore (fun () -> this.SaveAccountingGroups() :> Task)
                                 saved <- true
-                            with ex when
-                                count > 1
-                                && (DirectoryVersionWrite.isSizeRejection ex
-                                    || match ex with
-                                       | :? Microsoft.Azure.Cosmos.CosmosException as rejected ->
-                                           rejected.StatusCode = System.Net.HttpStatusCode.RequestEntityTooLarge
-                                       | _ -> false) ->
-                                // A definite 413 committed nothing. Keep the previous ETag and retry a smaller prefix.
+                            with ex when DirectoryVersionWrite.isDefiniteSizeRejection ex ->
+                                // A definite 413 committed nothing, even when the last key cannot fit.
                                 state.State.RemoveAt(state.State.Count - 1)
                                 stateWrite <- StateWriteOutcome.Known
+
+                                if count = 1 then
+                                    raise ex
+
                                 count <- count / 2
 
                         return Some(id, count)
