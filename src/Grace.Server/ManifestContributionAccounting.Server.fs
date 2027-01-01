@@ -177,7 +177,7 @@ module ManifestContributionAccounting =
             GetReference: RepositoryId -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
             GetDirectoryVersion: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<DirectoryVersionDto>
             /// None means the parent no longer accepts writes. Invoke the callback only after every write succeeds.
-            BeginGroup: RepositoryId -> DirectoryVersionId -> ExactRelationshipKey array -> CorrelationId -> Task<(unit -> Task) option>
+            BeginGroup: RepositoryId -> DirectoryVersionId -> ExactRelationshipKey array -> CorrelationId -> Task<(int * (unit -> Task)) option>
             /// Reads whether a DirectoryVersion still exists in the Repository without DeletedAt, without copying its contents.
             AcceptsOutgoingEdges: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<bool>
             ExactRelationships: IExactRelationshipStore
@@ -218,12 +218,41 @@ module ManifestContributionAccounting =
     [<Literal>]
     let private MaximumConcurrentChildLinks = 8
 
+    /// Child writes run concurrently. A failed read elsewhere in the traversal cannot make this group's
+    /// already acknowledged writes uncertain.
+    type private AccountingWrites(finish: unit -> Task) =
+        let mutable outstanding = 0
+
+        /// Keep the admission if the caller lost the answer to this mutation.
+        member _.Run(write: unit -> Task) =
+            task {
+                Interlocked.Increment(&outstanding) |> ignore
+                do! write ()
+                Interlocked.Decrement(&outstanding) |> ignore
+            }
+
+        /// All concurrent child tasks have joined, including on the error path.
+        member _.Finish() = if outstanding = 0 then finish () else Task.CompletedTask
+
     /// Represents one bounded iterative step while converging a retained DirectoryVersion DAG.
     type private DirectoryTraversalStep =
         | VisitDirectory of directoryVersionId: DirectoryVersionId
         | AccountGroup of DirectoryVersionId * FileManifest array * DirectoryVersionId array
-        | FinishGroup of (unit -> Task)
-        | ConvergeParentChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId
+        | FinishGroup of AccountingWrites
+        | ConvergeParentChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId * writes: AccountingWrites
+
+    /// On a failed traversal, release the unaffected ancestors. Keep groups with unanswered writes.
+    let private finishOpenGroups (pending: Stack<DirectoryTraversalStep>) =
+        { new IAsyncDisposable with
+            member _.DisposeAsync() =
+                let completions =
+                    pending
+                    |> Seq.choose (function
+                        | FinishGroup writes -> Some(writes.Finish())
+                        | _ -> None)
+
+                ValueTask(Task.WhenAll completions)
+        }
 
     /// Use the same order as physical deletion, including the group that straddles files and children.
     let private groupKeys repositoryId parentId (manifests: FileManifest array) children =
@@ -252,7 +281,7 @@ module ManifestContributionAccounting =
 
             return
                 id
-                |> Option.map (fun groupId -> fun () -> actor.CompleteAccountingGroup groupId)
+                |> Option.map (fun (groupId, count) -> count, fun () -> actor.CompleteAccountingGroup groupId)
         }
 
     /// Confirms a Reference actor read is the same Reference with the same root named by this delivery.
@@ -387,7 +416,7 @@ module ManifestContributionAccounting =
                     else
                         /// Links a parent to a child whose contents an incoming edge shows are already recorded. Returns true for a
                         /// child with no incoming edge, which must be visited before it is linked.
-                        let linkConvergedChild parentDirectoryVersionId childDirectoryVersionId =
+                        let linkConvergedChild (writes: AccountingWrites) parentDirectoryVersionId childDirectoryVersionId =
                             task {
                                 let! referenceStillRetained = isRetained ()
                                 let! currentParent = dependencies.GetDirectoryVersion currentReference.RepositoryId parentDirectoryVersionId correlationId
@@ -427,20 +456,24 @@ module ManifestContributionAccounting =
                                             let! latestChild =
                                                 dependencies.GetDirectoryVersion currentReference.RepositoryId childDirectoryVersionId correlationId
 
-                                            if latestReferenceStillRetained
-                                               && isCurrentDirectChild
-                                                   currentReference.RepositoryId
-                                                   parentDirectoryVersionId
-                                                   childDirectoryVersionId
-                                                   latestParent
-                                               && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId latestChild then
-                                                let! _ = dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken)
-                                                ()
+                                            if
+                                                latestReferenceStillRetained
+                                                && isCurrentDirectChild
+                                                    currentReference.RepositoryId
+                                                    parentDirectoryVersionId
+                                                    childDirectoryVersionId
+                                                    latestParent
+                                                && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId latestChild
+                                            then
+                                                do!
+                                                    writes.Run(fun () ->
+                                                        dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken) :> Task)
 
                                             return false
                             }
 
                         let pending = Stack<DirectoryTraversalStep>()
+                        use cleanup = finishOpenGroups pending
                         pending.Push(VisitDirectory currentReference.DirectoryId)
 
                         while pending.Count > 0 do
@@ -461,18 +494,25 @@ module ManifestContributionAccounting =
                                         let files = manifests[min first manifests.Length .. min last manifests.Length - 1]
                                         let links = children[max 0 (first - manifests.Length) .. last - manifests.Length - 1]
                                         pending.Push(AccountGroup(directoryVersionId, files, links))
-                            | FinishGroup finish -> do! finish ()
+                            | FinishGroup writes -> do! writes.Finish()
                             | AccountGroup(directoryVersionId, manifestCandidates, childCandidates) ->
                                 let keys = groupKeys currentReference.RepositoryId directoryVersionId manifestCandidates childCandidates
 
                                 match! dependencies.BeginGroup currentReference.RepositoryId directoryVersionId keys correlationId with
                                 | None -> ()
-                                | Some finish ->
-                                    // Child links follow their subtrees. A failed or cancelled write must never run this callback.
-                                    pending.Push(FinishGroup finish)
+                                | Some(count, finish) ->
+                                    let files = min count manifestCandidates.Length
+                                    let links = count - files
+
+                                    if count < keys.Length then
+                                        pending.Push(AccountGroup(directoryVersionId, manifestCandidates[files..], childCandidates[links..]))
+
+                                    let childCandidates = childCandidates[.. links - 1]
+                                    let writes = AccountingWrites finish
+                                    pending.Push(FinishGroup writes)
                                     let mutable manifestIndex = 0
 
-                                    while manifestIndex < manifestCandidates.Length do
+                                    while manifestIndex < files do
                                         cancellationToken.ThrowIfCancellationRequested()
                                         let manifest = manifestCandidates[manifestIndex]
 
@@ -495,7 +535,9 @@ module ManifestContributionAccounting =
                                                     DirectoryVersionId = directoryVersionId
                                                 }
 
-                                            do! dependencies.EnsureDirectoryVersionManifest relationship manifest referenceEvent.Metadata cancellationToken
+                                            do!
+                                                writes.Run(fun () ->
+                                                    dependencies.EnsureDirectoryVersionManifest relationship manifest referenceEvent.Metadata cancellationToken)
 
                                         manifestIndex <- manifestIndex + 1
 
@@ -511,7 +553,7 @@ module ManifestContributionAccounting =
                                             (fun (childIndex, childDirectoryVersionId) _ ->
                                                 ValueTask(
                                                     task {
-                                                        let! isNew = linkConvergedChild directoryVersionId childDirectoryVersionId
+                                                        let! isNew = linkConvergedChild writes directoryVersionId childDirectoryVersionId
                                                         isNewChild[childIndex] <- isNew
                                                     }
                                                 ))
@@ -519,9 +561,9 @@ module ManifestContributionAccounting =
 
                                     for childIndex in childCandidates.Length - 1 .. -1 .. 0 do
                                         if isNewChild[childIndex] then
-                                            pending.Push(ConvergeParentChild(directoryVersionId, childCandidates[childIndex]))
+                                            pending.Push(ConvergeParentChild(directoryVersionId, childCandidates[childIndex], writes))
                                             pending.Push(VisitDirectory childCandidates[childIndex])
-                            | ConvergeParentChild (parentDirectoryVersionId, childDirectoryVersionId) ->
+                            | ConvergeParentChild(parentDirectoryVersionId, childDirectoryVersionId, writes) ->
                                 let! referenceStillRetained =
                                     isCurrentRetainedReference
                                         dependencies
@@ -545,8 +587,7 @@ module ManifestContributionAccounting =
                                                 ChildDirectoryVersionId = childDirectoryVersionId
                                             }
 
-                                    let! _ = dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken)
-                                    ()
+                                    do! writes.Run(fun () -> dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken) :> Task)
 
                         // Automatic expiry applies only to a Reference that isn't logically deleted; a deleted one already
                         // has its physical-deletion reminder.

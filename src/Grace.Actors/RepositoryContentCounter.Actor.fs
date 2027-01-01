@@ -755,7 +755,8 @@ module RepositoryContentCounter =
             | RepositoryContentCounterCommand.RemoveReference _ ->
                 match validateCommandTarget expectedPrimaryKey counter command metadata with
                 | Some error -> return Error error
-                | None when counter.PendingFirstFanOut.IsSome -> return Error(requiresFirstFanOut metadata.CorrelationId)
+                // A saved decrement may have to finish before the pending increment can start.
+                // decideCommandForKey replays that removal but still refuses new count changes.
                 | None when removalAtCapacity counter command -> return Ok(RepositoryContentCounterRemoval.AtCapacity counter.PendingRemovals.Length)
                 | None ->
                     match! handleWithRecentResult recentResult persistSnapshot expectedPrimaryKey counter command metadata cancellationToken with

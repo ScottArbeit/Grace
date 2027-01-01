@@ -204,12 +204,12 @@ module Interfaces =
         /// DeletedAt. Get answers the same question, but copies every file and manifest to do it.
         abstract member AcceptsOutgoingEdges: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<bool>
 
-        /// Saves the exact outgoing keys before accounting writes any of them. A deleted parent refuses admission.
+        /// Returns the group id and number of keys saved, or None if deletion has started.
         abstract member BeginAccountingGroup:
             repositoryId: RepositoryId ->
             keys: Grace.Types.ManifestContributionAccounting.ExactRelationshipKey array ->
             correlationId: CorrelationId ->
-                Task<Guid option>
+                Task<(Guid * int) option>
 
         /// Removes only the named group after all its writes have returned successfully.
         abstract member CompleteAccountingGroup: groupId: Guid -> Task

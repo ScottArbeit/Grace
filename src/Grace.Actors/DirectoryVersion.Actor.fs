@@ -47,13 +47,14 @@ module internal DirectoryVersionWrite =
     /// Provider fields safe to record in the actor log.
     type Diagnostic = { Status: System.Net.HttpStatusCode; SubStatus: int; ActivityId: Guid option; RequestCharge: float }
 
-    // GraceActorStorage is shared. Only the async flow saving a Created event opts in.
+    // GraceActorStorage is shared. Only creation and group admission opt in to size diagnostics.
     let private currentReport = AsyncLocal<(Diagnostic -> unit) option>()
 
     /// Restore the caller's scope before the actor updates its DTO or publishes the event.
     let write event report (save: unit -> Task) =
         match event with
-        | Created _ ->
+        | Created _
+        | AccountingGroup _ ->
             task {
                 let previous = currentReport.Value
                 currentReport.Value <- Some report
@@ -93,7 +94,7 @@ module internal DirectoryVersionWrite =
             }
 
     /// A mixed aggregate must retain every cause in the existing exception response.
-    let rec private isSizeRejection (ex: exn) =
+    let rec isSizeRejection (ex: exn) =
         match ex with
         | :? SizeRejection -> true
         | :? AggregateException as errors when errors.InnerExceptions.Count = 1 -> isSizeRejection errors.InnerException
@@ -1769,9 +1770,29 @@ module DirectoryVersion =
                             invalidArg (nameof keys) "Expected 1 to 100 outgoing relationships for this DirectoryVersion."
 
                         let id = Guid.NewGuid()
-                        state.State.Add { Event = AccountingGroup(id, Array.copy keys); Metadata = EventMetadata.New correlationId "DirectoryVersionActor" }
-                        do! this.SaveAccountingGroups()
-                        return Some id
+                        let mutable count = keys.Length
+                        let mutable saved = false
+
+                        while not saved do
+                            let group = AccountingGroup(id, keys[.. count - 1])
+                            state.State.Add { Event = group; Metadata = EventMetadata.New correlationId "DirectoryVersionActor" }
+
+                            try
+                                do! DirectoryVersionWrite.write group ignore (fun () -> this.SaveAccountingGroups() :> Task)
+                                saved <- true
+                            with ex when
+                                count > 1
+                                && (DirectoryVersionWrite.isSizeRejection ex
+                                    || match ex with
+                                       | :? Microsoft.Azure.Cosmos.CosmosException as rejected ->
+                                           rejected.StatusCode = System.Net.HttpStatusCode.RequestEntityTooLarge
+                                       | _ -> false) ->
+                                // A definite 413 committed nothing. Keep the previous ETag and retry a smaller prefix.
+                                state.State.RemoveAt(state.State.Count - 1)
+                                stateWrite <- StateWriteOutcome.Known
+                                count <- count / 2
+
+                        return Some(id, count)
                 }
 
             /// Only the caller that observed every write finish can release its own admission.

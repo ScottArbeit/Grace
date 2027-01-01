@@ -274,7 +274,7 @@ type ManifestContributionAccountingServerTests() =
                     fun _ _ _ ->
                         effects.Add "directory-read"
                         Task.FromResult(currentDirectoryVersionDto ())
-                BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                 AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                 ExactRelationships = store
                 EnsureAutomaticPhysicalDeletionReminder =
@@ -912,7 +912,7 @@ type ManifestContributionAccountingServerTests() =
                 let dependencies: ManifestContributionAccountingDependencies =
                     {
                         ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                        BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                        BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                         AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                         GetReference =
                             fun _ _ _ ->
@@ -965,7 +965,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges =
                         fun _ _ _ ->
                             effectOrder.Add("deletion-check")
@@ -1077,7 +1077,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ directoryVersionId _ ->
                             effects.Add "directory-read"
                             Task.FromResult directories[directoryVersionId]
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ directoryVersionId _ -> Task.FromResult directories[directoryVersionId].DeletedAt.IsNone
                     EnsureDirectoryVersionManifest =
                         fun relationship _ _ _ ->
@@ -1104,11 +1104,20 @@ type ManifestContributionAccountingServerTests() =
     [<TestCase("lost-registration")>]
     [<TestCase("lost-completion")>]
     [<TestCase("batches")>]
+    [<TestCase("child-read")>]
+    [<TestCase("size")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.OutgoingAccountingSurvivesRestart(case: string) =
         task {
             let metadata = EventMetadata.New "held-write" "test"
-            let folder, edges = wideDirectoryVersion (if case = "batches" then 101 else 1) 0
+
+            let fileCount =
+                match case with
+                | "batches" -> 101
+                | "size" -> 4
+                | _ -> 1
+
+            let folder, edges = wideDirectoryVersion fileCount (if case = "child-read" then 1 else 0)
 
             let document =
                 StoredGrainDocument<List<DirectoryVersionEvent>>(
@@ -1149,9 +1158,25 @@ type ManifestContributionAccountingServerTests() =
             let mutable writes = 0
             let mutable interrupted = false
 
+            if case = "size" then
+                document.BeforeCommit <-
+                    fun events ->
+                        for entry in events do
+                            match entry.Event with
+                            | AccountingGroup(_, keys) when keys.Length > 2 ->
+                                raise (
+                                    Microsoft.Azure.Cosmos.CosmosException("synthetic size rejection", Net.HttpStatusCode.RequestEntityTooLarge, 0, "test", 0.0)
+                                )
+                            | _ -> ()
+
             let dependencies =
                 { recording with
-                    GetDirectoryVersion = fun _ _ _ -> Task.FromResult folder
+                    GetDirectoryVersion =
+                        fun _ id _ ->
+                            if case = "child-read" && id <> currentDirectoryVersionId then
+                                raise (TimeoutException())
+
+                            Task.FromResult folder
                     BeginGroup =
                         fun repo _ keys correlation ->
                             task {
@@ -1160,24 +1185,27 @@ type ManifestContributionAccountingServerTests() =
 
                                 return
                                     id
-                                    |> Option.map (fun groupId ->
-                                        fun () ->
+                                    |> Option.map (fun (groupId, count) ->
+                                        let finish () =
                                             task {
                                                 let! restarted = activate ()
                                                 do! restarted.CompleteAccountingGroup groupId
                                             }
-                                            :> Task)
+                                            :> Task
+
+                                        count, finish)
                             }
                     EnsureDirectoryVersionManifest =
                         fun relationship _ _ _ ->
                             task {
                                 let _, keys = pending () |> List.exactlyOne
-                                let expected = edges |> Seq.skip (writes / 100 * 100) |> Seq.truncate 100 |> Seq.toArray
+                                let width = if case = "size" then 2 else 100
+                                let expected = edges |> Seq.skip (writes / width * width) |> Seq.truncate width |> Seq.toArray
                                 let parsed: Result<ExactRelationship, string> array = expected |> Array.map Ok
                                 Assert.That(keys |> Array.map ExactRelationshipKey.tryParse, Is.EqualTo parsed)
                                 writes <- writes + 1
 
-                                if case <> "batches" then
+                                if case <> "batches" && case <> "size" && case <> "child-read" then
                                     present.Clear()
                                     let! restarted = activate ()
                                     let! deferred = restarted.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId "delete")
@@ -1211,10 +1239,10 @@ type ManifestContributionAccountingServerTests() =
                         with :? TimeoutException ->
                             interrupted <- true
 
-                        Assert.That(interrupted, Is.EqualTo(case <> "complete" && case <> "batches"))
-                        Assert.That(writes, Is.EqualTo(if case = "lost-registration" then 0 else edges.Count))
+                        Assert.That(interrupted, Is.EqualTo(case <> "complete" && case <> "batches" && case <> "size"))
+                        Assert.That(writes, Is.EqualTo(if case = "lost-registration" then 0 else fileCount))
 
-                        if case = "batches" then
+                        if case = "batches" || case = "size" then
                             Assert.That(document.Writes, Is.EqualTo 4)
 
                         if case = "uncertain" || case = "lost-registration" then
@@ -1279,7 +1307,7 @@ type ManifestContributionAccountingServerTests() =
                                 let! grain = activate ()
                                 return! grain.Get correlationId
                             }
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges =
                         fun repositoryId _ correlationId ->
                             task {
@@ -1555,7 +1583,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1742,7 +1770,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1809,7 +1837,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1862,7 +1890,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -1926,7 +1954,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -2002,7 +2030,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
@@ -2403,7 +2431,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
-                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->

@@ -1050,7 +1050,7 @@ module ManifestContributionRepair =
 
                                             match! ManifestContributionAccounting.beginAccountingGroup parent repositoryId [| key |] correlationId with
                                             | None -> return invalidOp "The parent no longer accepts outgoing relationships."
-                                            | Some finish ->
+                                            | Some(_, finish) ->
                                                 let! outcome = store.EnsurePresentAsync(relationship, token)
                                                 do! finish ()
                                                 return outcome

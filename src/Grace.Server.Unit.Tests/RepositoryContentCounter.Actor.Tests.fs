@@ -569,6 +569,84 @@ type RepositoryContentCounterActorTests() =
          |> expectDecision)
             .Counter
 
+    /// The previous decrement has to finish before the workflow can start the next increment.
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly); Test>]
+    member _.ResumeDecrementBeforePendingIncrement() =
+        task {
+            let document = ActorTestHarness.counterDocument ()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+            let mutable decrementInProgress = true
+            let ranges: ManifestContributionWorkflowRange array = [| { StoragePoolId = storagePoolId; ContentBlockAddress = "a" } |]
+
+            let workflow =
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor>(fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Start" ->
+                        let result: GraceResult<ManifestContributionWorkflowDecision> =
+                            if decrementInProgress then
+                                Error(GraceError.Create "Decrement in progress" "test")
+                            else
+                                Ok Unchecked.defaultof<_>
+
+                        box (Task.FromResult result)
+                    | "Get" ->
+                        box (
+                            Task.FromResult
+                                { ManifestContributionWorkflowDto.Default with
+                                    RepositoryId = repositoryId
+                                    StoragePoolId = storagePoolId
+                                    ManifestAddress = manifestAddress
+                                    Ranges = ranges
+                                    StartOperationId = Some "reference:A:fanout"
+                                    CounterRevision = 3L
+                                    LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
+                                }
+                        )
+                    | name -> failwith name)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun kind _ ->
+                    if kind = typeof<IManifestContributionWorkflowActor> then
+                        box workflow
+                    else
+                        box (ActorTestHarness.acceptingStorageMeter ()))
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let activate () = ActorTestHarness.activateCounter document unavailableRedis key factory
+                        let release () = (activate ()).RemoveTrackedReference "release-X" repositoryId storagePoolId manifestAddress (metadata "remove")
+                        let save () = (activate ()).AddDirectoryVersionReference (add "A") "reference:A:fanout" ranges (metadata "save")
+                        let! initial = (activate ()).Handle (add "X") (metadata "initial")
+                        Assert.That(Result.isOk initial, Is.True)
+                        let! first = release ()
+                        Assert.That(Result.isOk first, Is.True)
+                        let! blocked = save ()
+                        Assert.That(Result.isError blocked, Is.True)
+                        let! retry = release ()
+
+                        match retry with
+                        | Ok { ReturnValue = RepositoryContentCounterRemoval.Removed decision } ->
+                            Assert.That(decision.WasIdempotentReplay, Is.True)
+
+                            Assert.That(
+                                decision.Intents,
+                                Is.EqualTo
+                                    [
+                                        RepositoryContentCounterIntent.DecrementManifestReferenceCount(repositoryId, storagePoolId, manifestAddress, 2L)
+                                    ]
+                            )
+                        | _ -> Assert.Fail("The earlier decrement must remain replayable.")
+
+                        decrementInProgress <- false
+                        let! resumed = save ()
+                        Assert.That(Result.isOk resumed, Is.True)
+                        let! current = (activate ()).Get "after"
+                        Assert.That(current.Count, Is.EqualTo 1L)
+                        Assert.That(current.PendingFirstFanOut.IsNone, Is.True)
+                    })
+        }
+
     /// Lose the first counter reply, then retry through another activation without Redis. A failed or stale
     /// workflow must leave the original increment recoverable and prevent the next count change.
     [<TestCase("original")>]
