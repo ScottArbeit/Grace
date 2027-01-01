@@ -1155,7 +1155,7 @@ module RebaseRefusal =
     open System.Diagnostics
 
     /// Capture working bytes and the persisted root independently of CLI output.
-    let private snapshot root =
+    let internal snapshot root =
         task {
             let db = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
             let! revision = Grace.CLI.LocalStateDb.readLocalStatusRevisionReadOnly db
@@ -1550,16 +1550,343 @@ module HostedRetry =
             TestContext.Out.WriteLine($"Save {reference.ReferenceId} root {reference.DirectoryId} verified {actual.Length} paths and both hashes.")
         }
 
-    /// Stop a disposable Rebase at a recorded stage, then retry through the public command.
-    [<TestCase("before-commit"); TestCase("before-save"); TestCase("before-record"); NonParallelizable; Explicit("Disposable hosted retry only")>]
-    let RetryOriginalPromotion (stage: string) =
+    module Coordination = Grace.CLI.Command.WorkingDirectoryUpdateCoordination
+    module Update = Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion
+
+    open Grace.CLI.Tests
+    open Grace.Types.Branch
+    open System.Diagnostics
+
+    /// Bind marker reads to this working copy.
+    let private scope () =
+        let cfg = Current()
+
+        Coordination.Scope.create cfg.RepositoryId cfg.RootDirectory
+        |> Result.defaultWith invalidOp
+
+    /// Keep downloads bound to real content even when the pending Promotion ID is synthetic.
+    let private attempt (child: BranchDto) (parent: BranchDto) promotion (request: Guid) suffix stage (exitCode: int) =
+        task {
+            let cfg = Current()
+            let ownerId, organizationId, repo = string cfg.OwnerId, string cfg.OrganizationId, string cfg.RepositoryId
+            let! status = Grace.CLI.Services.readGraceStatusFile ()
+            let capture = Grace.CLI.Services.defaultCliCurrentStateCaptureOperations suffix
+            let read id = Grace.CLI.Services.getSavedDirectoryVersionsForRootDirectory id suffix
+
+            let download (files: FileVersion array) =
+                let p =
+                    Parameters.Storage.GetDownloadUriParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repo,
+                        ReferenceId = promotion,
+                        CorrelationId = suffix
+                    )
+
+                Grace.CLI.Services.downloadFileVersionsFromObjectStorage p files suffix
+
+            let mutable stopped = false
+
+            let stop () =
+                if exitCode <> 0 then
+                    let marker, _ = Coordination.Marker.readForCapture (scope ()) |> Option.get
+
+                    if marker.ProcessId <> Environment.ProcessId then
+                        invalidOp "Unexpected marker owner."
+
+                    Environment.Exit(exitCode)
+
+                stopped <- true
+                raise (IOException $"test stop {stage}")
+
+            let injection =
+                { Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none with
+                    ThrowAt =
+                        fun point ->
+                            if
+                                (stage = "before-commit" && point = Update.BeforeCommit)
+                                || (stage = "after-commit" && point = Update.AfterCommit)
+                            then
+                                stop ()
+                }
+
+            let save id (root: LocalDirectoryVersion) message =
+                task {
+                    if stage = "before-save" then
+                        stop ()
+
+                    let! saved =
+                        Grace.SDK.Branch.Save(
+                            Parameters.Branch.CreateReferenceParameters(
+                                OwnerId = ownerId,
+                                OrganizationId = organizationId,
+                                RepositoryId = repo,
+                                BranchId = string child.BranchId,
+                                ReferenceId = id,
+                                DirectoryVersionId = root.DirectoryVersionId,
+                                Sha256Hash = root.Sha256Hash,
+                                Blake3Hash = root.Blake3Hash,
+                                Message = message,
+                                CorrelationId = suffix
+                            )
+                        )
+
+                    return Result.map (fun _ -> id) saved
+                }
+
+            let record (id: Guid) (basedOn: Guid) =
+                Assert.That(id, Is.EqualTo request)
+                Assert.That(basedOn, Is.EqualTo parent.LatestPromotion.ReferenceId)
+                Assert.That(stage, Is.EqualTo "before-record")
+                stop ()
+
+            let! first = Grace.CLI.Command.Branch.rebaseWithInjection injection capture read download save record request child parent status suffix
+
+            match first with
+            | Ok() -> failwith "Expected stop"
+            | Error _ -> Assert.That(stopped, Is.True)
+
+        }
+
+    /// Only the test executable dispatches this entry point. Never exit the test host or the stock CLI.
+    let internal worker stage (request: Guid) (branchId: Guid) (promotion: Guid) =
+        task {
+            TestUserDirectory.requireRedirect ()
+            let root = Path.GetFullPath(Environment.CurrentDirectory)
+            TestUserDirectory.verifyOwned (Some root) |> ignore
+            let cfg = Current()
+            let endpoint = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.GraceServerUri
+            let token = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.GraceToken
+
+            if
+                Environment.GetEnvironmentVariable("GRACE_1675_EXIT") <> "1"
+                || Environment.GetEnvironmentVariable("GRACE_1675_WORKER") <> string request
+                || not Console.IsInputRedirected
+                || Console.ReadLine() <> string request
+                || not (Path.GetFileName(root).StartsWith("grace-branch-sdk-", StringComparison.Ordinal))
+                || not (Uri(endpoint).IsLoopback)
+                || Uri(cfg.ServerUri) <> Uri(endpoint)
+                || String.IsNullOrWhiteSpace token
+                || cfg.BranchId <> branchId
+                || Path.GetFullPath(cfg.GraceStatusFile)
+                   <> Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
+                || (Grace.CLI.LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsSome
+            then
+                invalidOp "Expected the parent's disposable working copy."
+
+            let code =
+                match stage with
+                | "before-commit" -> 71
+                | "after-commit" -> 72
+                | _ -> invalidOp "Unexpected stage."
+
+            Grace.SDK.Auth.setTokenProvider (fun () -> Task.FromResult(Some token))
+            let suffix = request.ToString("N")
+
+            let args =
+                Parameters.Branch.GetBranchParameters(
+                    OwnerId = string cfg.OwnerId,
+                    OrganizationId = string cfg.OrganizationId,
+                    RepositoryId = string cfg.RepositoryId,
+                    BranchId = string branchId,
+                    CorrelationId = suffix
+                )
+
+            let! childResult = Grace.SDK.Branch.Get args
+            let! parentResult = Grace.SDK.Branch.GetParentBranch args
+            let child = (childResult |> Result.defaultWith (fun _ -> invalidOp "Child unavailable.")).ReturnValue
+            let parent = (parentResult |> Result.defaultWith (fun _ -> invalidOp "Parent unavailable.")).ReturnValue
+
+            if
+                child.BranchId <> branchId
+                || child.ParentBranchId <> parent.BranchId
+                || parent.LatestPromotion.ReferenceId <> promotion
+            then
+                invalidOp "Unexpected Rebase inputs."
+
+            do! attempt child parent promotion request suffix stage code
+            invalidOp "Worker missed the commit callback."
+        }
+
+    /// Keep the copy and token alive until this exact child exits. Never forward CLI output or kill a slow child.
+    let private launch token (workerArgs: string list) (cliArgs: string list) =
+        task {
+            let workerMode = not workerArgs.IsEmpty
+
+            let info =
+                ProcessStartInfo(
+                    "dotnet",
+                    WorkingDirectory = Environment.CurrentDirectory,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                )
+
+            TestUserDirectory.addTo info
+            info.Environment.Remove("GRACE_1648_CHILD") |> ignore
+            info.Environment.Remove("GRACE_1675_WORKER") |> ignore
+            info.Environment[Constants.EnvironmentVariables.GraceToken] <- token
+            info.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
+
+            if workerMode then
+                // This executable calls redirectChild itself. The startup hook belongs only to grace.dll.
+                info.Environment.Remove("DOTNET_STARTUP_HOOKS") |> ignore
+                info.Environment["GRACE_1675_WORKER"] <- workerArgs[1]
+                info.ArgumentList.Add(typeof<StartupHook>.Assembly.Location)
+                info.ArgumentList.Add("retry-worker")
+
+                for arg in workerArgs do
+                    info.ArgumentList.Add arg
+            else
+                info.ArgumentList.Add(
+                    Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
+                )
+
+                for arg in cliArgs do
+                    info.ArgumentList.Add arg
+
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+            use proc = Process.Start info
+            let pid = proc.Id
+            let stdout = proc.StandardOutput.BaseStream.CopyToAsync(Stream.Null)
+            let stderr = proc.StandardError.BaseStream.CopyToAsync(Stream.Null)
+
+            try
+                if workerMode then
+                    proc.StandardInput.WriteLine(workerArgs[1])
+            finally
+                try
+                    proc.StandardInput.Close()
+                with :? IOException ->
+                    ()
+
+                if not (proc.WaitForExit(120000)) then
+                    TestContext.Progress.WriteLine($"Waiting for test child {pid} before cleanup.")
+                    proc.WaitForExit()
+
+            do! Task.WhenAll(stdout, stderr)
+            TestContext.Out.WriteLine($"Worker={workerMode} PID {pid} exit {proc.ExitCode}")
+            return pid, proc.ExitCode
+        }
+
+    /// Return a successful empty result unchanged. A failed request must never count as absence.
+    let private lookup (id: Guid) =
+        task {
+            let cfg = Current()
+
+            let! result =
+                Grace.SDK.Branch.GetReference(
+                    Parameters.Branch.GetReferenceParameters(
+                        OwnerId = string cfg.OwnerId,
+                        OrganizationId = string cfg.OrganizationId,
+                        RepositoryId = string cfg.RepositoryId,
+                        BranchId = string cfg.BranchId,
+                        ReferenceId = string id,
+                        CorrelationId = generateCorrelationId ()
+                    )
+                )
+
+            return result |> Result.map (fun value -> value.ReturnValue)
+        }
+
+    /// Compare the entire recovery row, including both snapshots, without logging its contents.
+    let private recoveryDigest db =
+        let builder = Microsoft.Data.Sqlite.SqliteConnectionStringBuilder()
+        builder.DataSource <- db
+        builder.Mode <- Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly
+        use connection = new Microsoft.Data.Sqlite.SqliteConnection(builder.ToString())
+        connection.Open()
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT value FROM meta WHERE key = 'RebaseRecovery'"
+        let json = command.ExecuteScalar() :?> string
+        Convert.ToHexString(Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes json))
+
+    /// Inject a failed lookup first, then use the real CLI and server for a never-issued ID.
+    let private abandon token (child: BranchDto) (pending: Grace.CLI.LocalStateDb.RebaseRecovery) (promotion: Guid) expected =
+        task {
+            let root = Environment.CurrentDirectory
+            let db = (Current()).GraceStatusFile
+            let repo = string child.RepositoryId
+            let! snapshot = RebaseRefusal.snapshot root
+            let digest = recoveryDigest db
+            let marker = Coordination.Marker.readForCapture (scope ())
+            let! refs = getBranchReferencesAsync repo (string child.BranchId)
+            let ids (items: ReferenceDto array) = items |> Array.map (fun item -> item.ReferenceId) |> Array.sort
+
+            let read id =
+                task {
+                    let! result = lookup id
+
+                    return
+                        result
+                        |> Result.defaultWith (fun _ -> failwith "Expected successful Reference read.")
+                }
+
+            let verify () =
+                task {
+                    let! now = RebaseRefusal.snapshot root
+                    Assert.That(now, Is.EqualTo snapshot)
+                    let! branch = getBranchAsync repo (string child.BranchId)
+                    Assert.That(branch.BasedOn.ReferenceId, Is.EqualTo pending.BasedOnId)
+                    let! current = getBranchReferencesAsync repo (string child.BranchId)
+                    Assert.That(ids current, Is.EqualTo(ids refs))
+                    let! save = read pending.SaveId
+                    Assert.That(save.ReferenceId, Is.EqualTo pending.SaveId)
+                    Assert.That(save.ReferenceType, Is.EqualTo ReferenceType.Save)
+                    Assert.That(save.DeletedAt.IsNone, Is.True)
+                    Assert.That(save.BranchId, Is.EqualTo child.BranchId)
+                    Assert.That(save.DirectoryId, Is.EqualTo pending.Merged.RootDirectoryId)
+                    Assert.That(save.Sha256Hash, Is.EqualTo pending.Merged.RootDirectorySha256Hash)
+                    Assert.That(save.Blake3Hash, Is.EqualTo pending.Merged.RootDirectoryBlake3Hash)
+                    do! checkSave repo child save expected
+                    let! real = read promotion
+                    Assert.That(real.ReferenceId, Is.EqualTo promotion)
+                    let! missing = read pending.PromotionId
+                    let! unrecorded = read pending.ReferenceId
+                    Assert.That(missing.ReferenceId, Is.EqualTo Guid.Empty)
+                    Assert.That(unrecorded.ReferenceId, Is.EqualTo Guid.Empty)
+                }
+
+            do! verify ()
+            let calls = ResizeArray<Guid>()
+
+            let failPromotion id =
+                calls.Add(id)
+
+                if id = pending.PromotionId then
+                    Task.FromResult(Error(GraceError.Create "test lookup unavailable" (generateCorrelationId ())))
+                else
+                    lookup id
+
+            let! result = Grace.CLI.Command.Branch.abandonRebaseWith (fun () -> failwith "Unexpected Branch read") failPromotion
+            Assert.That(calls.ToArray(), Is.EqualTo [| pending.SaveId; pending.PromotionId |])
+
+            match result with
+            | Ok() -> failwith "Failed lookup cleared recovery."
+            | Error reason -> Assert.That(reason, Does.Contain "test lookup unavailable")
+
+            Assert.That(recoveryDigest db, Is.EqualTo digest)
+            Assert.That(Coordination.Marker.readForCapture (scope ()), Is.EqualTo marker)
+            do! verify ()
+            let! _, code = launch token [] [ "branch"; "rebase"; "--abandon" ]
+            Assert.That(code, Is.Zero)
+            Assert.That((Grace.CLI.LocalStateDb.readRebaseRecovery db).IsNone, Is.True)
+            Assert.That((Coordination.Marker.readForCapture (scope ())).IsNone, Is.True)
+            do! verify ()
+            TestContext.Out.WriteLine($"Never-issued {pending.PromotionId} original {promotion} Save {pending.SaveId} BasedOn {pending.BasedOnId}")
+        }
+
+    /// Share the same hosted setup and postconditions across exception and process recovery.
+    let private exercise (optIn: string) stage separate missing =
         task {
             Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
 
             if
                 HostState.IsNone
                 || not (Uri(graceServerBaseAddress).IsLoopback)
-                || Environment.GetEnvironmentVariable("GRACE_1675_RETRY") <> "1"
+                || Environment.GetEnvironmentVariable(optIn) <> "1"
             then
                 invalidOp "Expected a disposable loopback server."
 
@@ -1589,7 +1916,7 @@ module HostedRetry =
             let files = Map.ofList [ "a.txt", $"initial {suffix}"; "b.txt", $"child {suffix}" ]
 
             do!
-                withCopy repo child local files (fun _ ->
+                withCopy repo child local files (fun token ->
                     task {
                         let db = (Current()).GraceStatusFile
                         // Branch creation records its own Rebase. Retry must preserve it and add only the original request.
@@ -1602,108 +1929,105 @@ module HostedRetry =
 
                         Assert.That(initialRebases, Has.Length.EqualTo 1)
                         let request = Guid.NewGuid()
-                        let! status = Grace.CLI.Services.readGraceStatusFile ()
-                        let capture = Grace.CLI.Services.defaultCliCurrentStateCaptureOperations suffix
-                        let read id = Grace.CLI.Services.getSavedDirectoryVersionsForRootDirectory id suffix
+                        let recordedPromotion = if missing then Guid.NewGuid() else promotion
 
-                        let download (files: FileVersion array) =
-                            let p =
-                                Parameters.Storage.GetDownloadUriParameters(
-                                    OwnerId = ownerId,
-                                    OrganizationId = organizationId,
-                                    RepositoryId = repo,
-                                    ReferenceId = promotion,
-                                    CorrelationId = suffix
+                        if missing then
+                            let! absent = lookup recordedPromotion
+
+                            let empty =
+                                absent
+                                |> Result.defaultWith (fun _ -> failwith "Missing ID did not read successfully.")
+
+                            Assert.That(empty.ReferenceId, Is.EqualTo Guid.Empty)
+
+                        if separate then
+                            let! pid, code = launch token [ stage; string request; string child.BranchId; string promotion ] []
+                            Assert.That(code, Is.EqualTo(if stage = "before-commit" then 71 else 72))
+                            let marker, _ = Coordination.Marker.readForCapture (scope ()) |> Option.get
+                            Assert.That(marker.ProcessId, Is.EqualTo pid)
+                            let recovery = Grace.CLI.LocalStateDb.readRebaseRecovery db |> Option.get
+                            Assert.That(marker.OperationId, Is.EqualTo recovery.OperationId)
+                            let! _, revision, rootId, _, _ = RebaseRefusal.snapshot Environment.CurrentDirectory
+                            Assert.That(revision, Is.EqualTo recovery.Revision)
+
+                            Assert.That(
+                                rootId,
+                                Is.EqualTo(
+                                    if recovery.Applied then
+                                        recovery.Merged.RootDirectoryId
+                                    else
+                                        recovery.Accepted.RootDirectoryId
                                 )
-
-                            Grace.CLI.Services.downloadFileVersionsFromObjectStorage p files suffix
-
-                        let mutable stopped = false
-
-                        let stop () =
-                            stopped <- true
-                            raise (IOException $"test stop {stage}")
-
-                        let injection =
-                            { Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none with
-                                ThrowAt =
-                                    fun point ->
-                                        if
-                                            stage = "before-commit"
-                                            && point = Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit
-                                        then
-                                            stop ()
-                            }
-
-                        let save id (root: LocalDirectoryVersion) message =
-                            task {
-                                if stage = "before-save" then
-                                    stop ()
-
-                                let! saved =
-                                    Grace.SDK.Branch.Save(
-                                        Parameters.Branch.CreateReferenceParameters(
-                                            OwnerId = ownerId,
-                                            OrganizationId = organizationId,
-                                            RepositoryId = repo,
-                                            BranchId = string child.BranchId,
-                                            ReferenceId = id,
-                                            DirectoryVersionId = root.DirectoryVersionId,
-                                            Sha256Hash = root.Sha256Hash,
-                                            Blake3Hash = root.Blake3Hash,
-                                            Message = message,
-                                            CorrelationId = suffix
-                                        )
-                                    )
-
-                                return Result.map (fun _ -> id) saved
-                            }
-
-                        let record (id: Guid) (basedOn: Guid) =
-                            Assert.That(id, Is.EqualTo request)
-                            Assert.That(basedOn, Is.EqualTo promotion)
-                            Assert.That(stage, Is.EqualTo "before-record")
-                            stop ()
-
-                        let! first =
-                            Grace.CLI.Command.Branch.rebaseWithInjection injection capture read download save record request child parent status suffix
-
-                        match first with
-                        | Ok() -> failwith "Expected stop"
-                        | Error _ -> Assert.That(stopped, Is.True)
+                            )
+                        else
+                            // Only the recovery plan sees this synthetic identity. The download and Save use real server objects.
+                            let input = { parent with LatestPromotion = { parent.LatestPromotion with ReferenceId = recordedPromotion } }
+                            do! attempt child input promotion request suffix stage 0
 
                         let pending = Grace.CLI.LocalStateDb.readRebaseRecovery db |> Option.get
                         Assert.That(pending.ReferenceId, Is.EqualTo request)
-                        Assert.That(pending.PromotionId, Is.EqualTo promotion)
+                        Assert.That(pending.PromotionId, Is.EqualTo recordedPromotion)
                         Assert.That(pending.BasedOnId, Is.EqualTo prior)
                         Assert.That(pending.Applied, Is.EqualTo(stage <> "before-commit"))
                         Assert.That(pending.Saved, Is.EqualTo((stage = "before-record")))
                         let! paused = getBranchAsync repo (string child.BranchId)
                         Assert.That(paused.BasedOn.ReferenceId, Is.EqualTo prior)
-                        let! next = createRootReferenceAsync repo "/branch/assign" parent newer
-                        let! advanced = getBranchAsync repo (string parent.BranchId)
-                        Assert.That(advanced.LatestPromotion.ReferenceId, Is.EqualTo next)
-                        Assert.That(next, Is.Not.EqualTo promotion)
 
-                        if pending.Applied then
+                        if missing then
                             File.WriteAllText("b.txt", "later edit")
+                            do! abandon token child pending promotion (files.Add("a.txt", $"incoming {suffix}"))
+                        else
+                            let! next = createRootReferenceAsync repo "/branch/assign" parent newer
+                            let! advanced = getBranchAsync repo (string parent.BranchId)
+                            Assert.That(advanced.LatestPromotion.ReferenceId, Is.EqualTo next)
+                            Assert.That(next, Is.Not.EqualTo promotion)
 
-                        run [| "branch"; "rebase" |]
-                        let! final = getBranchAsync repo (string child.BranchId)
-                        Assert.That(final.BasedOn.ReferenceId, Is.EqualTo promotion)
-                        Assert.That(Grace.CLI.LocalStateDb.readRebaseRecovery db |> Option.isNone, Is.True)
-                        let! refs = getBranchReferencesAsync repo (string child.BranchId)
-                        let saves = refs |> Array.filter (fun r -> r.ReferenceType = ReferenceType.Save)
-                        let recorded = refs |> Array.filter (fun r -> r.ReferenceType = ReferenceType.Rebase)
-                        Assert.That(saves |> Array.map (fun r -> r.ReferenceId), Is.EqualTo [| pending.SaveId |])
-                        Assert.That(recorded |> Array.map (fun r -> r.ReferenceId), Is.EquivalentTo(Array.append initialRebases [| request |]))
-                        Assert.That(saves[0].DirectoryId, Is.EqualTo pending.Merged.RootDirectoryId)
-                        do! checkSave repo child saves[0] (files.Add("a.txt", $"incoming {suffix}"))
-                        Assert.That(File.ReadAllText "a.txt", Is.EqualTo $"incoming {suffix}")
-                        Assert.That(File.ReadAllText "b.txt", Is.EqualTo(if pending.Applied then "later edit" else files["b.txt"]))
+                            if pending.Applied then
+                                File.WriteAllText("b.txt", "later edit")
 
-                        TestContext.Out.WriteLine(
-                            $"Seed {seed} operation {pending.OperationId} Promotion {promotion} newer {next} Save {pending.SaveId} Rebase {request}"
-                        )
+                            if separate then
+                                let! _, code = launch token [] [ "branch"; "rebase" ]
+                                Assert.That(code, Is.Zero)
+                                let! _, _, rootId, sha, blake = RebaseRefusal.snapshot Environment.CurrentDirectory
+
+                                Assert.That(
+                                    (rootId, sha, blake),
+                                    Is.EqualTo(
+                                        (pending.Merged.RootDirectoryId, pending.Merged.RootDirectorySha256Hash, pending.Merged.RootDirectoryBlake3Hash)
+                                    )
+                                )
+
+                                Assert.That((Coordination.Marker.readForCapture (scope ())).IsNone, Is.True)
+                            else
+                                run [| "branch"; "rebase" |]
+
+                            let! final = getBranchAsync repo (string child.BranchId)
+                            Assert.That(final.BasedOn.ReferenceId, Is.EqualTo promotion)
+                            Assert.That(Grace.CLI.LocalStateDb.readRebaseRecovery db |> Option.isNone, Is.True)
+                            let! refs = getBranchReferencesAsync repo (string child.BranchId)
+                            let saves = refs |> Array.filter (fun r -> r.ReferenceType = ReferenceType.Save)
+                            let recorded = refs |> Array.filter (fun r -> r.ReferenceType = ReferenceType.Rebase)
+                            Assert.That(saves |> Array.map (fun r -> r.ReferenceId), Is.EqualTo [| pending.SaveId |])
+                            Assert.That(recorded |> Array.map (fun r -> r.ReferenceId), Is.EquivalentTo(Array.append initialRebases [| request |]))
+                            Assert.That(saves[0].DirectoryId, Is.EqualTo pending.Merged.RootDirectoryId)
+                            do! checkSave repo child saves[0] (files.Add("a.txt", $"incoming {suffix}"))
+                            Assert.That(File.ReadAllText "a.txt", Is.EqualTo $"incoming {suffix}")
+                            Assert.That(File.ReadAllText "b.txt", Is.EqualTo(if pending.Applied then "later edit" else files["b.txt"]))
+
+                            TestContext.Out.WriteLine(
+                                $"Seed {seed} operation {pending.OperationId} Promotion {promotion} newer {next} Save {pending.SaveId} Rebase {request}"
+                            )
                     })
         }
+
+    /// Stop a disposable Rebase at a recorded stage, then retry through the public command.
+    [<TestCase("before-commit"); TestCase("before-save"); TestCase("before-record"); NonParallelizable; Explicit("Disposable hosted retry only")>]
+    let RetryOriginalPromotion (stage: string) = exercise "GRACE_1675_RETRY" stage false false
+
+    /// The server has never issued this ID. This does not simulate the deletion of a historical Promotion.
+    [<Test; NonParallelizable; Explicit("Disposable hosted abandonment only")>]
+    let AbandonNeverIssuedPromotion () = exercise "GRACE_1675_ABANDON" "before-record" false true
+
+    /// Verify a fresh CLI retry after the test worker exits with the working copy marker still present.
+    [<TestCase("before-commit"); TestCase("after-commit"); NonParallelizable; Explicit("Disposable self-exit worker only")>]
+    let RetryAfterWorkerExit (stage: string) = exercise "GRACE_1675_EXIT" stage true false

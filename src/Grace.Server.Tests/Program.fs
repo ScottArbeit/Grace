@@ -1,10 +1,21 @@
 namespace Grace.Server.Tests
 
-open NUnit.Framework
+open System
 
-/// Groups shared helpers for program.
+/// Dispatch only explicitly requested disposable recovery workers outside NUnit.
 module Program =
-
-    /// Defines main behavior for the surrounding tests used by the server integration program scenario.
+    /// Redirect the test profile before loading any working-copy configuration.
     [<EntryPoint>]
-    let main _ = 0
+    let main argv =
+        match argv with
+        | [| "retry-worker"; stage; request; branch; promotion |] when Environment.GetEnvironmentVariable("GRACE_1675_EXIT") = "1" ->
+            try
+                Grace.CLI.Tests.TestUserDirectory.redirectChild ()
+
+                HostedRetry.worker stage (Guid.Parse request) (Guid.Parse branch) (Guid.Parse promotion)
+                |> fun work -> work.GetAwaiter().GetResult()
+
+                1
+            with _ ->
+                2
+        | _ -> 0
