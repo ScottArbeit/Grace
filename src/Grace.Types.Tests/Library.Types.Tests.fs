@@ -40,7 +40,7 @@ type LibraryTypesTests() =
         let replay = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "test-principal")
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(first.RepositoryId, Is.EqualTo(repositoryId))
                 Assert.That(first.Version, Is.Not.EqualTo(Guid.Empty))
                 Assert.That(first.Libraries, Is.Empty)
@@ -55,7 +55,7 @@ type LibraryTypesTests() =
         let decomposed = "shared\\cafe\u0301.txt"
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 assertOk "shared/café.txt" (normalizeRepositoryRelativePath decomposed)
                 Assert.That(isError (normalizeRepositoryRelativePath ".grace/state"), Is.True)
                 Assert.That(isError (normalizeRepositoryRelativePath "shared/CON.txt"), Is.True)
@@ -67,24 +67,12 @@ type LibraryTypesTests() =
     [<Test>]
     member _.``root normalization sorts unique libraries and rejects overlap``() =
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 assertOk [| "Alpha"; "zeta" |] (normalizeLibraries [| "zeta"; "Alpha" |])
 
-                Assert.That(
-                    isError (
-                        normalizeLibraries [| "shared"
-                                              "shared/assets" |]
-                    ),
-                    Is.True
-                )
+                Assert.That(isError (normalizeLibraries [| "shared"; "shared/assets" |]), Is.True)
 
-                Assert.That(
-                    isError (
-                        normalizeLibraries [| "shared"
-                                              "SHARED" |]
-                    ),
-                    Is.True
-                ))
+                Assert.That(isError (normalizeLibraries [| "shared"; "SHARED" |]), Is.True))
         )
 
     /// Confirms root changes use exact versions and never normalize overlap into success.
@@ -99,7 +87,7 @@ type LibraryTypesTests() =
         | Error reason -> Assert.Fail($"Expected root add success but received {reason}.")
         | Ok configured ->
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(box configured.Libraries, Is.EqualTo(box [| "Shared" |]))
                     Assert.That(configured.PreviousVersion, Is.EqualTo(Some current.Version))
 
@@ -186,7 +174,7 @@ type LibraryTypesTests() =
             ]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 assertOk () (validateChangeShape createFile)
                 assertOk () (validateChangeShape createDirectory)
                 Assert.That(isError (validateChangeShape createFileWithoutName), Is.True)
@@ -203,15 +191,7 @@ type LibraryTypesTests() =
                 assertOk () (validateChangeShape (moveTo itemParent))
                 assertOk () (validateChangeShape (moveTo parent))
 
-                for name in
-                    [
-                        ""
-                        "CON"
-                        "a/b"
-                        "trailing."
-                        "COM¹.txt"
-                        "LPT³"
-                    ] do
+                for name in [ ""; "CON"; "a/b"; "trailing."; "COM¹.txt"; "LPT³" ] do
                     Assert.That(isError (validateChangeShape (namedCreate name)), Is.True, $"create {name}")
                     Assert.That(isError (validateChangeShape (renameTo name)), Is.True, $"rename {name}")
 
@@ -220,15 +200,13 @@ type LibraryTypesTests() =
                 assertOk () (validateChangeShape (renameTo "renamed.txt")))
         )
 
-    /// Confirms hashes, tokens, and paging obey the public wire bounds.
+    /// Confirms hashes and paging obey the public wire bounds.
     [<Test>]
-    member _.``wire scalar bounds reject uppercase hashes oversized tokens and pages``() =
+    member _.``wire scalar bounds reject uppercase hashes and oversized pages``() =
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(isLowercaseHash (String.replicate 64 "a"), Is.True)
                 Assert.That(isLowercaseHash (String.replicate 64 "A"), Is.False)
-                Assert.That(opaqueTokenIsValid (String.replicate 2048 "a"), Is.True)
-                Assert.That(opaqueTokenIsValid (String.replicate 2049 "a"), Is.False)
                 Assert.That(pageSizeIsValid 1, Is.True)
                 Assert.That(pageSizeIsValid 2000, Is.True)
                 Assert.That(pageSizeIsValid 2001, Is.False))
@@ -242,29 +220,32 @@ type LibraryTypesTests() =
         let catalog = { empty with Libraries = [| "Shared" |] }
 
         Assert.Multiple(
-            Action (fun () ->
-                Assert.That(
-                    tryFindOwnedPath
-                        catalog
-                        [
-                            "."
-                            "Shared-old/a.txt"
-                            "shared/docs"
-                            "Shared"
-                        ],
-                    Is.EqualTo(Some "shared/docs")
-                )
+            Action(fun () ->
+                Assert.That(tryFindOwnedPath catalog [ "."; "Shared-old/a.txt"; "shared/docs"; "Shared" ], Is.EqualTo(Some "shared/docs"))
 
-                Assert.That(
-                    tryFindOwnedPath
-                        catalog
-                        [
-                            "."
-                            "Shared-old"
-                            "Sharedness/a.txt"
-                        ],
-                    Is.EqualTo(None)
-                )
+                Assert.That(tryFindOwnedPath catalog [ "."; "Shared-old"; "Sharedness/a.txt" ], Is.EqualTo(None))
 
                 Assert.That(tryFindOwnedPath empty [ "Shared" ], Is.EqualTo(None)))
         )
+
+    /// A Save or Reference rejection names the original path and needs no paths after the first match.
+    [<Test>]
+    member _.``a nested Library root matches whole segments and keeps the first path's spelling``() =
+        let empty = LibraryCatalogDto.CreateInitial(Guid.NewGuid(), Instant.MinValue, "test-principal")
+        let catalog = { empty with Libraries = [| "Design/Café"; "Design/Logo"; "Design/Maps" |] }
+        let original = @"\design\CAFÉ/images/logo.png//"
+
+        let paths =
+            seq {
+                for page in 1..100 do
+                    yield $"Design/Docs/{page}.png"
+
+                // Ownership ignores case but keeps composed and decomposed names distinct.
+                yield "Design/Cafe\u0301/images"
+                yield "Design/Café-old/images"
+                yield original
+                failwith "Read past the first Library path."
+            }
+
+        Assert.That(tryFindOwnedPath catalog paths, Is.EqualTo(Some original))
+        Assert.That(tryFindOwnedPath catalog [ @"//DESIGN\café/" ], Is.EqualTo(Some @"//DESIGN\café/"))

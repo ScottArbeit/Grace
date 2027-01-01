@@ -111,7 +111,6 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           env: [
             { name: 'ASPNETCORE_HTTP_PORTS', value: '5000' }
             { name: 'AZURE_CLIENT_ID', value: identityClientId }
-            { name: 'grace__debug_environment', value: 'Azure' }
             { name: 'grace__log_directory', value: '/tmp/grace-logs' }
             { name: 'grace__auth__oidc__authority', value: oidcAuthority }
             { name: 'grace__auth__oidc__audience', value: oidcAudience }

@@ -6,6 +6,7 @@ open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
+open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.RepositoryContentCounter
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
@@ -61,20 +62,24 @@ module RepositoryContentCounter =
     /// Extracts the client operation id that lets command retries match previously emitted events.
     let operationId command =
         match command with
-        | RepositoryContentCounterCommand.AddReference (operationId, _, _, _, _) -> operationId
-        | RepositoryContentCounterCommand.RemoveReference (operationId, _, _, _) -> operationId
+        | RepositoryContentCounterCommand.AddReference(operationId, _, _, _, _) -> operationId
+        | RepositoryContentCounterCommand.RemoveReference(operationId, _, _, _) -> operationId
 
     /// Coordinates command target logic for the RepositoryContentCounter actor.
     let private commandTarget command =
         match command with
-        | RepositoryContentCounterCommand.AddReference (_, repositoryId, storagePoolId, manifestAddress, _)
-        | RepositoryContentCounterCommand.RemoveReference (_, repositoryId, storagePoolId, manifestAddress) -> repositoryId, storagePoolId, manifestAddress
+        | RepositoryContentCounterCommand.AddReference(_, repositoryId, storagePoolId, manifestAddress, _)
+        | RepositoryContentCounterCommand.RemoveReference(_, repositoryId, storagePoolId, manifestAddress) -> repositoryId, storagePoolId, manifestAddress
 
     /// Attempts to find the completed change for one operation: the latest change, or a removal still awaiting its
     /// caller's confirmation, so a retry replays even after another operation on the manifest.
     let private tryFindCompletedChange (counter: RepositoryContentCounterDto) operationId =
         counter.LastCompletedChange
         |> Option.filter (fun change -> change.OperationId = operationId)
+        |> Option.orElseWith (fun () ->
+            counter.PendingFirstFanOut
+            |> Option.map (fun pending -> pending.Change)
+            |> Option.filter (fun change -> change.OperationId = operationId))
         |> Option.orElse (
             counter.PendingRemovals
             |> List.tryFind (fun change -> change.OperationId = operationId)
@@ -84,11 +89,9 @@ module RepositoryContentCounter =
     /// operation the counter already knows are never at capacity.
     let private removalAtCapacity (counter: RepositoryContentCounterDto) command =
         match command with
-        | RepositoryContentCounterCommand.RemoveReference (operationId, _, _, _) ->
-            counter.PendingRemovals.Length
-            >= MaximumPendingRemovals
-            && (tryFindCompletedChange counter operationId)
-                .IsNone
+        | RepositoryContentCounterCommand.RemoveReference(operationId, _, _, _) ->
+            counter.PendingRemovals.Length >= MaximumPendingRemovals
+            && (tryFindCompletedChange counter operationId).IsNone
         | RepositoryContentCounterCommand.AddReference _ -> false
 
     /// Returns whether the completed change matches the requested counter direction.
@@ -133,6 +136,10 @@ module RepositoryContentCounter =
     /// Coordinates grace error logic for the RepositoryContentCounter actor.
     let private graceError correlationId message = GraceError.Create message correlationId
 
+    /// Tell a manifest holder to supply the ranges before retrying its count change.
+    let private requiresFirstFanOut correlationId =
+        (graceError correlationId "The manifest's first fan-out must complete before the count changes.").enhance(FirstFanOutRequired, true)
+
     /// Coordinates target mismatch logic for the RepositoryContentCounter actor.
     let private targetMismatch (counter: RepositoryContentCounterDto) repositoryId storagePoolId manifestAddress =
         (counter.RepositoryId <> RepositoryId.Empty
@@ -166,9 +173,11 @@ module RepositoryContentCounter =
             Some(graceError metadata.CorrelationId "RepositoryContentCounter command requires a non-empty StoragePoolId.")
         elif String.IsNullOrWhiteSpace manifestAddress then
             Some(graceError metadata.CorrelationId "RepositoryContentCounter command requires a non-empty ManifestAddress.")
-        elif (match command with
-              | RepositoryContentCounterCommand.AddReference (_, _, _, _, logicalSize) -> logicalSize < 0L
-              | RepositoryContentCounterCommand.RemoveReference _ -> false) then
+        elif
+            (match command with
+             | RepositoryContentCounterCommand.AddReference(_, _, _, _, logicalSize) -> logicalSize < 0L
+             | RepositoryContentCounterCommand.RemoveReference _ -> false)
+        then
             Some(graceError metadata.CorrelationId "RepositoryContentCounter AddReference requires a logical size of zero or more.")
         elif expectedPrimaryKeyMismatch expectedPrimaryKey repositoryId storagePoolId manifestAddress then
             Some(graceError metadata.CorrelationId "RepositoryContentCounter command target does not match the grain key.")
@@ -205,7 +214,8 @@ module RepositoryContentCounter =
                     "Repository content counter command replayed."
             | None ->
                 match command with
-                | RepositoryContentCounterCommand.AddReference (_, _, _, _, logicalSize) ->
+                | _ when counter.PendingFirstFanOut.IsSome -> Error(requiresFirstFanOut metadata.CorrelationId)
+                | RepositoryContentCounterCommand.AddReference(_, _, _, _, logicalSize) ->
                     let counterEvent =
                         {
                             Event = RepositoryContentCounterEventType.ReferenceAdded(operationId, repositoryId, storagePoolId, manifestAddress, logicalSize)
@@ -232,7 +242,7 @@ module RepositoryContentCounter =
                             (graceError
                                 metadata.CorrelationId
                                 $"RepositoryContentCounter already holds {counter.PendingRemovals.Length} unconfirmed removals; retry after they are confirmed.")
-                                .enhance ("IsRetryable", "true")
+                                .enhance("IsRetryable", "true")
                         )
                     elif counter.ReferenceCount = 0L then
                         Error(graceError metadata.CorrelationId "RepositoryContentCounter cannot remove a reference when the local count is already zero.")
@@ -268,6 +278,7 @@ module RepositoryContentCounter =
 
         match validateCommandTarget expectedPrimaryKey counter command metadata with
         | Some error -> Error error
+        | None when counter.PendingFirstFanOut.IsSome -> Error(requiresFirstFanOut metadata.CorrelationId)
         | None ->
             match command with
             | RepositoryContentCounterCommand.RemoveReference _ ->
@@ -301,8 +312,7 @@ module RepositoryContentCounter =
                                 if decision.Events.IsEmpty then
                                     decision.Counter.LibraryHolderCount
                                 else
-                                    decision.Counter.LibraryHolderCount
-                                    |> Option.map (fun holders -> holders + 1L)
+                                    decision.Counter.LibraryHolderCount |> Option.map (fun holders -> holders + 1L)
 
                             let trackedCounter = { decision.Counter with PendingTrackedAdd = Some completed; LibraryHolderCount = libraryHolderCount }
 
@@ -353,13 +363,17 @@ module RepositoryContentCounter =
                 && counter.Count = command.RebuiltCount
                 && counter.Revision = change.Revision)
 
-        if String.IsNullOrWhiteSpace command.OperationId then
+        if counter.PendingFirstFanOut.IsSome then
+            Error(requiresFirstFanOut metadata.CorrelationId)
+        elif String.IsNullOrWhiteSpace command.OperationId then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair requires a non-empty operation id.")
         elif command.OperationId <> expectedOperationId then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair operation id is not deterministic for the requested transition.")
-        elif command.RepositoryId = RepositoryId.Empty
-             || String.IsNullOrWhiteSpace command.StoragePoolId
-             || String.IsNullOrWhiteSpace command.ManifestAddress then
+        elif
+            command.RepositoryId = RepositoryId.Empty
+            || String.IsNullOrWhiteSpace command.StoragePoolId
+            || String.IsNullOrWhiteSpace command.ManifestAddress
+        then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair requires an exact repository, StoragePool, and manifest target.")
         elif command.ExpectedRevision < 0L then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair expected revision must not be negative.")
@@ -367,8 +381,10 @@ module RepositoryContentCounter =
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair rebuilt count must be positive.")
         elif expectedPrimaryKeyMismatch expectedPrimaryKey command.RepositoryId command.StoragePoolId command.ManifestAddress then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair target does not match the grain key.")
-        elif counter.RepositoryId = RepositoryId.Empty
-             || targetMismatch counter command.RepositoryId command.StoragePoolId command.ManifestAddress then
+        elif
+            counter.RepositoryId = RepositoryId.Empty
+            || targetMismatch counter command.RepositoryId command.StoragePoolId command.ManifestAddress
+        then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter repair target does not match the initialized counter.")
         else
             match completedReplay with
@@ -463,11 +479,15 @@ module RepositoryContentCounter =
         if String.IsNullOrWhiteSpace operationId then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter removal confirmation requires an operation id.")
         // A counter that was never initialized holds nothing to confirm, so only an initialized one can mismatch its key.
-        elif counter.RepositoryId <> RepositoryId.Empty
-             && expectedPrimaryKeyMismatch expectedPrimaryKey counter.RepositoryId counter.StoragePoolId counter.ManifestAddress then
+        elif
+            counter.RepositoryId <> RepositoryId.Empty
+            && expectedPrimaryKeyMismatch expectedPrimaryKey counter.RepositoryId counter.StoragePoolId counter.ManifestAddress
+        then
             Error(graceError metadata.CorrelationId "RepositoryContentCounter removal confirmation does not match the grain key.")
-        elif counter.PendingRemovals
-             |> List.exists (fun pending -> pending.OperationId = operationId) then
+        elif
+            counter.PendingRemovals
+            |> List.exists (fun pending -> pending.OperationId = operationId)
+        then
             okDecision
                 counter
                 operationId
@@ -507,13 +527,12 @@ module RepositoryContentCounter =
                         getMachineName,
                         operationId
                     )
-        with
-        | loggingFailure ->
+        with loggingFailure ->
             try
                 logToConsole
                     $"Advisory recent-result write for operation {operationId} failed ({failure.Message}), and logging that failure also failed: {loggingFailure.Message}"
-            with
-            | _ -> ()
+            with _ ->
+                ()
 
     /// The most advisory recent-result writes this process keeps in flight. It is an internal resource budget, not a
     /// delivery promise: a write that finds no free slot is skipped, never queued, and nothing waits for a slot.
@@ -544,8 +563,8 @@ module RepositoryContentCounter =
                         factory
                             .CreateLogger("RepositoryContentCounter.Actor")
                             .LogWarning("{CurrentInstant}: Node: {HostName}; {Message}", getCurrentInstantExtended (), getMachineName, message)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
 
         /// How many writes are running now.
         member _.InFlight = inFlight.Count
@@ -563,7 +582,7 @@ module RepositoryContentCounter =
 
                 let work =
                     Task.Run(
-                        Func<Task> (fun () ->
+                        Func<Task>(fun () ->
                             task {
                                 // Starts only once the write is registered, so it is never removed before it is added.
                                 do! registered.Task
@@ -571,8 +590,8 @@ module RepositoryContentCounter =
                                 try
                                     try
                                         do! write token
-                                    with
-                                    | ex -> report ex
+                                    with ex ->
+                                        report ex
                                 finally
                                     inFlight.TryRemove id |> ignore
                                     Volatile.Write(&saturationReported, 0)
@@ -602,8 +621,8 @@ module RepositoryContentCounter =
                 try
                     do! Task.WhenAll(pending).WaitAsync(timeout)
                     return true
-                with
-                | :? TimeoutException -> return false
+                with :? TimeoutException ->
+                    return false
             }
 
     /// This process's advisory recent-result writes. A silo hosts counter grains for its whole life, so the process owns
@@ -742,6 +761,8 @@ module RepositoryContentCounter =
             | RepositoryContentCounterCommand.RemoveReference _ ->
                 match validateCommandTarget expectedPrimaryKey counter command metadata with
                 | Some error -> return Error error
+                // A saved decrement may have to finish before the pending increment can start.
+                // decideCommandForKey replays that removal but still refuses new count changes.
                 | None when removalAtCapacity counter command -> return Ok(RepositoryContentCounterRemoval.AtCapacity counter.PendingRemovals.Length)
                 | None ->
                     match! handleWithRecentResult recentResult persistSnapshot expectedPrimaryKey counter command metadata cancellationToken with
@@ -768,8 +789,7 @@ module RepositoryContentCounter =
         task {
             try
                 do! notify ()
-            with
-            | ex ->
+            with ex ->
                 log.LogWarning(
                     "{CurrentInstant}: Node: {HostName}; Storage meter hint was not sent; the change stays pending. Error: {Error}",
                     getCurrentInstantExtended (),
@@ -793,8 +813,7 @@ module RepositoryContentCounter =
         task {
             try
                 do! write snapshot
-            with
-            | ex ->
+            with ex ->
                 retire ()
                 raise ex
 
@@ -806,7 +825,8 @@ module RepositoryContentCounter =
     /// Implements the Orleans grain for repository content counter actor.
     type RepositoryContentCounterActor
         (
-            [<PersistentState(StateName.RepositoryContentCounter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryContentCounterState>,
+            [<PersistentState(StateName.RepositoryContentCounter, Grace.Shared.Constants.GraceActorStorage)>] state:
+                IPersistentState<RepositoryContentCounterState>,
             recentResult: IRepositoryCounterRecentResult
         ) =
         inherit Grain()
@@ -846,8 +866,7 @@ module RepositoryContentCounter =
 
                         try
                             do! state.WriteStateAsync()
-                        with
-                        | ex ->
+                        with ex ->
                             state.State <- previousState
                             raise ex
 
@@ -856,17 +875,141 @@ module RepositoryContentCounter =
                     :> Task)
                 (fun () -> this.RetireActivation())
                 (fun next ->
-                    grainFactory
-                        .GetGrain<IRepositoryStorageMeterActor>(
-                            storageMeterPrimaryKey next.RepositoryId
-                        )
-                        .NotifyPendingChange
+                    grainFactory.GetGrain<IRepositoryStorageMeterActor>(storageMeterPrimaryKey next.RepositoryId).NotifyPendingChange
                         next.StoragePoolId
                         next.ManifestAddress)
                 previous
                 snapshot
 
+        /// A removal can commit before its caller starts the decrement. A newer workflow would supersede it.
+        member private this.CanStartIncrement(metadata: EventMetadata) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                match
+                    counter.PendingRemovals
+                    |> List.tryFindBack (fun change -> change.PreviousCount = 1L && change.CurrentCount = 0L)
+                with
+                | None -> return true
+                | Some removal ->
+                    let workflow = grainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
+                    let! saved = workflow.Get metadata.CorrelationId
+
+                    return
+                        saved.CounterRevision > removal.Revision
+                        || (saved.CounterRevision = removal.Revision
+                            && saved.Direction = ManifestContributionDirection.Decrement
+                            && saved.LifecycleState = ManifestContributionWorkflowLifecycleState.Completed)
+            }
+
+        /// Start returns the decision from before range processing. Read the saved result before clearing the increment.
+        member private this.FinishFirstFanOut(ranges: ManifestContributionWorkflowRange array, metadata: EventMetadata) : Task<GraceResult<unit>> =
+            let grainFactory = this.GrainFactory
+
+            task {
+                let completed () = Ok(GraceReturnValue.Create () metadata.CorrelationId)
+
+                let! ready =
+                    if counter.PendingFirstFanOut.IsSome then
+                        this.CanStartIncrement metadata
+                    else
+                        Task.FromResult true
+
+                match counter.PendingFirstFanOut with
+                | None -> return completed ()
+                | Some _ when not ready ->
+                    return Error(graceError metadata.CorrelationId "The previous manifest decrement must finish before the next increment.")
+                | Some pending ->
+                    let workflow = grainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
+
+                    match!
+                        workflow.Start
+                            pending.WorkflowOperationId
+                            counter.RepositoryId
+                            counter.StoragePoolId
+                            counter.ManifestAddress
+                            ManifestContributionDirection.Increment
+                            ranges
+                            pending.Change.Revision
+                            metadata
+                    with
+                    | Error error -> return Error error
+                    | Ok _ ->
+                        let! saved = workflow.Get metadata.CorrelationId
+
+                        if
+                            saved.LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
+                            && saved.CounterRevision = pending.Change.Revision
+                            && saved.StartOperationId = Some pending.WorkflowOperationId
+                            && saved.Direction = ManifestContributionDirection.Increment
+                            && saved.RepositoryId = counter.RepositoryId
+                            && saved.StoragePoolId = counter.StoragePoolId
+                            && saved.ManifestAddress = counter.ManifestAddress
+                            && saved.Ranges = ranges
+                            && counter.PendingFirstFanOut = Some pending
+                        then
+                            do! this.ApplySnapshot { counter with PendingFirstFanOut = None }
+                            return completed ()
+                        else
+                            return Error(graceError metadata.CorrelationId "The saved first fan-out has not completed at the expected revision.")
+            }
+
+        /// A helper can finish the first add and replace LastCompletedChange before the originator writes its link.
+        /// The current increment still identifies that add even after Redis loses its result.
+        member private this.IsCompletedFirstAdd(workflowId, metadata: EventMetadata) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                match counter.LastCompletedChange with
+                | Some last when counter.Count > 0L && last.PreviousCount > 0L ->
+                    let workflow = grainFactory.GetGrain<IManifestContributionWorkflowActor>(this.GetPrimaryKeyString())
+                    let! saved = workflow.Get metadata.CorrelationId
+
+                    return
+                        saved.StartOperationId = Some workflowId
+                        && saved.Direction = ManifestContributionDirection.Increment
+                        && saved.LifecycleState = ManifestContributionWorkflowLifecycleState.Completed
+                        && saved.CounterRevision > 0L
+                        && saved.CounterRevision < counter.Revision
+                | _ -> return false
+            }
+
         interface IRepositoryContentCounterActor with
+            /// Reuse the originating workflow identity even when a different holder supplies the manifest.
+            member this.ResumeFirstFanOut ranges metadata = this.FinishFirstFanOut(ranges, metadata)
+
+            /// Only a new zero-to-one add records work. A replay or further reference writes no recovery record.
+            member this.AddDirectoryVersionReference command workflowOperationId ranges metadata =
+                task {
+                    let key = Some(this.GetPrimaryKeyString())
+
+                    match validateCommandTarget key counter command metadata, command with
+                    | Some error, _ -> return Error error
+                    | _, RepositoryContentCounterCommand.RemoveReference _ ->
+                        return Error(graceError metadata.CorrelationId "A DirectoryVersion contribution requires an add.")
+                    | _ when String.IsNullOrWhiteSpace workflowOperationId || Array.isEmpty ranges ->
+                        return Error(graceError metadata.CorrelationId "A DirectoryVersion contribution requires a workflow and blocks.")
+                    | _ ->
+                        let! replay =
+                            match tryFindCompletedChange counter (operationId command) with
+                            | Some change -> Task.FromResult(changeMatchesCommand change command)
+                            | None -> this.IsCompletedFirstAdd(workflowOperationId, metadata)
+
+                        match! this.FinishFirstFanOut(ranges, metadata) with
+                        | Error error -> return Error error
+                        | Ok _ when replay -> return Ok(GraceReturnValue.Create () metadata.CorrelationId)
+                        | Ok _ ->
+                            let persist (next: RepositoryContentCounterDto) =
+                                match next.LastCompletedChange with
+                                | Some change when change.PreviousCount = 0L && change.CurrentCount = 1L ->
+                                    this.ApplySnapshot { next with PendingFirstFanOut = Some { Change = change; WorkflowOperationId = workflowOperationId } }
+                                | _ -> this.ApplySnapshot next
+
+                            match! handleWithRecentResult recentResult persist key counter command metadata CancellationToken.None with
+                            | Error error -> return Error error
+                            | Ok _ -> return! this.FinishFirstFanOut(ranges, metadata)
+                }
+
             /// Reports whether this RepositoryContentCounter actor has persisted state.
             member this.Exists correlationId =
                 this.correlationId <- correlationId
@@ -903,7 +1046,7 @@ module RepositoryContentCounter =
                             command
                             metadata
                             CancellationToken.None
-                        with
+                    with
                     | Ok decision ->
                         let returnValue =
                             (GraceReturnValue.Create decision metadata.CorrelationId)
@@ -911,7 +1054,7 @@ module RepositoryContentCounter =
                                 .enhance(nameof StoragePoolId, decision.Counter.StoragePoolId)
                                 .enhance(nameof ManifestAddress, decision.Counter.ManifestAddress)
                                 .enhance(nameof ReferenceCount, decision.Counter.ReferenceCount)
-                                .enhance (nameof RepositoryContentCounterLifecycleState, decision.Counter.LifecycleState)
+                                .enhance(nameof RepositoryContentCounterLifecycleState, decision.Counter.LifecycleState)
 
                         return Ok returnValue
                     | Error error ->
@@ -938,8 +1081,7 @@ module RepositoryContentCounter =
                     this.correlationId <- correlationId
                     let released = releaseMeterChanges revisions counter
 
-                    if released.PendingMeterChanges
-                       <> counter.PendingMeterChanges then
+                    if released.PendingMeterChanges <> counter.PendingMeterChanges then
                         do! this.ApplySnapshot released
                 }
                 :> Task
@@ -952,9 +1094,18 @@ module RepositoryContentCounter =
 
                     let command = RepositoryContentCounterCommand.AddReference(operationId, repositoryId, storagePoolId, manifestAddress, logicalSize)
 
-                    match! handleTrackedAdd this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter command metadata with
-                    | Ok decision -> return Ok(GraceReturnValue.Create decision metadata.CorrelationId)
-                    | Error error -> return Error error
+                    let! ready =
+                        if counter.Count = 0L then
+                            this.CanStartIncrement metadata
+                        else
+                            Task.FromResult true
+
+                    if not ready then
+                        return Error(graceError metadata.CorrelationId "The previous manifest decrement must finish before the next increment.")
+                    else
+                        match! handleTrackedAdd this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter command metadata with
+                        | Ok decision -> return Ok(GraceReturnValue.Create decision metadata.CorrelationId)
+                        | Error error -> return Error error
                 }
 
             /// Clears one tracked add after its dependent manifest workflow and receipt have completed.
@@ -979,7 +1130,7 @@ module RepositoryContentCounter =
 
                     match!
                         handleTrackedRemoval recentResult this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter command metadata CancellationToken.None
-                        with
+                    with
                     | Ok removal -> return Ok(GraceReturnValue.Create removal metadata.CorrelationId)
                     | Error error -> return Error error
                 }
@@ -1008,7 +1159,7 @@ module RepositoryContentCounter =
                                 .enhance(nameof RepositoryId, decision.Counter.RepositoryId)
                                 .enhance(nameof StoragePoolId, decision.Counter.StoragePoolId)
                                 .enhance(nameof ManifestAddress, decision.Counter.ManifestAddress)
-                                .enhance (nameof ReferenceCount, decision.Counter.ReferenceCount)
+                                .enhance(nameof ReferenceCount, decision.Counter.ReferenceCount)
 
                         return Ok returnValue
                     | Error error -> return Error error

@@ -29,6 +29,16 @@ type PromotionSet() =
             (System.TimeSpan.FromMinutes 6.)
             (parameters |> ensureCorrelationIdIsSet, "promotion-set/recompute")
 
+    /// Read restart evidence without starting computation.
+    static member public RecomputeStatus(parameters: RecomputeStatusParameters) =
+        postServer<RecomputeStatusParameters, RecomputeStatusDto>(parameters |> ensureCorrelationIdIsSet, "promotion-set/recompute-status")
+
+    /// Restart the explicitly inspected attempt.
+    static member public RestartRecompute(parameters: RestartRecomputeParameters) =
+        postServerWithExtraTime<RestartRecomputeParameters, string>
+            (System.TimeSpan.FromMinutes 6.)
+            (parameters |> ensureCorrelationIdIsSet, "promotion-set/restart-recompute")
+
     /// Applies a promotion set.
     static member public Apply(parameters: ApplyPromotionSetParameters) =
         postServerWithExtraTime<ApplyPromotionSetParameters, string>

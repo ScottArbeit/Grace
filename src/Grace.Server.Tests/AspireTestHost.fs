@@ -88,7 +88,7 @@ module AspireTestHost =
     let private redisResourceName = "redis"
     let private sqlServerResourceName = "operations-sql"
 
-    /// Raised when Grace.Server can't start because the SQL Server container exited.
+    /// Raised when the SQL Server container exits during test startup.
     type internal SqlServerExitedException(message: string, innerException: exn) =
         inherit Exception(message, innerException)
 
@@ -183,6 +183,10 @@ module AspireTestHost =
     /// environment. Hosted runs turn it on, so Visibility tests can create contributor-owned work; a gate-closed test
     /// restarts the server with it off or unset (Issue #1248).
     let mutable private contributorOwnedWorkEnabledAtStart = Some true
+
+    /// Missing provider and container settings stay unset. Without a synthetic secrets file, use the run's empty APPDATA.
+    let private usualStartupSettings: string option * string option * string option = Some "AzureServiceBus", None, None
+    let mutable private startupSettings = usualStartupSettings
 
     /// Stops the active test-only description-clear listener before a subsequent test creates a fresh listener for the same run port.
     let private stopDescriptionClearPreAppendTestGate () =
@@ -1563,6 +1567,9 @@ module AspireTestHost =
                             for requiredContainerName, partitionKeyPaths in requiredContainers do
                                 let properties = ContainerProperties(requiredContainerName, partitionKeyPaths :> IReadOnlyList<string>)
 
+                                if requiredContainerName = containerName then
+                                    Program.AddReminderIndex properties
+
                                 let! response = database.Database.CreateContainerIfNotExistsAsync(properties).WaitAsync(perCallTimeout)
 
                                 let actualPaths = response.Resource.PartitionKeyPaths |> Seq.toArray
@@ -1890,7 +1897,19 @@ module AspireTestHost =
                 |> FixtureDiagnostics.redactSecrets secrets
         }
 
-    /// Reports a slow start once and still awaits Aspire. The dependency waits have their own deadline.
+    /// Keep the application alive while a timed-out diagnostic reader still uses it.
+    let internal finishStartAsync (start: Task) (reader: Task) =
+        task {
+            try
+                do! reader
+            with _ ->
+                // The report already handled the failure or reported its deadline.
+                ()
+
+            do! start
+        }
+
+    /// Reports a slow start once and still awaits Aspire and any diagnostic reader.
     let internal startApplicationAsync
         operations
         (readLogsAsync: DistributedApplication -> string -> Task<string list>)
@@ -1904,6 +1923,15 @@ module AspireTestHost =
         task {
             // On another thread, so a start that blocks its caller is reported too.
             let start = Task.Run(fun () -> app.StartAsync())
+            let mutable reader = Task.CompletedTask
+
+            // A closed progress stream must not let cleanup run before startup finishes.
+            let report message =
+                try
+                    report message
+                with _ ->
+                    ()
+
             use finished = new CancellationTokenSource()
             let! first = Task.WhenAny(start, Task.Delay(reportAfter, finished.Token))
             finished.Cancel()
@@ -1936,16 +1964,15 @@ module AspireTestHost =
                     |> FixtureDiagnostics.redactSecrets (Map.ofList [ "service-bus", serviceBusConnection ])
                     |> report
 
-                    let! details =
-                        Task
-                            .Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
-                            .WaitAsync(startReportTimeout)
+                    let reading = Task.Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
+                    reader <- reading
+                    let! details = reading.WaitAsync(startReportTimeout)
 
                     report details
                 with ex ->
                     report $"The unfinished start could not be described completely ({ex.GetType().Name})."
 
-            do! start
+            do! finishStartAsync start reader
         }
 
     /// Wait for the peer using its own Aspire state and logs, including on restart.
@@ -1965,10 +1992,75 @@ module AspireTestHost =
                     })
         }
 
+    /// Keep ownership of late startup work until it is safe to dispose the application.
+    type internal StartupLifetime() =
+        let mutable pending = Task.CompletedTask
+        let mutable cleanup = Task.CompletedTask
+
+        /// Completes when the failed run no longer has work in flight.
+        member _.Cleanup = cleanup
+
+        /// Bound the caller's wait without cancelling resource creation.
+        member _.StartAsync(start: Task, timeout: TimeSpan) =
+            task {
+                pending <- start
+
+                use timer = new CancellationTokenSource()
+                let! first = Task.WhenAny(start, Task.Delay(timeout, timer.Token))
+                timer.Cancel()
+
+                if not (obj.ReferenceEquals(first, start)) then
+                    raise (TimeoutException("Timed out waiting for Aspire AppHost StartAsync or its startup report. Cleanup will wait for both to finish."))
+
+                do! start
+            }
+
+        /// Dispose once, after startup settles. Only a completed cleanup may allow a SQL retry.
+        member _.FailAsync(fail: unit -> Task<'T>, timeout: TimeSpan, failure: exn) =
+            task {
+                let deferred = not pending.IsCompleted
+
+                let work =
+                    Task.Run<'T>(fun () ->
+                        task {
+                            try
+                                do! pending
+                            with _ ->
+                                ()
+
+                            return! fail ()
+                        })
+
+                cleanup <- work
+
+                work.ContinueWith(fun (finished: Task<'T>) -> finished.Exception |> ignore)
+                |> ignore
+
+                if deferred then
+                    return raise failure
+                else
+                    use timer = new CancellationTokenSource()
+                    let! first = Task.WhenAny(work :> Task, Task.Delay(timeout, timer.Token))
+                    timer.Cancel()
+
+                    if not (obj.ReferenceEquals(first, work)) then
+                        return raise (TimeoutException("Timed out waiting for failed Aspire AppHost cleanup.", failure))
+                    else
+                        return! work
+            }
+
+    /// Prevent another attempt from changing the run environment during deferred cleanup.
+    let private unfinishedRuns = System.Collections.Concurrent.ConcurrentDictionary<Task, unit>()
+
     /// Starts one new test host, and cleans up everything it created if it fails to start. Each call owns a new run, with
     /// its own cleanup choice, application and topic.
     let private startHostOnceAsync (operations: RunOperations) withPeer (bootstrapUserId: string) =
         Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
+
+        if not unfinishedRuns.IsEmpty then
+            invalidOp "A previous Aspire AppHost startup or cleanup is still pending."
+
+        let lifetime = StartupLifetime()
         let run = TestRunResources.startRun ()
         let runId = run.Id
         let mutable appToCleanup: DistributedApplication option = None
@@ -1984,6 +2076,10 @@ module AspireTestHost =
                 Environment.SetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP", "1")
 
             Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", runId)
+
+            // Grace.Server could inherit these from the shell that runs the tests.
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DiffContainerName, null)
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GracePubSubSystem, null)
 
             Environment.SetEnvironmentVariable("ASPIRE_RESOURCE_MODE", "Local")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAuthority, "https://auth.grace.test")
@@ -2005,7 +2101,20 @@ module AspireTestHost =
 
             // Never sweep other runs at startup. The coordinator expires finished results separately.
             logProgress "building Aspire AppHost."
-            let! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+            // AppHost reads its own user secrets inside the test process before it returns the builder.
+            let emptyAppData = Directory.CreateDirectory(Path.Combine(Program.GetIsolatedRunTempDirectory(runId), "appdata")).FullName
+
+            let! builder =
+                task {
+                    let previous = Environment.GetEnvironmentVariable("APPDATA")
+
+                    try
+                        Environment.SetEnvironmentVariable("APPDATA", emptyAppData)
+                        return! DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+                    finally
+                        Environment.SetEnvironmentVariable("APPDATA", previous)
+                }
+
             let descriptionClearPreAppendTestGatePort, _ = startDescriptionClearPreAppendTestGate 0
 
             let graceServerResource: IResourceWithEnvironment =
@@ -2030,6 +2139,18 @@ module AspireTestHost =
                     match contributorOwnedWorkEnabledAtStart with
                     | Some enabled -> context.EnvironmentVariables[name] <- (if enabled then "true" else "false")
                     | None -> context.EnvironmentVariables.Remove(name) |> ignore)
+                .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
+                    let pubSubProvider, diffContainerName, appData = startupSettings
+
+                    for name, value in
+                        [
+                            Constants.EnvironmentVariables.GracePubSubSystem, pubSubProvider
+                            Constants.EnvironmentVariables.DiffContainerName, diffContainerName
+                            "APPDATA", Some(defaultArg appData emptyAppData)
+                        ] do
+                        match value with
+                        | Some value -> context.EnvironmentVariables[name] <- value
+                        | None -> context.EnvironmentVariables.Remove(name) |> ignore)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
@@ -2049,7 +2170,8 @@ module AspireTestHost =
             logProgress "starting Aspire AppHost resources."
 
             try
-                do! startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
+                let start = startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
+                do! lifetime.StartAsync(start, dependencyWaitTimeout + startReportTimeout)
             finally
                 checkTimeout ()
 
@@ -2101,6 +2223,9 @@ module AspireTestHost =
 
             if not (String.Equals(injectedDescriptionClearPreAppendTestGatePort, string descriptionClearPreAppendTestGatePort, StringComparison.Ordinal)) then
                 invalidOp "The Grace.Server test resource did not retain its generated description-clear test gate port."
+
+            if env.ContainsKey Constants.EnvironmentVariables.DiffContainerName then
+                invalidOp "The Aspire settings for Grace.Server name a Diff container, so hosted tests would not use the default."
 
             for line in FixtureDiagnostics.describeStartupEnvironment env do
                 Console.WriteLine(line)
@@ -2233,19 +2358,41 @@ module AspireTestHost =
                 with startupFailure ->
                     resetDescriptionClearPreAppendTestGate ()
 
-                    return! failStartupAsync operations run appToCleanup topicToCleanup startupFailure
+                    let fail () = failStartupAsync operations run appToCleanup topicToCleanup startupFailure
+
+                    try
+                        return! lifetime.FailAsync(fail, startReportTimeout, startupFailure)
+                    finally
+                        let cleanup = lifetime.Cleanup
+
+                        if not cleanup.IsCompleted then
+                            unfinishedRuns.TryAdd(cleanup, ()) |> ignore
+
+                            cleanup.ContinueWith(fun (finished: Task) -> unfinishedRuns.TryRemove finished |> ignore)
+                            |> ignore
             }
 
     /// Starts a host, and once more when SQL Server exited during startup. SQL Server 2025 sometimes crashes while its
     /// container starts on a busy machine (https://github.com/microsoft/mssql-docker/issues/977). A failed cleanup wraps
     /// that failure in an AggregateException, so a second host never starts beside what the first one left behind.
-    let internal retryOnceAfterSqlServerExitAsync (startOnceAsync: unit -> Task<TestHostState>) =
+    let internal retryOnceAfterSqlServerExitAsync (startOnceAsync: unit -> Task<'T>) =
         task {
             try
                 return! startOnceAsync ()
             with :? SqlServerExitedException ->
                 logProgress "SQL Server exited while it was starting. Starting a new test host once more."
                 return! startOnceAsync ()
+        }
+
+    /// Start the SQL-only diagnostic and wait for its database.
+    let internal startOperationsAsync (notifications: ResourceNotificationService) (start: unit -> Task) (ct: CancellationToken) =
+        task {
+            try
+                do! start ()
+                let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
+                return ()
+            with :? DistributedApplicationException as ex when not ct.IsCancellationRequested && hasExited notifications sqlServerResourceName ->
+                raise (SqlServerExitedException("SQL Server exited while starting the Operations database.", ex))
         }
 
     /// Starts a new test host with the given Docker and Azure operations.
@@ -2633,6 +2780,23 @@ module AspireTestHost =
             contributorOwnedWorkEnabledAtStart <- enabled
             do! restartGraceServerAsync state restartContext
         }
+
+    /// Restarts Grace.Server with this pub-sub provider, Diff container name and APPDATA directory. Omit APPDATA to use the run's empty directory.
+    let restartGraceServerWithStartupSettingsAsync (state: TestHostState) pubSubProvider diffContainerName appData (restartContext: string) =
+        task {
+            startupSettings <- (pubSubProvider, diffContainerName, appData)
+            do! restartGraceServerAsync state restartContext
+        }
+
+    /// Restarts Grace.Server with the settings other hosted tests expect.
+    let restoreGraceServerStartupSettingsAsync (state: TestHostState) (restartContext: string) =
+        task {
+            startupSettings <- usualStartupSettings
+            do! restartGraceServerAsync state restartContext
+        }
+
+    /// Reads the console output Aspire has kept for Grace.Server, which can include earlier starts.
+    let readGraceServerConsoleLinesAsync (state: TestHostState) = getResourceLogsAsync state.App graceServerResourceName
 
     /// Stops Grace.Server and does not return until Aspire observes a terminal non-running resource state.
     let stopGraceServerAsync (state: TestHostState) (stopContext: string) =

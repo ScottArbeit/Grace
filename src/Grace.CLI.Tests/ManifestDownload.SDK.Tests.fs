@@ -597,6 +597,81 @@ type ManifestDownloadSdkTests() =
                 Assert.That(attempts, Is.EqualTo 2)
             })
 
+    /// A second request for both files must leave their bytes readable without calling either download client again.
+    [<Test>]
+    member _.CliReusesCompletedWholeFileAndManifest() =
+        ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
+            task {
+                let text = Text.Encoding.UTF8.GetBytes "cached text"
+                let hash = Blake3Hash(ContentAddress.computeBlake3Hex text)
+
+                let version =
+                    FileVersion.CreateWithHashes "sample.txt" (ManifestDownloadSdkTests.ComputeSha256Hash text) hash String.Empty false text.LongLength
+
+                let whole = Services.objectStorageDownloadFileFromLocal (version.ToLocalFileVersion DateTime.UtcNow)
+                let binary = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+
+                let plan =
+                    LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } binary
+
+                let manifest = ManifestDownloadSdkTests.ManifestFor plan
+
+                let backed =
+                    ManifestDownloadSdkTests.CreateManifestFileVersion "sample.bin" binary manifest
+                    |> Services.objectStorageDownloadFileFromFileVersion
+
+                let wholeCalls = ref 0
+                let manifestCalls = ref 0
+
+                /// Publish the text exactly where the whole-file client would put it.
+                let downloadWhole _ _ correlationId =
+                    System.Threading.Interlocked.Increment wholeCalls |> ignore
+                    let path = whole.LocalFileVersion.FullObjectPath
+                    Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+                    File.WriteAllBytes(path, text)
+                    Task.FromResult(Ok(GraceReturnValue.Create "downloaded" correlationId))
+
+                /// Write the binary payload through the stream supplied by the CLI.
+                let downloadManifest (request: ManifestDownload.ManifestDownloadRequest) =
+                    System.Threading.Interlocked.Increment manifestCalls |> ignore
+                    request.OutputStream.Value.Write(binary, 0, binary.Length)
+
+                    let result: ManifestDownload.ManifestDownloadResult =
+                        {
+                            FileVersion = request.FileVersion
+                            Manifest = Some manifest
+                            BytesWritten = binary.LongLength
+                            DownloadedBlockCount = manifest.Blocks.Count
+                            UsedManifestDownload = true
+                        }
+
+                    Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+                /// Check the downloaded bytes and then read them again after a separate cache lookup.
+                let fetchAndRead correlationId =
+                    task {
+                        let! result =
+                            Services.downloadFilesFromObjectStorageWithClients
+                                downloadManifest
+                                downloadWhole
+                                (GetDownloadUriParameters())
+                                [| whole; backed |]
+                                correlationId
+
+                        match result with
+                        | Error error -> Assert.Fail error
+                        | Ok() -> ()
+
+                        Assert.That(wholeCalls.Value, Is.EqualTo 1)
+                        Assert.That(manifestCalls.Value, Is.EqualTo 1)
+                        Assert.That(File.ReadAllBytes whole.LocalFileVersion.FullObjectPath, Is.EqualTo text)
+                        Assert.That(File.ReadAllBytes backed.LocalFileVersion.FullObjectPath, Is.EqualTo binary)
+                    }
+
+                do! fetchAndRead "fill"
+                do! fetchAndRead "reuse"
+            })
+
     /// Unsupported providers allow complete cache hits and refuse both missing and corrupt objects without modifying them.
     [<TestCase("Unknown")>]
     [<TestCase("AWSS3")>]
@@ -887,6 +962,103 @@ type ManifestDownloadSdkTests() =
                 Assert.That((File.ReadAllBytes cached[0] = expected), Is.True)
                 Assert.That(Path.GetExtension cached[0], Is.EqualTo ".bin")
             })
+
+    /// Exercise the same block stream in the disposable writer and on retry.
+    static member internal CheckManifestRetry interrupt worker =
+        let payload = ManifestDownloadSdkTests.PseudoRandomBytes(2 * 1024 * 1024)
+        let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+        let manifest = ManifestDownloadSdkTests.ManifestFor plan
+        Assert.That(manifest.Blocks.Count, Is.GreaterThan 1)
+        let blocks = ManifestDownloadSdkTests.EncodeBlocks plan
+        let mutable attempts = 0
+
+        /// Use the manifest-bearing version because hash Switch reconstructs a whole-file version from local metadata.
+        let fetch (file: LocalFileVersion) =
+            let version = file.ToFileVersion
+            version.ContentReference <- FileContentReference.FileManifest manifest
+            let mutable supplied = 0
+            let mutable staged = 0L
+
+            /// Only the block responses are fabricated. The SDK decodes and writes each successful block.
+            let download (request: ManifestDownload.ManifestDownloadRequest) =
+                attempts <- attempts + 1
+
+                let client: ManifestDownload.ManifestDownloadClient =
+                    {
+                        GetContentBlockDownloadUri = fun _ -> Task.FromResult(Ok(GraceReturnValue.Create "http://127.0.0.1/block" request.CorrelationId))
+                        DownloadContentBlock =
+                            fun address _ ->
+                                if attempts = 1 && supplied = 1 then
+                                    staged <- request.OutputStream.Value.Position
+
+                                    if worker && staged = manifest.Blocks[0].Size then
+                                        request.OutputStream.Value.Flush()
+                                        Environment.Exit(43)
+
+                                    Task.FromResult(Error(GraceError.Create "sample block unavailable" request.CorrelationId))
+                                else
+                                    supplied <- supplied + 1
+                                    Task.FromResult(Ok(GraceReturnValue.Create blocks[address] request.CorrelationId))
+                    }
+
+                ManifestDownload.downloadFileWithClient client request
+
+            let pending =
+                Services.downloadFilesFromObjectStorageWithClients
+                    download
+                    (fun _ _ _ -> failwith "Unexpected whole-file download.")
+                    (GetDownloadUriParameters())
+                    [| Services.objectStorageDownloadFileFromFileVersion version |]
+                    "manifest-retry"
+
+            let result = pending.GetAwaiter().GetResult()
+
+            if attempts = 1 then
+                Assert.That(staged, Is.EqualTo manifest.Blocks[0].Size)
+            else
+                Assert.That(supplied, Is.EqualTo manifest.Blocks.Count)
+
+            result
+
+        /// The child exits inside the SDK callback. Only the parent retries and runs Switch.
+        let attempt file =
+            if interrupt && attempts = 0 then
+                let start =
+                    Diagnostics.ProcessStartInfo("dotnet", WorkingDirectory = Environment.CurrentDirectory, UseShellExecute = false, CreateNoWindow = true)
+
+                TestUserDirectory.addTo start
+                start.ArgumentList.Add(typeof<ManifestDownloadSdkTests>.Assembly.Location)
+                start.ArgumentList.Add("interrupt-manifest")
+                use child = Diagnostics.Process.Start start
+
+                if not (child.WaitForExit(60000)) then
+                    child.Kill()
+                    child.WaitForExit()
+                    Assert.Fail "Manifest writer timed out."
+
+                Assert.That(child.ExitCode, Is.EqualTo 43)
+                attempts <- attempts + 1
+                Error "manifest writer exited"
+            else
+                fetch file
+
+        if worker then
+            if not (Path.GetFileName(Environment.CurrentDirectory).StartsWith("grace-branch-switch-tests-", StringComparison.Ordinal)) then
+                invalidOp "Expected a temporary Switch repository."
+
+            let version = ManifestDownloadSdkTests.CreateManifestFileVersion "manifest.bin" payload manifest
+            fetch (version.ToLocalFileVersion DateTime.UtcNow) |> ignore
+        else
+            BranchCommandTests.checkDownloadRetry interrupt "manifest.bin" payload (Some attempt)
+            Assert.That(attempts, Is.EqualTo 2)
+
+    /// Return an in-memory error on block two, then retry the same manifest.
+    [<Test>]
+    member _.SwitchReadsRetriedManifestAfterBlockError() = ManifestDownloadSdkTests.CheckManifestRetry false false
+
+    /// Recover a manifest after process exit with one block staged.
+    [<Test>]
+    member _.SwitchRepairsManifestAfterWriterExit() = ManifestDownloadSdkTests.CheckManifestRetry true false
 
     /// Verifies that manifest download rejects out of order manifest ranges.
     [<Test>]

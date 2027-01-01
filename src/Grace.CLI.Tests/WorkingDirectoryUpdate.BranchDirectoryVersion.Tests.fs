@@ -278,7 +278,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 target
             |> required
 
-        WorkingDirectoryUpdateContracts.Request.create target operation prepared $"{Guid.NewGuid():N}"
+        WorkingDirectoryUpdateContracts.Request.create target operation prepared
         |> required,
         manifest,
         [| targetRoot |]
@@ -371,7 +371,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 target
             |> required
 
-        WorkingDirectoryUpdateContracts.Request.create target operation prepared $"{Guid.NewGuid():N}"
+        WorkingDirectoryUpdateContracts.Request.create target operation prepared
         |> required,
         manifest,
         metadata
@@ -797,7 +797,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                     (WorkingDirectoryUpdateContracts.Request.preparedContent request)
                     "branch-event-v1:1"
                     false
-                    "resume-connect"
                     CancellationToken.None
                     injection
                 |> fun task -> task.GetAwaiter().GetResult()
@@ -2196,7 +2195,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 selection
                 resolvedTargetGraph
                 preparedContent
-                "save-admission-stale"
                 CancellationToken.None
                 WorkingDirectoryUpdate.BranchDirectoryVersion.none
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2259,7 +2257,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 selection
                 resolvedTargetGraph
                 preparedContent
-                "reference-pending"
                 CancellationToken.None
                 Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2322,14 +2319,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                                 raise (IOException("injected Reference completion rollback"))
                 }
 
-            Grace.CLI.Command.WorkingDirectoryUpdate.run
-                acceptedPhase
-                selection
-                resolvedTargetGraph
-                preparedContent
-                "reference-pending-rollback"
-                CancellationToken.None
-                injection
+            Grace.CLI.Command.WorkingDirectoryUpdate.run acceptedPhase selection resolvedTargetGraph preparedContent CancellationToken.None injection
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
                 | Grace.CLI.Command.WorkingDirectoryUpdate.UpdateIncomplete _ -> ()
@@ -2387,7 +2377,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 selection
                 resolvedTargetGraph
                 preparedContent
-                "reference-pending-cancellation"
                 cancellation.Token
                 Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2450,7 +2439,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 selection
                 resolvedTargetGraph
                 preparedContent
-                "reference-pending-accepted-status-mismatch"
                 CancellationToken.None
                 Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none
             |> fun task -> task.GetAwaiter().GetResult()
@@ -2544,14 +2532,7 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                                 raise (IOException("injected terminal-recording failure"))
                 }
 
-            Grace.CLI.Command.WorkingDirectoryUpdate.run
-                acceptedPhase
-                selection
-                resolvedTargetGraph
-                preparedContent
-                "reference-terminal-recording-restart"
-                CancellationToken.None
-                injection
+            Grace.CLI.Command.WorkingDirectoryUpdate.run acceptedPhase selection resolvedTargetGraph preparedContent CancellationToken.None injection
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
                 | Grace.CLI.Command.WorkingDirectoryUpdate.Finalized _ -> ()
@@ -2801,7 +2782,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                         selection
                         resolvedTargetGraph
                         preparedContent
-                        "reference-pending-lease-revalidation"
                         CancellationToken.None
                         Grace.CLI.Command.WorkingDirectoryUpdate.BranchDirectoryVersion.none
 

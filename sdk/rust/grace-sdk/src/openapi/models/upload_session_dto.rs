@@ -45,32 +45,32 @@ pub struct UploadSessionDto {
     pub lifecycle_state: models::UploadSessionLifecycleState,
     #[serde(rename = "StartedAt")]
     pub started_at: chrono::DateTime<chrono::FixedOffset>,
-    #[serde(rename = "CompletedAt")]
-    pub completed_at: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(rename = "CompletedAt", deserialize_with = "Option::deserialize")]
+    pub completed_at: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// Lowercase 64-character BLAKE3-derived FileManifest address.
-    #[serde(rename = "FinalizedManifestAddress")]
-    pub finalized_manifest_address: String,
+    #[serde(rename = "FinalizedManifestAddress", deserialize_with = "Option::deserialize")]
+    pub finalized_manifest_address: Option<String>,
     #[serde(rename = "BlockUploadIntents")]
     pub block_upload_intents: Vec<models::BlockUploadIntent>,
     #[serde(rename = "ConfirmedBlockUploads")]
     pub confirmed_block_uploads: Vec<models::ConfirmedBlockUpload>,
-    #[serde(rename = "DedupeDiscovery")]
-    pub dedupe_discovery: Box<models::DedupeDiscoverySnapshot>,
+    #[serde(rename = "DedupeDiscovery", deserialize_with = "Option::deserialize")]
+    pub dedupe_discovery: Option<Box<models::DedupeDiscoverySnapshot>>,
     #[serde(rename = "ClaimedReuseRanges")]
     pub claimed_reuse_ranges: Vec<models::ClaimedReuseRange>,
-    #[serde(rename = "CleanupReminderScheduledAt")]
-    pub cleanup_reminder_scheduled_at: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(rename = "CleanupReminderScheduledAt", deserialize_with = "Option::deserialize")]
+    pub cleanup_reminder_scheduled_at: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// Caller-supplied idempotency key for one upload-session operation.
-    #[serde(rename = "CleanupReminderOperationId")]
-    pub cleanup_reminder_operation_id: String,
+    #[serde(rename = "CleanupReminderOperationId", deserialize_with = "Option::deserialize")]
+    pub cleanup_reminder_operation_id: Option<String>,
     /// Caller-supplied idempotency key for one upload-session operation.
-    #[serde(rename = "LastOperationId")]
-    pub last_operation_id: String,
+    #[serde(rename = "LastOperationId", deserialize_with = "Option::deserialize")]
+    pub last_operation_id: Option<String>,
 }
 
 impl UploadSessionDto {
     /// Server state snapshot for a manifest upload session.
-    pub fn new(class: Class, upload_session_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, storage_pool_id: String, authorized_scope: String, file_content_hash: String, expected_size: i64, chunking_suite_id: String, sampling_policy_snapshot: String, lifecycle_state: models::UploadSessionLifecycleState, started_at: chrono::DateTime<chrono::FixedOffset>, completed_at: chrono::DateTime<chrono::FixedOffset>, finalized_manifest_address: String, block_upload_intents: Vec<models::BlockUploadIntent>, confirmed_block_uploads: Vec<models::ConfirmedBlockUpload>, dedupe_discovery: models::DedupeDiscoverySnapshot, claimed_reuse_ranges: Vec<models::ClaimedReuseRange>, cleanup_reminder_scheduled_at: chrono::DateTime<chrono::FixedOffset>, cleanup_reminder_operation_id: String, last_operation_id: String) -> UploadSessionDto {
+    pub fn new(class: Class, upload_session_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, storage_pool_id: String, authorized_scope: String, file_content_hash: String, expected_size: i64, chunking_suite_id: String, sampling_policy_snapshot: String, lifecycle_state: models::UploadSessionLifecycleState, started_at: chrono::DateTime<chrono::FixedOffset>, completed_at: Option<chrono::DateTime<chrono::FixedOffset>>, finalized_manifest_address: Option<String>, block_upload_intents: Vec<models::BlockUploadIntent>, confirmed_block_uploads: Vec<models::ConfirmedBlockUpload>, dedupe_discovery: Option<models::DedupeDiscoverySnapshot>, claimed_reuse_ranges: Vec<models::ClaimedReuseRange>, cleanup_reminder_scheduled_at: Option<chrono::DateTime<chrono::FixedOffset>>, cleanup_reminder_operation_id: Option<String>, last_operation_id: Option<String>) -> UploadSessionDto {
         UploadSessionDto {
             branch_id: None,
             class,
@@ -90,7 +90,7 @@ impl UploadSessionDto {
             finalized_manifest_address,
             block_upload_intents,
             confirmed_block_uploads,
-            dedupe_discovery: Box::new(dedupe_discovery),
+            dedupe_discovery: if let Some(x) = dedupe_discovery {Some(Box::new(x))} else {None},
             claimed_reuse_ranges,
             cleanup_reminder_scheduled_at,
             cleanup_reminder_operation_id,

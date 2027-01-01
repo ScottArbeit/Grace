@@ -135,6 +135,97 @@ module LibrarySynchronizationParentTests =
         checkParents copy (fun configuration library _ directoryExists attributes ->
             LibrarySynchronization.requirePublicationParentsWith directoryExists attributes configuration (Path.Combine(library, "after.bin")))
 
+/// Checks the pending queue after sync has recorded an older deletion from another copy.
+module LibraryBaselinePendingTests =
+
+    open Grace.CLI
+    open Grace.CLI.LibraryOperation
+
+    /// A waiting revision must not delay its sibling or replace the first create's captured bytes.
+    [<Test>]
+    let ``after a parent deletion sync submits sibling additions unchanged in capture order`` () =
+        task {
+            let root = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }
+            let folder = { Parent = root; Name = "Drafts"; NamespaceVersion = Guid.NewGuid() }
+
+            let prior: LibraryItemDto =
+                {
+                    ItemId = Guid.NewGuid()
+                    ItemKind = ItemKind.Directory
+                    LastChangeCursor = "before"
+                    Namespace = Some folder
+                    Content = None
+                    ContentRevision = None
+                    Tombstone = None
+                }
+
+            let parent = { Kind = "item"; LibraryPath = None; ItemId = Some prior.ItemId }
+            let notes = { Parent = parent; Name = "notes.txt" }
+            // Capture in reverse name order so a name sort would change the submission sequence.
+            let other = { Parent = parent; Name = "appendix.txt" }
+
+            /// Capture distinct synthetic objects without opening a working copy.
+            let save ticks (placement: CreationPlacement) sourceBase (text: string) =
+                let content = LibraryFilesystem.content (Encoding.UTF8.GetBytes(text))
+
+                let saved =
+                    { ObjectPath = $"object-{ticks}"; Content = { Size = content.Size; Sha256Hash = content.Sha256Hash; Blake3Hash = content.Blake3Hash } }
+
+                let intent = { SourcePath = $"Library/Drafts/{placement.Name}"; Object = saved; Base = sourceBase }
+                { OperationId = Guid.NewGuid(); CreatedAtTicks = ticks; Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
+
+            let first = save 1L notes (SavedBase.NewFile notes) "draft"
+            let revised = save 2L notes (SavedBase.PendingCreate(first.OperationId, notes)) "revision"
+            let sibling = save 3L other (SavedBase.NewFile other) "other"
+
+            let tombstone =
+                { DeletedAt = getCurrentInstant (); DeletedBy = "another copy"; DeleteCursor = "after"; LastNamespace = folder; LastContentVersionId = None }
+
+            let deletion: LibraryChangeDto =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = ChangeKind.Delete
+                    AcceptedAt = tombstone.DeletedAt
+                    AcceptedBy = tombstone.DeletedBy
+                    LibraryCatalogVersion = Guid.NewGuid()
+                    Item = { prior with Namespace = None; Tombstone = Some tombstone; LastChangeCursor = tombstone.DeleteCursor }
+                    Conflict = None
+                }
+
+            let checkpoint =
+                {
+                    ExpectedCursor = prior.LastChangeCursor
+                    ExpectedAncestry = [||]
+                    ExpectedTarget = TargetObservation.DirectoryPresent
+                    SourcePath = "Library/Drafts"
+                    TargetPath = "Library/Drafts"
+                    Echo = EchoState.Clear
+                }
+
+            let received =
+                {
+                    OperationId = deletion.OperationId
+                    CreatedAtTicks = 4L
+                    Work = OperationWork.Incoming(deletion, checkpoint.SourcePath, Some prior, ApplicationProgress.Completed checkpoint)
+                }
+
+            let queue = [| first; revised; sibling; received |]
+            let submitted = ResizeArray<Operation>()
+
+            /// Observe selection only. No receipt has arrived for either create.
+            let submit operation =
+                submitted.Add(operation)
+                Task.FromResult(operation)
+
+            let! sent = LibrarySynchronization.submitReady CancellationToken.None submit queue
+            Assert.That(sent, Is.True)
+            // Compare the complete operations, including placement, saved object, base and progress.
+            Assert.That(submitted.ToArray(), Is.EqualTo([| first; sibling |]))
+            Assert.That(LibrarySynchronization.editBase queue revised, Is.EqualTo((Error first.OperationId: Result<LibraryItemDto option, Guid>)))
+            Assert.That(LibraryConflictCopyMove.predecessorAt queue None "Library/Drafts/notes.txt", Is.EqualTo(Some revised))
+            Assert.That(LibraryConflictCopyMove.predecessorAt queue None "Library/Drafts/appendix.txt", Is.EqualTo(Some sibling))
+        }
+
 /// Exercises production baseline orchestration against real SQLite and Windows filesystem effects.
 /// Uses real SQLite and Windows publication plus controlled remote DTO responses. Keep its transaction interruptions
 /// and partial-installation capture controls distinct from the actual hosted CLI scenario in
@@ -330,6 +421,97 @@ module LibraryBaselineTests =
             Assert.That(failed, Is.True, "The affected operation must stop.")
         }
 
+    /// Counts bootstrap and catalog calls separately from reads, each of which needs a grant and a download.
+    [<TestCase(1000, 0, false)>]
+    [<TestCase(3, 1, false)>]
+    [<TestCase(3, 1, true)>]
+    [<TestCase(3, 3, false)>]
+    [<TestCase(3, 3, true)>]
+    let ``first sync checks the catalog once per file and before completion`` count changeAfter moved =
+        task {
+            let! fixture = fixture ()
+            let page = fixture.Pages[0]
+            let template = page.Items[0]
+            let root = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }
+
+            /// Give each path distinct bytes so swapped downloads cannot pass the comparison.
+            let selected =
+                Array.init count (fun index ->
+                    let name = $"file-{index}.bin"
+                    let bytes = Encoding.UTF8.GetBytes(name)
+                    let content = LibraryFilesystem.content bytes
+
+                    let item =
+                        { template with
+                            ItemId = Guid.NewGuid()
+                            Namespace = Some { Parent = root; Name = name; NamespaceVersion = Guid.NewGuid() }
+                            ContentRevision = Some name
+                            Content =
+                                Some
+                                    { template.Content.Value with
+                                        ContentVersionId = Guid.NewGuid()
+                                        Size = content.Size
+                                        Blake3Hash = content.Blake3Hash
+                                        Sha256Hash = content.Sha256Hash
+                                    }
+                        }
+
+                    item, bytes)
+
+            let pages = selected |> Array.map fst |> Array.chunkBySize 100
+            let mutable requests = 0
+            let mutable reads = 0
+            let mutable installed = 0
+
+            /// Serve immutable pages using the next page index as the continuation token.
+            let serve index =
+                requests <- requests + 1
+                { page with Items = pages[index]; NextPageToken = if index + 1 < pages.Length then Some(string (index + 1)) else None }
+
+            let remote: LibraryBaseline.Remote =
+                {
+                    Start = fun () -> Task.FromResult(serve 0)
+                    Continue = fun _ token -> Task.FromResult(Some(serve (int token)))
+                    Catalog =
+                        fun () ->
+                            requests <- requests + 1
+                            Task.FromResult fixture.Catalog.Value
+                    Read =
+                        fun item ->
+                            reads <- reads + 1
+                            Task.FromResult(Encoding.UTF8.GetBytes(item.ContentRevision.Value))
+                }
+
+            /// Change only the in-memory catalog after the chosen publication.
+            let observe point =
+                if point = "publish" then
+                    installed <- installed + 1
+
+                    if installed = changeAfter then
+                        fixture.Catalog.Value <- { page.LibraryCatalog with Version = Guid.NewGuid(); Libraries = if moved then [| "Elsewhere" |] else [||] }
+
+            do! LibraryBaseline.startWith ignore remote fixture.Configuration
+            let run = resume observe { fixture with Remote = remote }
+            let directory = Path.Combine(fixture.Configuration.RootDirectory, "Library")
+
+            if changeAfter > 0 then
+                do! fails run
+                Assert.That(installed, Is.EqualTo(changeAfter))
+                Assert.That(Directory.GetFiles(directory).Length, Is.EqualTo(changeAfter))
+                Assert.That((state fixture).AppliedCursor, Is.Empty)
+                Assert.That((state fixture).Baseline.Value.Applied, Is.False)
+            else
+                do! run
+                Assert.That((state fixture).AppliedCursor, Is.EqualTo(page.BoundaryCursor))
+                Assert.That(Directory.GetFiles(directory).Length, Is.EqualTo(count))
+
+                for item, bytes in selected do
+                    Assert.That(File.ReadAllBytes(Path.Combine(directory, item.Namespace.Value.Name)), Is.EqualTo(box bytes))
+
+                Assert.That(reads, Is.EqualTo(count))
+                Assert.That(requests + 2 * reads, Is.EqualTo(3030))
+        }
+
     /// Verifies no acquired metadata masquerades as materialized state or an applied cursor.
     [<Test>]
     let ``received unordered pages remain unapplied until exact selected content and all parents are installed`` () =
@@ -462,6 +644,7 @@ module LibraryBaselineTests =
     [<TestCase("zero")>]
     [<TestCase("ordinary")>]
     [<TestCase("catalog")>]
+    [<TestCase("published")>]
     [<TestCase("completed")>]
     [<TestCase("parent")>]
     [<TestCase("directoryChild")>]
@@ -486,6 +669,10 @@ module LibraryBaselineTests =
                         | "zero" -> File.WriteAllBytes(target fixture, [||])
                         | "ordinary" -> File.WriteAllBytes(target fixture, [| 99uy |])
                         | _ -> fixture.Catalog.Value <- { fixture.Catalog.Value with Version = Guid.NewGuid(); Libraries = [| "Moved" |] }
+                    elif point = "publish" && obstruction = "published" && File.Exists(target fixture) then
+                        changed <- true
+                        fixture.Catalog.Value <- { fixture.Catalog.Value with Version = Guid.NewGuid(); Libraries = [| "Moved" |] }
+                        invalidOp "Interrupted after file publication"
                     elif point = "beforeBoundary" && obstruction = "completed" then
                         changed <- true
                         File.WriteAllBytes(target fixture, [| 98uy |])
@@ -511,6 +698,18 @@ module LibraryBaselineTests =
             Assert.That((state fixture).AppliedCursor, Is.Empty)
 
             Assert.That(operations fixture |> Array.exists (fun op -> op.Direction = "local"), Is.False)
+
+            if obstruction = "catalog" then
+                Assert.That(File.Exists(target fixture), Is.False)
+
+            if obstruction = "published" then
+                Assert.That(File.ReadAllBytes(target fixture), Is.EqualTo(box fixture.Bytes))
+
+                let file =
+                    operations fixture
+                    |> Array.find (fun op -> op.BaselineItem = Some fixture.Pages[0].Items[0])
+
+                Assert.That(file.Terminal, Is.False)
 
             if obstruction = "zero" then
                 Assert.That(FileInfo(target fixture).Length, Is.EqualTo(0L))

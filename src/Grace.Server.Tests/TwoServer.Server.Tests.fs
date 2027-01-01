@@ -285,32 +285,7 @@ type TwoServerTests() =
             let createBlockedPromotionSet (repositoryId: Guid) =
                 task {
                     let repository = string repositoryId
-                    let upload path content = BranchServerTestHelpers.uploadTextFileAsync repository path content
-
-                    let! _ =
-                        post
-                            "/repository/setConflictResolutionPolicy"
-                            (Parameters.Repository.SetConflictResolutionPolicyParameters(
-                                OwnerId = string ownerId,
-                                OrganizationId = string organizationId,
-                                RepositoryId = repository,
-                                ConflictResolutionPolicy = nameof ConflictResolutionPolicy.NoConflicts,
-                                CorrelationId = generateCorrelationId ()
-                            ))
-
-                    let! theirs = upload "conflict.txt" $"theirs {repositoryId}\n"
-                    let! receivingFile = upload "receiving.txt" $"receiving {repositoryId}\n"
-                    let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repository "Peer" [ receivingFile ] [ theirs ]
-
-                    let! mainId = BranchServerTestHelpers.stagingBranchId repository
-                    let! main = BranchServerTestHelpers.getBranchAsync repository mainId
-                    let! target = BranchServerTestHelpers.createBranchAsync repository main $"PeerTarget{Guid.NewGuid():N}"
-                    do! BranchServerTestHelpers.enablePromotionAsync repository target
-                    do! BranchServerTestHelpers.enableAssignAsync repository target
-                    let! ours = upload "conflict.txt" $"ours {repositoryId}\n"
-                    let! targetRoot = BranchServerTestHelpers.saveRootWithFilesAsync repository [ ours ]
-                    let! _ = BranchServerTestHelpers.createRootReferenceAsync repository "/branch/assign" target targetRoot
-
+                    let! target, pointer, _, _ = BranchServerTestHelpers.conflictingPromotionAsync repository ct
                     let promotionSetId = Guid.NewGuid()
 
                     let! _ =
@@ -333,14 +308,7 @@ type TwoServerTests() =
                                 OrganizationId = string organizationId,
                                 RepositoryId = repository,
                                 PromotionSetId = string promotionSetId,
-                                PromotionPointers =
-                                    [
-                                        {
-                                            BranchId = promotion.Receiving.BranchId
-                                            ReferenceId = promotion.PromotionReferenceId
-                                            DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
-                                        }
-                                    ],
+                                PromotionPointers = [ pointer ],
                                 CorrelationId = generateCorrelationId ()
                             ))
 

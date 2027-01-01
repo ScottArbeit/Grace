@@ -23,10 +23,10 @@ pub struct FileVersion {
     /// Lowercase 64-character BLAKE3 version hash persisted on new version graph DTOs.
     #[serde(rename = "Blake3Hash")]
     pub blake3_hash: String,
-    #[serde(rename = "IsBinary")]
-    pub is_binary: bool,
-    #[serde(rename = "Size")]
-    pub size: i64,
+    #[serde(rename = "IsBinary", skip_serializing_if = "Option::is_none")]
+    pub is_binary: Option<bool>,
+    #[serde(rename = "Size", skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
     #[serde(rename = "CreatedAt")]
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
     #[serde(rename = "BlobUri")]
@@ -36,14 +36,14 @@ pub struct FileVersion {
 }
 
 impl FileVersion {
-    pub fn new(class: String, relative_path: String, sha256_hash: String, blake3_hash: String, is_binary: bool, size: i64, created_at: chrono::DateTime<chrono::FixedOffset>, blob_uri: String, content_reference: models::FileContentReference) -> FileVersion {
+    pub fn new(class: String, relative_path: String, sha256_hash: String, blake3_hash: String, created_at: chrono::DateTime<chrono::FixedOffset>, blob_uri: String, content_reference: models::FileContentReference) -> FileVersion {
         FileVersion {
             class,
             relative_path,
             sha256_hash,
             blake3_hash,
-            is_binary,
-            size,
+            is_binary: None,
+            size: None,
             created_at,
             blob_uri,
             content_reference: Box::new(content_reference),

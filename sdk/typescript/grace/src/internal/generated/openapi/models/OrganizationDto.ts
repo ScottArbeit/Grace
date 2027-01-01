@@ -13,13 +13,6 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { BranchDtoUpdatedAt } from './BranchDtoUpdatedAt.js';
-import {
-    BranchDtoUpdatedAtFromJSON,
-    BranchDtoUpdatedAtFromJSONTyped,
-    BranchDtoUpdatedAtToJSON,
-    BranchDtoUpdatedAtToJSONTyped,
-} from './BranchDtoUpdatedAt.js';
 import type { SearchVisibility } from './SearchVisibility.js';
 import {
     SearchVisibilityFromJSON,
@@ -91,16 +84,16 @@ export interface OrganizationDto {
     CreatedAt?: Date;
     /**
      *
-     * @type {BranchDtoUpdatedAt}
+     * @type {Date}
      * @memberof OrganizationDto
      */
-    UpdatedAt?: BranchDtoUpdatedAt;
+    UpdatedAt?: Date | null;
     /**
      *
-     * @type {BranchDtoUpdatedAt}
+     * @type {Date}
      * @memberof OrganizationDto
      */
-    DeletedAt?: BranchDtoUpdatedAt;
+    DeletedAt?: Date | null;
     /**
      *
      * @type {string}
@@ -136,8 +129,8 @@ export function OrganizationDtoFromJSONTyped(json: any, ignoreDiscriminator: boo
         'Description': json['Description'] == null ? undefined : json['Description'],
         'SearchVisibility': json['SearchVisibility'] == null ? undefined : SearchVisibilityFromJSON(json['SearchVisibility']),
         'CreatedAt': json['CreatedAt'] == null ? undefined : (new Date(json['CreatedAt'])),
-        'UpdatedAt': json['UpdatedAt'] == null ? undefined : BranchDtoUpdatedAtFromJSON(json['UpdatedAt']),
-        'DeletedAt': json['DeletedAt'] == null ? undefined : BranchDtoUpdatedAtFromJSON(json['DeletedAt']),
+        'UpdatedAt': json['UpdatedAt'] == null ? undefined : (new Date(json['UpdatedAt'])),
+        'DeletedAt': json['DeletedAt'] == null ? undefined : (new Date(json['DeletedAt'])),
         'DeleteReason': json['DeleteReason'] == null ? undefined : json['DeleteReason'],
     };
 }
@@ -161,8 +154,8 @@ export function OrganizationDtoToJSONTyped(value?: OrganizationDto | null, ignor
         'Description': value['Description'],
         'SearchVisibility': SearchVisibilityToJSON(value['SearchVisibility']),
         'CreatedAt': value['CreatedAt'] == null ? value['CreatedAt'] : value['CreatedAt'].toISOString(),
-        'UpdatedAt': BranchDtoUpdatedAtToJSON(value['UpdatedAt']),
-        'DeletedAt': BranchDtoUpdatedAtToJSON(value['DeletedAt']),
+        'UpdatedAt': value['UpdatedAt'] == null ? value['UpdatedAt'] : value['UpdatedAt'].toISOString(),
+        'DeletedAt': value['DeletedAt'] == null ? value['DeletedAt'] : value['DeletedAt'].toISOString(),
         'DeleteReason': value['DeleteReason'],
     };
 }

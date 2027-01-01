@@ -33,8 +33,8 @@ module MissingDirectoryVersionRecoveryHelpers =
 
         Assert.That(exitCode, Is.EqualTo(0), output)
 
-    /// Creates a repository through the CLI, saves `savedFiles` once, then runs the test body against it.
-    let withFirstSaveAsync (testBody: SavedRepository -> Task<unit>) =
+    /// Creates a repository through the CLI and saves the supplied files before running the test.
+    let withSavedFilesAsync (files: string list) (testBody: SavedRepository -> Task<unit>) =
         BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
             task {
                 do! BranchServerTestHelpers.configureSdkForServerAsync ()
@@ -80,7 +80,7 @@ module MissingDirectoryVersionRecoveryHelpers =
 
                     Assert.That(enableSaveExitCode, Is.EqualTo(0), enableSaveOutput)
 
-                    for relativePath in savedFiles do
+                    for relativePath in files do
                         let fullPath = Path.Combine(configuration.RootDirectory, relativePath)
 
                         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)) |> ignore
@@ -92,7 +92,12 @@ module MissingDirectoryVersionRecoveryHelpers =
                     do! testBody { RepositoryId = repositoryId; BranchId = configuration.BranchId; RootDirectory = configuration.RootDirectory }
                 finally
                     Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
+                    // Release SQLite handles before the enclosing helper removes the disposable working copy.
+                    Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
             })
+
+    /// Starts recovery cases with the original nested tree.
+    let withFirstSaveAsync testBody = withSavedFilesAsync savedFiles testBody
 
     /// The id local status holds for one directory.
     let idInStatus (status: GraceStatus) (relativePath: string) =
@@ -388,6 +393,108 @@ module MissingDirectoryVersionRecoveryHelpers =
             Console.Error.WriteLine(receipt)
             Console.Error.Flush()
         }
+
+/// Exercises Switch against saved versions on a disposable server.
+type NestedSwitchServerTests() =
+    /// Use two Saves on the child for exact selectors and the parent for the Branch-name round trip.
+    [<Test; NonParallelizable>]
+    member _.SwitchRestoresNestedFilesAndKeepsSharedFiles() =
+        let shared = [ "root.txt"; "kept/shared/file.txt" ]
+        let nested = [ "a/one.txt"; "a/b/two.txt"; "a/b/c/three.txt" ]
+
+        MissingDirectoryVersionRecoveryHelpers.withSavedFilesAsync shared (fun saved ->
+            task {
+                let repository = string saved.RepositoryId
+                let! parent = BranchServerTestHelpers.getBranchAsync repository (string saved.BranchId)
+                let! parentStatus = Grace.CLI.Services.readGraceStatusFile ()
+
+                /// Run the public command and reload the persisted selection.
+                let run args =
+                    let code, output = BranchServerTestHelpers.runGraceCommandWithCapturedStdout (Array.append args [| "--output"; "Normal" |])
+                    Assert.That(code, Is.Zero, String.concat " " args + Environment.NewLine + output)
+                    resetConfiguration ()
+
+                let path (relative: string) = Path.Combine(saved.RootDirectory, relative)
+                run [| "branch"; "create"; "--branch-name"; "NestedChild" |]
+                let childId = (Current()).BranchId
+                Assert.That(childId, Is.Not.EqualTo(saved.BranchId))
+                run [| "branch"; "enable-save"; "--enabled"; "true" |]
+                File.WriteAllText(path "root.txt", "child root")
+                MissingDirectoryVersionRecoveryHelpers.saveThroughCli "shared tree"
+                let! smaller = Grace.CLI.Services.readGraceStatusFile ()
+                let! before = BranchServerTestHelpers.getBranchAsync repository (string childId)
+
+                for file in nested do
+                    Directory.CreateDirectory(Path.GetDirectoryName(path file)) |> ignore
+                    File.WriteAllText(path file, file)
+
+                MissingDirectoryVersionRecoveryHelpers.saveThroughCli "nested tree"
+                let! larger = Grace.CLI.Services.readGraceStatusFile ()
+                let! after = BranchServerTestHelpers.getBranchAsync repository (string childId)
+
+                /// Supply the same clean Watch snapshot as the CLI tests for this saved tree.
+                let switch selector value (source: GraceStatus) (expected: GraceStatus) (branchId: BranchId) =
+                    task {
+                        let config = Current()
+                        let ipc = Grace.CLI.Services.IpcFileName()
+                        Directory.CreateDirectory(Path.GetDirectoryName(ipc)) |> ignore
+
+                        let snapshot =
+                            { Grace.CLI.Services.GraceWatchStatus.Default with
+                                UpdatedAt = getCurrentInstant ()
+                                RepositoryId = config.RepositoryId
+                                RepositoryName = config.RepositoryName
+                                BranchId = config.BranchId
+                                BranchName = config.BranchName
+                                ConfigurationVersionId = config.ConfigurationVersionId
+                                RootDirectory = config.RootDirectory
+                                RootDirectoryId = source.RootDirectoryId
+                                RootDirectorySha256Hash = source.RootDirectorySha256Hash
+                                RootDirectoryBlake3Hash = source.RootDirectoryBlake3Hash
+                                DirectoryIds = HashSet<DirectoryVersionId>(source.Index.Keys)
+                            }
+
+                        File.WriteAllText(ipc, serialize snapshot)
+
+                        use watch =
+                            File.Open(
+                                Path.Combine(Path.GetDirectoryName(ipc), Constants.WatchLockFileName),
+                                FileMode.OpenOrCreate,
+                                FileAccess.ReadWrite,
+                                FileShare.None
+                            )
+
+                        run [| "branch"; "switch"; selector; value |]
+                        let! actual = Grace.CLI.Services.readGraceStatusFile ()
+                        Assert.That((Current()).BranchId, Is.EqualTo(branchId))
+                        Assert.That(actual.RootDirectoryId, Is.EqualTo(expected.RootDirectoryId))
+                        Assert.That(actual.Index.Keys, Is.EquivalentTo(expected.Index.Keys))
+                        let restored = expected.RootDirectoryId = larger.RootDirectoryId
+                        Assert.That(Directory.Exists(path "a"), Is.EqualTo(restored))
+
+                        for file in shared @ (if restored then nested else []) do
+                            let contents =
+                                if file = "root.txt" && branchId = childId then "child root"
+                                elif List.contains file shared then $"first save of {file}"
+                                else file
+
+                            Assert.That(File.ReadAllBytes(path file), Is.EqualTo(Encoding.UTF8.GetBytes(contents)), file)
+
+                        TestContext.Progress.WriteLine($"{selector} {value} selected {actual.RootDirectoryId}, {actual.Index.Count} DirectoryVersions")
+                    }
+
+                for selector, away, back in
+                    [
+                        "--sha256-hash", string smaller.RootDirectorySha256Hash, string larger.RootDirectorySha256Hash
+                        "--blake3-hash", string smaller.RootDirectoryBlake3Hash, string larger.RootDirectoryBlake3Hash
+                        "--reference-id", string before.LatestSave.ReferenceId, string after.LatestSave.ReferenceId
+                    ] do
+                    do! switch selector away larger smaller childId
+                    do! switch selector back smaller larger childId
+
+                do! switch "--to-branch-name" parent.BranchName larger parentStatus saved.BranchId
+                do! switch "--to-branch-name" after.BranchName parentStatus larger childId
+            })
 
 /// Issue 1161: a real CLI save against the hosted server recovers when the server is missing a DirectoryVersion the save
 /// reaches, and the branch never gets a Save whose tree is incomplete.

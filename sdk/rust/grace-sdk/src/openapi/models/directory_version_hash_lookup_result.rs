@@ -42,13 +42,13 @@ pub struct DirectoryVersionHashLookupResult {
     pub recursive_size: Option<i64>,
     #[serde(rename = "CreatedAt")]
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
-    #[serde(rename = "HashesValidated")]
-    pub hashes_validated: bool,
+    #[serde(rename = "HashesValidated", skip_serializing_if = "Option::is_none")]
+    pub hashes_validated: Option<bool>,
 }
 
 impl DirectoryVersionHashLookupResult {
     /// Complete current directory version returned by hash lookup endpoints.
-    pub fn new(class: String, directory_version_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, relative_path: String, sha256_hash: String, blake3_hash: String, directories: Vec<uuid::Uuid>, files: Vec<models::FileVersion>, size: i64, created_at: chrono::DateTime<chrono::FixedOffset>, hashes_validated: bool) -> DirectoryVersionHashLookupResult {
+    pub fn new(class: String, directory_version_id: uuid::Uuid, owner_id: uuid::Uuid, organization_id: uuid::Uuid, repository_id: uuid::Uuid, relative_path: String, sha256_hash: String, blake3_hash: String, directories: Vec<uuid::Uuid>, files: Vec<models::FileVersion>, size: i64, created_at: chrono::DateTime<chrono::FixedOffset>) -> DirectoryVersionHashLookupResult {
         DirectoryVersionHashLookupResult {
             class,
             directory_version_id,
@@ -63,7 +63,7 @@ impl DirectoryVersionHashLookupResult {
             size,
             recursive_size: None,
             created_at,
-            hashes_validated,
+            hashes_validated: None,
         }
     }
 }
