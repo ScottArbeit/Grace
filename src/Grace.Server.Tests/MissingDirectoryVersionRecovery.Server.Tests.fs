@@ -244,27 +244,22 @@ module MissingDirectoryVersionRecoveryHelpers =
                         formatted)
             )
 
-    /// Stores a copy of one DirectoryVersion's grain document with its ids replaced, so the server holds a DirectoryVersion
-    /// that names a child it never had. No route can store one: every DirectoryVersion create checks that its children
-    /// exist. A stored parent over a reclaimed child is the state issue 1161 recovers from.
-    let copyDirectoryVersionDocumentAsync
-        (repositoryId: RepositoryId)
-        (sourceId: DirectoryVersionId)
-        (renames: (DirectoryVersionId * DirectoryVersionId) list)
-        =
+    /// Stores a copy of one Repository-partitioned grain document with its ids replaced. `edit` can change the copy before
+    /// it is stored.
+    let copyGrainDocumentAsync (repositoryId: RepositoryId) (grainType: string) (sourceId: Guid) (renames: (Guid * Guid) list) (edit: JsonObject -> unit) =
         task {
             use cosmos = AspireTestHost.createCosmosClient HostState.Value
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
 
 
-            // Restrict this lookup to the Repository and DirectoryVersion prefix.
+            // Restrict this lookup to the Repository and grain type prefix.
             let query =
                 Microsoft.Azure.Cosmos
                     .QueryDefinition(
                         "SELECT * FROM c WHERE c.PartitionKey = @repositoryId AND c.PartitionKey2 = @grainType AND (ENDSWITH(c.id, @dashed, true) OR ENDSWITH(c.id, @compact, true))"
                     )
                     .WithParameter("@repositoryId", string repositoryId)
-                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
+                    .WithParameter("@grainType", grainType)
                     .WithParameter("@dashed", $"_{sourceId:D}")
                     .WithParameter("@compact", $"_{sourceId:N}")
 
@@ -278,7 +273,7 @@ module MissingDirectoryVersionRecoveryHelpers =
                 for document in page do
                     documents.Add(document.GetRawText())
 
-            Assert.That(documents.Count, Is.EqualTo(1), $"Expected one DirectoryVersion grain document for {sourceId} in repository {repositoryId}.")
+            Assert.That(documents.Count, Is.EqualTo(1), $"Expected one {grainType} grain document for {sourceId} in repository {repositoryId}.")
 
             let document = JsonNode.Parse(documents[0]).AsObject()
 
@@ -301,8 +296,9 @@ module MissingDirectoryVersionRecoveryHelpers =
                 renames
                 |> List.fold (fun text (oldId, newId) -> replaceId oldId newId text) original
 
-            use stream = new MemoryStream(Encoding.UTF8.GetBytes(copied))
-            let fields = JsonNode.Parse(copied)
+            let fields = JsonNode.Parse(copied).AsObject()
+            edit fields
+            use stream = new MemoryStream(Encoding.UTF8.GetBytes(fields.ToJsonString()))
 
             let partitionKey =
                 Microsoft.Azure.Cosmos
@@ -315,6 +311,12 @@ module MissingDirectoryVersionRecoveryHelpers =
             use! response = container.CreateItemStreamAsync(stream, partitionKey)
             Assert.That(response.IsSuccessStatusCode, Is.True, $"Storing the copied grain document failed with {response.StatusCode}: {response.ErrorMessage}")
         }
+
+    /// Stores a copy of one DirectoryVersion's grain document with its ids replaced, so the server holds a DirectoryVersion
+    /// that names a child it never had. No route can store one: every DirectoryVersion create checks that its children
+    /// exist. A stored parent over a reclaimed child is the state issue 1161 recovers from.
+    let copyDirectoryVersionDocumentAsync repositoryId (sourceId: DirectoryVersionId) (renames: (DirectoryVersionId * DirectoryVersionId) list) =
+        copyGrainDocumentAsync repositoryId Grace.Actors.Constants.StateName.DirectoryVersion sourceId renames ignore
 
     /// Every stored DirectoryVersion whose Created event carries this id, read back from the repository's partition and
     /// deserialized from the stored event, not from the document the caller wrote.
