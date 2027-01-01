@@ -97,30 +97,11 @@ module private ReviewIntegrationHelpers =
             return promotionSetId
         }
 
-    /// Seeds policy snapshot for integration test setup.
-    let seedPolicySnapshotAsync repositoryId branchId =
-        task {
-            let policySnapshotId = $"{Guid.NewGuid():N}{Guid.NewGuid():N}"
-            let parameters = Grace.Server.Policy.SeedPolicySnapshotParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.TargetBranchId <- branchId
-            parameters.PolicySnapshotId <- policySnapshotId
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = postAsync "/policy/_seedSnapshot" (createJsonContent parameters)
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            return policySnapshotId
-        }
-
     /// Defines checkpoint behavior for the surrounding tests used by the server integration review Integration scenario.
-    let checkpointAsync repositoryId promotionSetId reviewedUpToReferenceId policySnapshotId =
+    let checkpointAsync repositoryId promotionSetId reviewedUpToReferenceId =
         task {
             let parameters = reviewScoped (ReviewCheckpointParameters()) repositoryId promotionSetId
             parameters.ReviewedUpToReferenceId <- reviewedUpToReferenceId
-            parameters.PolicySnapshotId <- policySnapshotId
             let! response = postAsync "/review/checkpoint" (createJsonContent parameters)
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
@@ -195,7 +176,6 @@ type ReviewRouteIntegrationTests() =
             let repositoryId = repositoryIds[0]
             let targetBranchId = repositoryDefaultBranchIds[0]
             let! promotionSetId = ReviewIntegrationHelpers.createPromotionSetAsync repositoryId targetBranchId
-            let! policySnapshotId = ReviewIntegrationHelpers.seedPolicySnapshotAsync repositoryId targetBranchId
             let reviewedUpToReferenceId = Guid.NewGuid().ToString()
 
             let! identity = ReviewIntegrationHelpers.candidateIdentityAsync repositoryId promotionSetId
@@ -219,7 +199,7 @@ type ReviewRouteIntegrationTests() =
 
             Assert.That(snapshot.SourceStates |> List.map (fun source -> source.Section), Is.EqualTo([ "identity"; "promotionSet"; "queue"; "review" ]))
 
-            do! ReviewIntegrationHelpers.checkpointAsync repositoryId promotionSetId reviewedUpToReferenceId policySnapshotId
+            do! ReviewIntegrationHelpers.checkpointAsync repositoryId promotionSetId reviewedUpToReferenceId
 
             let! notesBody = ReviewIntegrationHelpers.getNotesCurrentNoNotesAsync repositoryId promotionSetId
             Assert.That(notesBody, Does.Contain("ReturnValue"))
@@ -235,27 +215,19 @@ type ReviewRouteIntegrationTests() =
             Assert.That(attestations.Identity.CandidateId, Is.EqualTo(promotionSetId))
             Assert.That(attestations.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
 
-            let attestationNames =
-                attestations.Attestations
-                |> List.map (fun attestation -> attestation.Name)
-                |> List.toArray
-
-            Assert.That(attestationNames.Length, Is.EqualTo(2))
-            Assert.That(attestationNames[0], Is.EqualTo("PolicySnapshot"))
-            Assert.That(attestationNames[1], Is.EqualTo("ReviewCheckpoint"))
-
-            Assert.That(attestations.Attestations[0].Status, Is.EqualTo(ProjectionSourceStates.NotAvailable))
-            Assert.That(attestations.Attestations[1].Status, Is.EqualTo(ProjectionSourceStates.Authoritative))
+            Assert.That(attestations.Attestations.Length, Is.EqualTo(1))
+            let checkpoint = List.exactlyOne attestations.Attestations
+            Assert.That(checkpoint.Name, Is.EqualTo("ReviewCheckpoint"))
+            Assert.That(checkpoint.Status, Is.EqualTo(ProjectionSourceStates.Authoritative))
 
             let attestationSourceSections =
                 attestations.SourceStates
                 |> List.map (fun sourceState -> sourceState.Section)
                 |> List.toArray
 
-            Assert.That(attestationSourceSections.Length, Is.EqualTo(3))
+            Assert.That(attestationSourceSections.Length, Is.EqualTo(2))
             Assert.That(attestationSourceSections[0], Is.EqualTo("identity"))
-            Assert.That(attestationSourceSections[1], Is.EqualTo("policy"))
-            Assert.That(attestationSourceSections[2], Is.EqualTo("checkpoint"))
+            Assert.That(attestationSourceSections[1], Is.EqualTo("checkpoint"))
 
             let! report = ReviewIntegrationHelpers.reviewReportAsync repositoryId promotionSetId
             Assert.That(report.SectionOrder, Is.EqualTo(ReviewModels.ReviewReportSections.Ordered))
@@ -269,7 +241,7 @@ type ReviewRouteIntegrationTests() =
                 |> fun item -> item.Values
 
             Assert.That(entry "PromotionSetId", Is.EqualTo([ promotionSetId ]))
-            Assert.That(entry "LatestCheckpoint", Is.EqualTo([ attestations.Attestations[1].Detail ]))
+            Assert.That(entry "LatestCheckpoint", Is.EqualTo([ checkpoint.Detail ]))
 
             let! _ = ReviewIntegrationHelpers.cancelAsync repositoryId promotionSetId
             let! rerun = ReviewIntegrationHelpers.gateRerunAsync repositoryId promotionSetId
@@ -280,9 +252,9 @@ type ReviewRouteIntegrationTests() =
             return ()
         }
 
-    /// Retry starts a fresh Branch's queue without the snapshot used by review checkpoints.
+    /// Retry starts a fresh Branch's queue.
     [<Test>]
-    member _.RetryStartsQueueWithoutPolicySnapshot() =
+    member _.RetryStartsQueue() =
         task {
             let repositoryId = repositoryIds[0]
             let! branch = QueueIntegrationTestHelpers.createIsolatedBranchAsync repositoryId

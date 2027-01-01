@@ -392,7 +392,7 @@ module Diff =
                     // A failed lookup leaves nothing to compare. JSON returns the first error after progress closes.
                     let firstError = ref None
 
-                    /// Record the failure for the exit code and print human-readable errors as they happen.
+                    /// Record the failure for the exit code and print human-readable errors as they happen. The logger escapes the message.
                     let reportError (error: GraceError) message =
                         if firstError.Value.IsNone then
                             firstError.Value <- Some error
@@ -605,7 +605,7 @@ module Diff =
                                                     let branchDto = returnValue.ReturnValue
                                                     promotions.Add(branchDto.BasedOn)
                                                 | Error error ->
-                                                    reportError error (Markup.Escape($"Error in Branch.Get: {error}"))
+                                                    reportError error $"Error in Branch.Get: {error}"
 
                                                     if parseResult |> verbose then
                                                         logToAnsiConsole Colors.Verbose (serialize error)
@@ -638,7 +638,7 @@ module Diff =
 
                                             selected
                                         | Error error ->
-                                            reportError error $"Error getting latest reference: {Markup.Escape(error.Error)}."
+                                            reportError error $"Error getting latest reference: {error.Error}."
                                             None
 
                                     t6.Value <- 100.0
@@ -669,8 +669,7 @@ module Diff =
                                         match getDiffResult with
                                         | Ok returnValue -> fetchedDiff.Value <- Some returnValue
                                         | Error error ->
-                                            let s = StringExtensions.EscapeMarkup($"{error.Error}")
-                                            reportError error $"Error submitting diff: {s}"
+                                            reportError error $"Error submitting diff: {error.Error}"
 
                                             if parseResult |> verbose then
                                                 logToAnsiConsole Colors.Verbose (serialize error)
@@ -1065,6 +1064,21 @@ module Diff =
                     return 1
             }
 
+    /// Prints the BLAKE3 failure in the requested format and returns the command's exit code.
+    let internal renderBlake3Error (parseResult: ParseResult) (error: GraceError) =
+        if parseResult |> json then
+            Error error |> renderOutput parseResult
+        elif quietComparison parseResult then
+            reportComparisonError parseResult error.Error
+            1
+        else
+            logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {error.Error}"
+
+            if parseResult |> verbose then
+                logToAnsiConsole Colors.Verbose (serialize error)
+
+            1
+
     /// Compare both explicit BLAKE3 hashes even when the caller suppresses output.
     type Blake3Handler() =
         inherit AsynchronousCommandLineAction()
@@ -1107,19 +1121,7 @@ module Diff =
                                     printDiffResults returnValue.ReturnValue
 
                                 return 0
-                        | Error error ->
-                            if parseResult |> json then
-                                return Error error |> renderOutput parseResult
-                            elif quietComparison parseResult then
-                                reportComparisonError parseResult error.Error
-                                return 1
-                            else
-                                logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {Markup.Escape(error.Error)}"
-
-                                if parseResult |> verbose then
-                                    logToAnsiConsole Colors.Verbose (serialize error)
-
-                                return 1
+                        | Error error -> return renderBlake3Error parseResult error
                     else
                         return 0
                 | Error error -> return (Error error) |> renderOutput parseResult

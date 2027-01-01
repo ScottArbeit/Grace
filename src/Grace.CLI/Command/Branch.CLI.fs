@@ -6838,6 +6838,9 @@ module Branch =
 
         0
 
+    /// Logs a Branch status failure. The logger escapes the text, so it is passed as typed.
+    let internal logStatusError error = logToAnsiConsole Colors.Error $"{error}"
+
     /// Routes the status handler command from parsed options through validation, the SDK call, and result rendering.
     let private statusHandlerImpl (parseResult: ParseResult) =
         task {
@@ -6894,7 +6897,7 @@ module Branch =
                 return renderBranchStatus parseResult branchDto parentBranchDto mostRecentReferences parentBranchReferencesState
             | Error error, _
             | _, Error error ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                logStatusError error
                 return -1
         }
 
@@ -6928,7 +6931,7 @@ module Branch =
             with
             | :? OperationCanceledException -> return 1
             | ex ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{ExceptionResponse.Create ex}"))
+                logStatusError (ExceptionResponse.Create ex)
                 return -1
         }
 

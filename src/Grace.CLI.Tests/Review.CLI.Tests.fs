@@ -5,8 +5,6 @@ open Grace.CLI
 open Grace.CLI.Command
 open Grace.SDK
 open Grace.Shared
-open Grace.Types.Policy
-open Grace.Types.PromotionSet
 open Grace.Types.Common
 open NUnit.Framework
 open Spectre.Console
@@ -22,17 +20,6 @@ module ReviewCommandTests =
     let private ownerId = Guid.NewGuid()
     let private organizationId = Guid.NewGuid()
     let private repositoryId = Guid.NewGuid()
-
-    let private graceIds =
-        { GraceIds.Default with
-            OwnerId = ownerId
-            OwnerIdString = ownerId.ToString()
-            OrganizationId = organizationId
-            OrganizationIdString = organizationId.ToString()
-            RepositoryId = repositoryId
-            RepositoryIdString = repositoryId.ToString()
-            CorrelationId = "corr-review"
-        }
 
     /// Runs the supplied action with ids applied.
     let private withIds (args: string array) =
@@ -66,20 +53,6 @@ module ReviewCommandTests =
             Console.SetOut(originalOut)
             Console.SetError(originalError)
 
-    /// Parses checkpoint for test assertions.
-    let private parseCheckpoint (promotionSetId: Guid) (extraArgs: string array) =
-        let baseArgs =
-            [|
-                "review"
-                "checkpoint"
-                "--promotion-set"
-                promotionSetId.ToString()
-                "--reference-id"
-                Guid.NewGuid().ToString()
-            |]
-
-        GraceCommand.fullRootCommand.Value.Parse(withIdsAndSilent (Array.append baseArgs extraArgs))
-
     /// Verifies that review open rejects invalid promotion set id.
     [<Test>]
     let ``review open rejects invalid promotion set id`` () =
@@ -101,8 +74,6 @@ module ReviewCommandTests =
                         Guid.NewGuid().ToString()
                         "--reference-id"
                         "not-a-guid"
-                        "--policy-snapshot-id"
-                        "snapshot"
                     |]
             )
 
@@ -114,7 +85,7 @@ module ReviewCommandTests =
     let private checkpointAccepted: GraceResult<string> = Ok(GraceReturnValue.Create "Review command succeeded." "corr-review")
     let private checkpointRejected: GraceResult<string> = Error(GraceError.Create "Checkpoint rejected." "corr-review")
 
-    /// Runs the checkpoint handler and shared renderer with explicit IDs, an explicit policy and an in-memory reply.
+    /// Runs the checkpoint handler and shared renderer with explicit IDs and an in-memory reply.
     let private runCheckpoint (outputArguments: string array) (reply: GraceResult<string>) =
         let arguments =
             [|
@@ -124,8 +95,6 @@ module ReviewCommandTests =
                 checkpointPromotionSetId.ToString("N")
                 "--reference-id"
                 checkpointReferenceId.ToString("N")
-                "--policy-snapshot-id"
-                "snapshot-explicit"
             |]
 
         let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds (Array.append outputArguments arguments))
@@ -160,7 +129,6 @@ module ReviewCommandTests =
             requests[0].ReviewedUpToReferenceId
             |> should equal (checkpointReferenceId.ToString())
 
-            requests[0].PolicySnapshotId |> should equal "snapshot-explicit"
 
             exitCode, output.ToString()
         finally
@@ -242,7 +210,7 @@ module ReviewCommandTests =
             /// Records the request without contacting Grace Server.
             let send parameters =
                 requests.Add parameters
-                Task.FromResult(Ok(GraceReturnValue.Create "Recorded" graceIds.CorrelationId))
+                Task.FromResult(Ok(GraceReturnValue.Create "Recorded" "corr-review"))
 
             use output = new StringWriter()
             let stdout = Console.Out
@@ -332,72 +300,6 @@ module ReviewCommandTests =
             |> Seq.exists (fun error -> error.Message.Contains("Unrecognized command or argument 'delta'", StringComparison.OrdinalIgnoreCase))
 
         Assert.That(hasDeltaError, Is.True)
-
-    /// Verifies that review checkpoint uses explicit policy snapshot when provided.
-    [<Test>]
-    let ``review checkpoint uses explicit policy snapshot when provided`` () =
-        let promotionSetId = Guid.NewGuid()
-
-        let parseResult = parseCheckpoint promotionSetId [| "--policy-snapshot-id"; "snapshot-explicit" |]
-
-        let promotionSet = { PromotionSetDto.Default with PromotionSetId = promotionSetId; TargetBranchId = Guid.NewGuid() }
-
-        /// Tracks get Promotion Set Called changes so this scenario can assert the resulting side effect explicitly.
-        let mutable getPromotionSetCalled = false
-        /// Tracks policy Called changes so this scenario can assert the resulting side effect explicitly.
-        let mutable policyCalled = false
-
-        /// Gets promotion set needed by the test scenario.
-        let getPromotionSet (_: Parameters.PromotionSet.GetPromotionSetParameters) =
-            getPromotionSetCalled <- true
-            Task.FromResult(Ok(GraceReturnValue.Create promotionSet graceIds.CorrelationId))
-
-        /// Gets policy needed by the test scenario.
-        let getPolicy (_: Parameters.Policy.GetPolicyParameters) =
-            policyCalled <- true
-
-            Task.FromResult(
-                Ok(GraceReturnValue.Create (Some { PolicySnapshot.Default with PolicySnapshotId = PolicySnapshotId "snapshot-policy" }) graceIds.CorrelationId)
-            )
-
-        let result =
-            ReviewCommand.resolvePolicySnapshotIdWith getPromotionSet getPolicy parseResult graceIds promotionSetId
-            |> Async.AwaitTask
-            |> Async.RunSynchronously
-
-        match result with
-        | Ok snapshotId -> snapshotId |> should equal "snapshot-explicit"
-        | Error error -> Assert.Fail error.Error
-
-        Assert.That(getPromotionSetCalled, Is.False)
-        Assert.That(policyCalled, Is.False)
-
-    /// Verifies that review checkpoint falls back to policy snapshot when promotion set snapshot is missing.
-    [<Test>]
-    let ``review checkpoint falls back to policy snapshot when promotion set snapshot is missing`` () =
-        let promotionSetId = Guid.NewGuid()
-        let targetBranchId = Guid.NewGuid()
-        let parseResult = parseCheckpoint promotionSetId [||]
-
-        let promotionSet = { PromotionSetDto.Default with PromotionSetId = promotionSetId; TargetBranchId = targetBranchId }
-
-        /// Gets promotion set needed by the test scenario.
-        let getPromotionSet (_: Parameters.PromotionSet.GetPromotionSetParameters) =
-            Task.FromResult(Ok(GraceReturnValue.Create promotionSet graceIds.CorrelationId))
-
-        let policySnapshot = { PolicySnapshot.Default with PolicySnapshotId = PolicySnapshotId "snapshot-policy"; TargetBranchId = targetBranchId }
-
-        /// Gets policy needed by the test scenario.
-        let getPolicy (_: Parameters.Policy.GetPolicyParameters) = Task.FromResult(Ok(GraceReturnValue.Create (Some policySnapshot) graceIds.CorrelationId))
-
-        let result =
-            ReviewCommand.resolvePolicySnapshotIdWith getPromotionSet getPolicy parseResult graceIds promotionSetId
-            |> Async.AwaitTask
-            |> Async.RunSynchronously
-
-        match result with
-        | Ok snapshotId -> snapshotId |> should equal "snapshot-policy"
-        | Error error -> Assert.Fail error.Error
 
     /// Verifies that candidate get rejects invalid candidate id.
     [<Test>]

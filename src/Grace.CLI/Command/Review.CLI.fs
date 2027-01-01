@@ -7,7 +7,6 @@ open Grace.SDK
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
-open Grace.Types.Policy
 open Grace.Types.Review
 open Grace.Types.Common
 open Spectre.Console
@@ -38,14 +37,6 @@ module ReviewCommand =
                 OptionName.ReferenceId,
                 Required = true,
                 Description = "The reference ID <Guid> to mark reviewed.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
-        let policySnapshotId =
-            new Option<string>(
-                "--policy-snapshot-id",
-                Required = false,
-                Description = "Policy snapshot ID for this checkpoint.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -154,64 +145,6 @@ module ReviewCommand =
             Error(GraceError.Create (ReviewError.getErrorMessage error) (getCorrelationId parseResult))
         else
             Ok parsed
-
-    /// Runs the resolve policy snapshot id flow with an injected service function so tests can exercise the command without the real SDK call.
-    let internal resolvePolicySnapshotIdWith
-        (getPromotionSet: Parameters.PromotionSet.GetPromotionSetParameters -> Task<GraceResult<Grace.Types.PromotionSet.PromotionSetDto>>)
-        (getPolicy: Parameters.Policy.GetPolicyParameters -> Task<GraceResult<PolicySnapshot option>>)
-        (parseResult: ParseResult)
-        (graceIds: GraceIds)
-        (promotionSetId: Guid)
-        =
-        task {
-            let rawPolicySnapshotId =
-                parseResult.GetValue(Options.policySnapshotId)
-                |> Option.ofObj
-                |> Option.defaultValue String.Empty
-
-            if not (String.IsNullOrWhiteSpace rawPolicySnapshotId) then
-                return Ok rawPolicySnapshotId
-            else
-                let promotionSetParameters =
-                    Parameters.PromotionSet.GetPromotionSetParameters(
-                        PromotionSetId = promotionSetId.ToString(),
-                        OwnerId = graceIds.OwnerIdString,
-                        OwnerName = graceIds.OwnerName,
-                        OrganizationId = graceIds.OrganizationIdString,
-                        OrganizationName = graceIds.OrganizationName,
-                        RepositoryId = graceIds.RepositoryIdString,
-                        RepositoryName = graceIds.RepositoryName,
-                        CorrelationId = graceIds.CorrelationId
-                    )
-
-                match! getPromotionSet promotionSetParameters with
-                | Error error -> return Error error
-                | Ok promotionSetReturnValue ->
-                    let promotionSet = promotionSetReturnValue.ReturnValue
-
-                    let policyParameters =
-                        Parameters.Policy.GetPolicyParameters(
-                            TargetBranchId = promotionSet.TargetBranchId.ToString(),
-                            OwnerId = graceIds.OwnerIdString,
-                            OwnerName = graceIds.OwnerName,
-                            OrganizationId = graceIds.OrganizationIdString,
-                            OrganizationName = graceIds.OrganizationName,
-                            RepositoryId = graceIds.RepositoryIdString,
-                            RepositoryName = graceIds.RepositoryName,
-                            CorrelationId = graceIds.CorrelationId
-                        )
-
-                    match! getPolicy policyParameters with
-                    | Error error -> return Error error
-                    | Ok policyReturnValue ->
-                        match policyReturnValue.ReturnValue with
-                        | Some snapshot when not (String.IsNullOrWhiteSpace snapshot.PolicySnapshotId) -> return Ok snapshot.PolicySnapshotId
-                        | _ -> return Error(GraceError.Create (ReviewError.getErrorMessage ReviewError.InvalidPolicySnapshotId) (getCorrelationId parseResult))
-        }
-
-    /// Resolves policy snapshot id from command options, configuration, or local state.
-    let private resolvePolicySnapshotId (parseResult: ParseResult) (graceIds: GraceIds) (promotionSetId: Guid) =
-        resolvePolicySnapshotIdWith PromotionSet.Get Policy.GetCurrent parseResult graceIds promotionSetId
 
     /// Models the explicit access-assignment scope selected by mutually exclusive CLI options.
     type private ReportExportFormat =
@@ -441,31 +374,25 @@ module ReviewCommand =
                     match tryParseGuid referenceIdRaw ReviewError.InvalidReferenceId parseResult with
                     | Error error -> return Error error
                     | Ok referenceId ->
-                        let! policySnapshotIdResult = resolvePolicySnapshotId parseResult graceIds promotionSetId
+                        let parameters =
+                            Parameters.Review.ReviewCheckpointParameters(
+                                PromotionSetId = promotionSetId.ToString(),
+                                ReviewedUpToReferenceId = referenceId.ToString(),
+                                OwnerId = graceIds.OwnerIdString,
+                                OwnerName = graceIds.OwnerName,
+                                OrganizationId = graceIds.OrganizationIdString,
+                                OrganizationName = graceIds.OrganizationName,
+                                RepositoryId = graceIds.RepositoryIdString,
+                                RepositoryName = graceIds.RepositoryName,
+                                CorrelationId = graceIds.CorrelationId
+                            )
 
-                        match policySnapshotIdResult with
-                        | Error error -> return Error error
-                        | Ok policySnapshotId ->
-                            let parameters =
-                                Parameters.Review.ReviewCheckpointParameters(
-                                    PromotionSetId = promotionSetId.ToString(),
-                                    ReviewedUpToReferenceId = referenceId.ToString(),
-                                    PolicySnapshotId = policySnapshotId,
-                                    OwnerId = graceIds.OwnerIdString,
-                                    OwnerName = graceIds.OwnerName,
-                                    OrganizationId = graceIds.OrganizationIdString,
-                                    OrganizationName = graceIds.OrganizationName,
-                                    RepositoryId = graceIds.RepositoryIdString,
-                                    RepositoryName = graceIds.RepositoryName,
-                                    CorrelationId = graceIds.CorrelationId
-                                )
+                        let! result = send parameters
 
-                            let! result = send parameters
+                        if showText && Result.isOk result then
+                            AnsiConsole.MarkupLine($"[green]Recorded checkpoint for PromotionSet {promotionSetId} through Reference {referenceId}.[/]")
 
-                            if showText && Result.isOk result then
-                                AnsiConsole.MarkupLine($"[green]Recorded checkpoint for PromotionSet {promotionSetId} through Reference {referenceId}.[/]")
-
-                            return result
+                        return result
             with ex ->
                 return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
@@ -715,7 +642,6 @@ module ReviewCommand =
             new Command("checkpoint", Description = "Record a review checkpoint for a promotion set.")
             |> addOption Options.promotionSetId
             |> addOption Options.referenceId
-            |> addOption Options.policySnapshotId
             |> addCommonOptions
 
         checkpointCommand.Action <- new Checkpoint()
