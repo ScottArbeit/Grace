@@ -413,6 +413,9 @@ type ReferenceActorHashValidationTests() =
     [<TestCase("ordinary", 1, 7, 7, false, 0)>]
     [<TestCase("hidden", 1, 7, 7, false, 0)>]
     [<TestCase("wrong root", 1, 7, 7, false, 2)>]
+    [<TestCase("wrong actor", 1, 7, 7, false, 2)>]
+    [<TestCase("wrong scope", 1, 7, 7, false, 2)>]
+    [<TestCase("wrong hash", 1, 7, 7, false, 2)>]
     [<TestCase("missing", 1, 7, 7, false, 2)>]
     [<TestCase("unconfirmed", 1, 7, 7, false, 2)>]
     [<TestCase("expired", 1, 0, 0, false, 2)>]
@@ -479,10 +482,19 @@ type ReferenceActorHashValidationTests() =
                 match scenario with
                 | "unconfirmed" -> Task.FromException<ReminderDto>(InvalidOperationException "read failed")
                 | "missing" -> Task.FromResult ReminderDto.Default
+                | "wrong actor" -> Task.FromResult { reminder with ActorId = $"referenceactor/{Guid.NewGuid():N}" }
+                | "wrong scope" -> Task.FromResult { reminder with OwnerId = Guid.NewGuid() }
+                | "wrong hash"
                 | "wrong root" ->
                     match reminder.State with
                     | ReminderState.ReferencePhysicalDeletion state ->
-                        Task.FromResult { reminder with State = ReminderState.ReferencePhysicalDeletion { state with DirectoryVersionId = Guid.NewGuid() } }
+                        let wrong =
+                            if scenario = "wrong hash" then
+                                { state with Blake3Hash = Blake3Hash "different" }
+                            else
+                                { state with DirectoryVersionId = Guid.NewGuid() }
+
+                        Task.FromResult { reminder with State = ReminderState.ReferencePhysicalDeletion wrong }
                     | _ -> failwith "Expected Reference expiry"
                 | _ -> Task.FromResult reminder
 
