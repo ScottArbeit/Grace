@@ -29,6 +29,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.IO.Compression
+open System.Net.Http
 open System.Text
 open System.Text.Json.Serialization
 open System.Threading
@@ -123,7 +124,7 @@ type FileTexts = Map<string, string>
 
 /// One Repository whose real PromotionSet and DirectoryVersion grains run over JSON documents and in-memory blobs. The
 /// Repository, References and receiving Branch are stand-ins, because recomputing only reads them.
-type RecomputeRepository(blobServer: InMemoryBlobServer) =
+type RecomputeRepository(blobServer: InMemoryBlobServer, ?conflictModel: IConflictResolutionModelProvider) =
     let mutable active = Unchecked.defaultof<IPromotionSetActor>
     let promotionSetId, branchId = Guid.NewGuid(), Guid.NewGuid()
 
@@ -518,7 +519,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 let previousServices = Grace.Actors.Context.hostServiceProvider
                 let containerKey = $"Con:{repository.StorageAccountName}-{repository.RepositoryId}"
 
-                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(model).BuildServiceProvider()
+                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(defaultArg conflictModel model).BuildServiceProvider()
 
                 try
                     Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -870,6 +871,91 @@ type PromotionSetRecomputeBudgetTests() =
 /// Computes PromotionSets whose steps start from many different Promotions, through real PromotionSet and
 /// DirectoryVersion grains.
 type PromotionSetRecomputeTreesTests() =
+
+    /// Recompute must pass all three versions intact and block before the provider reads a key or sends a request.
+    [<TestCase("base")>]
+    [<TestCase("ours")>]
+    [<TestCase("theirs")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.OversizedConflictBlocksBeforeModelRequest(version: string) =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let mutable sends = 0
+            let mutable lookups = 0
+
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(_, _) =
+                        sends <- sends + 1
+                        Task.FromResult(new HttpResponseMessage(Net.HttpStatusCode.BadRequest))
+                }
+
+            use client = new HttpClient(handler)
+
+            /// Never consult the environment, even if the length check regresses.
+            let syntheticKey () =
+                lookups <- lookups + 1
+                "synthetic"
+
+            // Only the internal constructor accepts an isolated transport and key callback.
+            let constructor =
+                typeof<OpenRouterConflictResolutionModelProvider>
+                    .GetConstructor(
+                        Reflection.BindingFlags.Instance
+                        ||| Reflection.BindingFlags.NonPublic
+                        ||| Reflection.BindingFlags.Public,
+                        null,
+                        [| typeof<OpenRouterSettings>; typeof<HttpClient>; typeof<unit -> string> |],
+                        null
+                    )
+
+            let settings = { ApiBase = "https://example.invalid"; ApiKeyEnvVar = ""; Model = "fake"; RequestHeaders = Option.None }
+            let provider = constructor.Invoke([| box settings; box client; box syntheticKey |]) :?> IConflictResolutionModelProvider
+            let requests = ResizeArray<ConflictResolutionModelRequest>()
+
+            let recordingModel =
+                { new IConflictResolutionModelProvider with
+                    member _.ProviderName = provider.ProviderName
+
+                    member _.SuggestResolution request =
+                        requests.Add request
+                        provider.SuggestResolution request
+                }
+
+            let repository = RecomputeRepository(blobs, recordingModel)
+            repository.AllowConflicts true
+            let path = "notes.txt"
+
+            /// Make exactly one conflicting version exceed the limit by one character.
+            let text side = if side = version then String('x', 12000) + "!" else side
+
+            /// Save each version independently so the actor reads all three through the normal file path.
+            let promote basedOn side = repository.Promote(repository.SaveTree(Map.ofList [ path, text side ], true), basedOn)
+
+            let original = promote Option.None "base"
+            repository.Main <- promote (Some original) "ours"
+            let incoming = promote (Some original) "theirs"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! result = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "oversized" "alice")
+                        let! blocked = actor.Get "after"
+                        let request = Seq.exactlyOne requests
+                        Assert.That(request.FilePath, Is.EqualTo path)
+                        Assert.That(request.BaseContent, Is.EqualTo(Some(text "base")))
+                        Assert.That(request.OursContent, Is.EqualTo(Some(text "ours")))
+                        Assert.That(request.TheirsContent, Is.EqualTo(Some(text "theirs")))
+                        Assert.That(sends, Is.Zero)
+                        Assert.That(lookups, Is.Zero)
+                        Assert.That(Result.isError result, Is.True)
+                        Assert.That(blocked.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                        Assert.That(blocked.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+                    }
+                    :> Task)
+        }
 
     /// A manual override must complete the blocked step and preserve every byte beyond the model's input limit.
     [<Test>]
