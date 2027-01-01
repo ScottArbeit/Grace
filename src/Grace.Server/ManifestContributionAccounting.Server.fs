@@ -176,6 +176,8 @@ module ManifestContributionAccounting =
         {
             GetReference: RepositoryId -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
             GetDirectoryVersion: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<DirectoryVersionDto>
+            /// None means the parent no longer accepts writes. Invoke the callback only after every write succeeds.
+            BeginGroup: RepositoryId -> DirectoryVersionId -> ExactRelationshipKey array -> CorrelationId -> Task<(unit -> Task) option>
             /// Reads whether a DirectoryVersion still exists in the Repository without DeletedAt, without copying its contents.
             AcceptsOutgoingEdges: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<bool>
             ExactRelationships: IExactRelationshipStore
@@ -219,7 +221,39 @@ module ManifestContributionAccounting =
     /// Represents one bounded iterative step while converging a retained DirectoryVersion DAG.
     type private DirectoryTraversalStep =
         | VisitDirectory of directoryVersionId: DirectoryVersionId
+        | AccountGroup of DirectoryVersionId * FileManifest array * DirectoryVersionId array
+        | FinishGroup of (unit -> Task)
         | ConvergeParentChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId
+
+    /// Use the same order as physical deletion, including the group that straddles files and children.
+    let private groupKeys repositoryId parentId (manifests: FileManifest array) children =
+        [|
+            for manifest in manifests do
+                yield
+                    ExactRelationship.DirectoryVersionManifest
+                        {
+                            RepositoryId = repositoryId
+                            DirectoryVersionId = parentId
+                            StoragePoolId = manifest.StoragePoolId
+                            ManifestAddress = manifest.ManifestAddress
+                        }
+            for childId in children do
+                yield ExactRelationship.ParentChild { RepositoryId = repositoryId; ParentDirectoryVersionId = parentId; ChildDirectoryVersionId = childId }
+        |]
+        |> Array.map (fun relationship ->
+            match ExactRelationshipKey.create relationship with
+            | Ok key -> key
+            | Error error -> invalidOp error)
+
+    /// Only an acknowledged registration permits a write. A failed completion must leave its outcome to storage.
+    let beginAccountingGroup (actor: IDirectoryVersionActor) repositoryId keys correlationId =
+        task {
+            let! id = actor.BeginAccountingGroup repositoryId keys correlationId
+
+            return
+                id
+                |> Option.map (fun groupId -> fun () -> actor.CompleteAccountingGroup groupId)
+        }
 
     /// Confirms a Reference actor read is the same Reference with the same root named by this delivery.
     let private isSameReference repositoryId referenceId rootDirectoryVersionId (currentReference: ReferenceDto) =
@@ -417,9 +451,25 @@ module ManifestContributionAccounting =
                                 let! candidateState = dependencies.GetDirectoryVersion currentReference.RepositoryId directoryVersionId correlationId
 
                                 if isCurrentDirectoryVersion currentReference.RepositoryId directoryVersionId candidateState then
-                                    // A DirectoryVersion's contents never change under its id, so one read lists its
-                                    // manifests. Only its DeletedAt can change, and that is read again before each write.
-                                    let manifestCandidates = directManifests correlationId candidateState
+                                    let manifests = directManifests correlationId candidateState
+                                    let children = candidateState.DirectoryVersion.Directories |> Seq.distinct |> Seq.toArray
+                                    let total = manifests.Length + children.Length
+
+                                    for index in (total + 99) / 100 - 1 .. -1 .. 0 do
+                                        let first = index * 100
+                                        let last = min total (first + 100)
+                                        let files = manifests[min first manifests.Length .. min last manifests.Length - 1]
+                                        let links = children[max 0 (first - manifests.Length) .. last - manifests.Length - 1]
+                                        pending.Push(AccountGroup(directoryVersionId, files, links))
+                            | FinishGroup finish -> do! finish ()
+                            | AccountGroup(directoryVersionId, manifestCandidates, childCandidates) ->
+                                let keys = groupKeys currentReference.RepositoryId directoryVersionId manifestCandidates childCandidates
+
+                                match! dependencies.BeginGroup currentReference.RepositoryId directoryVersionId keys correlationId with
+                                | None -> ()
+                                | Some finish ->
+                                    // Child links follow their subtrees. A failed or cancelled write must never run this callback.
+                                    pending.Push(FinishGroup finish)
                                     let mutable manifestIndex = 0
 
                                     while manifestIndex < manifestCandidates.Length do
@@ -448,11 +498,6 @@ module ManifestContributionAccounting =
                                             do! dependencies.EnsureDirectoryVersionManifest relationship manifest referenceEvent.Metadata cancellationToken
 
                                         manifestIndex <- manifestIndex + 1
-
-                                    let childCandidates =
-                                        candidateState.DirectoryVersion.Directories
-                                        |> Seq.distinct
-                                        |> Seq.toArray
 
                                     // Unchanged children are linked a few at a time. New ones are then visited one at a time,
                                     // in order, because a link may only follow everything below the child it points to.
@@ -624,6 +669,9 @@ module ManifestContributionAccounting =
                     fun repositoryId directoryVersionId correlationId ->
                         let actor = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
                         actor.Get correlationId
+                BeginGroup =
+                    fun repositoryId directoryVersionId keys correlationId ->
+                        beginAccountingGroup (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId) repositoryId keys correlationId
                 AcceptsOutgoingEdges =
                     fun repositoryId directoryVersionId correlationId ->
                         let actor = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId

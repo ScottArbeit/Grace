@@ -411,6 +411,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
         {
             GetReference = fun _ _ correlationId -> (reference ()).Get correlationId
             GetDirectoryVersion = fun _ _ correlationId -> (directoryVersion ()).Get correlationId
+            BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
             AcceptsOutgoingEdges = fun repositoryId _ correlationId -> (directoryVersion ()).AcceptsOutgoingEdges repositoryId correlationId
             ExactRelationships = store
             EnsureAutomaticPhysicalDeletionReminder =

@@ -1712,6 +1712,7 @@ type StorageUsageAspireTests() =
                 {
                     GetReference = fun _ referenceId _ -> getReference referenceId
                     GetDirectoryVersion = fun _ directoryVersionId _ -> getDirectoryVersion directoryVersionId
+                    BeginGroup = fun _ _ _ _ -> Task.FromResult(Some(fun () -> Task.CompletedTask))
                     AcceptsOutgoingEdges =
                         fun repositoryId directoryVersionId _ ->
                             task {

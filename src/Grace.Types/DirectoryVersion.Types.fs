@@ -36,6 +36,8 @@ module DirectoryVersion =
         | LogicalDeleted of DeleteReason: DeleteReason
         | PhysicalDeleted
         | Undeleted
+        /// Stored only while this parent has outstanding writes. Never published as a notification.
+        | AccountingGroup of groupId: Guid * keys: ManifestContributionAccounting.ExactRelationshipKey array
 
     /// Record that holds the event type and metadata for a DirectoryVersion event.
     type DirectoryVersionEvent =
@@ -83,6 +85,7 @@ module DirectoryVersion =
                 { currentDirectoryVersionDto with DeletedAt = Some directoryVersionEvent.Metadata.Timestamp; DeleteReason = deleteReason }
             | PhysicalDeleted -> currentDirectoryVersionDto // Do nothing because it's about to be deleted anyway.
             | Undeleted -> { currentDirectoryVersionDto with DeletedAt = None; DeleteReason = String.Empty }
+            | AccountingGroup _ -> currentDirectoryVersionDto
 
     /// Reads and writes the typed answer a save or Reference create gets when it names DirectoryVersions the server no
     /// longer has. A DirectoryVersion is missing when its actor holds no state, or when it is condemned (DeletedAt is

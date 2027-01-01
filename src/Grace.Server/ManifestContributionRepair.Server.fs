@@ -1035,7 +1035,27 @@ module ManifestContributionRepair =
                                         | Error error -> return invalidOp error.Error
                                     }
                             GetDirectoryVersion = fun directoryVersionId -> (directoryVersionActor directoryVersionId).Get correlationId
-                            GetOrAdd = fun relationship token -> store.EnsurePresentAsync(relationship, token)
+                            GetOrAdd =
+                                fun relationship token ->
+                                    task {
+                                        match relationship with
+                                        | ExactRelationship.ParentChild link ->
+                                            let key =
+                                                match ExactRelationshipKey.create relationship with
+                                                | Ok key -> key
+                                                | Error error -> invalidOp error
+
+                                            token.ThrowIfCancellationRequested()
+                                            let parent = directoryVersionActor link.ParentDirectoryVersionId
+
+                                            match! ManifestContributionAccounting.beginAccountingGroup parent repositoryId [| key |] correlationId with
+                                            | None -> return invalidOp "The parent no longer accepts outgoing relationships."
+                                            | Some finish ->
+                                                let! outcome = store.EnsurePresentAsync(relationship, token)
+                                                do! finish ()
+                                                return outcome
+                                        | _ -> return invalidOp "Only a missing parent-child relationship can be written by repair."
+                                    }
                         }
 
                     do! repairMissingRelationshipWith missingDependencies currentReport action cancellationToken
