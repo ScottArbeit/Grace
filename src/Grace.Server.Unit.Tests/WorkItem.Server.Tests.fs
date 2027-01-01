@@ -1526,7 +1526,14 @@ type private ScriptedArtifactBlob(submit: byte array -> unit, read: unit -> byte
     override _.DownloadContentAsync() =
         Task.FromResult(Azure.Response.FromValue(Azure.Storage.Blobs.Models.BlobsModelFactory.BlobDownloadResult(content = BinaryData(read ())), null))
 
-/// Checks what AddSummary accepts as a stored payload when the Artifact's recorded Size exists before its upload succeeds.
+/// The request can omit the link, name an absent PromotionSet or name the contributor's own PromotionSet.
+[<RequireQualifiedAccess>]
+type private SummaryPromotionSet =
+    | Omitted
+    | Missing
+    | Visible
+
+/// Checks AddSummary's stored payload and optional PromotionSet link across fresh activations.
 [<NonParallelizable>]
 type WorkItemSummaryPayloadActorTests() =
 
@@ -1539,7 +1546,13 @@ type WorkItemSummaryPayloadActorTests() =
         )
 
     /// Run AddSummary against fresh activations backed by this test's documents and Blob.
-    let runSummary (promotionSetId: Guid option) =
+    let runSummary scenario =
+        let promotionSetId =
+            match scenario with
+            | SummaryPromotionSet.Omitted -> None
+            | SummaryPromotionSet.Missing
+            | SummaryPromotionSet.Visible -> Some(Guid.NewGuid())
+
         let ownerId, organizationId, repositoryId, workItemId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
         let correlationId = "summary-payload"
         let content = "é😀"
@@ -1562,8 +1575,11 @@ type WorkItemSummaryPayloadActorTests() =
         let mutable stored: byte array option = None
         let mutable rejectPut = promotionSetId.IsNone
         let mutable rejectRead = false
+        let mutable submissions = 0
+        let mutable promotionSetReads = 0
 
         let submit (bytes: byte array) =
+            submissions <- submissions + 1
             Assert.That(bytes, Is.EqualTo submitted)
 
             if rejectPut then
@@ -1631,7 +1647,16 @@ type WorkItemSummaryPayloadActorTests() =
                     box (
                         ActorTestHarness.dispatchProxy<IPromotionSetActor>(fun methodInfo _ ->
                             match methodInfo.Name with
-                            | "Get" -> box (Task.FromResult dto)
+                            | "Get" ->
+                                promotionSetReads <- promotionSetReads + 1
+
+                                let result =
+                                    if scenario = SummaryPromotionSet.Missing then
+                                        Grace.Types.PromotionSet.PromotionSetDto.Default
+                                    else
+                                        dto
+
+                                box (Task.FromResult result)
                             | name -> failwith $"Unexpected PromotionSet call {name}.")
                     )
                 elif kind = typeof<IRepositoryActor> && key = box repositoryId then
@@ -1686,6 +1711,17 @@ type WorkItemSummaryPayloadActorTests() =
 
                 try
                     match promotionSetId with
+                    | Some _ when scenario = SummaryPromotionSet.Missing ->
+                        let saved = artifacts.Document, workItems.Document
+                        let writes = artifacts.Writes, workItems.Writes
+                        let! refused = addSummary ()
+                        Assert.That(promotionSetReads, Is.Positive)
+                        Assert.That(refused.Status, Is.EqualTo 400, refused.Body)
+                        Assert.That(Grace.Server.Unit.Tests.EntityNotFoundAnswers.messageOf refused.Body, Is.EqualTo "PromotionSet does not exist.")
+                        Assert.That((artifacts.Document, workItems.Document), Is.EqualTo saved)
+                        Assert.That((artifacts.Writes, workItems.Writes), Is.EqualTo writes)
+                        Assert.That(submissions, Is.Zero)
+                        Assert.That(stored.IsNone, Is.True)
                     | Some id ->
                         let! first = addSummary ()
                         Assert.That(first.Status, Is.EqualTo 200, first.Body)
@@ -1787,11 +1823,15 @@ type WorkItemSummaryPayloadActorTests() =
     /// bytes at any length, or a failed download must leave both saved documents alone. Only a download of the submitted bytes
     /// completes the retry, which adds exactly one link.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.RecordedSizeAloneNeverLinksASummaryWhoseStoredBytesAreMissingDifferentOrUnreadable() = runSummary None
+    member _.RecordedSizeAloneNeverLinksASummaryWhoseStoredBytesAreMissingDifferentOrUnreadable() = runSummary SummaryPromotionSet.Omitted
 
     /// Replaying a contributor's summary must keep the original Artifact and both links, including the PromotionSet audience.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.VisiblePromotionSetSummaryReplayPreservesOneLinkAndItsVisibility() = runSummary (Some(Guid.NewGuid()))
+    member _.VisiblePromotionSetSummaryReplayPreservesOneLinkAndItsVisibility() = runSummary SummaryPromotionSet.Visible
+
+    /// A missing PromotionSet stops AddSummary before the first Artifact, Blob upload or WorkItem link.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.MissingPromotionSetStopsSummaryBeforeAnyWrite() = runSummary SummaryPromotionSet.Missing
 
 /// Checks what a direct LinkArtifact request saves about the stored Blob. The Artifact's recorded Size is only what the caller
 /// declared, and the upload URI lets the caller overwrite the Blob, so neither can stand in for a read.
