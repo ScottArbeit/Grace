@@ -3037,8 +3037,20 @@ module internal WorkingDirectoryUpdate =
                                                     | LocalApplication.Verified localRoot ->
                                                         verifiedRoot <- true
 
+                                                        // Watch reuses the accepted snapshot itself for a same-root event.
+                                                        // Changed files and marker recovery still require a full status commit.
+                                                        let unchangedRevision =
+                                                            if
+                                                                obj.ReferenceEquals(acceptedStatus, targetStatus)
+                                                                && not (LocalApplication.VerifiedLocalRoot.bytesChanged localRoot)
+                                                            then
+                                                                Some acceptedRevision
+                                                            else
+                                                                None
+
                                                         let! _ =
-                                                            LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit
+                                                            LocalStateDb.commitWorkingDirectoryUpdateWithStatusRevision
+                                                                unchangedRevision
                                                                 current.GraceStatusFile
                                                                 (LocalApplication.VerifiedLocalRoot.targetStatus localRoot)
                                                                 (LocalApplication.VerifiedLocalRoot.objectMetadata localRoot)

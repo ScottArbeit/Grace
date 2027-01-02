@@ -43,7 +43,7 @@ module BranchAudience =
         | true, (:? Task<'T> as started) -> started
         | _ ->
             let started = start ()
-            context.Items[ key ] <- box started
+            context.Items[key] <- box started
             started
 
     /// Projects a Branch's durable visibility facts into the shared visibility resource shape.
@@ -65,9 +65,7 @@ module BranchAudience =
     let getRepositoryCallerAudience (context: HttpContext) (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) =
         once context $"Grace.Server.BranchAudience.Caller:{repositoryId}" (fun () ->
             task {
-                let callerUserId =
-                    PrincipalMapper.tryGetUserId context.User
-                    |> Option.map UserId
+                let callerUserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId
 
                 let resource = Resource.Repository(ownerId, organizationId, repositoryId)
                 let principals = PrincipalMapper.getPrincipals context.User
@@ -77,8 +75,8 @@ module BranchAudience =
                 let! hasRepositoryAdministration =
                     task {
                         match! evaluator.CheckAsync(principals, claims, Operation.RepositoryAdmin, resource) with
-                        | Decided (Allowed _) -> return true
-                        | Decided (Denied _) -> return false
+                        | Decided(Allowed _) -> return true
+                        | Decided(Denied _) -> return false
                         | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context Operation.RepositoryAdmin resource ex
                     }
 
@@ -122,8 +120,8 @@ module BranchAudience =
                         return
                             assignments
                             |> List.exists (fun assignment -> principals |> List.contains assignment.Principal)
-                with
-                | ex -> return AuthorizationMiddleware.failVisibilityCheck context Operation.BranchRead resource ex
+                with ex ->
+                    return AuthorizationMiddleware.failVisibilityCheck context Operation.BranchRead resource ex
             })
 
     /// Runs, for this request, every permission check that could decide a Reference on the Branch. A read that loads only the
@@ -148,12 +146,7 @@ module BranchAudience =
         (isComplete: 'T -> bool)
         =
         task {
-            let identifiedCaller =
-                { VisibilityCallerAudience.Anonymous with
-                    UserId =
-                        PrincipalMapper.tryGetUserId context.User
-                        |> Option.map UserId
-                }
+            let identifiedCaller = { VisibilityCallerAudience.Anonymous with UserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId }
 
             let byIdentity = decide identifiedCaller VisibilityResourceAudience.None
 
@@ -179,6 +172,22 @@ module BranchAudience =
     let canObserveBranch (context: HttpContext) (branchDto: BranchDto) =
         let resource = branchResource branchDto
         decideWithBranchAudience context branchDto (fun caller audience -> VisibilityAuthorization.canObserveBranch caller (fun _ -> audience) resource) id
+
+    /// Checks whether the caller has BranchRead on the Branch, once per request. A route's own permission check covers only
+    /// the Branch the request names, so a handler that returns data from another Branch asks here first.
+    let hasBranchRead (context: HttpContext) (branchDto: BranchDto) =
+        once context $"Grace.Server.BranchAudience.BranchRead:{branchDto.RepositoryId}:{branchDto.BranchId}" (fun () ->
+            task {
+                let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
+                let principals = PrincipalMapper.getPrincipals context.User
+                let claims = PrincipalMapper.getEffectiveClaims context.User
+                let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                match! evaluator.CheckAsync(principals, claims, Operation.BranchRead, resource) with
+                | Decided(Allowed _) -> return true
+                | Decided(Denied _) -> return false
+                | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context Operation.BranchRead resource ex
+            })
 
     /// Returns the live References of one Branch that the caller can observe through it: none when the Branch is hidden,
     /// otherwise each Reference the Branch-reference rule allows.
@@ -227,9 +236,7 @@ module BranchAudience =
 
         let caller =
             { VisibilityCallerAudience.Anonymous with
-                UserId =
-                    PrincipalMapper.tryGetUserId principal
-                    |> Option.map UserId
+                UserId = PrincipalMapper.tryGetUserId principal |> Option.map UserId
                 HasRepositoryAdministration = hasRepositoryAdministration
             }
 
@@ -246,13 +253,7 @@ module BranchAudience =
     /// Checks whether the caller can observe one Reference through its Branch.
     let canObserveReferenceInBranch (context: HttpContext) (branchDto: BranchDto) (referenceDto: ReferenceDto) =
         task {
-            let! observable =
-                observableLiveReferencesInBranch
-                    context
-                    branchDto
-                    [
-                        { referenceDto with DeletedAt = None }
-                    ]
+            let! observable = observableLiveReferencesInBranch context branchDto [ { referenceDto with DeletedAt = None } ]
 
             return observable.Length = 1
         }
