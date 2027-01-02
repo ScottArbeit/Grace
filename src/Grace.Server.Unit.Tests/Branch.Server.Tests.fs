@@ -4010,7 +4010,7 @@ type BranchProjectionRebuildTests() =
     /// A branch whose 250 Promotions are all ordinary, the newest recorded as current. Get after reactivation reads it
     /// from the publication record, opens no Promotion query and reads no PromotionSet.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.RebuildOnAnOrdinaryBranchReadsOnePromotionPage() =
+    member _.RebuildOnAnOrdinaryBranchReadsItsPromotionFromTheRecord() =
         task {
             let promotions = [| for second in 1L .. 250L -> promotion second [] |]
 
