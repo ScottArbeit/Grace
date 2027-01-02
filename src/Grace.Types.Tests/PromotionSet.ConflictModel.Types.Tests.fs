@@ -148,10 +148,19 @@ type PromotionSetConflictModelTypesTests() =
     [<TestCase("plain")>]
     [<TestCase("context")>]
     [<TestCase("output")>]
+    [<TestCase("prompt-count")>]
+    [<TestCase("combined-count")>]
+    [<TestCase("messages-count")>]
+    [<TestCase("token-count")>]
+    [<TestCase("metadata-input")>]
+    [<TestCase("metadata-output")>]
+    [<TestCase("rate")>]
+    [<TestCase("nested")>]
     member _.ProviderDecidesInputLength(scenario: string) =
         task {
             let version name = String('x', 16000) + name + "\r\n  "
             let request = { sampleRequest with BaseContent = Some(version "base"); OursContent = Some(version "ours"); TheirsContent = Some(version "theirs") }
+            let mutable compressionDisabled = false
             let mutable prompt = ""
             let refusal = """{"error":{"message":"Maximum context length exceeded for private.txt"}}"""
 
@@ -163,6 +172,15 @@ type PromotionSetConflictModelTypesTests() =
                             use json = JsonDocument.Parse(payload)
                             prompt <- (json.RootElement.GetProperty("messages")[1]).GetProperty("content").GetString()
 
+                            compressionDisabled <-
+                                json.RootElement.EnumerateObject()
+                                |> Seq.exists (fun field ->
+                                    field.Name = "plugins"
+                                    && (field.Value.EnumerateArray()
+                                        |> Seq.exists (fun plugin ->
+                                            plugin.GetProperty("id").GetString() = "context-compression"
+                                            && not (plugin.GetProperty("enabled").GetBoolean()))))
+
                             let status, body =
                                 match scenario with
                                 | "accepted" ->
@@ -173,6 +191,30 @@ type PromotionSetConflictModelTypesTests() =
                                 | "context" ->
                                     Net.HttpStatusCode.BadRequest,
                                     """{"error":{"message":"This model's maximum context length is 4096 tokens. You requested 4900 tokens in the messages."}}"""
+                                | "prompt-count"
+                                | "combined-count" ->
+                                    let count = if scenario = "prompt-count" then 150000 else 9000
+
+                                    let message =
+                                        $"This endpoint's maximum context length is 131072 tokens. However, you requested about 150000 tokens ({count} of text input)."
+
+                                    Net.HttpStatusCode.BadRequest, JsonSerializer.Serialize({| error = {| message = message |} |})
+                                | "messages-count" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"This model's maximum context length is 4096 tokens. However, your messages resulted in 4900 tokens."}}"""
+                                | "token-count" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."}}"""
+                                | "rate" -> Net.HttpStatusCode.TooManyRequests, """{"error":{"message":"Prompt exceeds the token limit per minute"}}"""
+                                | "metadata-input" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"Invalid request","param":"input","metadata":{"error_type":"context_length_exceeded"}}}"""
+                                | "metadata-output" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"Maximum context length exceeded","param":"max_tokens","metadata":{"error_type":"context_length_exceeded"}}}"""
+                                | "nested" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    JsonSerializer.Serialize({| error = {| message = "Upstream error"; metadata = {| raw = refusal |} |} |})
                                 | "output" -> Net.HttpStatusCode.BadRequest, """{"error":{"message":"Output exceeds the maximum context length."}}"""
                                 | "embedded" -> Net.HttpStatusCode.OK, refusal
                                 | "exception" -> raise (HttpRequestException("Input is too long for private.txt"))
@@ -192,9 +234,12 @@ type PromotionSetConflictModelTypesTests() =
                 Assert.That(prompt.Contains(version name), Is.True, name)
 
             match scenario, result with
-            | "accepted", Ok proposal -> Assert.That(proposal.ProposedContent, Is.EqualTo(Some(version "merged")))
-            | ("error" | "embedded" | "exception" | "plain" | "context"), Error message -> Assert.That(message, Is.EqualTo("Model input is too long."))
-            | ("unrelated" | "malformed" | "output"), Error message ->
+            | "accepted", Ok proposal ->
+                Assert.That(compressionDisabled, Is.True)
+                Assert.That(proposal.ProposedContent, Is.EqualTo(Some(version "merged")))
+            | ("error" | "embedded" | "exception" | "plain" | "context" | "prompt-count" | "messages-count" | "token-count" | "metadata-input" | "nested"),
+              Error message -> Assert.That(message, Is.EqualTo("Model input is too long."))
+            | ("unrelated" | "malformed" | "output" | "combined-count" | "metadata-output" | "rate"), Error message ->
                 Assert.That(message, Is.Not.EqualTo("Model input is too long."))
                 Assert.That(message, Does.Not.Contain("private.txt"))
             | _ -> Assert.Fail("Unexpected provider outcome.")

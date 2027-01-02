@@ -657,33 +657,89 @@ module PromotionSetConflictModel =
         else
             Option.None
 
-    /// Recognize explicit input refusals only. A status code, an output limit or a mention of tokens alone is ambiguous.
-    let isModelInputTooLong (message: string) =
-        not (String.IsNullOrWhiteSpace message)
-        && ([
-                @"\b(?:input|prompt)(?: text| length)? (?:is )?too long\b"
-                @"\b(?:input|prompt|messages)(?: length)? exceed(?:s|ed)? (?:the )?(?:model's )?(?:maximum |max )?(?:context length|context window|input length|token limit|length limit)\b"
-                @"\bcontext (?:length|window) (?:has been |is )?exceeded\b"
-                @"\bmaximum context length is [\d,]+ tokens\b.*\brequested [\d,]+ tokens in (?:the )?(?:messages|prompt|input)\b"
+    /// Use linear matching even for long provider messages.
+    let private inputPatternOptions =
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        ||| System.Text.RegularExpressions.RegexOptions.CultureInvariant
+        ||| System.Text.RegularExpressions.RegexOptions.NonBacktracking
+
+    /// Compare the input count alone. A combined request can exceed the context solely because of its output budget.
+    let private inputExceedsContext (message: string) =
+        let readCount (pattern: string) =
+            let matched = System.Text.RegularExpressions.Regex.Match(message, pattern, inputPatternOptions)
+            Int64.TryParse(matched.Groups[1].Value.Replace(",", ""))
+
+        match readCount @"\bmaximum context length is ([\d,]+) tokens\b" with
+        | true, limit ->
+            [
+                @"\bmessages resulted in ([\d,]+) tokens\b"
+                @"\b([\d,]+) (?:of text input|of input|tokens in (?:the )?(?:messages|prompt|input))\b"
             ]
             |> List.exists (fun pattern ->
-                System.Text.RegularExpressions.Regex.IsMatch(
-                    message,
-                    pattern,
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase
-                    ||| System.Text.RegularExpressions.RegexOptions.CultureInvariant
-                    ||| System.Text.RegularExpressions.RegexOptions.NonBacktracking
-                )))
-
-    /// Read only an explicit error message, never model-generated content or an echoed request.
-    let private inputRefused (root: JsonElement) =
-        match tryGetProperty "error" root with
-        | Some error when error.ValueKind = JsonValueKind.Object ->
-            match tryGetProperty "message" error with
-            | Some message when message.ValueKind = JsonValueKind.String -> isModelInputTooLong (message.GetString())
-            | _ -> false
-        | Some error when error.ValueKind = JsonValueKind.String -> isModelInputTooLong (error.GetString())
+                let parsed, input = readCount pattern
+                parsed && input > limit)
         | _ -> false
+
+    /// Recognize explicit input refusals only. Status, rate limits and output limits are not evidence of oversized input.
+    let isModelInputTooLong (message: string) =
+        not (String.IsNullOrWhiteSpace message)
+        && not (message.Contains("per minute", StringComparison.OrdinalIgnoreCase))
+        && (inputExceedsContext message
+            || ([
+                    @"\b(?:input|prompt)(?: text| length)? (?:is )?too long\b"
+                    @"\b(?:input|prompt|messages)(?: length)? exceed(?:s|ed)? (?:the )?(?:model's )?(?:maximum |max )?(?:context length|context window|input length|token limit|length limit)\b"
+                    @"\bcontext (?:length|window) (?:has been |is )?exceeded\b"
+                    @"\binput token count \([\d,]+\) exceeds the maximum number of tokens allowed\b"
+                ]
+                |> List.exists (fun pattern -> System.Text.RegularExpressions.Regex.IsMatch(message, pattern, inputPatternOptions))))
+
+    /// Inspect only error fields. Never interpret choice content, request text or an output-budget rejection as a prompt error.
+    let private inputRefused (root: JsonElement) =
+        let field name (element: JsonElement) =
+            if element.ValueKind = JsonValueKind.Object then
+                tryGetProperty name element
+            else
+                Option.None
+
+        let text name element =
+            match field name element with
+            | Some value when value.ValueKind = JsonValueKind.String -> value.GetString()
+            | _ -> ""
+
+        let rec check allowNested element =
+            match field "error" element with
+            | Some error when error.ValueKind = JsonValueKind.Object ->
+                let metadata = field "metadata" error |> Option.defaultValue Unchecked.defaultof<JsonElement>
+                let kind = text "error_type" metadata
+
+                match text "param" error with
+                | "input"
+                | "messages" when kind = "context_length_exceeded" || kind = "string_too_long" -> true
+                | ""
+                | "input"
+                | "messages" ->
+                    if kind = "rate_limit_exceeded" then
+                        false
+                    elif isModelInputTooLong (text "message" error) then
+                        true
+                    elif allowNested then
+                        let raw = text "raw" metadata
+
+                        if String.IsNullOrWhiteSpace raw then
+                            false
+                        else
+                            try
+                                use nested = JsonDocument.Parse raw
+                                check false nested.RootElement
+                            with :? JsonException ->
+                                false
+                    else
+                        false
+                | _ -> false
+            | Some error when error.ValueKind = JsonValueKind.String -> isModelInputTooLong (error.GetString())
+            | _ -> false
+
+        check true root
 
     /// Attempts to parse model response.
     let tryParseModelResponse (content: string) =
@@ -786,6 +842,8 @@ module PromotionSetConflictModel =
                                 {|
                                     model = settings.Model
                                     temperature = 0.0
+                                    // OpenRouter can otherwise drop the middle of a file on small-context endpoints.
+                                    plugins = [| {| id = "context-compression"; enabled = false |} |]
                                     messages =
                                         [|
                                             {|
@@ -816,7 +874,10 @@ module PromotionSetConflictModel =
                                 use responseDocument = JsonDocument.Parse(responseBody)
                                 let rootElement = responseDocument.RootElement
 
-                                if inputRefused rootElement then
+                                if
+                                    responseMessage.StatusCode <> System.Net.HttpStatusCode.TooManyRequests
+                                    && inputRefused rootElement
+                                then
                                     return Error "Model input is too long."
                                 elif not responseMessage.IsSuccessStatusCode then
                                     return Error "Conflict resolution model request failed."
