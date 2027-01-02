@@ -28,6 +28,71 @@ open System.Threading.Tasks
 [<NonParallelizable>]
 type DiffCommandTests() =
 
+    /// Drain the SDK's HTTP/1.1 request before closing the connection, even when the last chunk arrives separately.
+    let readRequest (stream: Stream) =
+        task {
+            // Latin-1 maps each byte to one character, so HTTP byte counts also work for UTF-8 JSON.
+            use reader = new StreamReader(stream, Encoding.Latin1, detectEncodingFromByteOrderMarks = false, leaveOpen = true)
+
+            /// EOF before a complete request must not trigger a successful response.
+            let readLine () =
+                task {
+                    let! line = reader.ReadLineAsync()
+
+                    if isNull line then
+                        raise (EndOfStreamException())
+
+                    return line
+                }
+
+            /// Consume exactly the declared number of bytes, including any already buffered with the headers.
+            let readBytes count =
+                task {
+                    let! read = reader.ReadBlockAsync(Array.zeroCreate<char> count, 0, count)
+
+                    if read <> count then
+                        raise (EndOfStreamException())
+                }
+
+            let mutable chunked = false
+            let mutable length = 0
+            let! firstLine = readLine ()
+            let mutable line = firstLine
+
+            while line <> "" do
+                if line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) then
+                    chunked <- line.Contains("chunked", StringComparison.OrdinalIgnoreCase)
+                elif line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) then
+                    length <- int (line.Substring("Content-Length:".Length))
+
+                let! next = readLine ()
+                line <- next
+
+            if chunked then
+                let mutable more = true
+
+                while more do
+                    let! size = readLine ()
+                    let count = Convert.ToInt32(size, 16)
+                    more <- count <> 0
+
+                    if more then
+                        do! readBytes count
+                        let! ending = readLine ()
+
+                        if ending <> "" then
+                            failwith "Expected a CRLF after the SDK request chunk."
+
+                // The empty line after any trailers completes the zero-length chunk.
+                let mutable trailers = true
+
+                while trailers do
+                    let! trailer = readLine ()
+                    trailers <- trailer <> ""
+            else
+                do! readBytes length
+        }
+
     /// Answers one request with the diff, and returns the exit code and everything the command printed.
     let runDiff (diff: DiffDto) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
@@ -37,22 +102,7 @@ type DiffCommandTests() =
             task {
                 use! client = listener.AcceptTcpClientAsync()
                 use stream = client.GetStream()
-                let received = StringBuilder()
-                let buffer = Array.zeroCreate<byte> 65536
-                let! firstRead = stream.ReadAsync buffer
-                let mutable read = firstRead
-
-                // Read the whole request before answering. The body is JSON, so it ends with a closing brace.
-                while read > 0 do
-                    received.Append(Encoding.UTF8.GetString(buffer, 0, read)) |> ignore
-
-                    let request = received.ToString().TrimEnd('\r', '\n', '0')
-
-                    if request.Contains("\r\n\r\n") && request.EndsWith('}') then
-                        read <- 0
-                    else
-                        let! nextRead = stream.ReadAsync buffer
-                        read <- nextRead
+                do! readRequest stream
 
                 let content = Encoding.UTF8.GetBytes(serialize (GraceReturnValue.Create diff "diff-command-test"))
 
@@ -196,6 +246,50 @@ type DiffCommandTests() =
 
         Assert.That(rows, Is.EqualTo(expected), output)
 
+    /// A BLAKE3 failure prints brackets and percent signs as typed, and keeps each output mode's existing text and exit code.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Json")>]
+    member _.``BLAKE3 errors print brackets and percent signs as typed``(mode: string) =
+        let command = System.CommandLine.Command("blake3")
+        command.Options.Add(Common.Options.output)
+        let parseResult = command.Parse([| "--output"; mode |])
+        let error = GraceError.Create "Cannot read app/[id]/my%20file.tsx [red]draft[/] [[copy]]." "diff-error-test"
+        let savedOut = Console.Out
+        let savedConsole = AnsiConsole.Console
+        use output = new StringWriter()
+
+        try
+            Console.SetOut output
+
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
+            AnsiConsole.Console.Profile.Width <- 512
+            let exitCode = Command.Diff.renderBlake3Error parseResult error
+            let text = output.ToString()
+
+            match mode with
+            | "Json" ->
+                Assert.That(exitCode, Is.EqualTo -1)
+                Assert.That(text.TrimEnd(), Is.EqualTo(serialize error))
+            | "Silent" ->
+                Assert.That(exitCode, Is.EqualTo 1)
+                Assert.That(text, Is.Empty)
+            | "Minimal" ->
+                Assert.That(exitCode, Is.EqualTo 1)
+                Assert.That(text.TrimEnd(), Is.EqualTo error.Error)
+            | _ ->
+                Assert.That(exitCode, Is.EqualTo 1)
+                Assert.That(text, Does.Contain $"Failed to get diff by BLAKE3 hash. {error.Error}")
+                Assert.That(text.Contains error.CorrelationId, Is.EqualTo((mode = "Verbose")))
+        finally
+            AnsiConsole.Console <- savedConsole
+            Console.SetOut savedOut
+
     /// Other people write the files in a diff, so nothing in their text or paths may reach the terminal as a command.
     [<Test>]
     member _.``control characters in a file and its path are printed as visible text``() =
@@ -276,6 +370,22 @@ type DiffFileReadFailureTests() =
         match result with
         | Error message -> Assert.That(message, Does.Contain "Could not read tracked.txt.")
         | Ok built -> Assert.Fail $"Continued with {built}."
+
+    /// A build step that raises its read error must still be reported in the diff's own words.
+    [<Test>]
+    member _.``a build that raises a read error reports that the diff stopped``() =
+        let fileErrors = ConcurrentQueue<string>()
+        use _collect = Grace.CLI.Services.collectFileErrors fileErrors
+
+        let failure =
+            Assert.Throws<InvalidOperationException>(fun () ->
+                (Grace.CLI.Command.Diff.buildDirectoryVersions fileErrors (fun () ->
+                    Task.FromException<string>(System.IO.IOException "Error reading tracked.txt.")))
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+        Assert.That(failure.Message, Is.EqualTo "The working directory could not be compared. Error reading tracked.txt.")
 
     /// Normal and Verbose output gather no errors, so they always continue.
     [<Test>]
@@ -429,9 +539,8 @@ type DiffWithReferenceCommandTests() =
                 Grace.Types.PersonalAccessToken.formatToken "diff" (Guid.NewGuid()) (Array.zeroCreate 32)
             )
 
-            let exitCode, output, _ = run [| "maintenance"; "update-index"; "--output"; "Json" |]
-
-            Assert.That(exitCode, Is.Zero, output)
+            // A test may refuse every upload. Build local status before exercising Diff.
+            MaintenanceCliTests.createIndex ()
             action root requests
         finally
             stop.Cancel()
@@ -587,6 +696,27 @@ type DiffWithReferenceCommandTests() =
 
                 if refusedRoute <> "/diff/getdiff" then
                     Assert.That(routes requests, Does.Not.Contain "/diff/getdiff"))
+
+    /// Normal output prints the server's refusal as typed, with single brackets and percent signs, at each step that can be refused.
+    [<TestCase("promotion", "/branch/get")>]
+    [<TestCase("commit", "/branch/getcommits")>]
+    [<TestCase("commit", "/diff/getdiff")>]
+    member _.``Normal output prints a rejected request as typed``(verb: string, refusedRoute: string) =
+        // The console wraps at spaces, so the expected text has none.
+        let path = "app/[id]/my%20file.tsx"
+
+        withServer
+            (fun route ->
+                if route = refusedRoute then
+                    Some(400, serialize (GraceError.Create $"Cannot read {path}" "server"))
+                else
+                    None)
+            (fun _ requests ->
+                let exitCode, output, error = run [| "diff"; verb; "--output"; "Normal" |]
+                Assert.That(exitCode, Is.EqualTo 1, output + error)
+                Assert.That(routes requests, Does.Contain refusedRoute)
+                Assert.That(output, Does.Contain path)
+                Assert.That(output, Does.Not.Contain "[[id]]"))
 
     /// A Branch without a Reference of the requested type has nothing to compare with.
     [<Test>]

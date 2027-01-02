@@ -31,13 +31,12 @@ open System.Threading.Tasks
 
 /// Groups shared helpers for branch server test helpers.
 module BranchServerTestHelpers =
-    /// Runs one public Grace CLI command while capturing its machine-readable stdout contract.
-    let runGraceCommandWithCapturedStdout args =
+    /// Redirect both console APIs to the caller's writer for one CLI invocation.
+    let internal runGraceCommandWithWriter (writer: StringWriter) args =
         // The CLI creates its progress display once and keeps the console it finds then. Create it before the console is
         // replaced, or every later command in this process would write its progress to this method's closed writer.
         GC.KeepAlive Grace.CLI.Common.progress
 
-        use writer = new StringWriter()
         let originalOut = Console.Out
         let originalConsole = AnsiConsole.Console
 
@@ -51,6 +50,11 @@ module BranchServerTestHelpers =
         finally
             Console.SetOut(originalOut)
             AnsiConsole.Console <- originalConsole
+
+    /// Runs one public Grace CLI command while capturing its standard output.
+    let runGraceCommandWithCapturedStdout args =
+        use writer = new StringWriter()
+        runGraceCommandWithWriter writer args
 
     /// Asserts ok for integration responses.
     let assertOk (response: HttpResponseMessage) =
@@ -366,7 +370,6 @@ module BranchServerTestHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.BranchIds <- branchIds
-            parameters.MaxCount <- 100
             parameters.CorrelationId <- generateCorrelationId ()
 
             let! response = client.PostAsync("/repository/getBranchesByBranchId", createJsonContent parameters)
@@ -399,7 +402,6 @@ module BranchServerTestHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.BranchIds <- branchIds
-            parameters.MaxCount <- branchIds.Length
             parameters.CorrelationId <- generateCorrelationId ()
 
             let! response = Client.PostAsync("/repository/getBranchesByBranchId", createJsonContent parameters)
@@ -1202,6 +1204,44 @@ module BranchServerTestHelpers =
                     PromotionReferenceId = promotionReferenceId
                     PromotedRoot = promotedRoot
                 }
+        }
+
+    /// Add conflict.txt independently on both Branches so NoConflicts blocks this Promotion.
+    let conflictingPromotionAsync (repository: string) (ct: Threading.CancellationToken) =
+        task {
+            let policy =
+                Parameters.Repository.SetConflictResolutionPolicyParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repository,
+                    ConflictResolutionPolicy = nameof ConflictResolutionPolicy.NoConflicts,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! response = Client.PostAsync("/repository/setConflictResolutionPolicy", createJsonContent policy, ct)
+            let! body = response.Content.ReadAsStringAsync ct
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+            let upload path content = uploadTextFileAsync repository path content
+            let! theirs = upload "conflict.txt" $"theirs {repository}\n"
+            let! receivingFile = upload "receiving.txt" $"receiving {repository}\n"
+            let! promotion = createBasedPromotionAsync repository "Peer" [ receivingFile ] [ theirs ]
+            let! mainId = stagingBranchId repository
+            let! main = getBranchAsync repository mainId
+            let! target = createBranchAsync repository main $"PeerTarget{Guid.NewGuid():N}"
+            do! enablePromotionAsync repository target
+            do! enableAssignAsync repository target
+            let! ours = upload "conflict.txt" $"ours {repository}\n"
+            let! targetRoot = saveRootWithFilesAsync repository [ ours ]
+            let! assignedId = createRootReferenceAsync repository "/branch/assign" target targetRoot
+
+            let pointer: PromotionSet.PromotionPointer =
+                {
+                    BranchId = promotion.Receiving.BranchId
+                    ReferenceId = promotion.PromotionReferenceId
+                    DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                }
+
+            return target, pointer, assignedId, targetRoot.DirectoryVersionId
         }
 
     /// Saves branch reference through the branch test routes.
@@ -4337,6 +4377,67 @@ type BranchServer() =
                         Assert.That(invalidBody, Does.Not.Contain("System."))
                     })
         }
+
+    /// Start on the hosted Repository's main Branch, then create siblings from a Branch that cannot accept Promotions.
+    [<Test; NonParallelizable>]
+    member _.BranchCreateChoosesAndReportsTheStoredParent() =
+        BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+            task {
+                let repositoryId = repositoryIds[0]
+                let! main = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+                Assert.That(main.PromotionEnabled, Is.True)
+
+                let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+                let configuration = Current()
+                configuration.OwnerId <- main.OwnerId
+                configuration.OrganizationId <- main.OrganizationId
+                configuration.RepositoryId <- main.RepositoryId
+                configuration.BranchId <- main.BranchId
+                configuration.BranchName <- main.BranchName
+                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+
+                /// Read back the exact new Branch by ID so a successful exit and a message alone cannot pass.
+                let create options label =
+                    task {
+                        let id = Guid.NewGuid()
+                        let name = "Topic" + id.ToString("N").Substring(0, 12)
+
+                        let args =
+                            [|
+                                "branch"
+                                "create"
+                                "-b"
+                                name
+                                "--branch-id"
+                                string id
+                                "--output"
+                                "Normal"
+                            |]
+
+                        let code, output = BranchServerTestHelpers.runGraceCommandWithCapturedStdout (Array.append args options)
+                        Assert.That(code, Is.Zero, output)
+                        Assert.That(output, Does.Contain(label: string), output)
+                        let! created = BranchServerTestHelpers.waitForBranchAsync repositoryId (string id)
+                        Assert.That(created.BranchName, Is.EqualTo name)
+                        Assert.That(created.ParentBranchId, Is.EqualTo main.BranchId)
+                        resetConfiguration ()
+                        return created
+                    }
+
+                let! topic = create [||] main.BranchName
+                Assert.That(topic.PromotionEnabled, Is.False)
+                Assert.That(Current().BranchId, Is.EqualTo topic.BranchId)
+
+                for options, label in
+                    [
+                        [||], main.BranchName
+                        [| "--parent-branch-name"; main.BranchName |], main.BranchName
+                        [| "--parent-branch-id"; string main.BranchId |], string main.BranchId
+                    ] do
+                    let! _ = create (Array.append [| "--do-not-switch" |] options) label
+                    Assert.That(Current().BranchId, Is.EqualTo topic.BranchId)
+            })
 
     /// Init with or without the configured Repository name saves the working file and records status only after publication.
     [<Test; NonParallelizable>]

@@ -180,6 +180,7 @@ Assert-Pattern $containerAppModule 'maxReplicas:\s*1' 'Grace Server must keep ex
 Assert-Pattern $containerAppModule "external:\s*true" 'Grace Server must expose external HTTPS ingress.'
 Assert-Pattern $containerAppModule 'targetPort:\s*5000' 'Grace Server ingress must target its documented HTTP port.'
 Assert-Pattern $containerAppModule 'registries:\s*\[[\s\S]*identity:\s*identityId' 'Grace Server must use its managed identity for registry pulls.'
+Assert-PatternAbsent $containerAppModule "name:\s*'grace__debug_environment'" 'Production must use normal Orleans membership and Azure Table retry timings.'
 Assert-Pattern $containerAppModule "name:\s*'AZURE_CLIENT_ID'" 'Grace Server must select its user-assigned identity at runtime.'
 Assert-Pattern $containerAppModule "name:\s*'grace__auth__oidc__authority',\s*value:\s*oidcAuthority" 'Grace Server must receive its OIDC authority from the deployment.'
 Assert-Pattern $containerAppModule "name:\s*'grace__auth__oidc__audience',\s*value:\s*oidcAudience" 'Grace Server must receive its OIDC audience from the deployment.'
@@ -221,9 +222,16 @@ Assert-PatternAbsent $serviceBusModule '(?i)usage' 'The Service Bus module must 
 Assert-PatternAbsent $containerAppModule 'operational_facts' 'The Grace Server container must not receive usage topic settings.'
 
 $partitionedTopicCount = ([regex]::Matches($serviceBusModule, 'enablePartitioning:\s*true')).Count
-if ($partitionedTopicCount -ne 1) {
-    throw "The Grace event topic must enable partitioning; found $partitionedTopicCount partitioned topic declarations."
+if ($partitionedTopicCount -ne 2) {
+    throw "Grace events and webhook retries each require a partitioned topic. Found $partitionedTopicCount declarations."
 }
+Assert-Pattern $serviceBusModule "resource retrySubscription [^\r\n]+\s+parent: retryTopic\s+name: 'grace-server'" 'The retry subscription must belong to the dedicated retry topic.'
+if (([regex]::Matches($serviceBusModule, 'parent:\s*retryTopic\b')).Count -ne 1) {
+    throw 'A second subscription would receive a copy of each webhook retry.'
+}
+Assert-Pattern $serviceBusModule "resource retryTopic [^\r\n]+\s+parent: serviceBus\s+name: 'gracewebhookretries'" 'Webhook retries need a separate topic.'
+Assert-PatternAbsent $containerAppModule 'grace__azure_service_bus__webhook_retry_(topic|subscription)' 'Production must leave webhook retries opt-in until lifecycle verification.'
+Assert-PatternAbsent $labRunner 'grace__azure_service_bus__webhook_retry_(topic|subscription).*\$outputs' 'The lab must not enable retry delivery from deployment outputs.'
 Assert-PatternAbsent $serviceBusModule 'enablePartitioning:\s*false' 'The Service Bus module must not create an unpartitioned topic.'
 Assert-Pattern $labRunner "DeploymentSuffix\s*=\s*\(Get-Date\s+-Format\s+'yyyyMMdd'\)" 'The lab runner must derive its default deployment suffix at runtime.'
 Assert-PatternAbsent $labRunner "DeploymentSuffix\s*=\s*'\d{8}'" 'The lab runner must not embed a dated deployment suffix.'

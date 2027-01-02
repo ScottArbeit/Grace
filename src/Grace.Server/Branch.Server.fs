@@ -261,33 +261,14 @@ module Branch =
             member _.Log(logLevel, eventId, state, ex, formatter) = (branchLogger ()).Log(logLevel, eventId, state, ex, formatter)
         }
 
-    /// Prefix of the opaque Watch cursor: the creation time of the last Reference a client applied.
-    let private referenceEventCursorPrefix = "reference-v1:"
-
     /// Formats a whole second the way Cosmos stores Reference timestamps, so a string comparison selects that second onward.
     let private referenceQuerySecondPattern = NodaTime.Text.InstantPattern.CreateWithInvariantCulture("uuuu'-'MM'-'dd'T'HH':'mm':'ss")
 
     /// Encodes a Reference's creation time as the opaque Watch cursor that names it.
-    let internal referenceEventCursor (createdAt: NodaTime.Instant) = $"{referenceEventCursorPrefix}{NodaTime.Text.InstantPattern.ExtendedIso.Format createdAt}"
+    let internal referenceEventCursor = Grace.Shared.ReferenceCursor.encode
 
-    /// Interprets a Watch cursor only inside the server replay boundary. Older cursor formats are rejected, not translated.
-    let internal tryParseReferenceEventCursor (eventCursor: string) =
-        if String.IsNullOrWhiteSpace eventCursor then
-            Error Reference.ReferenceReplayCursorFailure.Malformed
-        elif eventCursor.StartsWith(referenceEventCursorPrefix, StringComparison.Ordinal) then
-            let parsed = NodaTime.Text.InstantPattern.ExtendedIso.Parse(eventCursor.Substring(referenceEventCursorPrefix.Length))
-
-            if parsed.Success then
-                Ok parsed.Value
-            else
-                Error Reference.ReferenceReplayCursorFailure.Malformed
-        elif
-            eventCursor.StartsWith("branch-event-", StringComparison.Ordinal)
-            || eventCursor.StartsWith("reference-", StringComparison.Ordinal)
-        then
-            Error Reference.ReferenceReplayCursorFailure.UnsupportedVersion
-        else
-            Error Reference.ReferenceReplayCursorFailure.Malformed
+    /// Decode the same cursor used by the stopped Reference transaction.
+    let internal tryParseReferenceEventCursor = Grace.Shared.ReferenceCursor.parse
 
     /// The inclusive lower bound for the replay query: the cursor's whole second. NodaTime trims trailing zeros from the
     /// stored fraction, so string order inside one second can differ from time order; replay sorts on the parsed time.
@@ -883,49 +864,64 @@ module Branch =
             | _ -> Some basedOnReferenceId
         | None -> None
 
-    /// Finds one path in the trees of many References and reads its content, for the length of one annotate request.
-    ///
-    /// A DirectoryVersion never changes, so a file found through one is reused, and a file's bytes are reused by content.
-    /// After one whole-tree listing, a later tree needs only the DirectoryVersions that differ from those already seen, down
-    /// the path. The walk only ever answers that it found the file. When it doesn't, the tree's listing decides whether the
-    /// file is there, because a tree may hold a file somewhere other than under its RelativePath. Failed reads are never
-    /// remembered.
-    type internal AnnotationPathReader(repositoryDto: RepositoryDto, path: RelativePath, correlationId: CorrelationId, cancellationToken) =
-        /// The most DirectoryVersions read for one tree, its root included, before its listing is read instead.
+    /// Only complete subtrees with at most one match can be combined without relying on listing order.
+    type private AnnotationSubtree = { Header: DirectoryVersion; File: FileVersion option }
+
+    /// Finds one normalized path in one Repository for a single Annotate request.
+    type internal AnnotationPathReader
+        (repositoryDto: RepositoryDto, path: RelativePath, correlationId: CorrelationId, cancellationToken: Threading.CancellationToken) =
         let maxDirectoryVersionReads = 8
-
+        let maxExtraRequests = 16
+        let maxEntries = 4096
         let normalizedPath = normalizeAnnotationPath path
+        let known = Dictionary<DirectoryVersionId, AnnotationSubtree>()
+        let hints = Dictionary<DirectoryVersionId, bool>()
+        let hits = Dictionary<DirectoryVersionId, struct (Sha256Hash * Blake3Hash * FileVersion)>()
 
-        /// The RelativePath of each DirectoryVersion in the last listing read, and of each one read since.
-        let relativePaths = Dictionary<DirectoryVersionId, string>()
+        /// A positive path need not describe the siblings. Never use these entries to establish absence.
+        let saveHit (version: DirectoryVersion) file =
+            if hits.Count >= maxEntries then
+                hits.Clear()
 
-        /// The file at the path, by each DirectoryVersion that holds it or leads to it.
-        let files = Dictionary<DirectoryVersionId, FileVersion>()
+            hits[version.DirectoryVersionId] <- struct (version.Sha256Hash, version.Blake3Hash, file)
+
+        /// A path prefix selects a child to probe. It never establishes absence.
+        let isOnPath (version: DirectoryVersion) = normalizedPath.StartsWith($"{normalizeAnnotationPath version.RelativePath}/", StringComparison.Ordinal)
+
+        /// Keep path hints even when a listing is too large to validate for reuse.
+        let updateHints (reference: Reference.ReferenceDto) (listing: DirectoryVersion.DirectoryVersionDto array) =
+            hints.Clear()
+
+            for dto in listing do
+                let version = dto.DirectoryVersion
+
+                if
+                    version.RepositoryId = repositoryDto.RepositoryId
+                    && (version.DirectoryVersionId = reference.DirectoryId || isOnPath version)
+                then
+                    for id in version.Directories do
+                        if hints.Count < maxEntries then
+                            hints[id] <- false
+
+            for dto in listing do
+                let version = dto.DirectoryVersion
+
+                if hints.ContainsKey version.DirectoryVersionId && isOnPath version then
+                    hints[version.DirectoryVersionId] <- true
+
+        // A hit replenishes the speculative budget. Failed walks can spend at most sixteen reads in a row.
+        let mutable extraReadsLeft = maxExtraRequests
+        let mutable readsDirectoryVersions = true
+
+        /// Whether a FileVersion is the file at the path.
+        let isAtPath (fileVersion: FileVersion) = String.Equals(normalizeAnnotationPath fileVersion.RelativePath, normalizedPath, StringComparison.Ordinal)
 
         /// The bytes of each distinct content. Each array is also held by the history that is being built.
         let contents =
             Dictionary<struct (RelativePath * Sha256Hash * Blake3Hash * int64 * bool * FileContentReferenceType * StoragePoolId * ManifestAddress), byte array>()
 
-        /// How many more DirectoryVersions the current tree may read.
-        let mutable readsLeft = 0
-
-        /// How many more requests than listings alone this annotate request may make before it reads only listings.
-        let maxExtraRequests = 16
-
-        /// The requests saved so far compared with reading every listing, less those spent on trees that needed one anyway.
-        let mutable requestsSaved = 0
-
-        /// False once DirectoryVersion reads have failed or cost too much, so later trees go straight to their listings.
-        let mutable readsDirectoryVersions = true
-
-        /// False after a listing without the file. The next tree probably lacks it too, so it goes straight to its listing.
-        let mutable lastListingHadFile = true
-
-        /// Whether a FileVersion is the file at the path.
-        let isAtPath (fileVersion: FileVersion) = String.Equals(normalizeAnnotationPath fileVersion.RelativePath, normalizedPath, StringComparison.Ordinal)
-
-        /// Whether a DirectoryVersion's normalized RelativePath leads to the path.
-        let isOnPath relativePath = normalizedPath.StartsWith($"{relativePath}/", StringComparison.Ordinal)
+        /// One repository and path per Annotate request, shared by its sequential history reads.
+        let payloads = AnnotationMaterialization.RequestPayloads()
 
         /// Everything that decides how a FileVersion is checked and where its bytes are stored. A FileVersion without a
         /// ContentReference has no key, so its bytes are never reused.
@@ -951,155 +947,377 @@ module Branch =
                             manifestAddress)
                 )
 
-        /// Finds the path in a tree's whole listing, and remembers the listing's DirectoryVersions.
+        /// A physically deleted ID can be created again. Bind each answer to the hashes on the Reference.
+        let matchesRoot (reference: Reference.ReferenceDto) (answer: AnnotationSubtree) =
+            reference.RepositoryId = repositoryDto.RepositoryId
+            && reference.DirectoryId = answer.Header.DirectoryVersionId
+            && reference.Sha256Hash = answer.Header.Sha256Hash
+            && reference.Blake3Hash = answer.Header.Blake3Hash
+
+        /// Check every edge against the parent's saved hashes. Keep only the inputs its parent needs, never its child lists.
+        let combine (version: DirectoryVersion) (children: ResizeArray<AnnotationSubtree>) =
+            cancellationToken.ThrowIfCancellationRequested()
+
+            let files =
+                seq {
+                    yield! version.Files |> Seq.filter isAtPath
+                    yield! children |> Seq.choose (fun child -> child.File)
+                }
+                |> Seq.truncate 2
+                |> Seq.toArray
+
+            if
+                files.Length > 1
+                || version.RepositoryId <> repositoryDto.RepositoryId
+                || version.DirectoryVersionId = DirectoryVersionId.Empty
+            then
+                None
+            else
+                let sha, blake =
+                    Grace.Actors.DirectoryVersion.computeDirectoryVersionHashesFromChildren
+                        version.RelativePath
+                        (children |> Seq.map (fun child -> child.Header))
+                        version.Files
+
+                if sha <> version.Sha256Hash || blake <> version.Blake3Hash then
+                    None
+                else
+                    let header =
+                        DirectoryVersion(
+                            DirectoryVersionId = version.DirectoryVersionId,
+                            RelativePath = version.RelativePath,
+                            Size = version.Size,
+                            Sha256Hash = sha,
+                            Blake3Hash = blake
+                        )
+
+                    Some { Header = header; File = Array.tryHead files }
+
+        /// Publish a walk together only after checking its root. Clearing the cache loses an optimization, never an answer.
+        let remember reference (pending: Dictionary<DirectoryVersionId, AnnotationSubtree>) root =
+            match root with
+            | Some answer when matchesRoot reference answer ->
+                if known.Count + pending.Count > maxEntries then
+                    known.Clear()
+
+                for KeyValue(id, value) in pending do
+                    known[id] <- value
+
+                Some answer
+            | _ -> None
+
+        /// Reject cycles, disconnected entries and duplicate IDs. Deep or oversized listings still answer this lookup.
+        let rememberListing (reference: Reference.ReferenceDto) (listing: DirectoryVersion.DirectoryVersionDto array) =
+            if
+                listing.Length <= 4 * maxEntries
+                && reference.RepositoryId = repositoryDto.RepositoryId
+            then
+                let nodes = Dictionary<DirectoryVersionId, DirectoryVersion>()
+                let visited = HashSet<DirectoryVersionId>()
+                let pending = Dictionary<DirectoryVersionId, AnnotationSubtree>()
+
+                /// Validate in child-first order independently of the order in which the listing was returned.
+                let rec visit depth id =
+                    match nodes.TryGetValue id with
+                    | true, version when depth < 64 && visited.Add id ->
+                        let children = ResizeArray<AnnotationSubtree>()
+                        let mutable valid = true
+
+                        while valid && children.Count < version.Directories.Count do
+                            match visit (depth + 1) version.Directories[children.Count] with
+                            | None -> valid <- false
+                            | Some child -> children.Add child
+
+                        if valid then
+                            let answer = combine version children
+                            // For large listings prioritize the root and its immediate children over leaves.
+                            if
+                                listing.Length <= maxEntries
+                                || (depth <= 1 && pending.Count < maxEntries - 1)
+                                || depth = 0
+                            then
+                                answer |> Option.iter (fun value -> pending[id] <- value)
+
+                            answer
+                        else
+                            None
+                    | _ -> None
+
+                if
+                    listing
+                    |> Array.forall (fun dto -> nodes.TryAdd(dto.DirectoryVersion.DirectoryVersionId, dto.DirectoryVersion))
+                then
+                    let root = visit 0 reference.DirectoryId
+
+                    if visited.Count = listing.Length then
+                        remember reference pending root |> ignore
+
+        /// Keep a deep path independently of the full-tree cache. Only follow unambiguous links to the selected file.
+        let rememberPath (reference: Reference.ReferenceDto) (listing: DirectoryVersion.DirectoryVersionDto array) (file: FileVersion) =
+            let pathNodes = Dictionary<DirectoryVersionId, DirectoryVersion>()
+            let mutable valid = reference.RepositoryId = repositoryDto.RepositoryId
+
+            for dto in listing do
+                let version = dto.DirectoryVersion
+
+                if version.DirectoryVersionId = reference.DirectoryId || isOnPath version then
+                    valid <-
+                        valid
+                        && version.RepositoryId = repositoryDto.RepositoryId
+                        && version.DirectoryVersionId <> DirectoryVersionId.Empty
+                        && pathNodes.Count < maxEntries
+                        && pathNodes.TryAdd(version.DirectoryVersionId, version)
+
+            let chain = ResizeArray<DirectoryVersion>()
+            let mutable id = reference.DirectoryId
+            let mutable found = false
+
+            while valid && not found do
+                match pathNodes.TryGetValue id with
+                | false, _ -> valid <- false
+                | true, version ->
+                    pathNodes.Remove id |> ignore
+                    chain.Add version
+
+                    if version.Files.Exists(fun entry -> obj.ReferenceEquals(entry, file)) then
+                        found <- true
+                    else
+                        match
+                            version.Directories
+                            |> Seq.filter pathNodes.ContainsKey
+                            |> Seq.truncate 2
+                            |> Seq.toList
+                        with
+                        | [ child ] -> id <- child
+                        | _ -> valid <- false
+
+            if
+                found
+                && chain[0].Sha256Hash = reference.Sha256Hash
+                && chain[0].Blake3Hash = reference.Blake3Hash
+            then
+                for version in chain do
+                    saveHit version file
+
+        /// The listing decides match order and reports missing links on a miss, even if speculation failed.
         let findInListing (referenceDto: Reference.ReferenceDto) =
             task {
+                cancellationToken.ThrowIfCancellationRequested()
                 let! listing = getReferenceContents repositoryDto.RepositoryId correlationId referenceDto
+                cancellationToken.ThrowIfCancellationRequested()
                 let file = tryFindFileVersion path listing
 
-                // A missing sibling cannot change a match. Only a complete listing can establish absence.
                 if file.IsNone then
                     match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete referenceDto.DirectoryId listing correlationId with
                     | Ok _ -> ()
                     | Error error -> invalidOp error.Error
 
-                lastListingHadFile <- file.IsSome
-                relativePaths.Clear()
+                // A malformed sibling cannot invalidate a match already selected by the listing.
+                try
+                    updateHints referenceDto listing
+                    rememberListing referenceDto listing
 
-                for directoryVersionDto in listing do
-                    let directoryVersion = directoryVersionDto.DirectoryVersion
-                    relativePaths[directoryVersion.DirectoryVersionId] <- normalizeAnnotationPath directoryVersion.RelativePath
-
-                match file with
-                | None -> ()
-                | Some fileVersion ->
-                    // Remember the DirectoryVersion that holds the file, then its parent, and so on up to the root.
-                    let mutable holder =
+                    match file with
+                    | Some selected when
                         listing
-                        |> Array.tryFind (fun dto -> dto.DirectoryVersion.Files |> Seq.exists isAtPath)
-
-                    while holder.IsSome do
-                        let holderId = holder.Value.DirectoryVersion.DirectoryVersionId
-                        files[holderId] <- fileVersion
-
-                        holder <-
-                            listing
-                            |> Array.tryFind (fun dto -> dto.DirectoryVersion.Directories.Contains holderId)
+                        |> Seq.collect (fun dto -> dto.DirectoryVersion.Files)
+                        |> Seq.filter isAtPath
+                        |> Seq.truncate 2
+                        |> Seq.length
+                            =
+                            1
+                        ->
+                        match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete referenceDto.DirectoryId listing correlationId with
+                        | Ok _ -> rememberPath referenceDto listing selected
+                        | Error _ -> ()
+                    | _ -> ()
+                with _ ->
+                    cancellationToken.ThrowIfCancellationRequested()
+                    readsDirectoryVersions <- false
 
                 return file
             }
 
-        /// Reads one DirectoryVersion's own state, or ValueNone when it has none or this tree has used its reads.
-        let readDirectoryVersion directoryVersionId =
-            task {
-                if readsLeft = 0 then
-                    return ValueNone
-                else
-                    readsLeft <- readsLeft - 1
-                    let actorProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryDto.RepositoryId correlationId
-                    let! directoryVersionDto = actorProxy.Get correlationId
-                    let directoryVersion = directoryVersionDto.DirectoryVersion
+        /// Try the path first so a large unrelated change cannot consume the reads needed to find a file.
+        let probe (reference: Reference.ReferenceDto) =
+            let pending = Dictionary<DirectoryVersionId, AnnotationSubtree>()
+            let visited = HashSet<DirectoryVersionId>()
+            let readLimit = min maxDirectoryVersionReads extraReadsLeft
+            let fetched = Dictionary<DirectoryVersionId, DirectoryVersion>()
+            let mutable attempts = 0
+            let mutable uncertain = false
 
-                    if directoryVersion.DirectoryVersionId = directoryVersionId then
-                        return ValueSome directoryVersion
-                    else
-                        return ValueNone
-            }
+            /// Both searches share the same reads and limit. A bad response stops the probe.
+            let read id =
+                task {
+                    cancellationToken.ThrowIfCancellationRequested()
 
-        /// Looks for the file in one DirectoryVersion, which may already be in hand, and then down the path. None means the
-        /// walk didn't find it, not that the tree lacks it.
-        let rec findBelow directoryVersionId (inHand: DirectoryVersion voption) : Task<FileVersion option> =
-            task {
-                match files.TryGetValue directoryVersionId with
-                | true, file -> return Some file
-                | false, _ ->
-                    let! directoryVersion =
-                        if inHand.IsSome then
-                            Task.FromResult inHand
+                    match fetched.TryGetValue id with
+                    | true, version -> return Some version
+                    | _ when attempts >= readLimit -> return None
+                    | _ when id = DirectoryVersionId.Empty ->
+                        uncertain <- true
+                        return None
+                    | _ ->
+                        attempts <- attempts + 1
+                        let actor = DirectoryVersion.CreateActorProxy id repositoryDto.RepositoryId correlationId
+                        let! dto = actor.Get correlationId
+                        cancellationToken.ThrowIfCancellationRequested()
+                        let version = dto.DirectoryVersion
+
+                        if
+                            version.DirectoryVersionId <> id
+                            || version.RepositoryId <> repositoryDto.RepositoryId
+                            || (id = reference.DirectoryId
+                                && (version.Sha256Hash <> reference.Sha256Hash
+                                    || version.Blake3Hash <> reference.Blake3Hash))
+                        then
+                            uncertain <- true
+                            return None
                         else
-                            readDirectoryVersion directoryVersionId
+                            fetched[id] <- version
 
-                    match directoryVersion with
-                    | ValueNone -> return None
-                    | ValueSome directoryVersion ->
-                        let! found =
-                            match directoryVersion.Files |> Seq.tryFind isAtPath with
-                            | Some file -> Task.FromResult(Some file)
-                            | None -> findInChildren directoryVersion
+                            if hints.Count < maxEntries then
+                                hints[id] <- isOnPath version
 
-                        if found.IsSome then
-                            files[directoryVersionId] <- found.Value
+                            return Some version
+                }
 
-                        return found
-            }
+            /// Hints only select an actor to read. A prefix miss never establishes absence.
+            let rec findOnPath id : Task<FileVersion option> =
+                task {
+                    if not (visited.Add id) then
+                        uncertain <- true
+                        return None
+                    else
+                        match! read id with
+                        | None -> return None
+                        | Some version when id <> reference.DirectoryId && not (isOnPath version) -> return None
+                        | Some version when
+                            (match hits.TryGetValue id with
+                             | true, struct (sha, blake, _) -> sha = version.Sha256Hash && blake = version.Blake3Hash
+                             | _ -> false)
+                            ->
+                            let struct (_, _, file) = hits[id]
+                            return Some file
+                        | Some version ->
+                            match version.Files |> Seq.filter isAtPath |> Seq.truncate 2 |> Seq.toList with
+                            | [ file ] -> return Some file
+                            | [] ->
+                                let mutable next = None
+                                let unseen = ResizeArray<DirectoryVersionId>()
 
-        /// Follows the child on the way to the path, reading the children not seen yet only when no known child is it.
-        and findInChildren (directoryVersion: DirectoryVersion) : Task<FileVersion option> =
+                                for child in version.Directories do
+                                    match hints.TryGetValue child with
+                                    | true, true ->
+                                        if next.IsSome then
+                                            uncertain <- true
+
+                                        next <- Some child
+                                    | false, _ when unseen.Count < maxDirectoryVersionReads -> unseen.Add child
+                                    | _ -> ()
+
+                                if next.IsNone && unseen.Count <= readLimit - attempts then
+                                    for child in unseen do
+                                        if not uncertain then
+                                            match! read child with
+                                            | Some childVersion when isOnPath childVersion ->
+                                                if next.IsSome then
+                                                    uncertain <- true
+
+                                                next <- Some child
+                                            | _ -> ()
+
+                                match next with
+                                | Some child when not uncertain ->
+                                    match known.TryGetValue child with
+                                    | true, subtree when subtree.File.IsNone -> return None
+                                    | _ -> return! findOnPath child
+                                | _ -> return None
+                            | _ ->
+                                uncertain <- true
+                                return None
+                }
+
+            /// Only a complete walk can establish absence. Check every declared child, even off the path.
+            let rec visit id : Task<AnnotationSubtree option> =
+                task {
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    if id = DirectoryVersionId.Empty || not (visited.Add id) then
+                        return None
+                    else
+                        match known.TryGetValue id with
+                        | true, answer -> return Some answer
+                        | _ ->
+                            match! read id with
+                            | None -> return None
+                            | Some version ->
+                                let unseen =
+                                    version.Directories
+                                    |> Seq.filter (fun child -> not (known.ContainsKey child || fetched.ContainsKey child))
+                                    |> Seq.truncate maxDirectoryVersionReads
+                                    |> Seq.length
+
+                                if version.Directories.Count > maxEntries || unseen > readLimit - attempts then
+                                    return None
+                                else
+                                    let children = ResizeArray<AnnotationSubtree>()
+                                    let mutable valid = true
+
+                                    while valid && children.Count < version.Directories.Count do
+                                        match! visit version.Directories[children.Count] with
+                                        | Some child -> children.Add child
+                                        | None -> valid <- false
+
+                                    if not valid then
+                                        return None
+                                    else
+                                        let answer = combine version children
+                                        answer |> Option.iter (fun value -> pending[id] <- value)
+                                        return answer
+                }
+
             task {
-                let knownChild =
-                    directoryVersion.Directories
-                    |> Seq.tryFind (fun childId ->
-                        match relativePaths.TryGetValue childId with
-                        | true, relativePath -> isOnPath relativePath
-                        | false, _ -> false)
+                try
+                    let! file = findOnPath reference.DirectoryId
 
-                match knownChild with
-                | Some childId -> return! findBelow childId ValueNone
-                | None ->
-                    let unseen =
-                        directoryVersion.Directories
-                        |> Seq.filter (relativePaths.ContainsKey >> not)
-                        |> Seq.toArray
+                    match file with
+                    | Some file ->
+                        for id in visited do
+                            saveHit fetched[id] file
 
-                    let mutable next: DirectoryVersion voption = ValueNone
-                    // More unseen children than reads left means the walk may read them all for nothing.
-                    let mutable index = if unseen.Length <= readsLeft then 0 else unseen.Length
-
-                    while next.IsNone && index < unseen.Length do
-                        match! readDirectoryVersion unseen[index] with
-                        | ValueNone -> index <- unseen.Length
-                        | ValueSome child ->
-                            let relativePath = normalizeAnnotationPath child.RelativePath
-                            relativePaths[child.DirectoryVersionId] <- relativePath
-
-                            if isOnPath relativePath then
-                                next <- ValueSome child
-
-                            index <- index + 1
-
-                    match next with
-                    | ValueSome child -> return! findBelow child.DirectoryVersionId next
-                    | ValueNone -> return None
+                        extraReadsLeft <- maxExtraRequests
+                        return Some(Some file)
+                    | None ->
+                        visited.Clear()
+                        let! root = if uncertain then Task.FromResult None else visit reference.DirectoryId
+                        let answer = remember reference pending root
+                        extraReadsLeft <- if answer.IsSome then maxExtraRequests else extraReadsLeft - attempts
+                        readsDirectoryVersions <- extraReadsLeft > 0
+                        return answer |> Option.map (fun subtree -> subtree.File)
+                with _ ->
+                    cancellationToken.ThrowIfCancellationRequested()
+                    readsDirectoryVersions <- false
+                    return None
             }
 
-        /// Finds the file at the path in the tree of the Reference being annotated. This reads the whole listing.
+        /// Read the selected Reference's listing before traversing history.
         member _.FindInAnnotatedReference(referenceDto: Reference.ReferenceDto) = findInListing referenceDto
 
-        /// Finds the file at the path in one Reference's tree.
+        /// Called after checking access to this Reference, even when the same root appeared earlier.
         member _.Find(referenceDto: Reference.ReferenceDto) =
             task {
-                let! found =
-                    task {
-                        try
-                            if readsDirectoryVersions && lastListingHadFile then
-                                readsLeft <- maxDirectoryVersionReads
-                                let! found = findBelow referenceDto.DirectoryId ValueNone
+                cancellationToken.ThrowIfCancellationRequested()
 
-                                // Keep the path walk score independent of the number of Blob requests for a cached listing.
-                                let listingRequests = if found.IsSome then 4 else 1
-
-                                requestsSaved <- requestsSaved + listingRequests - (maxDirectoryVersionReads - readsLeft)
-
-                                readsDirectoryVersions <- requestsSaved > -maxExtraRequests
-                                return found
-                            else
-                                return None
-                        with _ ->
-                            readsDirectoryVersions <- false
-                            return None
-                    }
-
-                if found.IsSome then return found else return! findInListing referenceDto
+                match known.TryGetValue referenceDto.DirectoryId with
+                | true, answer when matchesRoot referenceDto answer -> return answer.File
+                | true, _ -> return! findInListing referenceDto
+                | _ when readsDirectoryVersions && referenceDto.RepositoryId = repositoryDto.RepositoryId ->
+                    match! probe referenceDto with
+                    | Some file -> return file
+                    | None -> return! findInListing referenceDto
+                | _ -> return! findInListing referenceDto
             }
 
         /// Reads the verified text bytes of a file at the path, once for each distinct content.
@@ -1110,7 +1328,7 @@ module Branch =
                 match (if key.IsSome then contents.TryGetValue key.Value else (false, null)) with
                 | true, bytes -> return Ok bytes
                 | false, _ ->
-                    match! AnnotationMaterialization.materializeTargetText repositoryDto path fileVersion correlationId cancellationToken with
+                    match! AnnotationMaterialization.materializeTargetText payloads repositoryDto path fileVersion correlationId cancellationToken with
                     | Ok materialized ->
                         if key.IsSome then
                             contents[key.Value] <- materialized.Bytes
@@ -3151,6 +3369,91 @@ module Branch =
                 return! processCommand context validations command
             }
 
+    /// Verify the stored automatic deletion deadline. Today's SaveDays only sets the protection a new Save would provide.
+    let private protectsSwitchRoot (reference: Reference.ReferenceDto) (repository: RepositoryDto) (reminder: Grace.Types.Reminder.ReminderDto) now =
+        let days = float repository.SaveDays
+
+        repository.RepositoryId = reference.RepositoryId
+        && repository.OrganizationId = reference.OrganizationId
+        && repository.OwnerId = reference.OwnerId
+        && repository.DeletedAt.IsNone
+        && days >= 0.0
+        && days < 65536.0
+        && reminder.ReminderId = Grace.Actors.Reference.automaticPhysicalDeletionReminderId reference.RepositoryId reference.ReferenceId
+        && reminder.ActorName = ActorName.Reference
+        && reminder.ActorId = $"referenceactor/{reference.ReferenceId:N}"
+        && reminder.RepositoryId = reference.RepositoryId
+        && reminder.OrganizationId = reference.OrganizationId
+        && reminder.OwnerId = reference.OwnerId
+        && reminder.ReminderType = ReminderTypes.PhysicalDeletion
+        && reminder.ReminderTime > now
+        && reminder.ReminderTime >= reference.CreatedAt + NodaTime.Duration.FromDays(days)
+        && match reminder.State with
+           | Grace.Types.Reminder.ReminderState.ReferencePhysicalDeletion root ->
+               root.RepositoryId = reference.RepositoryId
+               && root.BranchId = reference.BranchId
+               && root.DirectoryVersionId = reference.DirectoryId
+               && root.Sha256Hash = reference.Sha256Hash
+               && root.Blake3Hash = reference.Blake3Hash
+           | _ -> false
+
+    /// Optional evidence must never turn an ordinary Branch read into a dependency on expiry storage.
+    let internal addSwitchSaveProtection
+        (parameters: GetBranchParameters)
+        (response: GraceReturnValue<BranchDto>)
+        (visible: Reference.ReferenceDto -> Task<bool>)
+        (readRepository: RepositoryId -> Task<RepositoryDto>)
+        (readReminder: ReminderId -> Task<Grace.Types.Reminder.ReminderDto>)
+        =
+        task {
+            let branch = response.ReturnValue
+            let latest = branch.LatestReference
+
+            if
+                parameters.IncludeSwitchSaveProtection
+                && branch.SaveEnabled
+                && branch.DeletedAt.IsNone
+                && not branch.ShouldRecomputeLatestReferences
+                && latest.DeletedAt.IsNone
+                && latest.ReferenceId <> ReferenceId.Empty
+                && latest.DirectoryId <> DirectoryVersionId.Empty
+                && latest.OwnerId = branch.OwnerId
+                && latest.OrganizationId = branch.OrganizationId
+                && latest.RepositoryId = branch.RepositoryId
+                && latest.BranchId = branch.BranchId
+                && not (String.IsNullOrWhiteSpace latest.Sha256Hash)
+                && not (String.IsNullOrWhiteSpace latest.Blake3Hash)
+            then
+                try
+                    let! observable = visible latest
+
+                    if observable then
+                        let! confirmed =
+                            task {
+                                match latest.ReferenceType with
+                                | ReferenceType.Commit -> return true
+                                | ReferenceType.Save
+                                | ReferenceType.Checkpoint when
+                                    latest.CreatedAt <= response.EventTime
+                                    && response.EventTime - latest.CreatedAt < NodaTime.Duration.FromDays(1)
+                                    ->
+                                    let! repository = readRepository branch.RepositoryId
+
+                                    let! reminder =
+                                        readReminder (Grace.Actors.Reference.automaticPhysicalDeletionReminderId branch.RepositoryId latest.ReferenceId)
+
+                                    return protectsSwitchRoot latest repository reminder response.EventTime
+                                | _ -> return false
+                            }
+
+                        if confirmed then
+                            response.enhance ("SwitchSaveProtectedReferenceId", string latest.ReferenceId)
+                            |> ignore
+                with
+                | :? OperationCanceledException as ex when ex.CancellationToken.IsCancellationRequested -> return raise ex
+                | _ -> () // Absent evidence keeps the Save.
+        }
+
     /// Gets details about the provided branch.
     let Get: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -3176,7 +3479,19 @@ module Branch =
                                     .enhance(nameof BranchId, graceIds.BranchId)
                                     .enhance("Path", context.Request.Path.Value)
 
-                            context |> result200Ok graceReturnValue
+                            task {
+                                let correlationId = getCorrelationId context
+
+                                do!
+                                    addSwitchSaveProtection
+                                        parameters
+                                        graceReturnValue
+                                        (BranchAudience.canObserveReferenceInBranch context branchDto)
+                                        (fun id -> (Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy id correlationId).Get correlationId)
+                                        (fun id -> (Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy id correlationId).Get correlationId)
+
+                                return! context |> result200Ok graceReturnValue
+                            }
                         | false ->
                             context
                             |> result400BadRequest (hiddenBranchError context (callerSuppliedBranchId context parameters))
@@ -3852,7 +4167,7 @@ module Branch =
                     /// Implements validations for the server request pipeline.
                     let validations (parameters: GetReferenceParameters) =
                         [|
-                            Guid.isValidAndNotEmptyGuid parameters.ReferenceId BranchError.InvalidReferenceId
+                            RequiredInputs.validateId parameters.ReferenceId BranchError.InvalidReferenceId
                         |]
 
                     /// Implements query for the server request pipeline.

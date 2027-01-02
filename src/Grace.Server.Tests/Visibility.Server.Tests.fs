@@ -201,13 +201,7 @@ module private VisibilityBaseline =
         let children = root.Directories |> Seq.sort |> Seq.toArray
         let entries = root.RelativePath, root.Size, children, files
 
-        {|
-            FileCount = files.Length
-            ChildCount = children.Length
-            EntriesSha256 =
-                JsonSerializer.SerializeToUtf8Bytes(entries)
-                |> sha256Hex
-        |}
+        {| FileCount = files.Length; ChildCount = children.Length; EntriesSha256 = JsonSerializer.SerializeToUtf8Bytes(entries) |> sha256Hex |}
 
     /// Check the directory against the Branch and its independently retrieved Reference, even for a shared root.
     let checkDirectory (branch: Branch.BranchDto) (seat: string) (reference: Reference.ReferenceDto) (root: DirectoryVersion) =
@@ -216,12 +210,7 @@ module private VisibilityBaseline =
         Assert.That((root.RepositoryId = branch.RepositoryId), Is.True, $"{seat} directory repository")
         Assert.That((root.DirectoryVersionId <> Guid.Empty), Is.True, $"{seat} directory ID")
 
-        Assert.That(
-            (root.RelativePath = Constants.RootDirectoryPath
-             || root.RelativePath = "/"),
-            Is.True,
-            $"{seat} root path"
-        )
+        Assert.That((root.RelativePath = Constants.RootDirectoryPath || root.RelativePath = "/"), Is.True, $"{seat} root path")
 
         Assert.That(root.HashesValidated, Is.True, seat)
         Assert.That((root.Sha256Hash = reference.Sha256Hash), Is.True, $"{seat} directory SHA-256")
@@ -254,9 +243,7 @@ module private VisibilityBaseline =
             let! references = readAsync<Reference.ReferenceDto array> "Reference history" history
             Array.iter (checkReferenceScope branch seat) references
 
-            let ids =
-                references
-                |> Array.map (fun item -> item.ReferenceId)
+            let ids = references |> Array.map (fun item -> item.ReferenceId)
 
             let row =
                 references
@@ -336,19 +323,13 @@ module private VisibilityBaseline =
             let! response = client.PostAsync("/repository/getBranches", createJsonContent parameters)
             let! branches = readAsync<Branch.BranchDto array> "/repository/getBranches" response
 
-            let ids =
-                branches
-                |> Array.map (fun branch -> branch.BranchId)
+            let ids = branches |> Array.map (fun branch -> branch.BranchId)
 
             Assert.That(ids, Is.EquivalentTo([| mainId; siblingId |]), seat)
 
-            let main =
-                branches
-                |> Array.find (fun branch -> branch.BranchId = mainId)
+            let main = branches |> Array.find (fun branch -> branch.BranchId = mainId)
 
-            let sibling =
-                branches
-                |> Array.find (fun branch -> branch.BranchId = siblingId)
+            let sibling = branches |> Array.find (fun branch -> branch.BranchId = siblingId)
 
             Assert.That(sibling.Visibility, Is.EqualTo(ResourceVisibility.Public), seat)
             Assert.That(sibling.ParentBranchId, Is.EqualTo(mainId), seat)
@@ -375,13 +356,7 @@ module private VisibilityBaseline =
     let checkDiff (repositoryId: string) (initialId: Guid) (currentId: Guid) expectedAddedPath (diff: Diff.DiffDto) =
         Assert.That(diff.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
 
-        Assert.That(
-            [|
-                diff.DirectoryVersionId1
-                diff.DirectoryVersionId2
-            |],
-            Is.EquivalentTo([| initialId; currentId |])
-        )
+        Assert.That([| diff.DirectoryVersionId1; diff.DirectoryVersionId2 |], Is.EquivalentTo([| initialId; currentId |]))
 
         let addedPath =
             match expectedAddedPath with
@@ -444,19 +419,12 @@ module private VisibilityBaseline =
         let watches =
             seats
             |> Array.map (fun (seat, userId, seatClient) ->
-                let caller =
-                    seatClient.DefaultRequestHeaders.GetValues("x-grace-user-id")
-                    |> Seq.exactlyOne
+                let caller = seatClient.DefaultRequestHeaders.GetValues("x-grace-user-id") |> Seq.exactlyOne
 
                 Assert.That((caller = userId), Is.True, $"{seat} Watch must use its own client.")
                 seat, caller, TaskCompletionSource<Reference.CurrentBranchReferenceNotification>(TaskCreationOptions.RunContinuationsAsynchronously))
 
-        Assert.That(
-            watches
-            |> Array.distinctBy (fun (_, caller, _) -> caller)
-            |> Array.length,
-            Is.EqualTo(3)
-        )
+        Assert.That(watches |> Array.distinctBy (fun (_, caller, _) -> caller) |> Array.length, Is.EqualTo(3))
 
         /// Wait under one deadline even if several connections miss the Save.
         let publishAsync () =
@@ -472,8 +440,8 @@ module private VisibilityBaseline =
                         task {
                             try
                                 return! received.Task.WaitAsync(delivery.Token)
-                            with
-                            | :? OperationCanceledException -> return raise (AssertionException($"{seat} Watch did not receive the public Save."))
+                            with :? OperationCanceledException ->
+                                return raise (AssertionException($"{seat} Watch did not receive the public Save."))
                         }
 
                     Assert.That(observed.RepositoryId, Is.EqualTo(repositoryId), seat)
@@ -516,7 +484,7 @@ module private VisibilityBaseline =
                     use subscription =
                         connection.On<Reference.CurrentBranchReferenceNotification>(
                             "NotifyCurrentBranchReference",
-                            Action<Reference.CurrentBranchReferenceNotification> (fun notification ->
+                            Action<Reference.CurrentBranchReferenceNotification>(fun notification ->
                                 if notification.ReferenceId = save.ReferenceId then
                                     received.TrySetResult(notification) |> ignore)
                         )
@@ -556,8 +524,7 @@ module private VisibilityBaseline =
 
             let! _ =
                 protectAsync "Upload blob" (fun () ->
-                    BlockBlobClient((Array.exactlyOne metadata).BlobUriWithSasToken)
-                        .UploadAsync(stream, Azure.Storage.Blobs.Models.BlobUploadOptions()))
+                    BlockBlobClient((Array.exactlyOne metadata).BlobUriWithSasToken).UploadAsync(stream, Azure.Storage.Blobs.Models.BlobUploadOptions()))
 
             let directories =
                 Parameters.DirectoryVersion.SaveDirectoryVersionsParameters(
@@ -699,12 +666,7 @@ module private VisibilityBaseline =
                 $"{name} Promotion root"
             )
 
-            Assert.That(
-                promotion.Links
-                |> Seq.contains (ReferenceLinkType.BasedOn baseId),
-                Is.True,
-                $"{name} Promotion records its base"
-            )
+            Assert.That(promotion.Links |> Seq.contains (ReferenceLinkType.BasedOn baseId), Is.True, $"{name} Promotion records its base")
 
             return { Receiving = receiving; SourceId = sourceId; Save = save; Root = root; BaseId = baseId; Promotion = promotion }
         }
@@ -723,9 +685,7 @@ module private VisibilityBaseline =
         (expected: byte array)
         =
         task {
-            let caller =
-                client.DefaultRequestHeaders.GetValues("x-grace-user-id")
-                |> Seq.exactlyOne
+            let caller = client.DefaultRequestHeaders.GetValues("x-grace-user-id") |> Seq.exactlyOne
 
             Assert.That((caller = userId), Is.True, $"{seat} download must use its own client.")
             let file = root.Files |> Seq.exactlyOne
@@ -787,9 +747,7 @@ module private VisibilityBaseline =
             $"{seat} Branch ownership"
         )
 
-        let rows =
-            history
-            |> Array.filter (fun item -> item.ReferenceId = referenceId)
+        let rows = history |> Array.filter (fun item -> item.ReferenceId = referenceId)
 
         Assert.That((rows.Length = 1), Is.True, $"{seat} Save in history")
 
@@ -894,31 +852,11 @@ module private VisibilityBaseline =
 
             do! checkReadAsync "Contributor" client
 
-            let caller =
-                reviewer.DefaultRequestHeaders.GetValues("x-grace-user-id")
-                |> Seq.exactlyOne
+            let caller = reviewer.DefaultRequestHeaders.GetValues("x-grace-user-id") |> Seq.exactlyOne
 
             Assert.That((caller = reviewerId && caller <> branch.UserId), Is.True, "Reviewer must use their own client.")
             do! checkReadAsync "Reviewer" reviewer
             return string setId
-        }
-
-    /// Seed main through the fixture client, independently of the three users.
-    let seedPolicyAsync repositoryId (main: Branch.BranchDto) =
-        task {
-            let seed =
-                Grace.Server.Policy.SeedPolicySnapshotParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    TargetBranchId = string main.BranchId,
-                    PolicySnapshotId = $"{Guid.NewGuid():N}{Guid.NewGuid():N}",
-                    CorrelationId = generateCorrelationId ()
-                )
-
-            use! response = Client.PostAsync("/policy/_seedSnapshot", createJsonContent seed)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "Seed policy for main")
-            return seed.PolicySnapshotId
         }
 
     /// Read the fresh set's checkpoints independently of the public projection.
@@ -973,47 +911,6 @@ module private VisibilityBaseline =
         (save: Reference.ReferenceDto)
         =
         task {
-            let current =
-                Parameters.Policy.GetPolicyParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = string main.RepositoryId,
-                    TargetBranchId = string main.BranchId,
-                    CorrelationId = generateCorrelationId ()
-                )
-
-            /// Resolve the effective policy, including any policy already present on main.
-            let currentAsync () =
-                task {
-                    let! response = reviewer.PostAsync("/policy/current", createJsonContent current)
-                    return! readAsync<Policy.PolicySnapshot option> "Current policy" response
-                }
-
-            let! existing = currentAsync ()
-
-            let! policy =
-                task {
-                    match existing with
-                    | Some _ -> return existing
-                    | None ->
-                        let! _ = seedPolicyAsync (string main.RepositoryId) main
-                        return! currentAsync ()
-                }
-
-            let snapshot =
-                policy
-                |> Option.defaultWith (fun () -> raise (AssertionException("Missing policy for main.")))
-
-            Assert.That(
-                (snapshot.OwnerId = main.OwnerId
-                 && snapshot.OrganizationId = main.OrganizationId
-                 && snapshot.RepositoryId = main.RepositoryId
-                 && snapshot.TargetBranchId = main.BranchId
-                 && not (String.IsNullOrWhiteSpace snapshot.PolicySnapshotId)),
-                Is.True,
-                "Expected a policy for main."
-            )
-
             let checkpoint =
                 Parameters.Review.ReviewCheckpointParameters(
                     OwnerId = ownerId,
@@ -1021,7 +918,6 @@ module private VisibilityBaseline =
                     RepositoryId = string main.RepositoryId,
                     PromotionSetId = setId,
                     ReviewedUpToReferenceId = string save.ReferenceId,
-                    PolicySnapshotId = snapshot.PolicySnapshotId,
                     CorrelationId = generateCorrelationId ()
                 )
 
@@ -1034,7 +930,6 @@ module private VisibilityBaseline =
             let stored = rows.Head
             Assert.That((stored.PromotionSetId = Some key), Is.True, "Stored checkpoint PromotionSet")
             Assert.That((stored.ReviewedUpToReferenceId = save.ReferenceId), Is.True, "Stored checkpoint Save")
-            Assert.That((stored.PolicySnapshotId = snapshot.PolicySnapshotId), Is.True, "Stored checkpoint policy")
 
             let candidate =
                 Parameters.Review.CandidateProjectionParameters(
@@ -1092,9 +987,7 @@ module private VisibilityBaseline =
         (publicBytes: byte array)
         =
         task {
-            let caller =
-                client.DefaultRequestHeaders.GetValues("x-grace-user-id")
-                |> Seq.exactlyOne
+            let caller = client.DefaultRequestHeaders.GetValues("x-grace-user-id") |> Seq.exactlyOne
 
             Assert.That((caller = userId), Is.True, "Contributor must use their own client.")
             let payload = Guid.NewGuid().ToByteArray()
@@ -1171,11 +1064,7 @@ module private VisibilityDelivery =
         Assert.That(expected |> Option.forall ((=) actual), Is.True, "Reader delivery refusal changed between snapshots.")
 
     /// Compare text without retaining the original body or correlation ID.
-    let digest (text: string) =
-        text
-        |> Text.Encoding.UTF8.GetBytes
-        |> sha256Hex
-        |> string
+    let digest (text: string) = text |> Text.Encoding.UTF8.GetBytes |> sha256Hex |> string
 
     /// The server stamps the Reference event with the request correlation ID returned in the response header.
     let revealAsync (reviewer: HttpClient) (parameters: Parameters.Branch.RevealReferenceParameters) =
@@ -1183,9 +1072,7 @@ module private VisibilityDelivery =
             use! response = reviewer.PostAsync("/branch/revealReference", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "/branch/revealReference")
 
-            let correlation =
-                response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
-                |> Seq.exactlyOne
+            let correlation = response.Headers.GetValues(Constants.CorrelationIdHeaderKey) |> Seq.exactlyOne
 
             Assert.That(String.IsNullOrWhiteSpace correlation, Is.False, "Missing Reveal correlation ID.")
             return digest correlation
@@ -1193,25 +1080,13 @@ module private VisibilityDelivery =
 
     /// A late private Apply can carry the same terminal Reference but cannot originate from the Reveal request.
     let verifyReveal setId terminal correlation (snapshot: DeliverySnapshot) =
-        Assert.That(
-            snapshot.Watch
-            |> Array.contains (setId, terminal, correlation),
-            Is.True,
-            "Watch did not publish the terminal Reference from Reveal."
-        )
+        Assert.That(snapshot.Watch |> Array.contains (setId, terminal, correlation), Is.True, "Watch did not publish the terminal Reference from Reveal.")
 
     /// Read the two identifiers needed to match Watch to the Apply response.
     let watchIdentity (event: AutomationEventEnvelope) =
         use data = JsonDocument.Parse(event.DataJson)
 
-        data
-            .RootElement
-            .GetProperty("promotionSetId")
-            .GetGuid(),
-        data
-            .RootElement
-            .GetProperty("terminalPromotionReferenceId")
-            .GetGuid()
+        data.RootElement.GetProperty("promotionSetId").GetGuid(), data.RootElement.GetProperty("terminalPromotionReferenceId").GetGuid()
 
     /// Match a receiver POST to the rule's recorded delivery and to the terminal Reference from the apply.
     let verifySignals
@@ -1226,9 +1101,7 @@ module private VisibilityDelivery =
         Assert.That(events.Length, Is.EqualTo expected.Length, "Unexpected reader Watch count.")
 
         for setId, terminal in expected do
-            let matches =
-                ids
-                |> Array.filter (fun (_, s, t) -> s = setId && t = terminal)
+            let matches = ids |> Array.filter (fun (_, s, t) -> s = setId && t = terminal)
 
             Assert.That(matches.Length, Is.EqualTo 1, "Expected one matching receiver delivery.")
             let deliveryId, _, _ = matches[0]
@@ -1243,9 +1116,7 @@ module private VisibilityDelivery =
                 "Receiver and authorized history disagree."
             )
 
-            let watched =
-                events
-                |> Array.filter (fun e -> watchIdentity e = (setId, terminal))
+            let watched = events |> Array.filter (fun e -> watchIdentity e = (setId, terminal))
 
             Assert.That(watched.Length, Is.EqualTo 1, "Expected one matching reader Watch event.")
 
@@ -1256,13 +1127,12 @@ module private VisibilityDelivery =
         Microsoft.Extensions.Logging.LoggingBuilderExtensions.ClearProviders(builder.Logging)
         |> ignore
 
-        builder.WebHost.UseUrls("http://127.0.0.1:0")
-        |> ignore
+        builder.WebHost.UseUrls("http://127.0.0.1:0") |> ignore
 
         let app = builder.Build()
 
         app.Run(
-            RequestDelegate (fun context ->
+            RequestDelegate(fun context ->
                 task {
                     context.Response.StatusCode <- 400
 
@@ -1271,21 +1141,19 @@ module private VisibilityDelivery =
                         let json = body.RootElement
                         let delivery = Guid.Parse(string context.Request.Headers["x-grace-webhook-delivery-id"])
 
-                        if context.Request.Method = "POST"
-                           && json.GetProperty("eventName").GetString() = ExternalWebhookEventRegistry.PromotionSetAppliedName then
+                        if
+                            context.Request.Method = "POST"
+                            && json.GetProperty("eventName").GetString() = ExternalWebhookEventRegistry.PromotionSetAppliedName
+                        then
                             received.Enqueue(
-                                (delivery,
-                                 json.GetProperty("promotionSetId").GetGuid(),
-                                 json
-                                     .GetProperty("terminalPromotionReferenceId")
-                                     .GetGuid())
+                                (delivery, json.GetProperty("promotionSetId").GetGuid(), json.GetProperty("terminalPromotionReferenceId").GetGuid())
                             )
 
                             context.Response.StatusCode <- 204
                         else
                             received.Enqueue((Guid.Empty, Guid.Empty, Guid.Empty))
-                    with
-                    | _ -> received.Enqueue((Guid.Empty, Guid.Empty, Guid.Empty))
+                    with _ ->
+                        received.Enqueue((Guid.Empty, Guid.Empty, Guid.Empty))
                 })
         )
 
@@ -1407,14 +1275,7 @@ module private VisibilityDelivery =
 
             do! VisibilityBaseline.postAsync reviewer "/promotion-set/update-input-promotions" update
 
-            return
-                publicId,
-                payload,
-                [|
-                    Guid.Parse branchId
-                    work.Receiving.BranchId
-                    Guid.Parse work.SourceId
-                |]
+            return publicId, payload, [| Guid.Parse branchId; work.Receiving.BranchId; Guid.Parse work.SourceId |]
         }
 
     /// Keep the same reader Watch and rule alive across the supplied scenario.
@@ -1452,9 +1313,7 @@ module private VisibilityDelivery =
                     CorrelationId = generateCorrelationId ()
                 )
 
-            let caller =
-                reader.DefaultRequestHeaders.GetValues("x-grace-user-id")
-                |> Seq.exactlyOne
+            let caller = reader.DefaultRequestHeaders.GetValues("x-grace-user-id") |> Seq.exactlyOne
 
             Assert.That((caller = readerId && caller <> reviewerId), Is.True, "Watch must run as the reader.")
 
@@ -1472,9 +1331,11 @@ module private VisibilityDelivery =
             use subscription =
                 connection.On<AutomationEventEnvelope>(
                     "NotifyAutomationEvent",
-                    Action<AutomationEventEnvelope> (fun event ->
-                        if event.RepositoryId = main.RepositoryId
-                           && event.EventType = AutomationEventType.PromotionSetApplied then
+                    Action<AutomationEventEnvelope>(fun event ->
+                        if
+                            event.RepositoryId = main.RepositoryId
+                            && event.EventType = AutomationEventType.PromotionSetApplied
+                        then
                             watched.Enqueue(event))
                 )
 
@@ -1505,7 +1366,10 @@ module private VisibilityDelivery =
                     let! text = denied.Content.ReadAsStringAsync()
                     let refusal = denied.StatusCode, text
                     assertRefusal baseline refusal
-                    if baseline.IsNone then baseline <- Some refusal
+
+                    if baseline.IsNone then
+                        baseline <- Some refusal
+
                     let timer = Diagnostics.Stopwatch.StartNew()
                     let mutable history = [||]
                     let mutable doneWaiting = false
@@ -1517,27 +1381,24 @@ module private VisibilityDelivery =
                         let! records = VisibilityBaseline.readAsync<WebhookDelivery array> "Authorized delivery list" response
                         history <- records
 
-                        let successful =
-                            records
-                            |> Array.filter (fun r -> r.Status = WebhookDeliveryStatus.Succeeded)
+                        let successful = records |> Array.filter (fun r -> r.Status = WebhookDeliveryStatus.Succeeded)
 
                         let complete =
                             received.Count >= expected.Length
                             && watched.Count >= expected.Length
                             && successful.Length >= expected.Length
 
-                        if complete && completeSince.IsNone then completeSince <- Some timer.Elapsed
+                        if complete && completeSince.IsNone then
+                            completeSince <- Some timer.Elapsed
 
                         let settled =
                             completeSince
                             |> Option.exists (fun first -> timer.Elapsed - first >= TimeSpan.FromSeconds 3.)
 
-                        doneWaiting <-
-                            expected.Length = 0
-                            || settled
-                            || timer.Elapsed >= TimeSpan.FromSeconds 45.
+                        doneWaiting <- expected.Length = 0 || settled || timer.Elapsed >= TimeSpan.FromSeconds 45.
 
-                        if not doneWaiting then do! Task.Delay 500
+                        if not doneWaiting then
+                            do! Task.Delay 500
 
                     Assert.That(
                         (connection.State = HubConnectionState.Connected
@@ -1551,12 +1412,7 @@ module private VisibilityDelivery =
                     let events = watched.ToArray()
                     verifySignals expected deliveries history events
 
-                    Assert.That(
-                        history
-                        |> Array.forall (fun d -> d.WebhookRuleId = Guid.Parse ruleId),
-                        Is.True,
-                        "Unexpected delivery rule."
-                    )
+                    Assert.That(history |> Array.forall (fun d -> d.WebhookRuleId = Guid.Parse ruleId), Is.True, "Unexpected delivery rule.")
 
                     return
                         {
@@ -1583,8 +1439,8 @@ module private VisibilityDelivery =
                         do! VisibilityBaseline.postAsync reviewer "/webhook/rule/enable" enable
                         do! run snapshotAsync
                         return None
-                    with
-                    | ex -> return Some ex
+                    with ex ->
+                        return Some ex
                 }
 
             // Attempt both operations even if the first fails. Preserve the scenario failure and omit raw diagnostics.
@@ -1592,13 +1448,13 @@ module private VisibilityDelivery =
 
             try
                 do! VisibilityBaseline.postAsync reviewer "/webhook/rule/disable" disable
-            with
-            | _ -> cleanupFailures.Add("disable webhook rule")
+            with _ ->
+                cleanupFailures.Add("disable webhook rule")
 
             try
                 do! app.StopAsync()
-            with
-            | _ -> cleanupFailures.Add("stop receiver")
+            with _ ->
+                cleanupFailures.Add("stop receiver")
 
             if cleanupFailures.Count > 0 then
                 let failed = String.concat ", " cleanupFailures
@@ -1678,9 +1534,7 @@ module private VisibilityApplyCheckpoint =
                     LatestSha256 = string latest.Sha256Hash
                     LatestBlake3 = string latest.Blake3Hash
                     LatestPromotionId = branch.LatestPromotion.ReferenceId
-                    ReferenceIds =
-                        references
-                        |> Array.map (fun item -> item.ReferenceId)
+                    ReferenceIds = references |> Array.map (fun item -> item.ReferenceId)
                     QueueState = queue.State
                     QueueTargetBranchId = queue.TargetBranchId
                     QueuePromotionSetIds = queue.PromotionSetIds
@@ -1755,8 +1609,8 @@ module private VisibilityApplyCheckpoint =
                 | node ->
                     stripVolatile node
                     node.ToJsonString()
-            with
-            | _ -> text
+            with _ ->
+                text
 
         requested
         |> List.fold
@@ -1789,11 +1643,7 @@ module private VisibilityApplyCheckpoint =
 
             let branchIds branch = [ branch, "<branch>" ]
 
-            let lookupIds branch reference =
-                [
-                    branch, "<branch>"
-                    reference, "<reference>"
-                ]
+            let lookupIds branch reference = [ branch, "<branch>"; reference, "<reference>" ]
 
             let setIds set = [ set, "<promotionSet>" ]
 
@@ -1809,7 +1659,8 @@ module private VisibilityApplyCheckpoint =
 
                 reader.PostAsync("/promotion-set/get", createJsonContent get)
 
-            let probes: (string * (unit -> Task<HttpResponseMessage>) * (string * string) list * (unit -> Task<HttpResponseMessage>) * (string * string) list) array =
+            let probes
+                : (string * (unit -> Task<HttpResponseMessage>) * (string * string) list * (unit -> Task<HttpResponseMessage>) * (string * string) list) array =
                 [|
                     ("/branch/get",
                      (fun () -> getBranchResponseAsync reader repositoryId branchId),
@@ -2021,20 +1872,13 @@ module private VisibilityApplyCheckpoint =
             if visible then
                 let! detail = VisibilityBaseline.readAsync<Parameters.Review.CandidateAttestationsResult> "Review attestations" response
 
-                Assert.That(
-                    (detail.Identity.PromotionSetId = setId
-                     && detail.Identity.CandidateId = setId),
-                    Is.True,
-                    "Review candidate identity"
-                )
+                Assert.That((detail.Identity.PromotionSetId = setId && detail.Identity.CandidateId = setId), Is.True, "Review candidate identity")
 
                 let rows =
                     detail.Attestations
                     |> List.map (fun row -> {| Name = row.Name; Status = row.Status |})
 
-                let checkpoints =
-                    rows
-                    |> List.filter (fun row -> row.Name = "ReviewCheckpoint")
+                let checkpoints = rows |> List.filter (fun row -> row.Name = "ReviewCheckpoint")
 
                 Assert.That(
                     (checkpoints.Length = 1
@@ -2065,9 +1909,7 @@ module private VisibilityApplyCheckpoint =
         (seat: string, userId: string, client: HttpClient)
         =
         task {
-            let caller =
-                client.DefaultRequestHeaders.GetValues("x-grace-user-id")
-                |> Seq.exactlyOne
+            let caller = client.DefaultRequestHeaders.GetValues("x-grace-user-id") |> Seq.exactlyOne
 
             Assert.That((caller = userId), Is.True, $"{seat} must observe through its own client.")
 
@@ -2182,16 +2024,12 @@ module private VisibilityApplyCheckpoint =
                         return id, branches, Some first
                 }
 
-            let! before =
-                seats
-                |> Array.map (observe false main.LatestReference)
-                |> Task.WhenAll
+            let! before = seats |> Array.map (observe false main.LatestReference) |> Task.WhenAll
 
             for view in before do
                 Assert.That(
-                    (view.Branches
-                     |> Array.map (fun branch -> branch.BranchId)
-                     |> Array.sort = Array.sort (Array.append [| main.BranchId; sibling |] controlBranches)),
+                    (view.Branches |> Array.map (fun branch -> branch.BranchId) |> Array.sort =
+                        Array.sort (Array.append [| main.BranchId; sibling |] controlBranches)),
                     Is.True,
                     $"{view.Seat} lists exactly the public setup Branches before private work."
                 )
@@ -2217,10 +2055,7 @@ module private VisibilityApplyCheckpoint =
             let! appliedSetId, terminalId =
                 VisibilityBaseline.protectAsync "Private Apply" (fun () -> VisibilityDelivery.applyAsync reviewer repositoryId setId)
 
-            let! after =
-                seats
-                |> Array.map (observe true main.LatestReference)
-                |> Task.WhenAll
+            let! after = seats |> Array.map (observe true main.LatestReference) |> Task.WhenAll
 
             let! deliveryAfter =
                 task {
@@ -2235,30 +2070,18 @@ module private VisibilityApplyCheckpoint =
                 Assert.That(current.Seat, Is.EqualTo(previous.Seat))
 
                 // IDs here are the run's synthetic GUIDs. Nothing else from the responses is printed.
-                for moment, view in
-                    [
-                        "before", previous
-                        "after ", current
-                    ] do
-                    let privateListed =
-                        view.Branches
-                        |> Array.exists (fun branch -> branch.BranchId = save.BranchId)
+                for moment, view in [ "before", previous; "after ", current ] do
+                    let privateListed = view.Branches |> Array.exists (fun branch -> branch.BranchId = save.BranchId)
 
-                    let terminalInHistory =
-                        view.Main.ReferenceIds
-                        |> Array.contains terminalId
+                    let terminalInHistory = view.Main.ReferenceIds |> Array.contains terminalId
 
                     TestContext.Progress.WriteLine(
                         $"{moment} {view.Seat}: branches={view.Branches.Length} privateListed={privateListed} mainLatest={view.Main.LatestReferenceId:D}/{view.Main.LatestReferenceType} mainHistory={view.Main.ReferenceIds.Length} terminalInMainHistory={terminalInHistory} mainQueue={view.Main.QueueState}/{view.Main.QueuePromotionSetIds.Length}"
                     )
 
-            let readerBefore =
-                before
-                |> Array.find (fun view -> view.Seat = "reader")
+            let readerBefore = before |> Array.find (fun view -> view.Seat = "reader")
 
-            let readerAfter =
-                after
-                |> Array.find (fun view -> view.Seat = "reader")
+            let readerAfter = after |> Array.find (fun view -> view.Seat = "reader")
 
             // Issue #1249: the reader's snapshot after private Apply equals the one before, counts and order included.
             // The loop below checks PublicControl for every seat, the reader included.
@@ -2279,10 +2102,7 @@ module private VisibilityApplyCheckpoint =
                 Assert.That((current.PublicControl = previous.PublicControl), Is.True, $"{current.Seat} public sibling changed.")
 
             let! supported =
-                [|
-                    "contributor", contributor
-                    "reviewer", reviewer
-                |]
+                [| "contributor", contributor; "reviewer", reviewer |]
                 |> Array.map (supportedReadsAsync repositoryId save setId)
                 |> Task.WhenAll
 
@@ -2342,10 +2162,7 @@ module private VisibilityApplyCheckpoint =
 
                 let! revealCorrelation = VisibilityDelivery.revealAsync reviewer revealParameters
 
-                let! revealed =
-                    seats
-                    |> Array.map (observe true terminal)
-                    |> Task.WhenAll
+                let! revealed = seats |> Array.map (observe true terminal) |> Task.WhenAll
 
                 let! deliveryRevealed = delivery.Value(Array.append publicControl [| appliedSetId, terminalId |])
                 VisibilityDelivery.verifyReveal appliedSetId terminalId revealCorrelation deliveryRevealed
@@ -2353,13 +2170,9 @@ module private VisibilityApplyCheckpoint =
                 for previous, view in Array.zip before revealed do
                     Assert.That((view.Work = previous.Work), Is.True, $"{view.Seat} WorkItem or Artifact changed after Reveal.")
 
-                    let privateListed =
-                        view.Branches
-                        |> Array.exists (fun branch -> branch.BranchId = save.BranchId)
+                    let privateListed = view.Branches |> Array.exists (fun branch -> branch.BranchId = save.BranchId)
 
-                    let terminalInHistory =
-                        view.Main.ReferenceIds
-                        |> Array.contains terminalId
+                    let terminalInHistory = view.Main.ReferenceIds |> Array.contains terminalId
 
                     TestContext.Progress.WriteLine(
                         $"reveal {view.Seat}: branches={view.Branches.Length} privateListed={privateListed} mainLatest={view.Main.LatestReferenceId:D}/{view.Main.LatestReferenceType} mainHistory={view.Main.ReferenceIds.Length} terminalInMainHistory={terminalInHistory} mainQueue={view.Main.QueueState}/{view.Main.QueuePromotionSetIds.Length}"
@@ -2379,9 +2192,7 @@ module private VisibilityApplyCheckpoint =
 
                 let! _, download = VisibilityBaseline.verifyContentAsync ("reader", readerId, reader) repositoryId terminalId root "work.bin" privateBytes
 
-                let readerRevealed =
-                    revealed
-                    |> Array.find (fun view -> view.Seat = "reader")
+                let readerRevealed = revealed |> Array.find (fun view -> view.Seat = "reader")
 
                 Assert.That((readerRevealed.Review = readerBefore.Review), Is.True, "Reveal exposed private review.")
 
@@ -2396,12 +2207,7 @@ module private VisibilityApplyCheckpoint =
                 Assert.That((readerRevealed.Branches = readerBefore.Branches), Is.True, "Reader Branch listing changed after Reveal.")
                 Assert.That((readerRevealed.Main.LatestReferenceId = terminalId), Is.True, "Reader main latest after Reveal")
 
-                Assert.That(
-                    (readerRevealed.Main.ReferenceIds
-                     |> Array.contains terminalId),
-                    Is.True,
-                    "Reader main history after Reveal"
-                )
+                Assert.That((readerRevealed.Main.ReferenceIds |> Array.contains terminalId), Is.True, "Reader main history after Reveal")
 
                 let! hiddenAfterReveal = hiddenProbesAsync reader repositoryId save setId
 
@@ -2411,11 +2217,7 @@ module private VisibilityApplyCheckpoint =
                         {| Moment = moment; Route = route; HiddenStatus = int hiddenStatus; MissingStatus = int missingStatus |})
 
                 // The private Branch, its Save and the private PromotionSet read as missing before and after Reveal.
-                for moment, rows in
-                    [
-                        "after private Apply", hiddenBeforeReveal
-                        "after Reveal", hiddenAfterReveal
-                    ] do
+                for moment, rows in [ "after private Apply", hiddenBeforeReveal; "after Reveal", hiddenAfterReveal ] do
                     for route, hidden, missing in rows do
                         TestContext.Progress.WriteLine(
                             $"{moment} reader {route}: hidden={int (fst hidden)} missing={int (fst missing)} same={(hidden = missing)}"
@@ -2490,9 +2292,7 @@ module private RevealAccess =
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
             let query =
-                Microsoft
-                    .Azure
-                    .Cosmos
+                Microsoft.Azure.Cosmos
                     .QueryDefinition(
                         "SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey = @repo AND c.PartitionKey2 = @kind AND (CONTAINS(c.id, @compact, true) OR CONTAINS(c.id, @full, true))"
                     )
@@ -2574,11 +2374,7 @@ module private RevealAccess =
                     Assert.That(dto.ReferenceId, Is.EqualTo(id))
                     Assert.That(dto.BranchId, Is.EqualTo(main.BranchId))
 
-                    Assert.That(
-                        dto.Links
-                        |> Seq.contains (ReferenceLinkType.IncludedInPromotionSet expectedSet),
-                        Is.True
-                    )
+                    Assert.That(dto.Links |> Seq.contains (ReferenceLinkType.IncludedInPromotionSet expectedSet), Is.True)
 
                     return dto
                 }
@@ -2849,10 +2645,7 @@ type VisibilityServer() =
                 let capture beforeSave (seat, _, client) =
                     VisibilityBaseline.captureAsync repositoryId main.BranchId (Guid.Parse siblingId) beforeSave (seat, client)
 
-                let! beforeReads =
-                    seats
-                    |> Array.map (capture true)
-                    |> System.Threading.Tasks.Task.WhenAll
+                let! beforeReads = seats |> Array.map (capture true) |> System.Threading.Tasks.Task.WhenAll
 
                 let before = Array.map fst beforeReads
 
@@ -2862,7 +2655,7 @@ type VisibilityServer() =
                         let views, expectedPath =
                             match afterSave with
                             | None -> before, None
-                            | Some (after, path) -> after, Some path
+                            | Some(after, path) -> after, Some path
 
                         let snapshots = ResizeArray()
 
@@ -2870,9 +2663,7 @@ type VisibilityServer() =
                             Assert.That(initial.Seat, Is.EqualTo(seat))
                             Assert.That(current.Seat, Is.EqualTo(seat))
 
-                            let caller =
-                                client.DefaultRequestHeaders.GetValues("x-grace-user-id")
-                                |> Seq.exactlyOne
+                            let caller = client.DefaultRequestHeaders.GetValues("x-grace-user-id") |> Seq.exactlyOne
 
                             Assert.That((caller = userId), Is.True, $"{seat} Diff must use its own client.")
 
@@ -2888,9 +2679,7 @@ type VisibilityServer() =
 
                         let rows = snapshots.ToArray()
 
-                        let readerRow =
-                            rows
-                            |> Array.find (fun row -> row.Seat = "reader")
+                        let readerRow = rows |> Array.find (fun row -> row.Seat = "reader")
 
                         return rows, readerRow.Diff
                     }
@@ -2899,10 +2688,7 @@ type VisibilityServer() =
                 let payload = Guid.NewGuid().ToByteArray()
                 let! referenceId, root, notifications = VisibilityBaseline.saveAsync seats contributor repositoryId siblingId payload
 
-                let! afterReads =
-                    seats
-                    |> Array.map (capture false)
-                    |> System.Threading.Tasks.Task.WhenAll
+                let! afterReads = seats |> Array.map (capture false) |> System.Threading.Tasks.Task.WhenAll
 
                 let after = Array.map fst afterReads
                 let savedContents = VisibilityBaseline.directoryContents root
@@ -2984,7 +2770,7 @@ type VisibilityServer() =
     [<Test>]
     member _.ThreeUserPublicBaseline() = runAsync (fun _ _ _ _ _ -> Task.FromResult(()))
 
-    /// Verify the stored Save and policy, then require credit for the designated reviewer.
+    /// Verify the stored Save, then require credit for the designated reviewer.
     [<Test; Explicit("Select separately for Issue #1249 reviewer checkpoint coverage.")>]
     member _.ThreeUserReviewerCheckpoint() = runAsync (VisibilityBaseline.checkpointAsync VisibilityBaseline.readCheckpointsAsync)
 

@@ -69,6 +69,8 @@ module PromotionSetCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
+        let expectedAttemptId = new Option<Guid>("--expected-attempt-id", Required = true, Description = "Attempt returned by recompute-status.")
+
         let reason =
             new Option<string>(
                 "--reason",
@@ -293,6 +295,26 @@ module PromotionSetCommand =
                 Option.None
         | _ -> Option.None
 
+    /// Reads the server's answer to whether the receiving Branch has moved since the steps were computed. None means the
+    /// server gave no answer.
+    let private tryStepsOutOfDateFromProperties (properties: Collections.Generic.IDictionary<string, obj>) =
+        match properties.TryGetValue "StepsOutOfDate" with
+        | true, (:? bool as answer) -> Some answer
+        | true, (:? JsonElement as answer) when answer.ValueKind = JsonValueKind.True || answer.ValueKind = JsonValueKind.False -> Some(answer.GetBoolean())
+        | _ -> Option.None
+
+    /// The warning for steps that are out of date, or that should have an answer and don't. An applied PromotionSet or one
+    /// without computed steps needs no warning.
+    let private stepsOutOfDateWarning (promotionSet: PromotionSetDto) (stepsOutOfDate: bool option) =
+        match stepsOutOfDate with
+        | Some true -> Some "These steps are out of date. The receiving Branch has moved since they were computed, so Apply recomputes them first."
+        | Option.None when
+            promotionSet.StepsComputationStatus = StepsComputationStatus.Computed
+            && promotionSet.Status <> PromotionSetStatus.Succeeded
+            ->
+            Some "Grace couldn't check whether these steps are out of date."
+        | _ -> Option.None
+
     /// Reads promotion set from ParseResult, local configuration, or Grace ids.
     let private readPromotionSet (inspection: ConflictInspectionRequest option) (graceIds: GraceIds) (promotionSetId: PromotionSetId) =
         let parameters =
@@ -355,20 +377,33 @@ module PromotionSetCommand =
 
             AnsiConsole.Write(table)
 
+    /// Renders the warning that a PromotionSet's steps are out of date or couldn't be checked, in human-readable output only.
+    let private renderStepsOutOfDateWarning (parseResult: ParseResult) (promotionSet: PromotionSetDto) (stepsOutOfDate: bool option) =
+        if not (parseResult |> json) && not (parseResult |> silent) then
+            stepsOutOfDateWarning promotionSet stepsOutOfDate
+            |> Option.iter (fun warning -> AnsiConsole.MarkupLine($"[yellow]{Markup.Escape warning}[/]"))
+
     /// Renders promotion set with approval summary results only when the selected output mode includes human-readable console text.
     let internal renderPromotionSetWithApprovalSummary
         (parseResult: ParseResult)
         (promotionSet: PromotionSetDto)
-        (approvalSummary: PromotionSetApprovalSummary option)
+        (properties: Collections.Generic.IDictionary<string, obj>)
         =
+        let approvalSummary = tryApprovalSummaryFromProperties properties
         renderPromotionSet parseResult promotionSet
+        renderStepsOutOfDateWarning parseResult promotionSet (tryStepsOutOfDateFromProperties properties)
 
         match approvalSummary with
         | Option.Some summary when summary.State <> PromotionSetApprovalState.NotRequired -> ApprovalCommand.renderApprovalSummary parseResult summary
         | _ -> ()
 
-    /// Renders promotion set list results only when the selected output mode includes human-readable console text.
-    let internal renderPromotionSetList (parseResult: ParseResult) (items: (PromotionSetDto * PromotionSetApprovalSummary option) seq) =
+    /// Renders promotion set list results only when the selected output mode includes human-readable console text. The Status
+    /// of each set in `outOfDate` says that its steps are out of date.
+    let private renderPromotionSetListMarking
+        (outOfDate: Set<PromotionSetId>)
+        (parseResult: ParseResult)
+        (items: (PromotionSetDto * PromotionSetApprovalSummary option) seq)
+        =
         if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("PromotionSetId") |> ignore
@@ -390,16 +425,26 @@ module PromotionSetCommand =
                     |> Option.map string
                     |> Option.defaultValue "-"
 
+                let status = getDiscriminatedUnionCaseName promotionSet.Status
+
                 table.AddRow(
                     Markup.Escape(promotionSet.PromotionSetId.ToString()),
                     Markup.Escape(promotionSet.TargetBranchId.ToString()),
-                    Markup.Escape(getDiscriminatedUnionCaseName promotionSet.Status),
+                    Markup.Escape(
+                        if outOfDate.Contains promotionSet.PromotionSetId then
+                            $"{status} (out of date)"
+                        else
+                            status
+                    ),
                     Markup.Escape(approvalState),
                     Markup.Escape(approvalRequestId)
                 )
                 |> ignore)
 
             AnsiConsole.Write(table)
+
+    /// Renders a promotion set list without marking any set as out of date.
+    let internal renderPromotionSetList parseResult items = renderPromotionSetListMarking Set.empty parseResult items
 
     /// Renders promotion set events results only when the selected output mode includes human-readable console text.
     let private renderPromotionSetEvents (parseResult: ParseResult) (promotionSetId: PromotionSetId) (events: PromotionSetEvent seq) =
@@ -450,14 +495,27 @@ module PromotionSetCommand =
                 | Error error -> return { baseDisplay with DownloadUriError = Option.Some error.Error }
         }
 
+    /// Use the reversible JSON representation when a terminal would replace characters or interpret control codes.
+    let internal proposalPreview (encoding: Text.Encoding) (content: string) =
+        let controls =
+            content.Replace("\r\n", "\n")
+            |> Seq.exists (fun c -> Char.IsControl c && c <> '\n' && c <> '\t')
+
+        if controls || encoding.GetString(encoding.GetBytes content) <> content then
+            "Proposed text (JSON escaped):", serialize content
+        else
+            "Proposed text:", content
+
     /// Renders conflict summary results only when the selected output mode includes human-readable console text.
-    let private renderConflictSummary (parseResult: ParseResult) (promotionSet: PromotionSetDto) (result: ConflictShowResult) =
+    let private renderConflictSummary (parseResult: ParseResult) (promotionSet: PromotionSetDto) (stepsOutOfDate: bool option) (result: ConflictShowResult) =
         if not (parseResult |> json) && not (parseResult |> silent) then
             AnsiConsole.MarkupLine($"[bold]Promotion Set[/] {Markup.Escape(result.PromotionSetId.ToString())}")
 
             AnsiConsole.MarkupLine(
                 $"[bold]Status:[/] {Markup.Escape(result.Status)}  [bold]Computation:[/] {Markup.Escape(result.StepsComputationStatus)}  [bold]Attempt:[/] {result.StepsComputationAttempt}"
             )
+
+            renderStepsOutOfDateWarning parseResult promotionSet stepsOutOfDate
 
             let isBlocked = promotionSet.Status = PromotionSetStatus.Blocked
 
@@ -490,6 +548,20 @@ module PromotionSetCommand =
                         AnsiConsole.WriteLine($"  Incoming     {incoming}")
 
                     if not (String.IsNullOrEmpty(parseResult.GetValue Options.conflictPath)) then
+                        match
+                            entry.Analysis
+                            |> Option.bind (fun analysis -> analysis.ProposedResolution)
+                            |> Option.bind (fun outcome -> System.Text.Json.Serialization.Skippable.toOption outcome.Proposal)
+                        with
+                        | Some(ConflictProposal.Text "") -> AnsiConsole.WriteLine("Proposal: keep an empty file.")
+                        | Some(ConflictProposal.Text content) when not (isNull content) ->
+                            let label, preview = proposalPreview Console.OutputEncoding content
+                            AnsiConsole.WriteLine label
+                            AnsiConsole.WriteLine preview
+                        | Some ConflictProposal.Delete -> AnsiConsole.WriteLine("Proposal: delete this file.")
+                        | _ when entry.IsBinary = Some false -> AnsiConsole.WriteLine("No saved proposal is available.")
+                        | _ -> ()
+
                         AnsiConsole.WriteLine(serialize entry)
 
                 match page.Recovery with
@@ -499,7 +571,9 @@ module PromotionSetCommand =
                 | _ -> ()
             elif List.isEmpty result.ConflictedSteps then
                 if not isBlocked then
-                    AnsiConsole.MarkupLine("[yellow]No conflicts found on the current PromotionSet steps.[/]")
+                    let steps = if stepsOutOfDate = Some false then "current" else "saved"
+
+                    AnsiConsole.MarkupLine($"[yellow]No conflicts found on the {steps} PromotionSet steps.[/]")
             else
                 if isBlocked then
                     AnsiConsole.MarkupLine("[yellow]These conflict rows come from the saved steps and may not match the computation that blocked.[/]")
@@ -566,7 +640,7 @@ module PromotionSetCommand =
                             | _ ->
                                 result <-
                                     Ok(
-                                        response.ReturnValue,
+                                        response,
                                         Some
                                             { page with
                                                 Entries = List.ofSeq entries
@@ -576,7 +650,7 @@ module PromotionSetCommand =
                                     )
                     | _ when current.Offset > 0 || response.ReturnValue.PromotionSetId = PromotionSetId.Empty ->
                         result <- Error(GraceError.Create "PromotionSet unavailable." response.CorrelationId)
-                    | _ -> result <- Ok(response.ReturnValue, Option.None)
+                    | _ -> result <- Ok(response, Option.None)
 
             return result
         }
@@ -608,7 +682,10 @@ module PromotionSetCommand =
 
                     match! readPages (getPromotionSet graceIds promotionSetId) request with
                     | Error error -> return Error error
-                    | Ok(promotionSet, inspection) ->
+                    | Ok(response, inspection) ->
+                        let promotionSet = response.ReturnValue
+                        let stepsOutOfDate = tryStepsOutOfDateFromProperties response.Properties
+
                         let conflictedSteps =
                             (if inspection.IsSome then [] else promotionSet.Steps)
                             |> List.filter (fun step ->
@@ -631,8 +708,13 @@ module PromotionSetCommand =
                                 ConflictInspection = System.Text.Json.Serialization.Skippable.ofOption inspection
                             }
 
-                        renderConflictSummary parseResult promotionSet result
-                        return Ok(GraceReturnValue.Create result graceIds.CorrelationId)
+                        renderConflictSummary parseResult promotionSet stepsOutOfDate result
+                        let returnValue = GraceReturnValue.Create result graceIds.CorrelationId
+
+                        stepsOutOfDate
+                        |> Option.iter (fun answer -> returnValue.enhance ("StepsOutOfDate", answer) |> ignore)
+
+                        return Ok returnValue
             with ex ->
                 return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
@@ -727,7 +809,7 @@ module PromotionSetCommand =
                 | Ok promotionSetId ->
                     match! getPromotionSet graceIds promotionSetId with
                     | Ok returnValue ->
-                        renderPromotionSetWithApprovalSummary parseResult returnValue.ReturnValue (tryApprovalSummaryFromProperties returnValue.Properties)
+                        renderPromotionSetWithApprovalSummary parseResult returnValue.ReturnValue returnValue.Properties
                         return Ok returnValue
                     | Error error ->
                         match tryApprovalSummaryFromProperties error.Properties with
@@ -894,7 +976,14 @@ module PromotionSetCommand =
                                     | Error _ -> Option.None)
                                 |> Array.toList
 
-                            renderPromotionSetList parseResult successful
+                            let outOfDate =
+                                promotionSets
+                                |> Seq.choose (function
+                                    | Ok value when tryStepsOutOfDateFromProperties value.Properties = Some true -> Some value.ReturnValue.PromotionSetId
+                                    | _ -> Option.None)
+                                |> Set.ofSeq
+
+                            renderPromotionSetListMarking outOfDate parseResult successful
                             return Ok(GraceReturnValue.Create successful graceIds.CorrelationId)
             with ex ->
                 return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
@@ -1014,6 +1103,110 @@ module PromotionSetCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
                 let! result = updateInputPromotionsHandler parseResult
+                return result |> renderOutput parseResult
+            }
+
+    /// Routes the restart-recompute promotion set command from parsed options through validation, the SDK call, and result rendering.
+    let private restartRecomputeHandler (parseResult: ParseResult) =
+        task {
+            try
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
+                let graceIds = parseResult |> getNormalizedIdsAndNames
+                let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
+
+                match tryParseGuid promotionSetIdRaw (QueueError.getErrorMessage QueueError.InvalidPromotionSetId) parseResult with
+                | Error error -> return Error error
+                | Ok promotionSetId ->
+                    let parameters =
+                        Parameters.PromotionSet.RestartRecomputeParameters(
+                            PromotionSetId = promotionSetId.ToString(),
+                            ExpectedAttemptId = parseResult.GetValue(Options.expectedAttemptId),
+                            OwnerId = graceIds.OwnerIdString,
+                            OwnerName = graceIds.OwnerName,
+                            OrganizationId = graceIds.OrganizationIdString,
+                            OrganizationName = graceIds.OrganizationName,
+                            RepositoryId = graceIds.RepositoryIdString,
+                            RepositoryName = graceIds.RepositoryName,
+                            CorrelationId = graceIds.CorrelationId
+                        )
+
+                    let! result = Grace.SDK.PromotionSet.RestartRecompute(parameters)
+
+                    match result with
+                    | Ok returnValue ->
+                        if not (parseResult |> json) && not (parseResult |> silent) then
+                            AnsiConsole.MarkupLine(Markup.Escape(returnValue.ReturnValue))
+
+                        return Ok returnValue
+                    | Error error -> return Error error
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+        }
+
+    /// Executes the restart-recompute promotion set command by binding ParseResult values to the SDK request and CLI output contract.
+    type RestartRecomputeCommand() =
+        inherit AsynchronousCommandLineAction()
+
+        /// Runs the asynchronous restart-recompute promotion set action when System.CommandLine dispatches the parsed command.
+        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
+            task {
+                let! result = restartRecomputeHandler parseResult
+                return result |> renderOutput parseResult
+            }
+
+    /// Routes the recompute-status promotion set command from parsed options through validation, the SDK call, and result rendering.
+    let private recomputeStatusHandler (parseResult: ParseResult) =
+        task {
+            try
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
+                let graceIds = parseResult |> getNormalizedIdsAndNames
+                let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
+
+                match tryParseGuid promotionSetIdRaw (QueueError.getErrorMessage QueueError.InvalidPromotionSetId) parseResult with
+                | Error error -> return Error error
+                | Ok promotionSetId ->
+                    let parameters =
+                        Parameters.PromotionSet.RecomputeStatusParameters(
+                            PromotionSetId = promotionSetId.ToString(),
+                            OwnerId = graceIds.OwnerIdString,
+                            OwnerName = graceIds.OwnerName,
+                            OrganizationId = graceIds.OrganizationIdString,
+                            OrganizationName = graceIds.OrganizationName,
+                            RepositoryId = graceIds.RepositoryIdString,
+                            RepositoryName = graceIds.RepositoryName,
+                            CorrelationId = graceIds.CorrelationId
+                        )
+
+                    let! result = Grace.SDK.PromotionSet.RecomputeStatus(parameters)
+
+                    match result with
+                    | Ok returnValue ->
+                        if not (parseResult |> json) && not (parseResult |> silent) then
+                            let status = returnValue.ReturnValue
+                            AnsiConsole.MarkupLine(Markup.Escape(string status.RecomputeStatus))
+
+                            status.RestartAttemptId
+                            |> System.Text.Json.Serialization.Skippable.toOption
+                            |> Option.iter (fun id -> AnsiConsole.MarkupLine($"Restart attempt ID: {id:D}"))
+
+                        return Ok returnValue
+                    | Error error -> return Error error
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+        }
+
+    /// Executes the recompute-status promotion set command by binding ParseResult values to the SDK request and CLI output contract.
+    type RecomputeStatusCommand() =
+        inherit AsynchronousCommandLineAction()
+
+        /// Runs the asynchronous recompute-status promotion set action when System.CommandLine dispatches the parsed command.
+        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
+            task {
+                let! result = recomputeStatusHandler parseResult
                 return result |> renderOutput parseResult
             }
 
@@ -1322,6 +1515,23 @@ module PromotionSetCommand =
         updateInputPromotionsCommand.Action <- new UpdateInputPromotions()
         promotionSetCommand.Subcommands.Add(updateInputPromotionsCommand)
 
+        let recomputeStatusCommand =
+            new Command("recompute-status", Description = "Inspect Recompute status and restart eligibility.")
+            |> addOption Options.promotionSetId
+            |> addCommonOptions
+
+        recomputeStatusCommand.Action <- new RecomputeStatusCommand()
+        promotionSetCommand.Subcommands.Add(recomputeStatusCommand)
+
+        let restartRecomputeCommand =
+            new Command("restart-recompute", Description = "Restart a confirmed interrupted Recompute.")
+            |> addOption Options.promotionSetId
+            |> addOption Options.expectedAttemptId
+            |> addCommonOptions
+
+        restartRecomputeCommand.Action <- new RestartRecomputeCommand()
+        promotionSetCommand.Subcommands.Add(restartRecomputeCommand)
+
         let recomputeCommand =
             new Command("recompute", Description = "Request recomputation of promotion set steps.")
             |> addOption Options.promotionSetId
@@ -1338,14 +1548,6 @@ module PromotionSetCommand =
 
         applyCommand.Action <- new ApplyPromotionSet()
         promotionSetCommand.Subcommands.Add(applyCommand)
-
-        let requestApprovalCommand =
-            new Command("request-approval", Description = "Request approval for a promotion set.")
-            |> addOption Options.promotionSetId
-            |> addCommonOptions
-
-        requestApprovalCommand.Action <- new ApplyPromotionSet()
-        promotionSetCommand.Subcommands.Add(requestApprovalCommand)
 
         let deleteCommand =
             new Command("delete", Description = "Logically delete a promotion set.")

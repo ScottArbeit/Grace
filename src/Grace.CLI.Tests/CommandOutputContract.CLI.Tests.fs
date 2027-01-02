@@ -1124,3 +1124,344 @@ module CommandOutputContractRegistryTests =
 
                 parsed.RootElement.GetProperty("Command").GetProperty("Id").GetString()
                 |> should equal entry.Identity.CommandId
+
+/// Exercise Get actions with synthetic SDK responses, including output written before renderOutput.
+[<NonParallelizable>]
+module GetCommandOutputTests =
+    open Grace.CLI.Command
+    open Spectre.Console
+    open System.Threading
+    open System.Threading.Tasks
+
+    /// Capture plain and formatted output together and restore both consoles on failure.
+    let private capture action =
+        // The shared progress display keeps the original console. Check it inside the fake SDK call.
+        Common.progress |> ignore
+        use writer = new StringWriter()
+        let stdout = Console.Out
+        let console = AnsiConsole.Console
+
+        let settings =
+            AnsiConsoleSettings(
+                Ansi = AnsiSupport.No,
+                ColorSystem = ColorSystemSupport.NoColors,
+                Out = AnsiConsoleOutput(writer),
+                Enrichment = ProfileEnrichment(UseDefaultEnrichers = false)
+            )
+
+        try
+            Console.SetOut(writer)
+            let redirected = AnsiConsole.Create(settings)
+            redirected.Profile.Width <- 500
+            AnsiConsole.Console <- redirected
+            let code = action ()
+            code, writer.ToString()
+        finally
+            AnsiConsole.Console <- console
+            Console.SetOut(stdout)
+
+    /// A second object, progress text, or a diagnostic must make the complete stdout document invalid.
+    let private checkOutput (output: string) (field: string) format selected failed =
+        let expected = if failed then "synthetic-failure" else "synthetic-item"
+
+        match format, selected with
+        | "Silent", false -> output |> should equal ""
+        | "Json", _
+        | _, true ->
+            use document = System.Text.Json.JsonDocument.Parse(output)
+            let root = document.RootElement
+
+            if failed then
+                root.GetProperty("Error").GetString() |> should equal expected
+            elif selected then
+                root.GetString() |> should equal expected
+            else
+                root.GetProperty("ReturnValue").GetProperty(field).GetString()
+                |> should equal expected
+
+            if failed || not selected then
+                root.GetProperty("CorrelationId").GetString() |> should equal "get-test"
+        | _ ->
+            // Verbose prints the error message and then the serialized GraceError.
+            let occurrences = if failed && format = "Verbose" then 2 else 1
+
+            System.Text.RegularExpressions.Regex.Matches(output, expected).Count
+            |> should equal occurrences
+
+            output |> should not' (contain "newConfig:")
+
+    /// Exercise both the progress and direct SDK paths without dispatching a network request.
+    [<TestCase("owner", "OwnerName")>]
+    [<TestCase("organization", "OrganizationName")>]
+    [<TestCase("repository", "RepositoryName")>]
+    let ``get handlers print exactly the requested result or error`` (command: string) (field: string) =
+        for mode in
+            [
+                "Json"
+                "Silent"
+                "Minimal"
+                "Normal"
+                "Verbose"
+                "NormalSelect"
+                "VerboseSelect"
+            ] do
+            let selected = mode.EndsWith("Select", StringComparison.Ordinal)
+            let format = mode.Replace("Select", "")
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        command
+                        "get"
+                        "--owner-id"
+                        Guid.NewGuid().ToString()
+                        if command <> "owner" then
+                            "--organization-id"
+                            Guid.NewGuid().ToString()
+                        if command = "repository" then
+                            "--repository-id"
+                            Guid.NewGuid().ToString()
+                        "--output"
+                        format
+                        if selected then
+                            "--select"
+                            field
+                    |]
+                )
+
+            parsed.Errors.Count |> should equal 0
+
+            for failed in [ false; true ] do
+                let mutable calls = 0
+                let mutable progressShown = false
+
+                /// Record whether Spectre started progress even when it writes to the original console.
+                let respond dto =
+                    calls <- calls + 1
+                    progressShown <- Environment.StackTrace.Contains("Spectre.Console.Progress", StringComparison.Ordinal)
+
+                    if failed then
+                        Task.FromResult(Error(GraceError.Create "synthetic-failure" "get-test"))
+                    else
+                        Task.FromResult(Ok(GraceReturnValue.Create dto "get-test"))
+
+                let handler: System.CommandLine.Invocation.AsynchronousCommandLineAction =
+                    match command with
+                    | "owner" -> Owner.Get(fun _ -> respond { Grace.Types.Owner.OwnerDto.Default with OwnerName = "synthetic-item" })
+                    | "organization" ->
+                        Organization.Get(fun _ -> respond { Grace.Types.Organization.OrganizationDto.Default with OrganizationName = "synthetic-item" })
+                    | _ -> Repository.Get(fun _ -> respond { Grace.Types.Repository.RepositoryDto.Default with RepositoryName = "synthetic-item" })
+
+                let code, output = capture (fun () -> handler.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+                calls |> should equal 1
+
+                progressShown
+                |> should equal (not selected && (format = "Normal" || format = "Verbose"))
+
+                code |> should equal (if failed then -1 else 0)
+                checkOutput output field format selected failed
+
+    /// A successful Show must not prepend the WorkItem to a projection or print it twice.
+    [<TestCase("Json", false)>]
+    [<TestCase("Silent", false)>]
+    [<TestCase("Minimal", false)>]
+    [<TestCase("Normal", false)>]
+    [<TestCase("Verbose", false)>]
+    [<TestCase("Normal", true)>]
+    [<TestCase("Verbose", true)>]
+    let ``workitem show prints only the requested result`` (format: string) (selected: bool) =
+        let id = Guid.NewGuid()
+
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "workitem"
+                    "show"
+                    id.ToString()
+                    "--owner-id"
+                    Guid.NewGuid().ToString()
+                    "--organization-id"
+                    Guid.NewGuid().ToString()
+                    "--repository-id"
+                    Guid.NewGuid().ToString()
+                    "--output"
+                    format
+                    if selected then
+                        "--select"
+                        "Title"
+                |]
+            )
+
+        parsed.Errors.Count |> should equal 0
+        let requests = ResizeArray<string>()
+
+        /// Return a fabricated WorkItem for the parsed request without calling the SDK.
+        let getWorkItem (parameters: Grace.Shared.Parameters.WorkItem.GetWorkItemParameters) =
+            requests.Add(parameters.WorkItemId)
+            let dto = { Grace.Types.WorkItem.WorkItemDto.Default with WorkItemId = id; Title = "synthetic-item" }
+            Task.FromResult(Ok(GraceReturnValue.Create dto "get-test"))
+
+        let code, output =
+            capture (fun () ->
+                let result = (WorkItemCommand.showHandlerWith getWorkItem parsed).GetAwaiter().GetResult()
+                Common.renderOutput parsed result)
+
+        requests |> Seq.toList |> should equal [ id.ToString() ]
+        code |> should equal 0
+        // Show writes the object only in Normal and Verbose. Minimal success has no output.
+        if format = "Minimal" then
+            output |> should equal String.Empty
+        else
+            checkOutput output "Title" format selected false
+
+    /// Exercise Branch output through the real parser without contacting a server.
+    let private branchParse (command: string) (format: string) selected events =
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "branch"
+                    command
+                    for option in [ "--owner-id"; "--organization-id"; "--repository-id"; "--branch-id" ] do
+                        option
+                        Guid.NewGuid().ToString()
+                    "--output"
+                    format
+                    if selected then
+                        "--select"
+                        "BranchName"
+                    if events then
+                        "-e"
+                |]
+            )
+
+        Assert.That(parsed.Errors, Is.Empty)
+        parsed
+
+    /// Events are still requested when specified, but only human output includes event text.
+    [<TestCase("Json", true)>]
+    [<TestCase("Json", false)>]
+    [<TestCase("Silent", false)>]
+    [<TestCase("Normal", true)>]
+    [<TestCase("Verbose", true)>]
+    [<TestCase("Normal", false)>]
+    [<TestCase("Verbose", false)>]
+    [<TestCase("Minimal", false)>]
+    let ``branch get prints only the requested result`` (format: string) (selected: bool) =
+        for events in [ false; true ] do
+            let parsed = branchParse "get" format selected events
+            let dto = { Grace.Types.Branch.BranchDto.Default with BranchName = "synthetic-item" }
+            let mutable calls = 0
+            let mutable eventCalls = 0
+
+            let action =
+                Branch.Get(
+                    (fun _ ->
+                        calls <- calls + 1
+                        Task.FromResult(Ok(GraceReturnValue.Create dto "get-test"))),
+                    (fun _ ->
+                        eventCalls <- eventCalls + 1
+                        Task.FromResult(Ok(GraceReturnValue.Create (Seq.singleton "synthetic-event") "get-test")))
+                )
+
+            let code, output = capture (fun () -> action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+            code |> should equal 0
+            calls |> should equal 1
+            eventCalls |> should equal (if events then 1 else 0)
+            checkOutput output "BranchName" format selected false
+
+            output.Contains("synthetic-event")
+            |> should equal (events && not selected && format <> "Silent" && format <> "Json")
+
+    /// Even an empty list previously printed counts and a missing-root diagnostic before JSON.
+    [<TestCase("Json")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Minimal")>]
+    let ``branch list contents keeps summaries out of machine output`` (format: string) =
+        let parsed = branchParse "list-contents" format false false
+        let mutable calls = 0
+
+        let action =
+            Branch.ListContents(fun _ ->
+                calls <- calls + 1
+                Task.FromResult(Ok(GraceReturnValue.Create Seq.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto> "list-test")))
+
+        let code, output = capture (fun () -> action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+        calls |> should equal 1
+        code |> should equal 0
+
+        match format with
+        | "Json" ->
+            use document = JsonDocument.Parse(output)
+
+            document.RootElement.GetProperty("ReturnValue").GetArrayLength()
+            |> should equal 0
+
+            document.RootElement.GetProperty("CorrelationId").GetString()
+            |> should equal "list-test"
+        | "Silent" -> output |> should equal ""
+        | _ -> output |> should contain "Number of directories: 0"
+
+    /// Return a root and a populated child in SDK order so table sorting cannot silently change the JSON.
+    [<TestCase("Json")>]
+    [<TestCase("Silent")>]
+    let ``branch list contents preserves populated directory and file responses without display text`` (format: string) =
+        let parsed = branchParse "list-contents" format false false
+        let file = FileVersion(RelativePath = "src/[sample].fs", Size = 123L)
+        let child = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = "src", Size = file.Size)
+        child.Files.Add(file)
+        let root = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = Constants.RootDirectoryPath)
+        root.Directories.Add(child.DirectoryVersionId)
+
+        let entries =
+            [|
+                { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = child; RecursiveSize = file.Size }
+                { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root; RecursiveSize = file.Size }
+            |]
+
+        let reply = GraceReturnValue.Create (entries :> seq<_>) "populated-list"
+        let expected = JsonSerializer.SerializeToElement(entries, Constants.JsonSerializerOptions)
+        let mutable calls = 0
+        let mutable progressShown = false
+
+        let action =
+            Branch.ListContents(fun _ ->
+                calls <- calls + 1
+                progressShown <- Environment.StackTrace.Contains("Spectre.Console.Progress", StringComparison.Ordinal)
+                Task.FromResult(Ok reply))
+
+        let code, output = capture (fun () -> action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+        code |> should equal 0
+        calls |> should equal 1
+        progressShown |> should equal false
+
+        if format = "Silent" then
+            output |> should equal String.Empty
+        else
+            // Parse all of stdout. A summary, file row or second document must fail this check.
+            use document = JsonDocument.Parse(output)
+            let envelope = document.RootElement
+            envelope.EnumerateObject() |> Seq.length |> should equal 4
+
+            envelope.GetProperty("CorrelationId").GetString()
+            |> should equal "populated-list"
+
+            envelope.GetProperty("EventTime").GetRawText()
+            |> should equal (Grace.Shared.Utilities.serialize reply.EventTime)
+
+            envelope.GetProperty("Properties").GetArrayLength() |> should equal 0
+            let values = envelope.GetProperty("ReturnValue")
+            JsonElement.DeepEquals(values, expected) |> should equal true
+            let directory = values[0].GetProperty("DirectoryVersion")
+            directory.GetProperty("RelativePath").GetString() |> should equal "src"
+            let files = directory.GetProperty("Files")
+            let actualFile = files[0]
+
+            actualFile.GetProperty("RelativePath").GetString()
+            |> should equal "src/[sample].fs"
+
+            actualFile.GetProperty("Size").GetInt64() |> should equal 123L
+
+            let children = values[1].GetProperty("DirectoryVersion").GetProperty("Directories")
+            children[0].GetGuid() |> should equal child.DirectoryVersionId
