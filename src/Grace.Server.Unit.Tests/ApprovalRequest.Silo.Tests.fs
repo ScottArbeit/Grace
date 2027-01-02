@@ -486,7 +486,8 @@ type ApprovalRequestSiloTests() =
                                     if id = policyId then
                                         failwith "policy read unavailable"
 
-                            let! unavailable, failure = apply ()
+                            // Orleans can cache the first address even after a failed activation. Place that first call too.
+                            let! unavailable, failure = ColdGrainPlacement.onSilo destination.Address apply
                             storage.BeforeRead <- ignore
                             Assert.That(unavailable, Is.EqualTo 503, failure)
                             Assert.That((deserialize<GraceError> failure).Error, Does.Contain "retry")
