@@ -23,11 +23,7 @@
                 Name: Main branch release approval
                 Subject: promotion-set.apply
                 RequiredResponder: user:bob
-                NotificationUrl: https://approvals.example.net/grace
-                NotificationUrlSafety: publicHttps
-                AcknowledgeUnsafeLocalDevelopment: false
                 TimeoutSeconds: 3600
-                OnTimeout: Reject
     responses:
       '200':
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'

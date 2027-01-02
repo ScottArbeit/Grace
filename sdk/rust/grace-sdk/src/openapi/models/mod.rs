@@ -32,8 +32,6 @@ pub mod approval_request_status;
 pub use self::approval_request_status::ApprovalRequestStatus;
 pub mod approval_scope;
 pub use self::approval_scope::ApprovalScope;
-pub mod approval_timeout_action;
-pub use self::approval_timeout_action::ApprovalTimeoutAction;
 pub mod approve_approval_request_parameters;
 pub use self::approve_approval_request_parameters::ApproveApprovalRequestParameters;
 pub mod artifact_deletion_result;

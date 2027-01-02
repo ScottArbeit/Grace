@@ -94,6 +94,48 @@ module Selectors =
             latestSave <- Some recordedRootId
             statusRoot <- recordedRootId
 
+    /// Compare an unchanged projection to the original visible version, without uploading the local root.
+    [<Test>]
+    let ``filtered Switch uses original Diff operands and hides Library changes`` () =
+        withoutWatch false (fun () ->
+            try
+                filteredSource <- Some(secondId, secondHash, [| "from-diff.txt" |])
+
+                for arguments, expected in
+                    [
+                        oneId, ById(firstId, secondId)
+                        twoHashes[0..2], BySha(firstHash, secondHash)
+                        [| "save" |], ById(recordedRootId, secondId)
+                    ] do
+                    let json = arguments[0] = "save"
+                    let code, output = runWithOutput json false arguments
+                    Assert.That(code, Is.Zero, output)
+                    Assert.That(requests, Does.Contain expected)
+                    Assert.That(requests, Does.Not.Contain UploadDirectories)
+                    Assert.That(output, Does.Not.Contain "from-diff.txt")
+
+                    if json then
+                        use document = System.Text.Json.JsonDocument.Parse output
+                        Assert.That(document.RootElement.GetProperty("ReturnValue").GetProperty("HasDifferences").GetBoolean(), Is.False)
+                    else
+                        Assert.That(output, Does.Contain "No differences found.")
+            finally
+                filteredSource <- None)
+
+    /// Once a new Save replaces the projection, older comparisons can still contain Library paths.
+    [<Test>]
+    let ``Diff hides Library entries from older References after an ordinary edit`` () =
+        withoutWatch true (fun () ->
+            try
+                currentLibraries <- [| "vendor" |]
+                let code, output = runWithOutput true false [| "save" |]
+                Assert.That(code, Is.Zero, output)
+                Assert.That(requests, Does.Contain(ById(recordedRootId, rootId)))
+                Assert.That(output, Does.Contain "from-diff.txt")
+                Assert.That(output, Does.Not.Contain "vendor/old.txt")
+            finally
+                currentLibraries <- Array.empty)
+
     /// An interrupted Rebase must stop Diff before the previous Save lookup or any upload.
     [<TestCase("save", true)>]
     [<TestCase("save", false)>]

@@ -3445,9 +3445,6 @@ module PromotionSet =
                             let state, message =
                                 match request.Status with
                                 | ApprovalRequestStatus.Rejected -> PromotionSetApprovalState.Rejected, "Approval request was rejected."
-                                | ApprovalRequestStatus.Expired -> PromotionSetApprovalState.Expired, "Approval request is expired."
-                                | ApprovalRequestStatus.Cancelled -> PromotionSetApprovalState.Stale, "Approval request was cancelled."
-                                | ApprovalRequestStatus.Superseded -> PromotionSetApprovalState.Stale, "Approval request was superseded."
                                 | ApprovalRequestStatus.Approved -> PromotionSetApprovalState.Stale, "Approval request is expired."
                                 | ApprovalRequestStatus.Pending -> PromotionSetApprovalState.Stale, "Approval request is expired."
 

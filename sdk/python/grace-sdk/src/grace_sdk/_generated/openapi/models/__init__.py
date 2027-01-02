@@ -31,7 +31,6 @@ from grace_sdk._generated.openapi.models.approval_request_decision import Approv
 from grace_sdk._generated.openapi.models.approval_request_parameters import ApprovalRequestParameters
 from grace_sdk._generated.openapi.models.approval_request_status import ApprovalRequestStatus
 from grace_sdk._generated.openapi.models.approval_scope import ApprovalScope
-from grace_sdk._generated.openapi.models.approval_timeout_action import ApprovalTimeoutAction
 from grace_sdk._generated.openapi.models.approve_approval_request_parameters import ApproveApprovalRequestParameters
 from grace_sdk._generated.openapi.models.artifact_deletion_result import ArtifactDeletionResult
 from grace_sdk._generated.openapi.models.assign_parameters import AssignParameters
