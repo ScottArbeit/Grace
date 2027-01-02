@@ -16,9 +16,9 @@ from pydantic import validate_call, Field, StrictFloat, StrictStr, StrictInt
 from typing import Any, Dict, List, Optional, Tuple, Union
 from typing_extensions import Annotated
 
-from grace_sdk._generated.openapi.models.cache_artifact_grant_validation_key_return_value import CacheArtifactGrantValidationKeyReturnValue
-from grace_sdk._generated.openapi.models.directory_version_zip_fill_source import DirectoryVersionZipFillSource
-from grace_sdk._generated.openapi.models.directory_version_zip_preparation import DirectoryVersionZipPreparation
+from grace_sdk._generated.openapi.models.grace_return_value_of_cache_artifact_grant_validation_key import GraceReturnValueOfCacheArtifactGrantValidationKey
+from grace_sdk._generated.openapi.models.grace_return_value_of_directory_version_zip_fill_source import GraceReturnValueOfDirectoryVersionZipFillSource
+from grace_sdk._generated.openapi.models.grace_return_value_of_directory_version_zip_preparation import GraceReturnValueOfDirectoryVersionZipPreparation
 from grace_sdk._generated.openapi.models.prepare_directory_version_zip_parameters import PrepareDirectoryVersionZipParameters
 from grace_sdk._generated.openapi.models.redeem_directory_version_zip_fill_parameters import RedeemDirectoryVersionZipFillParameters
 
@@ -55,7 +55,7 @@ class CacheApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> CacheArtifactGrantValidationKeyReturnValue:
+    ) -> GraceReturnValueOfCacheArtifactGrantValidationKey:
         """Get the current Server process public key for local Cache grant validation.
 
 
@@ -89,7 +89,7 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "CacheArtifactGrantValidationKeyReturnValue",
+            '200': "GraceReturnValueOfCacheArtifactGrantValidationKey",
             '400': "GraceError",
             '500': "GraceError",
         }
@@ -119,7 +119,7 @@ class CacheApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[CacheArtifactGrantValidationKeyReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfCacheArtifactGrantValidationKey]:
         """Get the current Server process public key for local Cache grant validation.
 
 
@@ -153,7 +153,7 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "CacheArtifactGrantValidationKeyReturnValue",
+            '200': "GraceReturnValueOfCacheArtifactGrantValidationKey",
             '400': "GraceError",
             '500': "GraceError",
         }
@@ -217,7 +217,7 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "CacheArtifactGrantValidationKeyReturnValue",
+            '200': "GraceReturnValueOfCacheArtifactGrantValidationKey",
             '400': "GraceError",
             '500': "GraceError",
         }
@@ -304,7 +304,7 @@ class CacheApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> DirectoryVersionZipPreparation:
+    ) -> GraceReturnValueOfDirectoryVersionZipPreparation:
         """Prepare one Server-approved DirectoryVersion ZIP read and fill.
 
 
@@ -341,9 +341,9 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "DirectoryVersionZipPreparation",
+            '200': "GraceReturnValueOfDirectoryVersionZipPreparation",
             '400': "GraceError",
-            '403': "str",
+            '403': "PrepareDirectoryVersionZip403Response",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -374,7 +374,7 @@ class CacheApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[DirectoryVersionZipPreparation]:
+    ) -> ApiResponse[GraceReturnValueOfDirectoryVersionZipPreparation]:
         """Prepare one Server-approved DirectoryVersion ZIP read and fill.
 
 
@@ -411,9 +411,9 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "DirectoryVersionZipPreparation",
+            '200': "GraceReturnValueOfDirectoryVersionZipPreparation",
             '400': "GraceError",
-            '403': "str",
+            '403': "PrepareDirectoryVersionZip403Response",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -481,9 +481,9 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "DirectoryVersionZipPreparation",
+            '200': "GraceReturnValueOfDirectoryVersionZipPreparation",
             '400': "GraceError",
-            '403': "str",
+            '403': "PrepareDirectoryVersionZip403Response",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -530,8 +530,7 @@ class CacheApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json',
-                    'text/plain'
+                    'application/json'
                 ]
             )
 
@@ -588,7 +587,7 @@ class CacheApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> DirectoryVersionZipFillSource:
+    ) -> GraceReturnValueOfDirectoryVersionZipFillSource:
         """Redeem one permit and Cache process signature for a read-only ZIP source.
 
 
@@ -625,9 +624,9 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "DirectoryVersionZipFillSource",
+            '200': "GraceReturnValueOfDirectoryVersionZipFillSource",
             '400': "GraceError",
-            '403': "str",
+            '403': "PrepareDirectoryVersionZip403Response",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -657,7 +656,7 @@ class CacheApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[DirectoryVersionZipFillSource]:
+    ) -> ApiResponse[GraceReturnValueOfDirectoryVersionZipFillSource]:
         """Redeem one permit and Cache process signature for a read-only ZIP source.
 
 
@@ -694,9 +693,9 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "DirectoryVersionZipFillSource",
+            '200': "GraceReturnValueOfDirectoryVersionZipFillSource",
             '400': "GraceError",
-            '403': "str",
+            '403': "PrepareDirectoryVersionZip403Response",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -763,9 +762,9 @@ class CacheApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "DirectoryVersionZipFillSource",
+            '200': "GraceReturnValueOfDirectoryVersionZipFillSource",
             '400': "GraceError",
-            '403': "str",
+            '403': "PrepareDirectoryVersionZip403Response",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -811,8 +810,7 @@ class CacheApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json',
-                    'text/plain'
+                    'application/json'
                 ]
             )
 

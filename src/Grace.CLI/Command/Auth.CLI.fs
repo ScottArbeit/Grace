@@ -429,19 +429,43 @@ module Auth =
                 store.InProcessLock.Release() |> ignore
         }
 
-    /// Tries to map load token bundle and returns a GraceError instead of throwing on unsupported input.
-    let private tryLoadTokenBundle (store: TokenStore) =
+    /// Distinguishes an empty store from a failed read without exposing exception text or token data.
+    let internal readSavedSignIn (read: unit -> byte array) =
+        let invalid = None, Some "The saved sign-in has an invalid format."
+
         try
-            let data = store.Helper.LoadUnencryptedTokenCache()
+            let data = read ()
 
             if isNull data || data.Length = 0 then
-                None
+                None, None
             else
                 let json = Encoding.UTF8.GetString(data)
                 let bundle = JsonSerializer.Deserialize<TokenBundle>(json, Constants.JsonSerializerOptions)
-                if obj.ReferenceEquals(bundle, null) then None else Some bundle
-        with _ ->
-            None
+                if obj.ReferenceEquals(bundle, null) then invalid else Some bundle, None
+        with
+        | :? UnauthorizedAccessException -> None, Some "Access to the saved sign-in was denied."
+        | :? IOException -> None, Some "An I/O error prevented reading the saved sign-in."
+        | :? JsonException -> invalid
+        | _ -> None, Some "Secure storage could not read the saved sign-in."
+
+    /// MSAL can hide Windows file read errors. Probe under the token lock and close the handle before MSAL opens the cache.
+    let internal readSavedSignInForStatus (properties: StorageCreationProperties) (helper: MsalCacheHelper) =
+        readSavedSignIn (fun () ->
+            let missing =
+                if OperatingSystem.IsWindows() then
+                    try
+                        use _file = File.Open(properties.CacheFilePath, FileMode.Open, FileAccess.Read, FileShare.Read)
+                        false
+                    with
+                    | :? FileNotFoundException
+                    | :? DirectoryNotFoundException -> true
+                else
+                    false
+
+            if missing then Array.empty else helper.LoadUnencryptedTokenCache())
+
+    /// Keep the existing authentication fallback when the cache cannot be read.
+    let private tryLoadTokenBundle (store: TokenStore) = readSavedSignIn (fun () -> store.Helper.LoadUnencryptedTokenCache()) |> fst
 
     /// Updates CLI authentication state for save token bundle while keeping token handling centralized.
     let private saveTokenBundle (store: TokenStore) (bundle: TokenBundle) =
@@ -1062,7 +1086,12 @@ module Auth =
             | "Interactive (cached token)" -> true
             | _ -> false
 
-        let statusText = if authenticated then "Authenticated" else "Not authenticated"
+        let unknown = activeSource = "Interactive (secure storage unavailable)"
+
+        let statusText =
+            if unknown then "Unable to determine sign-in status"
+            elif authenticated then "Authenticated"
+            else "Not authenticated"
 
         let activeInteractiveExpiresAt =
             if activeSource = "Interactive (cached token)" then
@@ -1096,7 +1125,7 @@ module Auth =
             ]
 
         {
-            Authenticated = Some authenticated
+            Authenticated = if unknown then None else Some authenticated
             Status = statusText
             ActiveSource = activeSource
             Sources =
@@ -1107,7 +1136,11 @@ module Auth =
                     Interactive =
                         {
                             Configured = Some context.InteractiveConfigured
-                            TokenPresent = Some context.InteractiveTokenPresent
+                            TokenPresent =
+                                if context.SecureStoreError.IsSome then
+                                    None
+                                else
+                                    Some context.InteractiveTokenPresent
                             SecureStoreAvailable = Some context.SecureStoreAvailable
                             AccessTokenExpiresAt = context.InteractiveExpiresAt |> formatInstantOptionForJson
                             Subject = context.InteractiveSubject
@@ -1351,11 +1384,15 @@ module Auth =
                     let! storeResult = verifySecureStoreAsync config
 
                     match storeResult with
-                    | Error message -> secureStoreError <- Some message
+                    | Error _ -> secureStoreError <- Some "Secure storage is unavailable."
                     | Ok store ->
-                        let! bundleOpt = withTokenLock store (fun () -> task { return tryLoadTokenBundle store })
+                        try
+                            let! bundle, error = withTokenLock store (fun () -> task { return readSavedSignInForStatus store.StorageProperties store.Helper })
 
-                        interactiveBundle <- bundleOpt
+                            interactiveBundle <- bundle
+                            secureStoreError <- error
+                        with _ ->
+                            secureStoreError <- Some "Could not lock secure storage to read the saved sign-in."
 
                 let interactiveConfigured = cliConfig |> Option.isSome
                 let interactiveTokenPresent = interactiveBundle |> Option.isSome
@@ -1398,7 +1435,8 @@ module Auth =
 
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]M2M configured:[/] {m2mConfigured}")
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Interactive configured:[/] {interactiveConfigured}")
-                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Interactive token:[/] {interactiveTokenPresent}")
+                    let tokenPresence = if secureStoreError.IsSome then "Unknown" else string interactiveTokenPresent
+                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Interactive token:[/] {tokenPresence}")
 
                     match interactiveExpiresAt with
                     | Some expiresAt ->

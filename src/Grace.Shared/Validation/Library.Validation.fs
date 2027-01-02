@@ -23,34 +23,19 @@ module Library =
     let MaximumPathBytes = 1024
 
     [<Literal>]
-    let MaximumOpaqueTokenBytes = 2048
-
-    [<Literal>]
     let MinimumPageSize = 1
 
     [<Literal>]
     let MaximumPageSize = 2000
 
-    let private invalidCharacters =
-        set [ '<'
-              '>'
-              ':'
-              '"'
-              '|'
-              '?'
-              '*' ]
+    let private invalidCharacters = set [ '<'; '>'; ':'; '"'; '|'; '?'; '*' ]
 
     /// Returns true when a segment names a portable Windows device name. Windows counts the superscript digits ¹, ² and ³
     /// as digits in COM and LPT names, so COM¹.txt is as reserved as COM1.txt.
     let private isDeviceName (segment: string) =
         let stem = segment.Split('.')[0]
 
-        Regex.IsMatch(
-            stem,
-            "^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$",
-            RegexOptions.IgnoreCase
-            ||| RegexOptions.CultureInvariant
-        )
+        Regex.IsMatch(stem, "^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$", RegexOptions.IgnoreCase ||| RegexOptions.CultureInvariant)
 
     /// Returns true when Windows would open a name Grace generates as a device. Windows also ignores spaces before the
     /// extension, so "Con .txt" is the console. Only names Grace makes itself are held to this; names people chose are
@@ -62,10 +47,7 @@ module Library =
         if String.IsNullOrWhiteSpace path then
             Error "A non-empty repository-relative path is required."
         else
-            let normalized =
-                path
-                    .Normalize(NormalizationForm.FormC)
-                    .Replace('\\', '/')
+            let normalized = path.Normalize(NormalizationForm.FormC).Replace('\\', '/')
 
             if
                 normalized.StartsWith('/')
@@ -90,10 +72,7 @@ module Library =
                         || segment.EndsWith('.')
                         || Encoding.UTF8.GetByteCount segment > MaximumSegmentBytes
                         || segment
-                           |> Seq.exists (fun value ->
-                               Char.IsControl value
-                               || value = '\u0000'
-                               || invalidCharacters.Contains value)
+                           |> Seq.exists (fun value -> Char.IsControl value || value = '\u0000' || invalidCharacters.Contains value)
                         || isDeviceName segment)
 
                 match invalidSegment with
@@ -127,8 +106,7 @@ module Library =
                      Int32.Parse(pair.AsSpan(separator + 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
                  )
 
-             if mappings.Count
-                <> LibraryNameIdentityTable.MappingCount then
+             if mappings.Count <> LibraryNameIdentityTable.MappingCount then
                  invalidOp "The Library name identity table is incomplete."
 
              mappings)
@@ -179,23 +157,75 @@ module Library =
         || left.StartsWith(right + "/", StringComparison.Ordinal)
         || right.StartsWith(left + "/", StringComparison.Ordinal)
 
-    /// Returns true when one normalized repository-relative path belongs to the exact root policy.
+    /// Normalize separators for the ownership check while keeping the original path for the error message.
+    let private normalizeOwnershipPath (path: string) = path.Replace('\\', '/').Trim('/')
+
+    /// A prefix covers whole segments if it consumes the path or stops immediately before a slash.
+    let private isSegmentBoundary (path: string) length = path.Length = length || (path.Length > length && path[length] = '/')
+
+    /// Returns true when one repository-relative path is a Library root or one of its descendants.
     let configurationOwnsPath (configuration: LibraryCatalogDto) (path: string) =
-        let normalizedPath = path.Replace('\\', '/').Trim('/')
+        let normalizedPath = normalizeOwnershipPath path
 
         configuration.Libraries
         |> Array.exists (fun root ->
-            pathsEqual normalizedPath root
-            || normalizedPath.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
+            not (isNull root)
+            && isSegmentBoundary normalizedPath root.Length
+            && normalizedPath.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+
+    // A lookup needs to replace several root comparisons to pay for the hash, even for short prefixes.
+    [<Literal>]
+    let private MinimumRootsPerLength = 3
+
+    // Long non-ASCII prefixes are expensive to hash. Bound the total number of UTF-16 characters
+    // the lookup might hash per path, even when every candidate length ends at a slash.
+    [<Literal>]
+    let private MaximumPrefixCharsPerRoot = 4L
+
+    // Short requests and early rejections cost less to scan than to index.
+    [<Literal>]
+    let private PathsBeforeIndexing = 32
+
+    /// When enough roots share lengths, check one prefix per distinct length without allocating substrings.
+    let private ownershipCheckForBatch (configuration: LibraryCatalogDto) =
+        let rootCount = configuration.Libraries.Length
+        let lengths = configuration.Libraries |> Array.map String.length |> Array.distinct
+
+        if
+            lengths.Length * MinimumRootsPerLength > rootCount
+            || Array.sumBy int64 lengths > int64 rootCount * MaximumPrefixCharsPerRoot
+        then
+            configurationOwnsPath configuration
+        else
+            let roots = HashSet<string>(configuration.Libraries, StringComparer.OrdinalIgnoreCase)
+            let lookup = roots.GetAlternateLookup<ReadOnlySpan<char>>()
+
+            fun path ->
+                let normalizedPath = normalizeOwnershipPath path
+
+                lengths
+                |> Array.exists (fun length ->
+                    isSegmentBoundary normalizedPath length
+                    && lookup.Contains(normalizedPath.AsSpan(0, length)))
 
     /// Returns the first of the paths that the catalog owns, so one catalog read judges a whole save or reference
     /// against a single catalog version.
     let tryFindOwnedPath (configuration: LibraryCatalogDto) (paths: string seq) =
         if Array.isEmpty configuration.Libraries then
             None
+        elif configuration.Libraries.Length < MinimumRootsPerLength then
+            paths |> Seq.tryFind (configurationOwnsPath configuration)
         else
+            let mutable examined = 0
+            let mutable ownsPath = configurationOwnsPath configuration
+
             paths
-            |> Seq.tryFind (configurationOwnsPath configuration)
+            |> Seq.tryFind (fun path ->
+                if examined = PathsBeforeIndexing then
+                    ownsPath <- ownershipCheckForBatch configuration
+
+                examined <- examined + 1
+                ownsPath path)
 
     /// Retains the longest whole-rune prefix that fits one UTF-8 byte budget.
     let private utf8Prefix maximumBytes (value: string) =
@@ -262,10 +292,7 @@ module Library =
             bytes (suffix + originalExtension) < MaximumSegmentBytes
             && not (
                 isDeviceName (
-                    utf8Prefix
-                        (MaximumSegmentBytes
-                         - bytes (suffix + originalExtension))
-                        (Path.GetFileNameWithoutExtension name)
+                    utf8Prefix (MaximumSegmentBytes - bytes (suffix + originalExtension)) (Path.GetFileNameWithoutExtension name)
                     + suffix
                     + originalExtension
                 )
@@ -277,21 +304,15 @@ module Library =
             else
                 name, String.Empty
 
-        let segmentName =
-            (withStem MaximumSegmentBytes stem extension)
-                .Value
+        let segmentName = (withStem MaximumSegmentBytes stem extension).Value
 
-        let pathBudget =
-            MaximumPathBytes
-            - bytes (parentPath.Normalize(NormalizationForm.FormC))
-            - 1
+        let pathBudget = MaximumPathBytes - bytes (parentPath.Normalize(NormalizationForm.FormC)) - 1
 
         // The path limit shortens the stem of that same form.
         if bytes segmentName <= pathBudget then
             segmentName
         else
-            withStem pathBudget stem extension
-            |> Option.defaultValue segmentName
+            withStem pathBudget stem extension |> Option.defaultValue segmentName
 
     /// Normalizes and sorts one complete root set while enforcing uniqueness, overlap, and count bounds.
     let normalizeLibraries (libraries: string array) =
@@ -307,10 +328,7 @@ module Library =
                     |> Result.bind (fun normalizedLibraries ->
                         normalizeRepositoryRelativePath root
                         |> Result.bind (fun normalizedRoot ->
-                            if
-                                normalizedLibraries
-                                |> Array.exists (librariesOverlap normalizedRoot)
-                            then
+                            if normalizedLibraries |> Array.exists (librariesOverlap normalizedRoot) then
                                 Error "Library libraries must be unique and non-overlapping."
                             else
                                 Ok(Array.append normalizedLibraries [| normalizedRoot |]))))
@@ -327,10 +345,12 @@ module Library =
             normalizeRepositoryRelativePath libraryPath
             |> Result.mapError (fun _ -> CatalogRejectionReason.UnsupportedPath)
             |> Result.bind (fun normalizedRoot ->
-                if current.Libraries
-                   |> Array.exists (fun configured ->
-                       librariesOverlap normalizedRoot configured
-                       || librariesOverlapByNameIdentity normalizedRoot configured) then
+                if
+                    current.Libraries
+                    |> Array.exists (fun configured ->
+                        librariesOverlap normalizedRoot configured
+                        || librariesOverlapByNameIdentity normalizedRoot configured)
+                then
                     Error CatalogRejectionReason.LibraryOverlap
                 else
                     normalizeLibraries (Array.append current.Libraries [| normalizedRoot |])
@@ -357,11 +377,10 @@ module Library =
         if expectedVersion <> current.Version then
             Error OutcomeKind.StalePolicy
         elif
-            not
-                (
-                    current.Libraries
-                    |> Array.exists (fun configured -> String.Equals(configured, storedEntry, StringComparison.Ordinal))
-                )
+            not (
+                current.Libraries
+                |> Array.exists (fun configured -> String.Equals(configured, storedEntry, StringComparison.Ordinal))
+            )
         then
             Error CatalogRejectionReason.UnsupportedPath
         else
@@ -394,20 +413,10 @@ module Library =
         not (String.IsNullOrEmpty value)
         && value.Length = 64
         && value
-           |> Seq.forall (fun character ->
-               Char.IsAsciiHexDigit character
-               && not (Char.IsUpper character))
-
-    /// Checks public opaque-token size without parsing its protected contents.
-    let opaqueTokenIsValid (value: string) =
-        not (String.IsNullOrEmpty value)
-        && Encoding.UTF8.GetByteCount value
-           <= MaximumOpaqueTokenBytes
+           |> Seq.forall (fun character -> Char.IsAsciiHexDigit character && not (Char.IsUpper character))
 
     /// Checks a public bootstrap or change page page size.
-    let pageSizeIsValid pageSize =
-        pageSize >= MinimumPageSize
-        && pageSize <= MaximumPageSize
+    let pageSizeIsValid pageSize = pageSize >= MinimumPageSize && pageSize <= MaximumPageSize
 
     /// Validates the exact allowed and forbidden field combination for one change kind.
     let validateChangeShape (parameters: SubmitLibraryChangeParameters) =
@@ -434,12 +443,7 @@ module Library =
                 && hasParent
                 && hasName
                 && not hasUpload
-            | ChangeKind.UpdateContent ->
-                hasItemId
-                && hasContent
-                && not hasParent
-                && not hasName
-                && hasUpload
+            | ChangeKind.UpdateContent -> hasItemId && hasContent && not hasParent && not hasName && hasUpload
             | ChangeKind.Rename ->
                 hasItemId
                 && hasNamespace
@@ -486,8 +490,7 @@ module Library =
         elif hasName then
             // A create or rename names one portable segment. Checking it here answers a bad name with a 400 instead of
             // letting the actor throw on it.
-            normalizeName parameters.DestinationName
-            |> Result.map ignore
+            normalizeName parameters.DestinationName |> Result.map ignore
         else
             Ok()
 

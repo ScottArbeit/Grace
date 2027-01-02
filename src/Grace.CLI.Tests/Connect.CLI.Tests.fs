@@ -266,7 +266,6 @@ module ConnectTests =
                         prepared
                         initialCursor
                         true
-                        "connect-845"
                         CancellationToken.None
                         WorkingDirectoryUpdate.Connect.none
 
@@ -362,7 +361,6 @@ module ConnectTests =
                         prepared
                         initialCursor
                         false
-                        "connect-846"
                         CancellationToken.None
                         WorkingDirectoryUpdate.Connect.none
 
@@ -415,7 +413,6 @@ module ConnectTests =
                         prepared
                         "branch-event-v1:846-force"
                         true
-                        "connect-846-force"
                         CancellationToken.None
                         WorkingDirectoryUpdate.Connect.none
 
@@ -453,16 +450,7 @@ module ConnectTests =
                     }
 
                 let! outcome =
-                    WorkingDirectoryUpdate.Connect.run
-                        target
-                        currentStatus
-                        targetStatus
-                        prepared
-                        initialCursor
-                        false
-                        "connect-847"
-                        CancellationToken.None
-                        failureInjection
+                    WorkingDirectoryUpdate.Connect.run target currentStatus targetStatus prepared initialCursor false CancellationToken.None failureInjection
 
                 match outcome with
                 | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete failure ->
@@ -622,7 +610,6 @@ module ConnectTests =
                                                 preparedContent
                                                 cursor
                                                 force
-                                                correlationId
                                                 cancellationToken
                                                 WorkingDirectoryUpdate.Connect.none
 
@@ -1290,7 +1277,6 @@ module ConnectTests =
                         prepared
                         "branch-event-v1:1201"
                         false
-                        "scan"
                         CancellationToken.None
                         { WorkingDirectoryUpdate.Connect.none with ThrowAt = setWriteTime }
 
@@ -1773,16 +1759,7 @@ module ConnectTests =
                         let! previous = Services.readGraceStatusFile ()
 
                         return!
-                            WorkingDirectoryUpdate.Connect.run
-                                target
-                                previous
-                                status
-                                prepared
-                                "branch-event-v1:1201"
-                                false
-                                "interrupted"
-                                CancellationToken.None
-                                injection
+                            WorkingDirectoryUpdate.Connect.run target previous status prepared "branch-event-v1:1201" false CancellationToken.None injection
                     }
 
                 match! connect "earlier" WorkingDirectoryUpdate.Connect.none with
@@ -1952,8 +1929,7 @@ module ConnectTests =
                                     File.WriteAllBytes(fullPath, edited)
                     }
 
-                let! outcome =
-                    WorkingDirectoryUpdate.Connect.run target previous status prepared "branch-event-v1:1201" false "verify" CancellationToken.None injection
+                let! outcome = WorkingDirectoryUpdate.Connect.run target previous status prepared "branch-event-v1:1201" false CancellationToken.None injection
 
                 use writer = new StringWriter()
                 let originalOut = Console.Out

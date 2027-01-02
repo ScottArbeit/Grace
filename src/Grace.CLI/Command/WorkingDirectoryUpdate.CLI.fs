@@ -350,7 +350,7 @@ module internal WorkingDirectoryUpdate =
             visit rootDirectory
 
         /// Classifies every target and removable tracked blocker without entering the asynchronous transaction workflow.
-        let private planSynchronously allowExactAdoption allowTargetReplacement (currentStatus: GraceStatus) manifest =
+        let private planSynchronously allowExactAdoption allowTargetReplacement preserved (currentStatus: GraceStatus) manifest =
             let scanInput = currentScanInput ()
             let classifier = classifierInput scanInput
             let trackedRejection, trackedFiles, trackedDirectories = trackedTopology currentStatus
@@ -429,8 +429,9 @@ module internal WorkingDirectoryUpdate =
                                 | Ok _ -> rejection <- Some { Path = targetDirectory; Classification = Untracked }
 
                 for targetFile in orderedTargetFiles targetFiles.Values do
-                    if Option.isNone rejection then
-                        let _, _, targetPath = targetFile
+                    let _, _, targetPath = targetFile
+
+                    if Option.isNone rejection && not (Set.contains targetPath preserved) then
 
                         match fullPathUnderRoot scanInput.RootDirectory targetPath with
                         | Error value -> rejection <- Some value
@@ -595,13 +596,16 @@ module internal WorkingDirectoryUpdate =
                     Planned(Plan(orderedRemovals @ orderedCreates @ orderedCopies))
 
         /// Produces one complete pre-mutation action list after classifying every target and removable tracked blocker.
-        let plan (currentStatus: GraceStatus) manifest = task { return planSynchronously false false currentStatus manifest }
+        let plan (currentStatus: GraceStatus) manifest = task { return planSynchronously false false Set.empty currentStatus manifest }
 
         /// Reconciles exact target bytes produced by a retained exact-operation marker without weakening fresh admission.
-        let planExactAdoption (currentStatus: GraceStatus) manifest = task { return planSynchronously true false currentStatus manifest }
+        let planRetry preserved (currentStatus: GraceStatus) manifest = task { return planSynchronously true false preserved currentStatus manifest }
+
+        /// Other operations adopt only exact target bytes on retry.
+        let planExactAdoption (currentStatus: GraceStatus) manifest = planRetry Set.empty currentStatus manifest
 
         /// Allows Connect force to replace only exact eligible target conflicts while preserving every unrelated path.
-        let planConnectForce (currentStatus: GraceStatus) manifest = task { return planSynchronously false true currentStatus manifest }
+        let planConnectForce (currentStatus: GraceStatus) manifest = task { return planSynchronously false true Set.empty currentStatus manifest }
 
     /// Recognizes only the empty local-state snapshot created before a fresh Connect has a rooted status graph.
     let private isFreshConnectBootstrapStatus operation (status: GraceStatus) =
@@ -691,9 +695,8 @@ module internal WorkingDirectoryUpdate =
                             File.Delete(temporary)
             }
 
-        /// Verifies every target path and file BLAKE3 against the complete prepared manifest. Returns the write time each file had just before it
-        /// was read, so an edit during or after the read leaves a different time on the file.
-        let verifyTarget root manifest =
+        /// Skip files preserved on Rebase retry. For each verified file, capture its write time before reading its bytes.
+        let private verifyApplication preserved root manifest =
             task {
                 let mutable error = None
                 let writeTimes = Dictionary<RelativePath, DateTime>()
@@ -704,6 +707,7 @@ module internal WorkingDirectoryUpdate =
                         | WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory path ->
                             if not (Directory.Exists(workingPath root path)) then
                                 error <- Some $"Target directory '{path}' is missing after application."
+                        | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(path, _, _) when Set.contains path preserved -> ()
                         | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(path, _, blake3Hash) ->
                             let fullPath = workingPath root path
 
@@ -724,8 +728,12 @@ module internal WorkingDirectoryUpdate =
                     | None -> Ok writeTimes
             }
 
+        /// Verifies every target path and file BLAKE3 against the complete prepared manifest.
+        let verifyTarget root manifest = verifyApplication Set.empty root manifest
+
         /// Checks the working tree against one ordered plan. The lookups are built once because one check runs before every action.
-        type private PlanChecks(root, manifest, acceptedStatus: GraceStatus, plan, allowTargetReplacement) =
+        type private PlanChecks(root, manifest, acceptedStatus: GraceStatus, plan, allowTargetReplacement, rebaseFiles) =
+            let preserved = rebaseFiles |> Option.defaultValue Set.empty
             let actions = Topology.Plan.actions plan |> List.toArray
             let targetFiles = Dictionary<string, Blake3Hash>(StringComparer.OrdinalIgnoreCase)
             let acceptedFiles = Dictionary<string, Blake3Hash>(StringComparer.OrdinalIgnoreCase)
@@ -773,6 +781,9 @@ module internal WorkingDirectoryUpdate =
 
                     if actualBlake3 = blake3Hash then
                         None
+                    elif Option.isSome rebaseFiles then
+                        Some
+                            $"Rebase stopped because '{path}' changed after the interruption. Grace left your edit in place. Keep a copy before resolving the conflict and retrying Rebase."
                     else
                         Some $"Expected verified file '{path}' changed during application."
 
@@ -870,7 +881,10 @@ module internal WorkingDirectoryUpdate =
                             Some $"Retained target directory '{path}' changed during application."
                         else
                             None
-                    | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(path, _, blake3Hash) when not (lastActionByPath.ContainsKey(string path)) ->
+                    | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(path, _, blake3Hash) when
+                        not (lastActionByPath.ContainsKey(string path))
+                        && not (Set.contains path preserved)
+                        ->
                         verifyFile path blake3Hash
                     | _ -> None
 
@@ -881,11 +895,18 @@ module internal WorkingDirectoryUpdate =
                     |> Seq.tryPick verifyRetained)
 
         /// Applies one ordered plan. It checks the whole tree before the first action and after the last one, and before each
-        /// action it checks only what that action removes or overwrites. An edit elsewhere survives and fails the last check.
-        let private applyPlan root preparedContent acceptedStatus allowTargetReplacement failureInjection beginMutation plan =
+        /// action it checks only what that action removes or overwrites. Rebase retries leave unrelated edits for the next Save.
+        let private applyPlan root preparedContent acceptedStatus allowTargetReplacement failureInjection beginMutation rebaseFiles plan =
             task {
                 let checks =
-                    PlanChecks(root, WorkingDirectoryUpdateContracts.PreparedContent.manifest preparedContent, acceptedStatus, plan, allowTargetReplacement)
+                    PlanChecks(
+                        root,
+                        WorkingDirectoryUpdateContracts.PreparedContent.manifest preparedContent,
+                        acceptedStatus,
+                        plan,
+                        allowTargetReplacement,
+                        rebaseFiles
+                    )
 
                 let requireUnchanged =
                     function
@@ -1158,6 +1179,28 @@ module internal WorkingDirectoryUpdate =
                 if configuration.FilteredReferenceId <> Guid.Empty then
                     updateConfiguration configuration
 
+        /// A matching Rebase already saved these exact files. Even an empty set distinguishes a retry from another operation.
+        let private retainedRebaseFiles dbPath operation revision (accepted: GraceStatus) manifest =
+            match LocalStateDb.readRebaseRecovery dbPath with
+            | Some pending when
+                not pending.Applied
+                && pending.Revision = revision
+                && pending.OperationId = WorkingDirectoryUpdateContracts.Operation.value operation
+                ->
+                let files =
+                    accepted.Index.Values
+                    |> Seq.collect (fun directory -> directory.Files)
+                    |> Seq.map (fun file -> file.RelativePath, (file.Sha256Hash, file.Blake3Hash))
+                    |> Map.ofSeq
+
+                WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest
+                |> Seq.choose (function
+                    | WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(path, sha, blake) when files.TryFind path = Some(sha, blake) -> Some path
+                    | _ -> None)
+                |> Set.ofSeq
+                |> Some
+            | _ -> None
+
         /// Performs final admission and application from only facts reread after object publication.
         let run
             request
@@ -1225,9 +1268,20 @@ module internal WorkingDirectoryUpdate =
                                     attemptToken
                                     "Working Directory Update marker evidence changed while prepared objects were being published."
                         | Ok freshStatus ->
+                            let rebaseFiles =
+                                if
+                                    exactAdoption
+                                    && WorkingDirectoryUpdateContracts.Operation.callerKind operation = WorkingDirectoryUpdateContracts.CallerKind.Branch
+                                then
+                                    retainedRebaseFiles dbPath operation acceptedRevision freshStatus manifest
+                                else
+                                    None
+
+                            let preserved = rebaseFiles |> Option.defaultValue Set.empty
+
                             let planning =
                                 if allowTargetReplacement then Topology.planConnectForce freshStatus manifest
-                                elif exactAdoption then Topology.planExactAdoption freshStatus manifest
+                                elif exactAdoption then Topology.planRetry preserved freshStatus manifest
                                 else Topology.plan freshStatus manifest
 
                             match! planning with
@@ -1246,11 +1300,11 @@ module internal WorkingDirectoryUpdate =
                                         persistFilteredConnect operation
                                         mutationStarted <- true
 
-                                do! applyPlan root preparedContent freshStatus allowTargetReplacement failureInjection beginMutation plan
+                                do! applyPlan root preparedContent freshStatus allowTargetReplacement failureInjection beginMutation rebaseFiles plan
 
                                 failureInjection.ThrowAt BeforeTargetVerification
 
-                                match! verifyTarget root manifest with
+                                match! verifyApplication preserved root manifest with
                                 | Error verifyError when not mutationStarted -> return! rejectAndClean scope attemptToken verifyError
                                 | Error verifyError -> return UpdateIncomplete(failure verifyError)
                                 | Ok writeTimes ->
@@ -1991,11 +2045,7 @@ module internal WorkingDirectoryUpdate =
 
                                             if revisionBeforeValidation <> revisionAfterValidation then
                                                 return incomplete "Doctor found local status changed during pending Reference validation."
-                                            elif
-                                                not (Services.wasLastScanForDifferencesSuccessful ())
-                                                || differences.Count <> 0
-                                                || not exactBytesMatch
-                                            then
+                                            elif differences.Count <> 0 || not exactBytesMatch then
                                                 return incomplete "Doctor found working-tree bytes or paths do not match the pending Reference target."
                                             else
                                                 let! finalization = finalizeReferenceCompletionUnderLease scope receipt cancellationToken ignore
@@ -2222,8 +2272,8 @@ module internal WorkingDirectoryUpdate =
             | ex -> return Rejected(transactionFailure ex.Message)
         }
 
-    /// Executes the five semantic Branch inputs while retaining cancellation and failure injection as invocation controls.
-    let run acceptedPhase selection resolvedTargetGraph preparedContent correlationId cancellationToken (failureInjection: BranchTransaction.FailureInjection) =
+    /// Applies the accepted Branch phase, selection, resolved graph and prepared content while retaining cancellation and failure injection as invocation controls.
+    let run acceptedPhase selection resolvedTargetGraph preparedContent cancellationToken (failureInjection: BranchTransaction.FailureInjection) =
         task {
             let reject reason =
                 WorkingDirectoryUpdateContracts.PreparedContent.dispose preparedContent
@@ -2254,7 +2304,7 @@ module internal WorkingDirectoryUpdate =
                     match operationResult with
                     | Error error -> return reject error
                     | Ok operation ->
-                        match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent correlationId with
+                        match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent with
                         | Error error -> return reject error
                         | Ok request ->
                             match selection with
@@ -2342,7 +2392,6 @@ module internal WorkingDirectoryUpdate =
             task {
                 let target = WorkingDirectoryUpdateContracts.Request.target request
                 let preparedContent = WorkingDirectoryUpdateContracts.Request.preparedContent request
-                let correlationId = WorkingDirectoryUpdateContracts.Request.correlationId request
 
                 match
                     WorkingDirectoryUpdateContracts.AcceptedBranchPhase.noSave
@@ -2394,7 +2443,6 @@ module internal WorkingDirectoryUpdate =
                                     WorkingDirectoryUpdateContracts.BranchSelection.DirectoryVersion
                                     resolvedTargetGraph
                                     preparedContent
-                                    correlationId
                                     cancellationToken
                                     failureInjection
 
@@ -2470,29 +2518,8 @@ module internal WorkingDirectoryUpdate =
                         |> Option.orElse (Some "This filtered working directory is read-only. Use grace status or connect in a new directory.")
             }
 
-        /// Requires prepared content to describe every selected directory and file exactly once.
-        let private manifestMatchesTargetStatus (targetStatus: GraceStatus) manifest =
-            let expected =
-                targetStatus.Index
-                |> Seq.collect (fun pair ->
-                    seq {
-                        let directory = pair.Value
-
-                        if directory.DirectoryVersionId <> targetStatus.RootDirectoryId then
-                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
-
-                        for file in directory.Files do
-                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(file.RelativePath, file.Sha256Hash, file.Blake3Hash)
-                    })
-                |> Seq.toArray
-
-            let actual = WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest |> Seq.toArray
-
-            expected.Length = actual.Length
-            && expected |> Array.forall (fun entry -> actual |> Array.exists ((=) entry))
-
         /// Routes one exact Connect target through WDU using only the current configured local repository context.
-        let run target currentStatus targetStatus preparedContent initialCursor force correlationId cancellationToken (failureInjection: FailureInjection) =
+        let run target currentStatus targetStatus preparedContent initialCursor force cancellationToken (failureInjection: FailureInjection) =
             task {
                 let reject reason =
                     WorkingDirectoryUpdateContracts.PreparedContent.dispose preparedContent
@@ -2519,7 +2546,7 @@ module internal WorkingDirectoryUpdate =
                 else
                     match LocalStateDb.validateCompleteStatusTree targetStatus with
                     | Error error -> return reject error
-                    | Ok() when not (manifestMatchesTargetStatus targetStatus manifest) ->
+                    | Ok() when not (WorkingDirectoryUpdateContracts.PreparedManifest.matchesStatus targetStatus manifest) ->
                         return reject "Prepared Connect content does not exactly match the selected status."
                     | Ok() ->
                         match WorkingDirectoryUpdateContracts.LocalRootScope.create current.RootDirectory with
@@ -2528,7 +2555,7 @@ module internal WorkingDirectoryUpdate =
                             match WorkingDirectoryUpdateContracts.Operation.connectBootstrap target initialCursor localRootScope with
                             | Error error -> return reject error
                             | Ok operation ->
-                                match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent correlationId with
+                                match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent with
                                 | Error error -> return reject error
                                 | Ok request ->
                                     let objectMetadata = targetStatus.Index.Values |> Seq.toArray
@@ -2584,27 +2611,6 @@ module internal WorkingDirectoryUpdate =
                 WorkingDirectoryUpdateContracts.Outcome.Updated receipt
             else
                 WorkingDirectoryUpdateContracts.Outcome.Unchanged receipt
-
-        /// Requires prepared content to describe every target directory and file exactly once.
-        let private manifestMatchesTargetStatus (targetStatus: GraceStatus) manifest =
-            let expected =
-                targetStatus.Index
-                |> Seq.collect (fun pair ->
-                    seq {
-                        let directory = pair.Value
-
-                        if directory.DirectoryVersionId <> targetStatus.RootDirectoryId then
-                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
-
-                        for file in directory.Files do
-                            yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(file.RelativePath, file.Sha256Hash, file.Blake3Hash)
-                    })
-                |> Seq.toArray
-
-            let actual = WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest |> Seq.toArray
-
-            expected.Length = actual.Length
-            && expected |> Array.forall (fun entry -> actual |> Array.exists ((=) entry))
 
         /// Requires caller-resolved object metadata to reproduce the complete target status fingerprint.
         let private objectMetadataMatchesTargetStatus (targetStatus: GraceStatus) (objectMetadata: LocalDirectoryVersion array) =
@@ -2803,7 +2809,6 @@ module internal WorkingDirectoryUpdate =
             (objectMetadata: LocalDirectoryVersion array)
             (preparedContent: WorkingDirectoryUpdateContracts.PreparedContent)
             eventCursor
-            correlationId
             acceptedRevision
             (cancellationToken: CancellationToken)
             (failureInjection: FailureInjection)
@@ -2817,7 +2822,7 @@ module internal WorkingDirectoryUpdate =
 
                 if targetStatus.RootDirectoryId = Guid.Empty then
                     return reject "Watch replay requires a complete target root."
-                elif not (manifestMatchesTargetStatus targetStatus manifest) then
+                elif not (WorkingDirectoryUpdateContracts.PreparedManifest.matchesStatus targetStatus manifest) then
                     return reject "Prepared Watch content does not exactly match the target status."
                 elif not (objectMetadataMatchesTargetStatus targetStatus objectMetadata) then
                     return reject "Watch object metadata does not exactly match the target status."
@@ -2836,7 +2841,7 @@ module internal WorkingDirectoryUpdate =
                     | Error error, _
                     | _, Error error -> return reject error
                     | Ok target, Ok operation ->
-                        match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent correlationId with
+                        match WorkingDirectoryUpdateContracts.Request.create target operation preparedContent with
                         | Error error -> return reject error
                         | Ok request ->
                             use _preparedContentScope =

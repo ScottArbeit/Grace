@@ -479,6 +479,7 @@ function Test-LabResources {
         'Microsoft.Sql/servers/firewallRules'
         'Microsoft.Storage/storageAccounts/blobServices'
         'Microsoft.Storage/storageAccounts/blobServices/containers'
+        'Microsoft.Storage/storageAccounts/managementPolicies'
     )
     Assert-ExactLabResourceInventory `
         -Resources $resources `

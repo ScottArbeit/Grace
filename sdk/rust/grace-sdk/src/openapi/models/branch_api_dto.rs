@@ -64,10 +64,10 @@ pub struct BranchApiDto {
     pub should_recompute_latest_references: bool,
     #[serde(rename = "CreatedAt")]
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
-    #[serde(rename = "UpdatedAt", skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "DeletedAt", skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(rename = "UpdatedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "DeletedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
     #[serde(rename = "DeleteReason")]
     pub delete_reason: String,
 }

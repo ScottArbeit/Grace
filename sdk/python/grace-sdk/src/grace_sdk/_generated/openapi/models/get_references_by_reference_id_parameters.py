@@ -38,9 +38,8 @@ class GetReferencesByReferenceIdParameters(BaseModel):
     organization_name: Optional[StrictStr] = Field(default=None, alias="OrganizationName")
     repository_id: Optional[UUID] = Field(default=None, alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
-    reference_ids: Optional[List[UUID]] = Field(default=None, alias="ReferenceIds")
-    max_count: Optional[Annotated[int, Field(le=1000, strict=True, ge=1)]] = Field(default=None, alias="MaxCount")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "ReferenceIds", "MaxCount"]
+    reference_ids: Annotated[List[UUID], Field(min_length=1, max_length=1000)] = Field(alias="ReferenceIds")
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "ReferenceIds"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -101,7 +100,6 @@ class GetReferencesByReferenceIdParameters(BaseModel):
             "OrganizationName": obj.get("OrganizationName"),
             "RepositoryId": obj.get("RepositoryId"),
             "RepositoryName": obj.get("RepositoryName"),
-            "ReferenceIds": obj.get("ReferenceIds"),
-            "MaxCount": obj.get("MaxCount")
+            "ReferenceIds": obj.get("ReferenceIds")
         })
         return _obj

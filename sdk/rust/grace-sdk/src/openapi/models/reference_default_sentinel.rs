@@ -38,17 +38,31 @@ pub struct ReferenceDefaultSentinel {
     pub reference_text: ReferenceText,
     #[serde(rename = "Links")]
     pub links: Vec<String>,
+    #[serde(rename = "Visibility", skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Visibility>,
+    #[serde(rename = "Ownership", skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<Ownership>,
+    #[serde(rename = "CreatorUserId", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub creator_user_id: Option<Option<String>>,
+    #[serde(rename = "LastRevealOperationId", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub last_reveal_operation_id: Option<Option<String>>,
+    #[serde(rename = "RevealedBy", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub revealed_by: Option<Option<String>>,
+    #[serde(rename = "RevealedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub revealed_at: Option<Option<String>>,
+    #[serde(rename = "RevealReason", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub reveal_reason: Option<Option<String>>,
     /// Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-    #[serde(rename = "CreatedBy", skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<String>,
+    #[serde(rename = "CreatedBy", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<Option<String>>,
     #[serde(rename = "CreatedAt")]
     pub created_at: CreatedAt,
     /// Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-    #[serde(rename = "UpdatedAt", skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
+    #[serde(rename = "UpdatedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Option<String>>,
     /// Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
-    #[serde(rename = "DeletedAt", skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<String>,
+    #[serde(rename = "DeletedAt", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<Option<String>>,
     #[serde(rename = "DeleteReason")]
     pub delete_reason: DeleteReason,
 }
@@ -69,6 +83,13 @@ impl ReferenceDefaultSentinel {
             reference_type,
             reference_text,
             links,
+            visibility: None,
+            ownership: None,
+            creator_user_id: None,
+            last_reveal_operation_id: None,
+            revealed_by: None,
+            revealed_at: None,
+            reveal_reason: None,
             created_by: None,
             created_at,
             updated_at: None,
@@ -207,6 +228,30 @@ pub enum ReferenceText {
 impl Default for ReferenceText {
     fn default() -> ReferenceText {
         Self::Empty
+    }
+}
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Visibility {
+    #[serde(rename = "private")]
+    Private,
+}
+
+impl Default for Visibility {
+    fn default() -> Visibility {
+        Self::Private
+    }
+}
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Ownership {
+    #[serde(rename = "repositoryOwned")]
+    RepositoryOwned,
+}
+
+impl Default for Ownership {
+    fn default() -> Ownership {
+        Self::RepositoryOwned
     }
 }
 ///

@@ -63,16 +63,23 @@ module PromotionSet =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ConflictResolutionMethod>()
 
-    /// Represents the conflict resolution outcome contract.
-    [<GenerateSerializer>]
+    /// The complete proposed file. Empty text keeps the file. Deletion removes it.
+    [<RequireQualifiedAccess; KnownType("GetKnownTypes")>]
+    type ConflictProposal =
+        | Text of content: string
+        | Delete
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<ConflictProposal>()
+
+    /// Use Grace's Orleans JSON fallback to preserve the optional proposal in the report.
     type ConflictResolutionOutcome =
         {
-            [<Id(0u)>]
             ModelResolution: string
-            [<Id(1u)>]
             Confidence: float
-            [<Id(2u)>]
             Accepted: bool option
+            /// A missing proposal is unavailable and cannot be accepted.
+            Proposal: System.Text.Json.Serialization.Skippable<ConflictProposal>
         }
 
     /// Represents the conflict hunk contract.
@@ -139,39 +146,36 @@ module PromotionSet =
             Accepted: bool option
             [<Id(8u)>]
             Analysis: ConflictAnalysis option
+            [<Id(9u)>]
+            AccumulatedPath: RelativePath option
+            [<Id(10u)>]
+            IncomingPath: RelativePath option
         }
 
+    /// Use Grace's Orleans JSON fallback for the full reply, including the nested proposal.
     /// AvailableCount describes the source inventory. ReturnedCount describes this page.
-    [<GenerateSerializer>]
     type ConflictInspection =
         {
-            [<Id(0u)>]
             PromotionSetId: PromotionSetId
-            [<Id(1u)>]
             StepId: PromotionSetStepId
-            [<Id(2u)>]
             Order: int
-            [<Id(3u)>]
             BlockedCorrelationId: string
-            [<Id(4u)>]
             Reason: string
-            [<Id(5u)>]
             ReportStatus: string
-            [<Id(6u)>]
             TotalCount: int
-            [<Id(7u)>]
             AvailableCount: int
-            [<Id(8u)>]
             ReturnedCount: int
-            [<Id(9u)>]
             Complete: bool
-            [<Id(10u)>]
             NextOffset: int option
-            [<Id(11u)>]
             Recovery: string option
-            [<Id(12u)>]
             Entries: ConflictEntry list
         }
+
+    /// Selects an existing version without changing its object key.
+    [<RequireQualifiedAccess; GenerateSerializer>]
+    type ConflictVersion =
+        | Accumulated
+        | Incoming
 
     /// Represents the conflict resolution decision contract.
     [<GenerateSerializer>]
@@ -183,6 +187,8 @@ module PromotionSet =
             Accepted: bool
             [<Id(2u)>]
             OverrideContentArtifactId: ArtifactId option
+            [<Id(3u)>]
+            SelectedVersion: System.Text.Json.Serialization.Skippable<ConflictVersion>
         }
 
     // PromotionPointer, PromotionSetStep and PromotionSetDto use Grace's Orleans JSON fallback.
@@ -327,6 +333,17 @@ module PromotionSet =
                 DeleteReason = String.Empty
             }
 
+    /// Recovery evidence for the currently committed computation.
+    [<RequireQualifiedAccess>]
+    type RecomputeStatus =
+        | NotComputing
+        | Running
+        | Unconfirmed
+        | Restartable
+
+    /// Only a confirmed interruption supplies a restart token.
+    type RecomputeStatusDto = { RecomputeStatus: RecomputeStatus; RestartAttemptId: System.Text.Json.Serialization.Skippable<Guid> }
+
     /// Represents promotion set command.
     [<KnownType("GetKnownTypes")>]
     type PromotionSetCommand =
@@ -340,6 +357,7 @@ module PromotionSet =
             ownership: ResourceOwnership *
             creatorUserId: UserId option
         | UpdateInputPromotions of promotionPointers: PromotionPointer list
+        | RestartRecompute of expectedAttemptId: Guid
         | RecomputeStepsIfStale of reason: string option
         | ResolveConflicts of stepId: PromotionSetStepId * blockedCorrelationId: CorrelationId * resolutions: ConflictResolutionDecision list
         /// `callerUserId` is the authenticated Grace user, recorded as the creator of an ApprovalRequest that Apply saves.
@@ -362,6 +380,10 @@ module PromotionSet =
         | ModelResolutionFailed of stepId: PromotionSetStepId
         | ModelResolutionReturnedNoContent of stepId: PromotionSetStepId
         | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
+        | StoredVersionRequired of stepId: PromotionSetStepId
+        | ProposalRejected of stepId: PromotionSetStepId * filePath: RelativePath
+        | SavedProposalWriteFailed of stepId: PromotionSetStepId
+        | SavedProposalUnavailable of stepId: PromotionSetStepId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetBlockedReason>()
@@ -372,11 +394,16 @@ module PromotionSet =
             | BinaryConflictRequiresOverrideContent -> "Binary file conflicts require manual override content."
             | BinaryConflictRequiresManualOverride -> "Binary file conflicts require manual override and cannot be auto-merged."
             | ConflictsNotAllowedByPolicy stepId -> $"Conflict detected at step {stepId}, and repository policy is NoConflicts."
-            | ConfidenceBelowThreshold (stepId, confidence, threshold) ->
+            | ConfidenceBelowThreshold(stepId, confidence, threshold) ->
                 sprintf "Conflict confidence %.2f is below threshold %.2f at step %O." confidence threshold stepId
             | ModelResolutionFailed stepId -> $"Model resolution failed at step {stepId}."
             | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
             | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
+            | SavedProposalUnavailable stepId -> $"The saved conflict proposal is unavailable at step {stepId}. Supply override content."
+            | SavedProposalWriteFailed stepId -> $"Grace could not save the reviewed file at step {stepId}. Inspect the conflict and retry."
+            | ProposalRejected(stepId, filePath) ->
+                $"The reviewer rejected the proposal for {filePath} at step {stepId}. Supply override content to resolve the conflict."
+            | StoredVersionRequired stepId -> $"Choose an existing Accumulated or Incoming version for each conflicting path at step {stepId}."
 
     /// Represents promotion set event type.
     [<KnownType("GetKnownTypes")>]
@@ -420,17 +447,13 @@ module PromotionSet =
         /// Reads resource visibility from metadata when older create payloads default the field.
         let private metadataVisibilityOr fallback (metadata: EventMetadata) =
             match metadata.Properties.TryGetValue "Visibility" with
-            | true, value ->
-                ResourceVisibility.TryParsePublicInput value
-                |> Option.defaultValue fallback
+            | true, value -> ResourceVisibility.TryParsePublicInput value |> Option.defaultValue fallback
             | _ -> fallback
 
         /// Reads resource ownership from metadata when older create payloads default the field.
         let private metadataOwnershipOr fallback (metadata: EventMetadata) =
             match metadata.Properties.TryGetValue "Ownership" with
-            | true, value ->
-                ResourceOwnership.TryParsePublicInput value
-                |> Option.defaultValue fallback
+            | true, value -> ResourceOwnership.TryParsePublicInput value |> Option.defaultValue fallback
             | _ -> fallback
 
         /// Reads creator identity from metadata when older create payloads default the field.
@@ -446,7 +469,7 @@ module PromotionSet =
         let UpdateDto (promotionSetEvent: PromotionSetEvent) (currentDto: PromotionSetDto) =
             let updatedDto, shouldUpdateComputationTimestamp =
                 match promotionSetEvent.Event with
-                | Created (promotionSetId, ownerId, organizationId, repositoryId, targetBranchId, visibility, ownership, creatorUserId) ->
+                | Created(promotionSetId, ownerId, organizationId, repositoryId, targetBranchId, visibility, ownership, creatorUserId) ->
                     let metadata = promotionSetEvent.Metadata
 
                     { PromotionSetDto.Default with
@@ -494,7 +517,7 @@ module PromotionSet =
                         StepsComputationError = Option.None
                     },
                     true
-                | StepsUpdated (steps, computedAgainstTerminal) ->
+                | StepsUpdated(steps, computedAgainstTerminal) ->
                     { currentDto with
                         Steps = steps
                         Status = PromotionSetStatus.Ready
@@ -504,7 +527,7 @@ module PromotionSet =
                         StepsComputationError = Option.None
                     },
                     true
-                | RecomputeFailed (reason, computedAgainstTerminal) ->
+                | RecomputeFailed(reason, computedAgainstTerminal) ->
                     { currentDto with
                         Status = PromotionSetStatus.Failed
                         StepsComputationStatus = StepsComputationStatus.ComputeFailed
@@ -512,7 +535,7 @@ module PromotionSet =
                         StepsComputationError = Some reason
                     },
                     true
-                | Blocked (reason, _) ->
+                | Blocked(reason, _) ->
                     { currentDto with
                         Status = PromotionSetStatus.Blocked
                         StepsComputationStatus = StepsComputationStatus.ComputeFailed
@@ -522,7 +545,7 @@ module PromotionSet =
                 | ApplyStarted -> { currentDto with Status = PromotionSetStatus.Running }, false
                 | Applied _ -> { currentDto with Status = PromotionSetStatus.Succeeded }, false
                 | ApplyFailed reason -> { currentDto with Status = PromotionSetStatus.Failed; StepsComputationError = Some reason }, false
-                | LogicalDeleted (_, deleteReason) ->
+                | LogicalDeleted(_, deleteReason) ->
                     { currentDto with DeletedAt = Some promotionSetEvent.Metadata.Timestamp; DeleteReason = deleteReason }, false
 
             let onBehalfOf =
@@ -577,27 +600,18 @@ module PromotionSetConflictModel =
         ]
         |> List.tryPick (fun (version, content) ->
             match content with
-            | Option.Some text when
-                not (isNull text)
-                && text.Length > maxPromptVersionLength
-                ->
+            | Option.Some text when not (isNull text) && text.Length > maxPromptVersionLength ->
                 Option.Some
                     $"The {version} version of '{request.FilePath}' has {text.Length} characters. Automatic conflict resolution accepts at most {maxPromptVersionLength}. Supply override content for this file."
             | _ -> Option.None)
 
     /// Builds the prompt from the whole of each file version. Callers check the lengths first with tryGetLengthError.
     let private buildPrompt (request: ConflictResolutionModelRequest) =
-        let baseContent =
-            request.BaseContent
-            |> Option.defaultValue "<none>"
+        let baseContent = request.BaseContent |> Option.defaultValue "<none>"
 
-        let oursContent =
-            request.OursContent
-            |> Option.defaultValue "<none>"
+        let oursContent = request.OursContent |> Option.defaultValue "<none>"
 
-        let theirsContent =
-            request.TheirsContent
-            |> Option.defaultValue "<none>"
+        let theirsContent = request.TheirsContent |> Option.defaultValue "<none>"
 
         String.Join(
             Environment.NewLine,
@@ -697,8 +711,7 @@ module PromotionSetConflictModel =
 
                 match confidence, proposedContentResult, shouldDeleteResult with
                 | Ok parsedConfidence, Ok proposedContent, Ok shouldDelete ->
-                    if Double.IsNaN parsedConfidence
-                       || Double.IsInfinity parsedConfidence then
+                    if Double.IsNaN parsedConfidence || Double.IsInfinity parsedConfidence then
                         Error "Model response confidence must be finite."
                     elif parsedConfidence < 0.0 || parsedConfidence > 1.0 then
                         Error "Model response confidence must be in range [0.0, 1.0]."
@@ -709,8 +722,8 @@ module PromotionSetConflictModel =
                 | Error errorText, _, _
                 | _, Error errorText, _
                 | _, _, Error errorText -> Error errorText
-            with
-            | ex -> Error $"Failed to parse model response JSON: {ex.Message}"
+            with ex ->
+                Error $"Failed to parse model response JSON: {ex.Message}"
 
     /// Represents null conflict resolution model provider.
     type NullConflictResolutionModelProvider() =
@@ -721,8 +734,7 @@ module PromotionSetConflictModel =
             member _.SuggestResolution _ = Task.FromResult(Error "Conflict resolution model provider is not configured.")
 
     /// Represents open router conflict resolution model provider.
-    type OpenRouterConflictResolutionModelProvider(settings: OpenRouterSettings) =
-        let httpClient = new HttpClient()
+    type OpenRouterConflictResolutionModelProvider internal (settings: OpenRouterSettings, httpClient: HttpClient, getApiKey: unit -> string) =
 
         let apiBase =
             if String.IsNullOrWhiteSpace settings.ApiBase then
@@ -731,6 +743,10 @@ module PromotionSetConflictModel =
                 settings.ApiBase.TrimEnd('/')
 
         let requestUri = Uri($"{apiBase}/chat/completions")
+
+        /// Read the configured key only after all three file versions pass the length check.
+        new(settings: OpenRouterSettings) =
+            OpenRouterConflictResolutionModelProvider(settings, new HttpClient(), fun () -> Environment.GetEnvironmentVariable(settings.ApiKeyEnvVar))
 
         interface IConflictResolutionModelProvider with
             /// Identifies the conflict-resolution provider in diagnostics and result metadata.
@@ -742,7 +758,7 @@ module PromotionSetConflictModel =
                 | Option.Some errorText -> Task.FromResult(Error errorText)
                 | Option.None ->
                     task {
-                        let apiKey = Environment.GetEnvironmentVariable(settings.ApiKeyEnvVar)
+                        let apiKey = getApiKey ()
 
                         if String.IsNullOrWhiteSpace apiKey then
                             return Error $"Conflict resolution model API key is not configured in environment variable '{settings.ApiKeyEnvVar}'."
@@ -793,16 +809,19 @@ module PromotionSetConflictModel =
                                             return Error "Conflict resolution model response did not include choices."
                                         else
                                             let firstChoiceElement = choicesElement[0]
-                                            let messageElement = firstChoiceElement.GetProperty("message")
-                                            let content = messageElement.GetProperty("content").GetString()
 
-                                            match tryParseModelResponse content with
-                                            | Ok parsedResponse -> return Ok parsedResponse
-                                            | Error errorText -> return Error errorText
-                                    with
-                                    | ex -> return Error($"Conflict resolution model response was malformed and could not be parsed: {ex.Message}")
-                            with
-                            | ex -> return Error $"Conflict resolution model request failed: {ex.Message}"
+                                            // A parseable proposal can still be missing the end of the file.
+                                            match tryGetProperty "finish_reason" firstChoiceElement with
+                                            | Some reason when reason.ValueKind = JsonValueKind.String && reason.ValueEquals("length") ->
+                                                return Error "Conflict resolution model reached its output limit."
+                                            | _ ->
+                                                let messageElement = firstChoiceElement.GetProperty("message")
+                                                let content = messageElement.GetProperty("content").GetString()
+                                                return tryParseModelResponse content
+                                    with ex ->
+                                        return Error($"Conflict resolution model response was malformed and could not be parsed: {ex.Message}")
+                            with ex ->
+                                return Error $"Conflict resolution model request failed: {ex.Message}"
                     }
 
     /// Attempts to get settings.
@@ -848,10 +867,7 @@ module PromotionSetConflictModel =
         match tryGetSettings configuration with
         | Option.Some settings when not <| String.IsNullOrWhiteSpace settings.Provider ->
             match settings.Provider.Trim() with
-            | "OpenRouter" when
-                not
-                <| String.IsNullOrWhiteSpace settings.OpenRouter.Model
-                ->
+            | "OpenRouter" when not <| String.IsNullOrWhiteSpace settings.OpenRouter.Model ->
                 OpenRouterConflictResolutionModelProvider(settings.OpenRouter) :> IConflictResolutionModelProvider
             | _ -> NullConflictResolutionModelProvider() :> IConflictResolutionModelProvider
         | _ -> NullConflictResolutionModelProvider() :> IConflictResolutionModelProvider

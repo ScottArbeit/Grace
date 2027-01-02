@@ -15,7 +15,6 @@ open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.Organization
 open Grace.Types.Owner
 open Grace.Types.PersonalAccessToken
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Review
 open Grace.Types.Queue
@@ -205,6 +204,16 @@ module Interfaces =
         /// DeletedAt. Get answers the same question, but copies every file and manifest to do it.
         abstract member AcceptsOutgoingEdges: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<bool>
 
+        /// Returns the group id and number of keys saved, or None if deletion has started.
+        abstract member BeginAccountingGroup:
+            repositoryId: RepositoryId ->
+            keys: Grace.Types.ManifestContributionAccounting.ExactRelationshipKey array ->
+            correlationId: CorrelationId ->
+                Task<(Guid * int) option>
+
+        /// Removes only the named group after all its writes have returned successfully.
+        abstract member CompleteAccountingGroup: groupId: Guid -> Task
+
         /// Returns this DirectoryVersion and all of its descendants, and raises when any of them can't be read. A child
         /// that doesn't exist is left out, while its parent still names it.
         ///
@@ -389,6 +398,30 @@ module Interfaces =
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
 
+        /// Read the committed projection for command visibility without queuing behind the operation.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member GetForOperation: unit -> Task<PromotionSetDto>
+
+        /// Inspect committed recovery evidence while a coordinator is running.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member RecomputeStatus: unit -> Task<RecomputeStatusDto>
+
+        /// Serialize explicit recovery with Apply and ordinary Recompute.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
+        abstract member RestartRecompute: Guid -> EventMetadata -> Task<GraceResult<string>>
+
+        /// Admit one Recompute, allowing another caller to receive a conflict while it runs.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
+        abstract member Recompute: reason: string option -> metadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Admit one Apply, including time for a stale PromotionSet to recompute.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:07:00")>]
+        abstract member Apply: callerUserId: UserId option -> metadata: EventMetadata -> Task<GraceResult<string>>
+
+        /// Run only the admitted operation under ordinary exclusive grain scheduling.
+        [<Orleans.ResponseTimeout("00:07:00")>]
+        abstract member RunAdmitted: attempt: Guid -> Task<GraceResult<string>>
+
         /// Only the live Apply waiting for this Branch turn may supply the matching callback.
         [<Orleans.Concurrency.AlwaysInterleave>]
         abstract member CommitApplied: attempt: Guid * terminal: ReferenceId -> Task<bool>
@@ -422,23 +455,6 @@ module Interfaces =
             eventMetadata: EventMetadata ->
                 Task<GraceResult<string>>
 
-    /// Defines the operations for the Policy actor.
-    [<Interface>]
-    type IPolicyActor =
-        inherit IGrainWithGuidKey
-
-        /// Returns the current policy snapshot.
-        abstract member GetCurrent: correlationId: CorrelationId -> Task<PolicySnapshot option>
-
-        /// Returns all policy snapshots.
-        abstract member GetSnapshots: correlationId: CorrelationId -> Task<IReadOnlyList<PolicySnapshot>>
-
-        /// Returns policy acknowledgements.
-        abstract member GetAcknowledgements: correlationId: CorrelationId -> Task<IReadOnlyList<PolicyAcknowledgement>>
-
-        /// Validates incoming commands and converts them to events that are stored in the database.
-        abstract member Handle: command: PolicyCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
-
     /// Defines the operations for the Review actor.
     [<Interface>]
     type IReviewActor =
@@ -471,7 +487,7 @@ module Interfaces =
         abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<PromotionQueueEvent>>
 
         /// Initializes the queue from route-supplied primitive parameters.
-        abstract member InitializeForRoute: targetBranchId: BranchId -> policySnapshotId: string -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
+        abstract member InitializeForRoute: targetBranchId: BranchId -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 
         /// Enqueues a promotion set from route-supplied primitive parameters.
         abstract member EnqueueForRoute: promotionSetId: PromotionSetId -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
@@ -944,6 +960,17 @@ module Interfaces =
         /// Validates incoming commands and converts them to persisted events and zero-crossing intents.
         abstract member Handle: command: RepositoryContentCounterCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
+        /// Finishes an earlier increment before applying this DirectoryVersion add and its first fan-out.
+        abstract member AddDirectoryVersionReference:
+            command: RepositoryContentCounterCommand ->
+            workflowOperationId: ManifestContributionWorkflowOperationId ->
+            ranges: ManifestContributionWorkflowRange array ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<unit>>
+
+        /// Lets another holder finish the saved increment using the same manifest.
+        abstract member ResumeFirstFanOut: ranges: ManifestContributionWorkflowRange array -> eventMetadata: EventMetadata -> Task<GraceResult<unit>>
+
         /// Adds one reference whose exact transition remains replayable until its dependent workflow and receipt complete.
         abstract member AddTrackedReference:
             operationId: RepositoryContentCounterOperationId ->
@@ -982,6 +1009,21 @@ module Interfaces =
         /// Atomically raises a logical count to its rebuilt value without emitting physical contribution intents. Refuses to lower it.
         abstract member ReconcilePositiveCount:
             command: RepositoryContentCounterRepairCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
+    /// A caller with the manifest can finish the saved increment and retry its own change.
+    [<Literal>]
+    let FirstFanOutRequired = "FirstFanOutRequired"
+
+    /// Supply blocks only when the previous add was interrupted. A second interruption leaves the caller free to retry.
+    let withFirstFanOutRecovery (counter: IRepositoryContentCounterActor) ranges metadata (change: unit -> Task<GraceResult<'T>>) =
+        task {
+            match! change () with
+            | Error error when error.Properties.ContainsKey FirstFanOutRequired ->
+                match! counter.ResumeFirstFanOut (ranges ()) metadata with
+                | Error failure -> return Error failure
+                | Ok _ -> return! change ()
+            | result -> return result
+        }
 
     /// Defines the operations for a repository's storage meter, keyed by the repository ID in "N" format.
     /// The meter reads zero crossings from RepositoryContentCounter actors; it never decides what Grace keeps.

@@ -19,10 +19,6 @@ open System.CommandLine
 open System.CommandLine.Parsing
 open System.Globalization
 open System.Linq
-open System.Text.Json
-open System.Threading.Tasks
-open Spectre.Console.Json
-open System.Text.RegularExpressions
 
 /// Groups the common command parser, handlers, and output helpers.
 module Common =
@@ -41,15 +37,6 @@ module Common =
             else
                 Some referenceDto.ReferenceId)
         |> Seq.toList
-
-    /// Executes the parameter base command by binding ParseResult values to the SDK request and CLI output contract.
-    type ParameterBase() =
-        /// Stores a parsed command value for handler execution.
-        member val public CorrelationId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public Json: bool = false with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OutputFormat: string = String.Empty with get, set
 
     /// Groups the common command parser, handlers, and output helpers.
     module LocalOutputDto =
@@ -120,14 +107,7 @@ module Common =
 
         /// Models maintenance list contents file dto values passed between the parser and common handlers.
         type MaintenanceListContentsFileDto =
-            {
-                RelativePath: string
-                FileName: string
-                Sha256Hash: string
-                Blake3Hash: string
-                Size: int64
-                LastWriteTimeUtc: DateTime
-            }
+            { RelativePath: string; FileName: string; Sha256Hash: string; Blake3Hash: string; Size: int64; LastWriteTimeUtc: DateTime }
 
         /// Models maintenance list contents directory dto values passed between the parser and common handlers.
         type MaintenanceListContentsDirectoryDto =
@@ -236,14 +216,7 @@ module Common =
         | Verbose
 
         /// Every output format, in declaration order.
-        static member All =
-            [|
-                Normal
-                Json
-                Minimal
-                Silent
-                Verbose
-            |]
+        static member All = [| Normal; Json; Minimal; Silent; Verbose |]
 
         /// The name Grace accepts for this output format on the command line.
         member this.Name =
@@ -255,9 +228,7 @@ module Common =
             | Verbose -> nameof OutputFormat.Verbose
 
         /// Every output format name, in declaration order, so option validation doesn't reflect over the union at startup.
-        static member Names =
-            OutputFormat.All
-            |> Array.map (fun format -> format.Name)
+        static member Names = OutputFormat.All |> Array.map (fun format -> format.Name)
 
         /// Parses an output format name case-insensitively without reflection; None when the name isn't an output format.
         static member TryParse(value: string) =
@@ -296,7 +267,14 @@ module Common =
                 Recursive = true
             )
 
-        let output =
+        /// Validate values after the parser assigns them to output. An attached-looking token may be message text.
+        let internal createOutputOption (isCaseInsensitive: bool) =
+            let comparer =
+                if isCaseInsensitive then
+                    StringComparer.OrdinalIgnoreCase
+                else
+                    StringComparer.Ordinal
+
             (new Option<String>(
                 OptionName.Output,
                 [| "-o" |],
@@ -306,7 +284,9 @@ module Common =
                 Recursive = true,
                 DefaultValueFactory = (fun _ -> "Normal")
             ))
-                .AcceptOnlyFromAmong(OutputFormat.Names)
+                .AcceptOnlyFromAmong(comparer, OutputFormat.Names)
+
+        let output = createOutputOption (OperatingSystem.IsWindows())
 
         let schema =
             new Option<bool>(
@@ -351,7 +331,7 @@ module Common =
             | Sha256Compatibility
 
         /// Defines structured data exchanged by CLI helpers.
-        type VersionHashDisplayMode = { FullHashes: bool; ShowSha256: bool; UsedDeprecatedFullSha: bool }
+        type VersionHashDisplayMode = { FullHashes: bool; ShowSha256: bool }
 
         [<Literal>]
         let MissingVersionHashText = "unavailable"
@@ -394,10 +374,7 @@ module Common =
         /// Evaluates is hex against parsed options and command state.
         let private isHex value =
             value
-            |> Seq.forall (fun c ->
-                Char.IsDigit c
-                || (c >= 'a' && c <= 'f')
-                || (c >= 'A' && c <= 'F'))
+            |> Seq.forall (fun c -> Char.IsDigit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
 
         /// Normalizes Grace ids for version hash prefix by keeping explicit scope values and clearing implicit child scopes.
         let normalizeVersionHashPrefix algorithm optionName (value: string) =
@@ -416,7 +393,7 @@ module Common =
 
         /// Adds options or child commands to a command definition.
         let addVersionHashValidator algorithm optionName (option: Option<string>) =
-            option.Validators.Add (fun optionResult ->
+            option.Validators.Add(fun optionResult ->
                 let value = optionResult.GetValueOrDefault<string>()
 
                 match normalizeVersionHashPrefix algorithm optionName value with
@@ -442,9 +419,10 @@ module Common =
             if isNull result then
                 None
             else
-                match getValueByName<string> parseResult optionName
-                      |> normalizeVersionHashPrefix algorithm optionName
-                    with
+                match
+                    getValueByName<string> parseResult optionName
+                    |> normalizeVersionHashPrefix algorithm optionName
+                with
                 | Ok normalized -> Some normalized
                 | Error _ -> None
 
@@ -461,9 +439,7 @@ module Common =
         /// Normalizes bind version hash display mode values used by hash-based version lookup and display options.
         let bindVersionHashDisplayMode (parseResult: ParseResult) =
             /// Evaluates has option against parsed options and command state.
-            let hasOption (optionName: string) =
-                not
-                <| isNull (getResultByName parseResult optionName)
+            let hasOption (optionName: string) = not <| isNull (getResultByName parseResult optionName)
 
             let fullHashes =
                 hasOption OptionName.FullHashes
@@ -473,11 +449,7 @@ module Common =
                 hasOption OptionName.ShowSha256
                 && getValueByName<bool> parseResult OptionName.ShowSha256
 
-            let deprecatedFullSha =
-                hasOption OptionName.FullSha
-                && getValueByName<bool> parseResult OptionName.FullSha
-
-            { FullHashes = fullHashes || deprecatedFullSha; ShowSha256 = showSha256 || deprecatedFullSha; UsedDeprecatedFullSha = deprecatedFullSha }
+            { FullHashes = fullHashes; ShowSha256 = showSha256 }
 
         let fullHashes =
             new Option<bool>(
@@ -493,15 +465,6 @@ module Common =
                 OptionName.ShowSha256,
                 Required = false,
                 Description = "Include SHA-256 compatibility hash values in human output.",
-                Arity = ArgumentArity.ZeroOrOne,
-                DefaultValueFactory = (fun _ -> false)
-            )
-
-        let deprecatedFullSha =
-            new Option<bool>(
-                OptionName.FullSha,
-                Required = false,
-                Description = "Deprecated compatibility option. Use --full-hashes with --show-sha256 instead.",
                 Arity = ArgumentArity.ZeroOrOne,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -531,10 +494,9 @@ module Common =
                     if optionResult.Implicit then
                         None
                     else
-                        getValueByName<string> parseResult OptionName.Source
-                        |> normalizeSource
-                with
-                | :? InvalidOperationException -> None
+                        getValueByName<string> parseResult OptionName.Source |> normalizeSource
+                with :? InvalidOperationException ->
+                    None
 
     /// Resolves shared CLI resolve invocation source values from parse results, configuration, or Grace identifiers.
     let resolveInvocationSource (parseResult: ParseResult) =
@@ -551,8 +513,7 @@ module Common =
             let result = getResultByName parseResult optionName
             let value = getValueByName<string> parseResult optionName
 
-            if result <> null
-               && not <| Constants.GraceNameRegex.IsMatch(value) then
+            if result <> null && not <| Constants.GraceNameRegex.IsMatch(value) then
                 Error(GraceError.Create (getErrorMessage error) (parseResult |> getCorrelationId))
             else
                 Ok(parseResult)
@@ -602,63 +563,6 @@ module Common =
             else
                 Ok(parseResult)
 
-        let ``Either OrganizationId or OrganizationName must be provided`` (parseResult: ParseResult) =
-            // Get the command that was invoked.
-            let command = parseResult.CommandResult.Command
-            // Only perform this validation if the command has an OrganizationId option.
-            if command.Options.Any(fun option -> option.Name = OptionName.OrganizationId) then
-                let organizationId = getValueByName<Guid> parseResult OptionName.OrganizationId
-                let organizationName = getValueByName<string> parseResult OptionName.OrganizationName
-
-                if
-                    organizationId = Guid.Empty
-                    && String.IsNullOrWhiteSpace(organizationName)
-                then
-                    Error(
-                        GraceError.Create (getErrorMessage OrganizationError.EitherOrganizationIdOrOrganizationNameRequired) (parseResult |> getCorrelationId)
-                    )
-                else
-                    Ok(parseResult)
-            else
-                Ok(parseResult)
-
-
-        let ``Either RepositoryId or RepositoryName must be provided`` (parseResult: ParseResult) =
-            // Get the command that was invoked.
-            let command = parseResult.CommandResult.Command
-            // Only perform this validation if the command has a RepositoryId option.
-            if command.Options.Any(fun option -> option.Name = OptionName.RepositoryId) then
-                let repositoryId = getValueByName<Guid> parseResult OptionName.RepositoryId
-                let repositoryName = getValueByName<string> parseResult OptionName.RepositoryName
-
-                if
-                    repositoryId = Guid.Empty
-                    && String.IsNullOrWhiteSpace(repositoryName)
-                then
-                    Error(GraceError.Create (getErrorMessage RepositoryError.EitherRepositoryIdOrRepositoryNameRequired) (parseResult |> getCorrelationId))
-                else
-                    Ok(parseResult)
-            else
-                Ok(parseResult)
-
-        let ``Either BranchId or BranchName must be provided`` (parseResult: ParseResult) =
-            // Get the command that was invoked.
-            let command = parseResult.CommandResult.Command
-            // Only perform this validation if the command has a BranchId option.
-            if command.Options.Any(fun option -> option.Name = OptionName.BranchId) then
-                let branchId = getValueByName<Guid> parseResult OptionName.BranchId
-                let branchName = getValueByName<string> parseResult OptionName.BranchName
-
-                if
-                    branchId = Guid.Empty
-                    && String.IsNullOrWhiteSpace(branchName)
-                then
-                    Error(GraceError.Create (getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired) (parseResult |> getCorrelationId))
-                else
-                    Ok(parseResult)
-            else
-                Ok(parseResult)
-
         /// Centralizes shared CLI common validations behavior used across command modules.
         let CommonValidations (parseResult: ParseResult) =
             parseResult
@@ -667,11 +571,6 @@ module Common =
             >>= ``RepositoryName must be a valid Grace name``
             >>= ``BranchName must be a valid Grace name``
             >>= ``NewName must be a valid Grace name``
-
-    //>>= ``Either OwnerId or OwnerName must be provided``
-    //>>= ``Either OrganizationId or OrganizationName must be provided``
-    //>>= ``Either RepositoryId or RepositoryName must be provided``
-    //>>= ``Either BranchId or BranchName must be provided``
 
     /// Checks if the output format from the command line is a specific format.
     let isOutputFormat (outputFormat: OutputFormat) (parseResult: ParseResult) =
@@ -690,8 +589,7 @@ module Common =
                     true
                 else
                     false
-        with
-        | ex ->
+        with ex ->
             logToAnsiConsole Colors.Error $"Exception in isOutputFormat: {ExceptionResponse.Create ex}"
             false
 
@@ -706,18 +604,15 @@ module Common =
                 None
             else
                 try
-                    parseResult.GetValue<string>(Options.select)
-                    |> Option.ofObj
-                with
-                | :? InvalidOperationException -> None
+                    parseResult.GetValue<string>(Options.select) |> Option.ofObj
+                with :? InvalidOperationException ->
+                    None
 
     /// Evaluates has select against parsed options and command state.
     let hasSelect parseResult = tryGetSelect parseResult |> Option.isSome
 
     /// Checks if the command should emit machine-readable JSON.
-    let json parseResult =
-        (parseResult |> isOutputFormat Json)
-        || (parseResult |> hasSelect)
+    let json parseResult = (parseResult |> isOutputFormat Json) || (parseResult |> hasSelect)
 
     /// Checks if the output format from the command line is Minimal.
     let minimal parseResult = parseResult |> isOutputFormat Minimal
@@ -735,10 +630,14 @@ module Common =
     let hasOutput parseResult = parseResult |> normal || parseResult |> verbose
 
     /// Centralizes shared CLI start progress task behavior used across command modules.
-    let startProgressTask showOutput (t: ProgressTask) = if showOutput then t.StartTask()
+    let startProgressTask showOutput (t: ProgressTask) =
+        if showOutput then
+            t.StartTask()
 
     /// Centralizes shared CLI set progress task value behavior used across command modules.
-    let setProgressTaskValue showOutput (value: float) (t: ProgressTask) = if showOutput then t.Value <- value
+    let setProgressTaskValue showOutput (value: float) (t: ProgressTask) =
+        if showOutput then
+            t.Value <- value
 
     let emptyTask = ProgressTask(0, "Empty progress task", 0.0, autoStart = false)
 
@@ -778,24 +677,24 @@ module Common =
     let private tryGetImplicitGuidDisplay (parseResult: ParseResult) (option: Option) (value: obj) =
         let optionResult = getResultByName parseResult option.Name :?> OptionResult
 
-        if isNull optionResult
-           || not optionResult.Implicit
-           || not (value :? Guid)
-           || unbox<Guid> value <> Guid.Empty then
+        if
+            isNull optionResult
+            || not optionResult.Implicit
+            || not (value :? Guid)
+            || unbox<Guid> value <> Guid.Empty
+        then
             None
         else
-            match hierarchyIdentityDefaultDisplays
-                  |> List.tryFind (fun display -> display.OptionAlias = option.Name)
-                with
+            match
+                hierarchyIdentityDefaultDisplays
+                |> List.tryFind (fun display -> display.OptionAlias = option.Name)
+            with
             | Some display ->
                 let isCreate = parseResult.CommandResult.Command.Name.Equals("create", StringComparison.OrdinalIgnoreCase)
 
                 let createsThisIdentity =
                     isCreate
-                    && parseResult
-                        .CommandResult
-                        .Command
-                        .Parents
+                    && parseResult.CommandResult.Command.Parents
                         .OfType<Command>()
                         .Any(fun parent -> parent.Name.Equals(display.CreateParentCommand, StringComparison.OrdinalIgnoreCase))
 
@@ -806,16 +705,13 @@ module Common =
             | None -> Some "not supplied"
 
     /// Resolves shared CLI should show resolved values values from parse results, configuration, or Grace identifiers.
-    let private shouldShowResolvedValues (parseResult: ParseResult) =
-        resolvedValueOptionNames
-        |> List.exists (isOptionPresent parseResult)
+    let private shouldShowResolvedValues (parseResult: ParseResult) = resolvedValueOptionNames |> List.exists (isOptionPresent parseResult)
 
     /// Tries to map build resolved values text and returns a GraceError instead of throwing on unsupported input.
     let private tryBuildResolvedValuesText (parseResult: ParseResult) (resolvedGraceIds: GraceIds option) =
         if
             isNull parseResult
-            || (resolvedGraceIds.IsNone
-                && not (configurationFileExists ()))
+            || (resolvedGraceIds.IsNone && not (configurationFileExists ()))
             || not (shouldShowResolvedValues parseResult)
         then
             None
@@ -831,7 +727,9 @@ module Common =
                 let appendLine label value = sb.AppendLine($"{label}: {value}") |> ignore
 
                 /// Centralizes shared CLI append name behavior used across command modules.
-                let appendName label (value: string) = if not <| String.IsNullOrWhiteSpace(value) then appendLine label value
+                let appendName label (value: string) =
+                    if not <| String.IsNullOrWhiteSpace(value) then
+                        appendLine label value
 
                 if graceIds.HasOwner then
                     appendLine "OwnerId" graceIds.OwnerId
@@ -876,8 +774,8 @@ module Common =
                         try
                             let value = parseResult.GetValue(option.Name)
                             if isNull value then None else Some value
-                        with
-                        | :? InvalidOperationException -> None
+                        with :? InvalidOperationException ->
+                            None
 
                 let mutable synopsis = parseResult.ToString()
 
@@ -892,8 +790,7 @@ module Common =
                                 StringComparison.Ordinal
                             )
 
-                        sb.AppendLine($"{option.Name}: {correlationId}")
-                        |> ignore
+                        sb.AppendLine($"{option.Name}: {correlationId}") |> ignore
                     else
                         match tryGetValue option with
                         | Some value ->
@@ -901,17 +798,13 @@ module Common =
                             | Some display ->
                                 synopsis <- synopsis.Replace($"{option.Name} <{value}>", $"{option.Name} <{display}>", StringComparison.Ordinal)
 
-                                sb.AppendLine($"{option.Name}: {display}")
-                                |> ignore
+                                sb.AppendLine($"{option.Name}: {display}") |> ignore
                             | None ->
                                 if option.ValueType.IsArray then
-                                    sb.AppendLine($"{option.Name}: {serialize value}")
-                                    |> ignore
+                                    sb.AppendLine($"{option.Name}: {serialize value}") |> ignore
                                 else
                                     sb.AppendLine($"{option.Name}: {value}") |> ignore
-                        | None when option.ValueType = typeof<Guid> ->
-                            sb.AppendLine($"{option.Name}: not supplied")
-                            |> ignore
+                        | None when option.ValueType = typeof<Guid> -> sb.AppendLine($"{option.Name}: not supplied") |> ignore
                         | None -> ()
 
                 AnsiConsole.MarkupLine($"[{Colors.Verbose}]{escapeBrackets synopsis}[/]")
@@ -962,12 +855,7 @@ module Common =
     let private redactWebhookRule (rule: WebhookRule) = { rule with Url = redactScopedOutboundUrl rule.Url; SigningSecretVersion = redactedValue }
 
     /// Centralizes shared CLI redact approval policy behavior used across command modules.
-    let private redactApprovalPolicy (policy: ApprovalPolicy) =
-        { policy with
-            NotificationUrl =
-                policy.NotificationUrl
-                |> Option.map redactScopedOutboundUrl
-        }
+    let private redactApprovalPolicy (policy: ApprovalPolicy) = { policy with NotificationUrl = policy.NotificationUrl |> Option.map redactScopedOutboundUrl }
 
     /// Centralizes shared CLI redact json return value behavior used across command modules.
     let private redactJsonReturnValue<'T> (returnValue: 'T) =
@@ -977,12 +865,7 @@ module Common =
         | :? (IEnumerable<WebhookRule>) as rules -> box (rules |> Seq.map redactWebhookRule |> Seq.toArray)
         | :? ApprovalPolicy as policy -> box (redactApprovalPolicy policy)
         | :? (ApprovalPolicy array) as policies -> box (policies |> Array.map redactApprovalPolicy)
-        | :? (IEnumerable<ApprovalPolicy>) as policies ->
-            box (
-                policies
-                |> Seq.map redactApprovalPolicy
-                |> Seq.toArray
-            )
+        | :? (IEnumerable<ApprovalPolicy>) as policies -> box (policies |> Seq.map redactApprovalPolicy |> Seq.toArray)
         | _ -> box returnValue
 
     /// Writes json stdout data through the CLI output contract.
@@ -1028,11 +911,7 @@ module Common =
             None
         else
             match properties.TryGetValue key with
-            | true, value when
-                not (isNull value)
-                && not <| String.IsNullOrWhiteSpace($"{value}")
-                ->
-                Some($"{value}")
+            | true, value when not (isNull value) && not <| String.IsNullOrWhiteSpace($"{value}") -> Some($"{value}")
             | _ -> None
 
     /// Evaluates is true property against parsed options and command state.
@@ -1118,31 +997,40 @@ module Common =
         | _ when parseResult |> hasSelect -> ()
         | _ ->
             match tryBuildLifecycleWarning properties with
-            | Some (status, warningText) ->
+            | Some(status, warningText) ->
                 let warningKey = $"{status}:{warningText}"
 
                 if renderedLifecycleWarnings.Add warningKey then
                     AnsiConsole.MarkupLine($"[{Colors.Important}]{Markup.Escape(warningText)}[/]")
             | None -> ()
 
+    /// Keep the caller's cancellation message separate from file errors and download timeouts.
+    let internal prepareCommandContent
+        cancelledMessage
+        manifest
+        (reader: Grace.CLI.Command.WorkingDirectoryUpdateContracts.IPreparedContentReader)
+        cancellationToken
+        =
+        task {
+            try
+                return! Grace.CLI.Command.WorkingDirectoryUpdateContracts.PreparedContent.create manifest reader cancellationToken
+            with :? OperationCanceledException when cancellationToken.IsCancellationRequested ->
+                return Error cancelledMessage
+        }
+
     /// Prints output to the console, depending on the output format.
     let renderOutput (parseResult: ParseResult) (result: GraceResult<'T>) =
-        let outputFormat =
-            OutputFormat
-                .TryParse(
-                    parseResult.GetValue(Options.output)
-                )
-                .Value
+        let outputFormat = OutputFormat.TryParse(parseResult.GetValue(Options.output)).Value
 
         match result with
         | Ok graceReturnValue ->
             renderLifecycleWarningOnce parseResult outputFormat graceReturnValue.Properties
 
             match tryRenderJsonSelection parseResult graceReturnValue with
-            | Some (Ok json) ->
+            | Some(Ok json) ->
                 Console.Out.WriteLine(json)
                 0
-            | Some (Error error) ->
+            | Some(Error error) ->
                 writeJsonErrorStdout error
                 -1
             | None ->
@@ -1176,8 +1064,8 @@ module Common =
                     try
                         let exceptionResponse = deserialize<ExceptionResponse> error.Error
                         $"{exceptionResponse}"
-                    with
-                    | _ -> error.Error
+                    with _ ->
+                        error.Error
                 else
                     error.Error
 
@@ -1212,7 +1100,7 @@ module Common =
 
     let spinnerColumn = new SpinnerColumn(Spinner.Known.Dots)
 
-    let progressColumns: ProgressColumn [] =
+    let progressColumns: ProgressColumn[] =
         [|
             new TaskDescriptionColumn(Alignment = Justify.Right)
             progressBarColumn
@@ -1231,6 +1119,4 @@ module Common =
             let settings = AnsiConsoleSettings()
             settings.Out <- AnsiConsoleOutput(IO.TextWriter.Null)
 
-            AnsiConsole
-                .Create(settings)
-                .Progress(AutoRefresh = false, AutoClear = true, HideCompleted = true)
+            AnsiConsole.Create(settings).Progress(AutoRefresh = false, AutoClear = true, HideCompleted = true)

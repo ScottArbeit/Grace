@@ -237,19 +237,17 @@ type ManifestContributionRepairServerTests() =
     [<Test>]
     member _.RequestValidationRejectsWrongHashTamperingAndNullReport() =
         task {
-            let relationships =
-                HashSet<ExactRelationship>(
-                    [
-                        manifestRelationship rootDirectoryVersionId
-                    ]
-                )
+            let relationships = HashSet<ExactRelationship>([ manifestRelationship rootDirectoryVersionId ])
 
             let counter = logicalCounter 1L 7L
 
             let dependencies =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, directoryVersionDto rootDirectoryVersionId Array.empty true ])
+                    (Map.ofList
+                        [
+                            rootDirectoryVersionId, directoryVersionDto rootDirectoryVersionId Array.empty true
+                        ])
                     relationships
                     (fun () -> counter)
 
@@ -283,10 +281,7 @@ type ManifestContributionRepairServerTests() =
             context.Response.Body <- new MemoryStream()
 
             context.RequestServices <-
-                ServiceCollection()
-                    .AddGiraffe()
-                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                    .BuildServiceProvider()
+                ServiceCollection().AddGiraffe().AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
 
             let next: HttpFunc = fun httpContext -> Task.FromResult(Some httpContext)
 
@@ -296,11 +291,7 @@ type ManifestContributionRepairServerTests() =
         }
 
     /// Supplies a kept ReferenceType and an automatically deleted one to the uniform original-event republication proof.
-    static member ReferenceTypes =
-        [|
-            ReferenceType.Commit
-            ReferenceType.Save
-        |]
+    static member ReferenceTypes = [| ReferenceType.Commit; ReferenceType.Save |]
 
     /// Verifies a missing Reference root uses the same original Created-event republication action for each ReferenceType.
     [<TestCaseSource("ReferenceTypes")>]
@@ -308,19 +299,17 @@ type ManifestContributionRepairServerTests() =
         task {
             let reference = referenceDto referenceType
 
-            let relationships =
-                HashSet<ExactRelationship>(
-                    [
-                        manifestRelationship rootDirectoryVersionId
-                    ]
-                )
+            let relationships = HashSet<ExactRelationship>([ manifestRelationship rootDirectoryVersionId ])
 
             let counter = logicalCounter 1L 7L
 
             let dependencies =
                 diagnosisDependencies
                     reference
-                    (Map.ofList [ rootDirectoryVersionId, directoryVersionDto rootDirectoryVersionId Array.empty true ])
+                    (Map.ofList
+                        [
+                            rootDirectoryVersionId, directoryVersionDto rootDirectoryVersionId Array.empty true
+                        ])
                     relationships
                     (fun () -> counter)
 
@@ -361,9 +350,10 @@ type ManifestContributionRepairServerTests() =
             Assert.That(republishes, Is.EqualTo(1))
         }
 
-    /// Verifies a missing manifest projection performs one immediate source reread and one direct GetOrAdd.
+    /// Issue #1159, decision 1159R2A: the relationship repair rejects a missing DirectoryVersionManifest relationship before
+    /// it reads or writes anything, so a caller that skips repairWith's refusal can't write one either.
     [<Test>]
-    member _.MissingManifestRelationshipUsesGetOrAddAfterImmediateSourceReread() =
+    member _.MissingManifestRelationshipIsRejectedByTheRelationshipRepair() =
         task {
             let source = directoryVersionDto rootDirectoryVersionId Array.empty true
 
@@ -379,31 +369,239 @@ type ManifestContributionRepairServerTests() =
 
             let repairDependencies =
                 {
-                    GetReference = fun _ -> Task.FromException<ReferenceDto>(InvalidOperationException())
-                    RepublishReferenceCreated = fun _ -> Task.FromException(InvalidOperationException())
+                    GetReference =
+                        fun _ ->
+                            calls.Add "GetReference"
+                            Task.FromResult ReferenceDto.Default
+                    RepublishReferenceCreated =
+                        fun _ ->
+                            calls.Add "RepublishReferenceCreated"
+                            Task.CompletedTask
                     GetDirectoryVersion =
-                        fun id ->
-                            calls.Add $"read:{id:D}"
+                        fun _ ->
+                            calls.Add "GetDirectoryVersion"
                             Task.FromResult source
                     GetOrAdd =
-                        fun relationship _ ->
-                            calls.Add $"write:{ManifestContributionDiagnosis.relationshipIdentity relationship}"
-
+                        fun _ _ ->
+                            calls.Add "GetOrAdd"
                             Task.FromResult ExactRelationshipWriteOutcome.Changed
                 }
 
-            do! repairMissingRelationshipWith repairDependencies report action CancellationToken.None
+            let! error =
+                Assert.ThrowsAsync<InvalidOperationException>(fun () ->
+                    repairMissingRelationshipWith repairDependencies report action CancellationToken.None :> Task)
 
-            Assert.That(
-                calls.ToArray(),
-                Is.EqualTo(
-                    [|
-                        $"read:{rootDirectoryVersionId:D}"
-                        $"write:{action.Action.Identity}"
-                    |]
-                    :> obj
+            Assert.That(error.Message, Does.Contain "Save retry")
+            Assert.That(calls, Is.Empty)
+        }
+
+    /// Issue #1159, decision 1159R2A: a repair leaves a missing DirectoryVersionManifest relationship, and its manifest's
+    /// count, to the Save retry. The waiting Save has neither counted the manifest nor written its relationship. When another
+    /// Save has counted it and not yet written its own relationship, the count looks correct. Writing the waiting Save's
+    /// relationship would then leave three relationships and a count of 2. With no other Save in progress, raising the count
+    /// would make the retry count the manifest twice.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.OperatorRepairLeavesAMissingManifestRelationshipToTheSaveRetry(otherSaveInProgress: bool) =
+        task {
+            let completeId, inProgressId, waitingId = rootDirectoryVersionId, childDirectoryVersionId, staleDirectoryVersionId
+            let relationships = HashSet<ExactRelationship>()
+            let metadata = EventMetadata.New "corr-missing-link" "GraceSystem"
+            let mutable counter = RepositoryContentCounterDto.Default
+
+            let withoutRedis =
+                { new IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult None
+                    member _.TrySetAsync(_, _, _, _, _) = Task.FromResult false
+                }
+
+            let persist snapshot =
+                counter <- snapshot
+                Task.CompletedTask
+
+            let verify relationship _ =
+                Task.FromResult(
+                    if relationships.Contains relationship then
+                        ExactRelationshipPresence.Present
+                    else
+                        ExactRelationshipPresence.Absent
                 )
-            )
+
+            /// Accounts for one DirectoryVersion's manifest the way a delivered Save does.
+            let save directoryVersionId writeRelationship =
+                let relationship =
+                    { RepositoryId = repositoryId; StoragePoolId = storagePoolId; ManifestAddress = manifestAddress; DirectoryVersionId = directoryVersionId }
+
+                let addReference () =
+                    task {
+                        let command =
+                            RepositoryContentCounterCommand.AddReference(
+                                Grace.Server.ManifestContributionAccounting.directoryVersionManifestOperationId relationship,
+                                repositoryId,
+                                storagePoolId,
+                                manifestAddress,
+                                finalizedManifest.Size
+                            )
+
+                        match!
+                            RepositoryContentCounterActor.handleWithRecentResult withoutRedis persist None counter command metadata CancellationToken.None
+                        with
+                        | Ok _ -> ()
+                        | Error error -> invalidOp error.Error
+                    }
+                    :> Task
+
+                ManifestAccountingFixture.ensureDirectoryVersionManifestWith
+                    verify
+                    addReference
+                    writeRelationship
+                    (ExactRelationship.DirectoryVersionManifest relationship)
+                    CancellationToken.None
+                :> Task
+
+            let writeRelationship relationship _ =
+                relationships.Add relationship |> ignore
+                Task.FromResult ExactRelationshipWriteOutcome.Changed
+
+            // The first add started the physical contribution, so the completed workflow records its revision.
+            let diagnosisDeps =
+                diagnosisDependenciesWithWorkflow
+                    ReferenceDto.Default
+                    ([ completeId; inProgressId; waitingId ]
+                     |> List.map (fun id -> id, directoryVersionDto id Array.empty true)
+                     |> Map.ofList)
+                    relationships
+                    (fun () -> counter)
+                    (fun () -> completedWorkflow 1L)
+
+            let selector = DiagnosisSelector.DirectoryVersionId(waitingId, None)
+
+            let repairDependencies =
+                {
+                    DiagnoseCurrent = fun _ _ _ -> diagnose diagnosisDeps selector
+                    ApplyAction = fun _ _ action _ -> invalidOp $"The repair ran {action.Action.Kind}."
+                }
+
+            /// Runs the operator repair as a dry run and then for real, and requires both to change nothing.
+            let refuseRepair (expectedStored: int64) (expectedRebuilt: int64) =
+                task {
+                    let counterBefore = counter
+                    let relationshipsBefore = Seq.toArray relationships
+                    let! signed = diagnose diagnosisDeps selector
+                    let evidence = Array.exactlyOne signed.CountEvidence
+                    Assert.That(evidence.StoredCount, Is.EqualTo(Some expectedStored))
+                    Assert.That(evidence.RebuiltCount, Is.EqualTo(Some expectedRebuilt))
+
+                    for execute in [ false; true ] do
+                        let! refused =
+                            repairWith repairDependencies "2026-12-25T21:10:00Z" "corr-missing-link" CancellationToken.None (readBound 20) signed execute
+
+                        Assert.That(refused.Outcome, Is.EqualTo RepairOutcome.IncompleteRetain, refused.Message)
+                        Assert.That(refused.ProposedActions, Is.Empty)
+                        Assert.That(refused.AppliedActions, Is.Empty)
+                        Assert.That(refused.Message, Does.Contain "Save retry")
+                        Assert.That(refused.Message, Does.Contain(ManifestContributionDiagnosis.relationshipIdentity (manifestRelationship waitingId)))
+                        Assert.That(refused.Message, Does.Not.Contain "Refused to lower")
+
+                    Assert.That(counter, Is.EqualTo counterBefore, "The refused repair must not change the counter.")
+                    Assert.That(relationships, Is.EquivalentTo relationshipsBefore, "The refused repair must not change relationships.")
+                }
+
+            do! save completeId writeRelationship
+
+            if otherSaveInProgress then
+                // The repair runs after this Save counts its manifest and before it writes the relationship.
+                do!
+                    save inProgressId (fun relationship cancellationToken ->
+                        task {
+                            do! refuseRepair 2L 2L
+                            return! writeRelationship relationship cancellationToken
+                        })
+            else
+                do! refuseRepair 1L 2L
+
+            do! save waitingId writeRelationship
+
+            let expectedHolders = if otherSaveInProgress then 3 else 2
+            Assert.That(relationships, Has.Count.EqualTo expectedHolders)
+            Assert.That(counter.Count, Is.EqualTo(int64 expectedHolders), "The Save retry must leave one count for each relationship.")
+
+            let! afterRetry = diagnose diagnosisDeps selector
+            Assert.That(afterRetry.Outcome, Is.EqualTo DiagnosisOutcome.VerifiedComplete)
+        }
+
+    /// Issue #1159, decision 1159R2A: a missing DirectoryVersionManifest relationship holds itself and its manifest's count,
+    /// but not the removal of a stale relationship to the same manifest. A stored count of 1 is below the two DirectoryVersions
+    /// that name the manifest, and 2 matches them. A stored count of 3 is above them, which still holds the stale relationship.
+    [<TestCase(1L, true)>]
+    [<TestCase(2L, true)>]
+    [<TestCase(3L, false)>]
+    member _.MissingManifestRelationshipDoesNotHoldStaleRelationshipRemoval(storedCount: int64, removesStale: bool) =
+        task {
+            let completeId, waitingId = rootDirectoryVersionId, childDirectoryVersionId
+            let stale = manifestRelationship staleDirectoryVersionId
+
+            let relationships = HashSet<ExactRelationship>([ manifestRelationship completeId; stale ])
+
+            let counter = logicalCounter storedCount 7L
+
+            let sources =
+                Map.ofList
+                    [
+                        completeId, directoryVersionDto completeId Array.empty true
+                        waitingId, directoryVersionDto waitingId Array.empty true
+                        staleDirectoryVersionId, directoryVersionDto staleDirectoryVersionId Array.empty false
+                    ]
+
+            let diagnosisDeps = diagnosisDependencies ReferenceDto.Default sources relationships (fun () -> counter)
+            let selector = DiagnosisSelector.DirectoryVersionId(waitingId, None)
+
+            let removal =
+                {
+                    GetDirectoryVersion = fun id -> Task.FromResult sources[id]
+                    GetCounter = fun _ -> Task.FromResult counter
+                    GetWorkflow = fun _ -> Task.FromResult(completedWorkflow counter.Revision)
+                    EnsureAbsent =
+                        fun relationship _ ->
+                            relationships.Remove relationship |> ignore
+                            Task.FromResult ExactRelationshipWriteOutcome.Changed
+                }
+
+            let repairDependencies =
+                {
+                    DiagnoseCurrent = fun _ _ _ -> diagnose diagnosisDeps selector
+                    ApplyAction =
+                        fun signedReport currentReport action cancellationToken ->
+                            match action.Action.Kind, action.Target with
+                            | "RemoveStaleExactRelationship", RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest relationship) ->
+                                removeStaleRelationshipWith removal signedReport currentReport action.Action.Identity relationship cancellationToken :> Task
+                            | _ -> invalidOp $"The repair ran {action.Action.Kind}."
+                }
+
+            let! signed = diagnose diagnosisDeps selector
+            let! repaired = repairWith repairDependencies "2026-12-25T21:20:00Z" "corr-missing-and-stale" CancellationToken.None (readBound 20) signed true
+
+            let expectedActions =
+                if removesStale then
+                    [|
+                        { Kind = "RemoveStaleExactRelationship"; Identity = ManifestContributionDiagnosis.relationshipIdentity stale }
+                    |]
+                else
+                    Array.empty
+
+            let expectedRelationships =
+                [
+                    manifestRelationship completeId
+                    if not removesStale then
+                        stale
+                ]
+
+            Assert.That(repaired.Outcome, Is.EqualTo RepairOutcome.IncompleteRetain, repaired.Message)
+            Assert.That(repaired.ProposedActions, Is.EqualTo(expectedActions :> obj))
+            Assert.That(repaired.AppliedActions, Is.EqualTo(expectedActions :> obj))
+            Assert.That(relationships, Is.EquivalentTo expectedRelationships)
+            Assert.That(repaired.Message, Does.Contain "Save retry")
+            Assert.That(repaired.Message.Contains("Refused to lower"), Is.EqualTo(not removesStale))
         }
 
     /// Verifies incomplete physical evidence retains a missing manifest relationship for normal accounting replay.
@@ -434,12 +632,7 @@ type ManifestContributionRepairServerTests() =
 
             Assert.That(report.MissingRelationships, Does.Contain(ManifestContributionDiagnosis.relationshipIdentity relationship))
 
-            Assert.That(
-                report.CountEvidence,
-                Has
-                    .Exactly(1)
-                    .Matches<ManifestCountEvidence>(fun evidence -> evidence.Completeness = "IncompleteRetain")
-            )
+            Assert.That(report.CountEvidence, Has.Exactly(1).Matches<ManifestCountEvidence>(fun evidence -> evidence.Completeness = "IncompleteRetain"))
 
             Assert.That(report.RepairTargets, Has.None.StartsWith("GetOrAddExactRelationship:"))
 
@@ -466,26 +659,36 @@ type ManifestContributionRepairServerTests() =
             Assert.That(relationships.Contains relationship, Is.False)
         }
 
-    /// Verifies complete signed evidence that becomes incomplete is rejected before the manifest projection write.
+    /// Verifies complete signed evidence that becomes incomplete is rejected before the count is raised.
     [<Test>]
-    member _.MissingManifestRelationshipRejectsEvidenceDowngradeBeforeExecution() =
+    member _.CountRepairRejectsEvidenceDowngradeBeforeExecution() =
         task {
             let source = directoryVersionDto rootDirectoryVersionId Array.empty true
-            let relationships = HashSet<ExactRelationship>()
+            let other = directoryVersionDto childDirectoryVersionId Array.empty true
+
+            let relationships =
+                HashSet<ExactRelationship>(
+                    [
+                        manifestRelationship rootDirectoryVersionId
+                        manifestRelationship childDirectoryVersionId
+                    ]
+                )
+
             let counter = logicalCounter 1L 7L
             let mutable workflow = completedWorkflow counter.Revision
 
             let diagnosisDeps =
                 diagnosisDependenciesWithWorkflow
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, source ])
+                    (Map.ofList [ rootDirectoryVersionId, source; childDirectoryVersionId, other ])
                     relationships
                     (fun () -> counter)
                     (fun () -> workflow)
 
             let selector = DiagnosisSelector.DirectoryVersionId(rootDirectoryVersionId, None)
             let! signed = diagnose diagnosisDeps selector
-            Assert.That(expectPlan signed, Has.Length.EqualTo(1))
+
+            Assert.That((expectPlan signed |> Array.exactlyOne).Action.Kind, Is.EqualTo "ReconcileRepositoryContentCount")
 
             let mutable diagnosisCalls = 0
             let mutable writes = 0
@@ -523,20 +726,14 @@ type ManifestContributionRepairServerTests() =
 
             let child = directoryVersionDto childDirectoryVersionId Array.empty true
 
-            let relationships =
-                HashSet<ExactRelationship>(
-                    [
-                        manifestRelationship childDirectoryVersionId
-                    ]
-                )
+            let relationships = HashSet<ExactRelationship>([ manifestRelationship childDirectoryVersionId ])
 
             let counter = logicalCounter 1L 7L
 
             let dependencies =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, root
-                                  childDirectoryVersionId, child ])
+                    (Map.ofList [ rootDirectoryVersionId, root; childDirectoryVersionId, child ])
                     relationships
                     (fun () -> counter)
 
@@ -592,20 +789,14 @@ type ManifestContributionRepairServerTests() =
 
             let child = directoryVersionDto childDirectoryVersionId Array.empty true
 
-            let relationships =
-                HashSet<ExactRelationship>(
-                    [
-                        manifestRelationship childDirectoryVersionId
-                    ]
-                )
+            let relationships = HashSet<ExactRelationship>([ manifestRelationship childDirectoryVersionId ])
 
             let counter = logicalCounter 1L 7L
 
             let diagnosisDependencies =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, root
-                                  childDirectoryVersionId, child ])
+                    (Map.ofList [ rootDirectoryVersionId, root; childDirectoryVersionId, child ])
                     relationships
                     (fun () -> counter)
 
@@ -689,8 +880,7 @@ type ManifestContributionRepairServerTests() =
             let dependencies =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, currentSource
-                                  staleDirectoryVersionId, staleSource ])
+                    (Map.ofList [ rootDirectoryVersionId, currentSource; staleDirectoryVersionId, staleSource ])
                     relationships
                     (fun () -> counter)
 
@@ -728,8 +918,8 @@ type ManifestContributionRepairServerTests() =
 
             try
                 do! removeStaleRelationshipWith changed report report staleIdentity staleRelationship CancellationToken.None
-            with
-            | :? InvalidOperationException -> rejected <- true
+            with :? InvalidOperationException ->
+                rejected <- true
 
             Assert.That(rejected, Is.True)
             Assert.That(removals, Is.EqualTo(1))
@@ -756,8 +946,7 @@ type ManifestContributionRepairServerTests() =
             let diagnosisDeps =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, source
-                                  childDirectoryVersionId, other ])
+                    (Map.ofList [ rootDirectoryVersionId, source; childDirectoryVersionId, other ])
                     relationships
                     (fun () -> counter)
 
@@ -767,7 +956,7 @@ type ManifestContributionRepairServerTests() =
 
             let target, rebuiltCount =
                 match action.Target with
-                | RepairMutationTarget.Counter (target, rebuiltCount) -> target, rebuiltCount
+                | RepairMutationTarget.Counter(target, rebuiltCount) -> target, rebuiltCount
                 | _ -> failwith "Expected a logical counter repair."
 
             let mutable commands = Array.empty<RepositoryContentCounterRepairCommand>
@@ -860,7 +1049,7 @@ type ManifestContributionRepairServerTests() =
                     }
                     :> Task
 
-                Grace.Server.ManifestContributionAccounting.ensureDirectoryVersionManifestWith
+                ManifestAccountingFixture.ensureDirectoryVersionManifestWith
                     verify
                     addReference
                     writeRelationship
@@ -957,8 +1146,7 @@ type ManifestContributionRepairServerTests() =
             let diagnosisDeps =
                 diagnosisDependenciesWithWorkflow
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, retried
-                                  childDirectoryVersionId, other ])
+                    (Map.ofList [ rootDirectoryVersionId, retried; childDirectoryVersionId, other ])
                     relationships
                     (fun () -> counter)
                     (fun () -> completedWorkflow 1L)
@@ -983,7 +1171,7 @@ type ManifestContributionRepairServerTests() =
                     ApplyAction =
                         fun signedReport currentReport action _ ->
                             match action.Target with
-                            | RepairMutationTarget.Counter (target, rebuiltCount) ->
+                            | RepairMutationTarget.Counter(target, rebuiltCount) ->
                                 reconcileCounterWith reconciliation signedReport currentReport (readBound 20) target rebuiltCount :> Task
                             | _ -> invalidOp $"The repair planned {action.Action.Kind}."
                 }
@@ -1046,11 +1234,145 @@ type ManifestContributionRepairServerTests() =
             Assert.That(releases, Has.Count.EqualTo(if saveInProgress then 1 else 0))
         }
 
-    /// Issue #1159: a count the repair refuses to lower holds back every change to that manifest. A missing relationship
-    /// is held too, because writing it would stop a Save that has not counted yet from counting. A missing ParentChild
-    /// relationship in the same diagnosis is still repaired.
+    /// A Save stopped after writing ReferenceRoot. If repair links the child now, normal processing skips its manifest.
+    /// Incomplete workflow evidence omits the manifest action from the plan but leaves the same gap in the traversal.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.RepairLeavesTheChildReachableForSaveRetry(completeEvidence: bool) =
+        task {
+            let reference = referenceDto ReferenceType.Save
+
+            let sources =
+                Map.ofList
+                    [
+                        rootDirectoryVersionId, directoryVersionDto rootDirectoryVersionId [ childDirectoryVersionId ] false
+                        childDirectoryVersionId, directoryVersionDto childDirectoryVersionId [] true
+                        staleDirectoryVersionId, directoryVersionDto staleDirectoryVersionId [] true
+                    ]
+
+            let other = manifestRelationship staleDirectoryVersionId
+            let child = manifestRelationship childDirectoryVersionId
+            let edges = HashSet<ExactRelationship>([ referenceRelationship; other ])
+            let mutable counter = logicalCounter 1L 7L
+            let mutable completed = completeEvidence
+
+            let workflow () =
+                let current = completedWorkflow counter.Revision
+
+                if completed then
+                    current
+                else
+                    { current with LifecycleState = ManifestContributionWorkflowLifecycleState.InProgress; CompletedRanges = Array.empty }
+
+            let deps = diagnosisDependenciesWithWorkflow reference sources edges (fun () -> counter) workflow
+            let selector = DiagnosisSelector.ReferenceId(referenceId, Some repositoryId)
+
+            let add edge _ =
+                Task.FromResult(
+                    if edges.Add edge then
+                        ExactRelationshipWriteOutcome.Changed
+                    else
+                        ExactRelationshipWriteOutcome.AlreadyConverged
+                )
+
+            let missing =
+                {
+                    GetReference = fun _ -> Task.FromResult reference
+                    RepublishReferenceCreated = fun _ -> invalidOp "The Reference root already exists."
+                    GetDirectoryVersion = fun id -> Task.FromResult sources[id]
+                    GetOrAdd = add
+                }
+
+            let repair =
+                {
+                    DiagnoseCurrent = fun _ _ _ -> diagnose deps selector
+                    ApplyAction = fun _ current action ct -> repairMissingRelationshipWith missing current action ct :> Task
+                }
+
+            let! signed = diagnose deps selector
+            Assert.That(signed.MissingRelationships, Does.Contain(relationshipIdentity child))
+            Assert.That(signed.MissingRelationships, Does.Contain(relationshipIdentity parentRelationship))
+
+            let hasChildAction =
+                expectPlan signed
+                |> Array.exists (fun action -> action.Target = RepairMutationTarget.Relationship child)
+
+            Assert.That(hasChildAction, Is.EqualTo completeEvidence)
+            let! repaired = repairWith repair "2026-12-29T00:00:00Z" "corr-retry" CancellationToken.None (readBound 20) signed true
+            let afterRepair = Seq.toArray edges
+
+            // Let the existing workflow finish before delivering the original Reference event again.
+            completed <- true
+
+            let store =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(edge, ct) = add edge ct
+                    member _.EnsureAbsentAsync(_, _) = invalidOp "No removal expected."
+                    member _.EnumerateAsync(partition, bound, token, ct) = deps.EnumerateRelationships partition bound token ct
+                    member _.VerifyAsync(edge, ct) = deps.VerifyRelationship edge ct
+                }
+
+            let increment () =
+                counter <- { counter with Count = counter.Count + 1L; Revision = counter.Revision + 1L }
+                Task.CompletedTask
+
+            let accounting: Grace.Server.ManifestContributionAccounting.ManifestContributionAccountingDependencies =
+                {
+                    GetReference = fun _ _ _ -> Task.FromResult reference
+                    GetDirectoryVersion = fun _ id _ -> Task.FromResult sources[id]
+                    BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
+                    ExactRelationships = store
+                    EnsureAutomaticPhysicalDeletionReminder = fun _ _ _ _ -> Task.CompletedTask
+                    EnsureDirectoryVersionManifest =
+                        fun relationship _ _ ct ->
+                            ManifestAccountingFixture.ensureDirectoryVersionManifestWith
+                                deps.VerifyRelationship
+                                increment
+                                add
+                                (ExactRelationship.DirectoryVersionManifest relationship)
+                                ct
+                            :> Task
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> invalidOp "The Reference is retained."
+                }
+
+            let created: ReferenceEvent =
+                {
+                    Event =
+                        ReferenceEventType.Created(
+                            referenceId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            reference.BranchId,
+                            rootDirectoryVersionId,
+                            reference.Sha256Hash,
+                            reference.Blake3Hash,
+                            ReferenceType.Save,
+                            ReferenceText "retry",
+                            [],
+                            System.Text.Json.Serialization.Skippable.Skip
+                        )
+                    Metadata = EventMetadata.New "corr-retry" "test"
+                }
+
+            for _ in 1..2 do
+                do! Grace.Server.ManifestContributionAccounting.handleReferenceCreatedWith accounting CancellationToken.None created
+                Assert.That(counter.Count, Is.EqualTo 2L)
+                Assert.That(edges, Is.EquivalentTo [ referenceRelationship; other; child; parentRelationship ])
+
+            let! final = diagnose deps selector
+            Assert.That(final.Outcome, Is.EqualTo DiagnosisOutcome.VerifiedComplete)
+            Assert.That(afterRepair, Is.EquivalentTo [ referenceRelationship; other ])
+            Assert.That(repaired.Outcome, Is.EqualTo RepairOutcome.IncompleteRetain)
+            Assert.That(repaired.AppliedActions, Is.Empty)
+            Assert.That(repaired.Message, Does.Contain "ParentChild")
+        }
+
+    /// A high count and a missing manifest relationship independently prevent repair from changing this manifest.
+    /// Linking its parent would also prevent the Save retry from visiting the child.
     [<Test>]
-    member _.RefusedCountHoldsItsManifestAndStillRepairsOtherRelationships() =
+    member _.RefusedCountAndMissingManifestHoldTheParentRelationship() =
         task {
             let root = directoryVersionDto rootDirectoryVersionId [ childDirectoryVersionId ] false
             let child = directoryVersionDto childDirectoryVersionId Array.empty true
@@ -1060,8 +1382,7 @@ type ManifestContributionRepairServerTests() =
             let diagnosisDeps =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, root
-                                  childDirectoryVersionId, child ])
+                    (Map.ofList [ rootDirectoryVersionId, root; childDirectoryVersionId, child ])
                     relationships
                     (fun () -> counter)
 
@@ -1083,9 +1404,9 @@ type ManifestContributionRepairServerTests() =
             let! repaired = repairWith dependencies "2026-12-25T12:01:00Z" "corr-refused-mixed" CancellationToken.None (readBound 20) signed true
 
             Assert.That(repaired.Outcome, Is.EqualTo RepairOutcome.IncompleteRetain, repaired.Message)
-            Assert.That(repaired.AppliedActions, Has.Length.EqualTo 1)
+            Assert.That(repaired.AppliedActions, Is.Empty)
             Assert.That(repaired.AppliedActions, Is.EqualTo(repaired.ProposedActions :> obj))
-            Assert.That(relationships, Is.EquivalentTo [ parentRelationship ])
+            Assert.That(relationships, Is.Empty)
             Assert.That(repaired.Message, Does.Contain "Refused to lower")
         }
 
@@ -1097,12 +1418,7 @@ type ManifestContributionRepairServerTests() =
         task {
             let source = directoryVersionDto rootDirectoryVersionId Array.empty true
 
-            let relationships =
-                HashSet<ExactRelationship>(
-                    [
-                        manifestRelationship rootDirectoryVersionId
-                    ]
-                )
+            let relationships = HashSet<ExactRelationship>([ manifestRelationship rootDirectoryVersionId ])
 
             let mutable counter = logicalCounter 2L 7L
 
@@ -1118,7 +1434,8 @@ type ManifestContributionRepairServerTests() =
                         fun _ _ _ ->
                             task {
                                 // The first diagnosis checks the signed evidence. The second is the final one.
-                                if outcomes.Count = 1 then counter <- logicalCounter 1L 9L
+                                if outcomes.Count = 1 then
+                                    counter <- logicalCounter 1L 9L
 
                                 let! current = diagnose diagnosisDeps selector
                                 outcomes.Add current.Outcome
@@ -1131,13 +1448,7 @@ type ManifestContributionRepairServerTests() =
 
             Assert.That(
                 outcomes.ToArray(),
-                Is.EqualTo(
-                    [|
-                        DiagnosisOutcome.IncompleteRetain
-                        DiagnosisOutcome.VerifiedComplete
-                    |]
-                    :> obj
-                ),
+                Is.EqualTo([| DiagnosisOutcome.IncompleteRetain; DiagnosisOutcome.VerifiedComplete |] :> obj),
                 "The final diagnosis must be clean."
             )
 
@@ -1220,10 +1531,7 @@ type ManifestContributionRepairServerTests() =
                                 Completeness = "Complete"
                             }
                         |]
-                    RepairTargets =
-                        [|
-                            $"ReconcileRepositoryContentCount:{counterIdentity}"
-                        |]
+                    RepairTargets = [| $"ReconcileRepositoryContentCount:{counterIdentity}" |]
                 }
 
             match buildPlan zero with
@@ -1238,14 +1546,27 @@ type ManifestContributionRepairServerTests() =
 
             let child = directoryVersionDto childDirectoryVersionId Array.empty true
 
-            let relationships = HashSet<ExactRelationship>()
+            let other = directoryVersionDto staleDirectoryVersionId Array.empty true
+
+            let relationships =
+                HashSet<ExactRelationship>(
+                    [
+                        manifestRelationship childDirectoryVersionId
+                        manifestRelationship staleDirectoryVersionId
+                    ]
+                )
+
             let mutable counter = logicalCounter 1L 7L
 
             let diagnosisDeps =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, root
-                                  childDirectoryVersionId, child ])
+                    (Map.ofList
+                        [
+                            rootDirectoryVersionId, root
+                            childDirectoryVersionId, child
+                            staleDirectoryVersionId, other
+                        ])
                     relationships
                     (fun () -> counter)
 
@@ -1299,14 +1620,17 @@ type ManifestContributionRepairServerTests() =
     [<Test>]
     member _.FiniteExecutionRepairsProjectionThenLogicalCountOnce() =
         task {
-            let source = directoryVersionDto rootDirectoryVersionId Array.empty true
+            let source = directoryVersionDto rootDirectoryVersionId [ childDirectoryVersionId ] false
 
-            let other = directoryVersionDto childDirectoryVersionId Array.empty true
+            let child = directoryVersionDto childDirectoryVersionId Array.empty true
+
+            let other = directoryVersionDto staleDirectoryVersionId Array.empty true
 
             let relationships =
                 HashSet<ExactRelationship>(
                     [
                         manifestRelationship childDirectoryVersionId
+                        manifestRelationship staleDirectoryVersionId
                     ]
                 )
 
@@ -1315,8 +1639,12 @@ type ManifestContributionRepairServerTests() =
             let diagnosisDeps =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, source
-                                  childDirectoryVersionId, other ])
+                    (Map.ofList
+                        [
+                            rootDirectoryVersionId, source
+                            childDirectoryVersionId, child
+                            staleDirectoryVersionId, other
+                        ])
                     relationships
                     (fun () -> counter)
 
@@ -1350,7 +1678,7 @@ type ManifestContributionRepairServerTests() =
 
                                 match action.Target with
                                 | RepairMutationTarget.Relationship exact -> relationships.Add exact |> ignore
-                                | RepairMutationTarget.Counter (_, rebuiltCount) ->
+                                | RepairMutationTarget.Counter(_, rebuiltCount) ->
                                     let command =
                                         {
                                             OperationId =
@@ -1383,16 +1711,7 @@ type ManifestContributionRepairServerTests() =
 
             Assert.That(repaired.Outcome, Is.EqualTo(RepairOutcome.VerifiedComplete))
 
-            Assert.That(
-                attempts.ToArray(),
-                Is.EqualTo(
-                    [|
-                        "GetOrAddExactRelationship"
-                        "ReconcileRepositoryContentCount"
-                    |]
-                    :> obj
-                )
-            )
+            Assert.That(attempts.ToArray(), Is.EqualTo([| "GetOrAddExactRelationship"; "ReconcileRepositoryContentCount" |] :> obj))
 
             Assert.That(repaired.AppliedActions, Has.Length.EqualTo(2))
             Assert.That(diagnosisCalls, Is.EqualTo(4))
@@ -1420,8 +1739,7 @@ type ManifestContributionRepairServerTests() =
             let diagnosisDeps =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, source
-                                  childDirectoryVersionId, other ])
+                    (Map.ofList [ rootDirectoryVersionId, source; childDirectoryVersionId, other ])
                     relationships
                     (fun () -> counter)
 
@@ -1449,13 +1767,15 @@ type ManifestContributionRepairServerTests() =
     /// repair dependencies that record each applied action, the counter, and the diagnosis calls.
     member private _.CounterRepairScenarioAsync(correlationId: string) =
         task {
-            let source = directoryVersionDto rootDirectoryVersionId Array.empty true
-            let other = directoryVersionDto childDirectoryVersionId Array.empty true
+            let source = directoryVersionDto rootDirectoryVersionId [ childDirectoryVersionId ] false
+            let child = directoryVersionDto childDirectoryVersionId Array.empty true
+            let other = directoryVersionDto staleDirectoryVersionId Array.empty true
 
             let relationships =
                 HashSet<ExactRelationship>(
                     [
                         manifestRelationship childDirectoryVersionId
+                        manifestRelationship staleDirectoryVersionId
                     ]
                 )
 
@@ -1464,8 +1784,12 @@ type ManifestContributionRepairServerTests() =
             let diagnosisDeps =
                 diagnosisDependencies
                     ReferenceDto.Default
-                    (Map.ofList [ rootDirectoryVersionId, source
-                                  childDirectoryVersionId, other ])
+                    (Map.ofList
+                        [
+                            rootDirectoryVersionId, source
+                            childDirectoryVersionId, child
+                            staleDirectoryVersionId, other
+                        ])
                     relationships
                     (fun () -> counter.Value)
 
@@ -1487,7 +1811,7 @@ type ManifestContributionRepairServerTests() =
 
                                 match action.Target with
                                 | RepairMutationTarget.Relationship exact -> relationships.Add exact |> ignore
-                                | RepairMutationTarget.Counter (_, rebuiltCount) ->
+                                | RepairMutationTarget.Counter(_, rebuiltCount) ->
                                     let command =
                                         {
                                             OperationId =
@@ -1593,16 +1917,7 @@ type ManifestContributionRepairServerTests() =
 
             Assert.That(reads.ToArray(), Is.EqualTo([| repositoryId |] :> obj), "One Repository read, for the target Repository.")
 
-            Assert.That(
-                attempts.ToArray(),
-                Is.EqualTo(
-                    [|
-                        "GetOrAddExactRelationship"
-                        "ReconcileRepositoryContentCount"
-                    |]
-                    :> obj
-                )
-            )
+            Assert.That(attempts.ToArray(), Is.EqualTo([| "GetOrAddExactRelationship"; "ReconcileRepositoryContentCount" |] :> obj))
 
             Assert.That(counter.Value, Is.Not.EqualTo counterBefore, "The RepositoryContentCounter was reconciled.")
             Assert.That(diagnosisCalls.Value, Is.EqualTo 4)
@@ -1620,10 +1935,7 @@ type ManifestContributionRepairServerTests() =
         let filesMatching (pattern: string) =
             Directory.GetFiles(serverDirectory, "*.fs", SearchOption.AllDirectories)
             |> Array.filter (fun file -> RegularExpressions.Regex.IsMatch(File.ReadAllText file, pattern))
-            |> Array.map (fun file ->
-                Path
-                    .GetRelativePath(serverDirectory, file)
-                    .Replace('\\', '/'))
+            |> Array.map (fun file -> Path.GetRelativePath(serverDirectory, file).Replace('\\', '/'))
             |> Array.sort
 
         Assert.That(
@@ -1644,11 +1956,6 @@ type ManifestContributionRepairServerTests() =
 
         Assert.That(
             filesMatching @"\brepairUnlessRepositoryDeletedWith\b",
-            Is.EqualTo(
-                [|
-                    "ManifestContributionRepair.Server.fs"
-                |]
-                :> obj
-            ),
+            Is.EqualTo([| "ManifestContributionRepair.Server.fs" |] :> obj),
             "The repair guard runs only on the repair route."
         )

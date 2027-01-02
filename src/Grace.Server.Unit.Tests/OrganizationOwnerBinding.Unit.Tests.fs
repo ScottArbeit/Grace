@@ -14,7 +14,7 @@ open System.IO
 open System.Security.Claims
 open System.Threading.Tasks
 
-/// Covers the OrganizationAdmin check that first confirms the request's owner is the owner Grace recorded for the
+/// Covers the administration and listing checks that confirm the request's owner is the owner Grace recorded for the
 /// organization (#1254). The route cases run the real `GracePermissionEvaluator` with an injected assignment loader;
 /// the others call the confirmation directly.
 [<NonParallelizable>]
@@ -79,11 +79,10 @@ type OrganizationOwnerBindingTests() =
     /// The OrganizationAdmin route as Startup.Server.fs builds it, for a request that names `requestOwnerId` and the
     /// organization, over a record read that answers `readRecordedOwner`.
     let route (requestOwnerId: Guid) (readRecordedOwner: Guid -> Task<Guid option>) =
-        AuthorizationMiddleware.requiresPermissionOnRecordedScope
+        AuthorizationMiddleware.requiresRecordedOrganizationPermission
             Operation.OrganizationAdmin
             (fun _ -> Task.FromResult(Resource.Organization(requestOwnerId, organizationId)))
-            EntityVisibility.Hidden
-            (fun _ resource -> AuthorizationMiddleware.organizationRecordedUnderRequestOwner readRecordedOwner resource)
+            (fun _ -> readRecordedOwner)
         >=> reached
 
     /// A record read that finds the organization under `ownerId`.
@@ -99,6 +98,36 @@ type OrganizationOwnerBindingTests() =
     member _.TearDown() =
         ApplicationContext.loggerFactory <- originalLogger
         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DebugEnvironment, originalEnvironment)
+
+    /// A Reader grant permits listing only while Grace can confirm the Organization's Owner.
+    [<Test>]
+    member _.RepositoryListingRequiresRecordedOrganization() =
+        task {
+            let grants =
+                [
+                    EntityNotFoundAnswers.assignment (Scope.Organization(ownerA, organizationId)) "OrganizationReader"
+                ]
+
+            /// Supply only in-memory records and assignments to the listing guard.
+            let listing recordedOwner assignments =
+                let guard =
+                    AuthorizationMiddleware.requiresRecordedOrganizationPermission
+                        Operation.OrganizationRead
+                        (fun _ -> Task.FromResult(Resource.Organization(ownerA, organizationId)))
+                        (fun _ id ->
+                            Assert.That(id, Is.EqualTo organizationId)
+                            Task.FromResult recordedOwner)
+
+                EntityNotFoundAnswers.run (guard >=> reached) (EntityNotFoundAnswers.createContext assignments)
+
+            let! allowed = listing (Some ownerA) grants
+            Assert.That(allowed.Body, Is.EqualTo "reached")
+            let! missing = EntityNotFoundAnswers.missingEntityAnswer ()
+            let! hidden = listing (Some ownerA) []
+            Assert.That(hidden, Is.EqualTo missing)
+            let! unconfirmed = listing None grants
+            Assert.That(unconfirmed, Is.EqualTo missing)
+        }
 
     /// OwnerAdmin on owner A reaches an organization recorded under owner A.
     [<Test>]

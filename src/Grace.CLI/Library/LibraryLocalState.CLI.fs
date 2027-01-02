@@ -72,13 +72,10 @@ module internal LibraryLocalState =
         use command = connection.CreateCommand()
         command.CommandText <- sql
 
-        transaction
-        |> Option.iter (fun value -> command.Transaction <- value)
+        transaction |> Option.iter (fun value -> command.Transaction <- value)
 
         parameters
-        |> List.iter (fun (name, value: obj) ->
-            command.Parameters.AddWithValue(name, value)
-            |> ignore)
+        |> List.iter (fun (name, value: obj) -> command.Parameters.AddWithValue(name, value) |> ignore)
 
         command.ExecuteNonQuery()
 
@@ -114,8 +111,7 @@ module internal LibraryLocalState =
     let private readRepositoryWith (connection: SqliteConnection) transaction (repositoryId: Guid) =
         use command = connection.CreateCommand()
 
-        transaction
-        |> Option.iter (fun value -> command.Transaction <- value)
+        transaction |> Option.iter (fun value -> command.Transaction <- value)
 
         command.CommandText <-
             "SELECT catalog_json,applied_cursor,lifecycle_state,baseline_page_token,baseline_json,paused FROM library_repository_state WHERE repository_id=$repository;"
@@ -129,7 +125,7 @@ module internal LibraryLocalState =
             Some
                 {
                     RepositoryId = repositoryId
-                    Catalog = deserialize<LibraryCatalogDto> (reader.GetString(0))
+                    Catalog = deserialize<LibraryCatalogDto>(reader.GetString(0))
                     AppliedCursor = reader.GetString(1)
                     State = reader.GetString(2)
                     BaselinePageToken = if reader.IsDBNull(3) then None else Some(reader.GetString(3))
@@ -137,7 +133,7 @@ module internal LibraryLocalState =
                         if reader.IsDBNull(4) then
                             None
                         else
-                            Some(deserialize<BaselineSelection> (reader.GetString(4)))
+                            Some(deserialize<BaselineSelection>(reader.GetString(4)))
                     Paused = reader.GetInt64(5) <> 0L
                 }
         else
@@ -181,8 +177,10 @@ module internal LibraryLocalState =
         use connection = openConnection dbPath
         use transaction = connection.BeginTransaction()
 
-        if readRepositoryWith connection (Some transaction) expected.RepositoryId
-           <> Some expected then
+        if
+            readRepositoryWith connection (Some transaction) expected.RepositoryId
+            <> Some expected
+        then
             invalidOp "Library participation changed before pause setting commit."
 
         execute
@@ -216,8 +214,10 @@ module internal LibraryLocalState =
         use connection = openConnection dbPath
         use transaction = connection.BeginTransaction()
 
-        if readRepositoryWith connection (Some transaction) expected.RepositoryId
-           <> Some expected then
+        if
+            readRepositoryWith connection (Some transaction) expected.RepositoryId
+            <> Some expected
+        then
             invalidOp "Library participation changed before the catalog switch."
 
         insideTransaction ()
@@ -247,16 +247,66 @@ module internal LibraryLocalState =
         let items = ResizeArray<LibraryItemDto>()
 
         while reader.Read() do
-            items.Add(deserialize<LibraryItemDto> (reader.GetString(0)))
+            items.Add(deserialize<LibraryItemDto>(reader.GetString(0)))
 
         items.ToArray()
+
+    /// Loads one materialized item by its primary key on the caller's connection, so a walk up its parents opens the
+    /// database once.
+    let tryReadItemWith (connection: SqliteConnection) (repositoryId: Guid) (itemId: Guid) =
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT item_json FROM library_items WHERE repository_id=$repository AND item_id=$item;"
+
+        command.Parameters.AddWithValue("$repository", repositoryId.ToString("D"))
+        |> ignore
+
+        command.Parameters.AddWithValue("$item", itemId.ToString("D")) |> ignore
+
+        use reader = command.ExecuteReader()
+
+        if reader.Read() then
+            Some(deserialize<LibraryItemDto>(reader.GetString(0)))
+        else
+            None
+
+    /// Converts the current row of an operation query, rejecting a row whose routing columns disagree with its JSON.
+    /// The query must select operation_json, direction, terminal, echo_pending and created_at_ticks, in that order.
+    let private operationFromRow (reader: SqliteDataReader) =
+        let operation = deserialize<PendingOperation>(reader.GetString(0))
+
+        if
+            reader.GetString(1) <> operation.Direction
+            || (reader.GetInt64(2) <> 0L) <> operation.Terminal
+            || (reader.GetInt64(3) <> 0L) <> operation.EchoPending
+            || reader.GetInt64(4) <> operation.CreatedAtTicks
+        then
+            invalidOp "Library operation routing columns disagree with its typed state."
+
+        operation
+
+    /// Loads one operation by its primary key and checks only that row. Opens the database on every call, so a caller
+    /// that checks again sees what another process changed.
+    let tryReadOperation dbPath (repositoryId: Guid) (operationId: Guid) =
+        use connection = openConnection dbPath
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            "SELECT operation_json,direction,terminal,echo_pending,created_at_ticks FROM library_operations WHERE repository_id=$repository AND operation_id=$operation;"
+
+        command.Parameters.AddWithValue("$repository", repositoryId.ToString("D"))
+        |> ignore
+
+        command.Parameters.AddWithValue("$operation", operationId.ToString("D"))
+        |> ignore
+
+        use reader = command.ExecuteReader()
+        if reader.Read() then Some(operationFromRow reader) else None
 
     /// Loads operation facts on the caller's connection, including the active completion transaction when supplied.
     let private readOperationsWith (connection: SqliteConnection) transaction (repositoryId: Guid) =
         use command = connection.CreateCommand()
 
-        transaction
-        |> Option.iter (fun value -> command.Transaction <- value)
+        transaction |> Option.iter (fun value -> command.Transaction <- value)
 
         command.CommandText <-
             "SELECT operation_json,direction,terminal,echo_pending,created_at_ticks FROM library_operations WHERE repository_id=$repository ORDER BY created_at_ticks,operation_id;"
@@ -268,16 +318,7 @@ module internal LibraryLocalState =
         let operations = ResizeArray<PendingOperation>()
 
         while reader.Read() do
-            let operation = deserialize<PendingOperation> (reader.GetString(0))
-
-            if reader.GetString(1) <> operation.Direction
-               || (reader.GetInt64(2) <> 0L) <> operation.Terminal
-               || (reader.GetInt64(3) <> 0L)
-                  <> operation.EchoPending
-               || reader.GetInt64(4) <> operation.CreatedAtTicks then
-                invalidOp "Library operation routing columns disagree with its typed state."
-
-            operations.Add operation
+            operations.Add(operationFromRow reader)
 
         operations.ToArray()
 
@@ -315,18 +356,22 @@ module internal LibraryLocalState =
             selected.Baseline
             |> Option.defaultWith (fun () -> invalidOp "Baseline selection is missing.")
 
-        if baseline.BootstrapId <> page.BootstrapId
-           || baseline.BoundaryCursor <> page.BoundaryCursor
-           || selected.Catalog <> page.LibraryCatalog
-           || baseline.Applied
-           || baseline.MetadataComplete then
+        if
+            baseline.BootstrapId <> page.BootstrapId
+            || baseline.BoundaryCursor <> page.BoundaryCursor
+            || selected.Catalog <> page.LibraryCatalog
+            || baseline.Applied
+            || baseline.MetadataComplete
+        then
             invalidOp "Baseline page does not match the selected metadata."
 
         use connection = openConnection dbPath
         use transaction = connection.BeginTransaction()
 
-        if readRepositoryWith connection (Some transaction) selected.RepositoryId
-           <> expected then
+        if
+            readRepositoryWith connection (Some transaction) selected.RepositoryId
+            <> expected
+        then
             invalidOp "Baseline selection changed before page persistence."
 
         match expected with
@@ -340,8 +385,7 @@ module internal LibraryLocalState =
                 prior.MetadataComplete
                 || prior.Applied
                 || previous.AppliedCursor <> ""
-                || (not restart
-                    && previous.Catalog <> selected.Catalog)
+                || (not restart && previous.Catalog <> selected.Catalog)
                 || not (catalogOnlyAdds previous.Catalog selected.Catalog)
             then
                 invalidOp "Only an uninstalled incomplete baseline can continue or restart acquisition."
@@ -352,20 +396,17 @@ module internal LibraryLocalState =
             if restart then
                 let operations = readOperationsWith connection (Some transaction) selected.RepositoryId
 
-                if operations
-                   |> Array.exists (fun op ->
-                       op.Direction <> "baseline"
-                       || op.Prepared
-                       || op.Terminal) then
+                if
+                    operations
+                    |> Array.exists (fun op -> op.Direction <> "baseline" || op.Prepared || op.Terminal)
+                then
                     invalidOp "Baseline reset cannot discard installed or prepared work."
 
                 execute
                     connection
                     (Some transaction)
                     "DELETE FROM library_operations WHERE repository_id=$repository;"
-                    [
-                        "$repository", box (selected.RepositoryId.ToString("D"))
-                    ]
+                    [ "$repository", box (selected.RepositoryId.ToString("D")) ]
                 |> ignore
 
         page.Items
@@ -417,21 +458,25 @@ module internal LibraryLocalState =
         let baseline = expected.Baseline |> Option.get
         let item = operation.BaselineItem |> Option.get
 
-        if not baseline.MetadataComplete
-           || baseline.Applied
-           || expected.AppliedCursor <> ""
-           || operation.Direction <> "baseline"
-           || (not operation.Prepared && item.Tombstone.IsNone)
-           || operation.Terminal
-           || operation.Accepted.IsSome
-           || operation.ExpectedCursor <> expected.AppliedCursor then
+        if
+            not baseline.MetadataComplete
+            || baseline.Applied
+            || expected.AppliedCursor <> ""
+            || operation.Direction <> "baseline"
+            || (not operation.Prepared && item.Tombstone.IsNone)
+            || operation.Terminal
+            || operation.Accepted.IsSome
+            || operation.ExpectedCursor <> expected.AppliedCursor
+        then
             invalidOp "Baseline item is not prepared for this selection."
 
         use connection = openConnection dbPath
         use transaction = connection.BeginTransaction()
 
-        if readRepositoryWith connection (Some transaction) expected.RepositoryId
-           <> Some expected then
+        if
+            readRepositoryWith connection (Some transaction) expected.RepositoryId
+            <> Some expected
+        then
             invalidOp "Baseline changed before item completion."
 
         if item.Tombstone.IsNone then
@@ -473,20 +518,24 @@ module internal LibraryLocalState =
     let completeBaselineWith beforeCommit dbPath (expected: RepositoryState) (operations: PendingOperation array) =
         let baseline = expected.Baseline |> Option.get
 
-        if not baseline.MetadataComplete
-           || baseline.Applied
-           || expected.AppliedCursor <> ""
-           || operations
-              |> Array.exists (fun op -> op.Direction <> "baseline" || not op.Terminal) then
+        if
+            not baseline.MetadataComplete
+            || baseline.Applied
+            || expected.AppliedCursor <> ""
+            || operations
+               |> Array.exists (fun op -> op.Direction <> "baseline" || not op.Terminal)
+        then
             invalidOp "Baseline still has incomplete work."
 
         use connection = openConnection dbPath
         use transaction = connection.BeginTransaction()
 
-        if readRepositoryWith connection (Some transaction) expected.RepositoryId
-           <> Some expected
-           || readOperationsWith connection (Some transaction) expected.RepositoryId
-              <> operations then
+        if
+            readRepositoryWith connection (Some transaction) expected.RepositoryId
+            <> Some expected
+            || readOperationsWith connection (Some transaction) expected.RepositoryId
+               <> operations
+        then
             invalidOp "Baseline work changed before boundary completion."
 
         writeBaselineState
@@ -507,20 +556,16 @@ module internal LibraryLocalState =
 
     /// Releases initial capture only after a complete genuine accepted-change pull following baseline installation.
     let finishOnboarding dbPath (expected: RepositoryState) =
-        if
-            not
-                (
-                    expected.Baseline
-                    |> Option.exists (fun value -> value.Applied)
-                )
-        then
+        if not (expected.Baseline |> Option.exists (fun value -> value.Applied)) then
             invalidOp "Baseline boundary has not been applied."
 
         use connection = openConnection dbPath
         use transaction = connection.BeginTransaction()
 
-        if readRepositoryWith connection (Some transaction) expected.RepositoryId
-           <> Some expected then
+        if
+            readRepositoryWith connection (Some transaction) expected.RepositoryId
+            <> Some expected
+        then
             invalidOp "Onboarding progress changed."
 
         writeBaselineState connection transaction { expected with Baseline = None; State = "current" }
@@ -539,9 +584,7 @@ module internal LibraryLocalState =
     /// Selects actual result metadata without representing baseline work as a server-accepted change.
     let operationItem (operation: PendingOperation) =
         operation.BaselineItem
-        |> Option.orElseWith (fun () ->
-            operation.Accepted
-            |> Option.map (fun change -> change.Item))
+        |> Option.orElseWith (fun () -> operation.Accepted |> Option.map (fun change -> change.Item))
 
     /// Inserts immutable saved input before upload or incoming filesystem effects.
     let insertOperation dbPath (repositoryId: Guid) (operation: PendingOperation) =
@@ -564,27 +607,26 @@ module internal LibraryLocalState =
 
     /// Updates a pending operation only if its exact previously read input remains current.
     let updateOperation dbPath (repositoryId: Guid) (expected: PendingOperation) (updated: PendingOperation) =
-        if expected.OperationId <> updated.OperationId
-           || not (LibraryOperation.sameIntent expected updated)
-           || (expected.Receipt.IsSome
-               && expected.Receipt <> updated.Receipt)
+        if
+            expected.OperationId <> updated.OperationId
+            || not (LibraryOperation.sameIntent expected updated)
+            || (expected.Receipt.IsSome && expected.Receipt <> updated.Receipt)
 
-           || expected.CreatedAtTicks <> updated.CreatedAtTicks
-           || updated.Terminal
-           || (expected.Accepted.IsSome
-               && expected.Accepted <> updated.Accepted)
-           || (expected.Uploaded && not updated.Uploaded)
-           || (expected.Prepared && not updated.Prepared)
-           || (LibraryOperation.checkpoint expected
-               |> Option.exists (fun before ->
-                   LibraryOperation.checkpoint updated
-                   |> Option.forall (fun after ->
-                       before.ExpectedCursor <> after.ExpectedCursor
-                       || before.ExpectedAncestry <> after.ExpectedAncestry
-                       || before.SourcePath <> after.SourcePath
-                       || before.TargetPath <> after.TargetPath)))
-           || (expected.RequestJson.IsSome
-               && expected.RequestJson <> updated.RequestJson) then
+            || expected.CreatedAtTicks <> updated.CreatedAtTicks
+            || updated.Terminal
+            || (expected.Accepted.IsSome && expected.Accepted <> updated.Accepted)
+            || (expected.Uploaded && not updated.Uploaded)
+            || (expected.Prepared && not updated.Prepared)
+            || (LibraryOperation.checkpoint expected
+                |> Option.exists (fun before ->
+                    LibraryOperation.checkpoint updated
+                    |> Option.forall (fun after ->
+                        before.ExpectedCursor <> after.ExpectedCursor
+                        || before.ExpectedAncestry <> after.ExpectedAncestry
+                        || before.SourcePath <> after.SourcePath
+                        || before.TargetPath <> after.TargetPath)))
+            || (expected.RequestJson.IsSome && expected.RequestJson <> updated.RequestJson)
+        then
             invalidOp "Library saved input or submitted request cannot be changed."
 
         use connection = openConnection dbPath
@@ -620,14 +662,13 @@ module internal LibraryLocalState =
             || operation.Accepted.IsSome
             || operation.EchoPending
             || operation.RequestJson.IsNone
-            || not
-                (
-                    operation.Receipt
-                    |> Option.exists (fun receipt ->
-                        receipt.OperationId = operation.OperationId
-                        && receipt.Outcome = "rejected"
-                        && receipt.Change.IsNone)
-                )
+            || not (
+                operation.Receipt
+                |> Option.exists (fun receipt ->
+                    receipt.OperationId = operation.OperationId
+                    && receipt.Outcome = "rejected"
+                    && receipt.Change.IsNone)
+            )
         then
             invalidOp "Only a definitively rejected unprepared Library rename can retire."
 
@@ -660,15 +701,14 @@ module internal LibraryLocalState =
             || operation.Prepared
             || operation.Accepted.IsSome
             || operation.SourceObject.IsNone
-            || not
-                (
-                    operation.Receipt
-                    |> Option.exists (fun receipt ->
-                        receipt.OperationId = operation.OperationId
-                        && receipt.Outcome = OutcomeKind.Rejected
-                        && receipt.ReasonCode = Some RejectionReason.PreparedContentExpired
-                        && receipt.Change.IsNone)
-                )
+            || not (
+                operation.Receipt
+                |> Option.exists (fun receipt ->
+                    receipt.OperationId = operation.OperationId
+                    && receipt.Outcome = OutcomeKind.Rejected
+                    && receipt.ReasonCode = Some RejectionReason.PreparedContentExpired
+                    && receipt.Change.IsNone)
+            )
         then
             invalidOp "Only a saved file rejected as preparedContentExpired is replaced."
 
@@ -828,8 +868,10 @@ module internal LibraryLocalState =
             invalidOp "Library exact pending operation changed before completion."
 
         // The applied cursor advances with the item and operation, so the next pull starts right after this change.
-        if readRepositoryWith connection (Some transaction) expected.RepositoryId
-           <> Some expected then
+        if
+            readRepositoryWith connection (Some transaction) expected.RepositoryId
+            <> Some expected
+        then
             invalidOp "Library repository changed during completion."
 
         let advanced =
@@ -855,9 +897,11 @@ module internal LibraryLocalState =
     /// rows). Each row must still be exactly as read and change only SourcePath, so an interruption or another writer
     /// leaves every row as it was or every row moved. afterRow runs after each row is written, before the commit.
     let recordConflictCopyMoveWith afterRow dbPath (repositoryId: Guid) (rows: (PendingOperation * PendingOperation) array) =
-        if rows.Length = 0
-           || rows
-              |> Array.exists (fun (expected, updated) -> not (LibraryConflictCopyMove.onlySourcePathChanged expected updated)) then
+        if
+            rows.Length = 0
+            || rows
+               |> Array.exists (fun (expected, updated) -> not (LibraryConflictCopyMove.onlySourcePathChanged expected updated))
+        then
             invalidOp "A conflict-copy move record changes only SourcePath."
 
         use connection = openConnection dbPath
@@ -912,7 +956,9 @@ module internal LibraryLocalState =
                      "$repository", box (repositoryId.ToString("D"))
                      "$operation", box (operation.OperationId.ToString("D"))
                      "$expected", box (serialize operation)
-                 ]) = 1
+                 ])
+                =
+                1
         | _ -> false
 
     /// Bounds classified terminal history while retaining the applied tip, unclassified echoes and every pending save's predecessor.
@@ -926,9 +972,7 @@ module internal LibraryLocalState =
             operations
             |> Array.filter (fun operation -> not operation.Terminal)
             |> Array.choose (fun operation -> operation.PredecessorId)
-            |> Array.collect (fun id ->
-                LibraryOperation.replacementChain operations id
-                |> List.toArray)
+            |> Array.collect (fun id -> LibraryOperation.replacementChain operations id |> List.toArray)
             |> Set.ofArray
 
         let terminal =
@@ -943,12 +987,9 @@ module internal LibraryLocalState =
         |> Array.filter (fun operation ->
             not operation.EchoPending
             && not (origins.Contains operation.OperationId)
-            && (operation.BaselineItem.IsNone
-                || current.Baseline.IsNone)
+            && (operation.BaselineItem.IsNone || current.Baseline.IsNone)
             && (operation.Accepted
-                |> Option.forall (fun change ->
-                    change.Item.LastChangeCursor
-                    <> current.AppliedCursor)))
+                |> Option.forall (fun change -> change.Item.LastChangeCursor <> current.AppliedCursor)))
         |> Array.iter (fun operation ->
             execute
                 connection
@@ -996,7 +1037,8 @@ module internal LibraryLocalState =
                         AtUnixTicks = reader.GetInt64(5)
                     }
 
-            if not (reader.IsDBNull(6)) then lastSuccess <- Some(reader.GetInt64(6))
+            if not (reader.IsDBNull(6)) then
+                lastSuccess <- Some(reader.GetInt64(6))
 
         failures, lastSuccess
 
@@ -1033,10 +1075,7 @@ module internal LibraryLocalState =
                 "$repository", box (repositoryId.ToString("D"))
                 "$source", box (sourceText failure.Source)
                 "$message", box failure.Message
-                "$path",
-                (failure.Path
-                 |> Option.map box
-                 |> Option.defaultValue (box DBNull.Value))
+                "$path", (failure.Path |> Option.map box |> Option.defaultValue (box DBNull.Value))
                 "$operation",
                 (failure.OperationId
                  |> Option.map (fun value -> box (value.ToString("D")))
@@ -1069,9 +1108,7 @@ module internal LibraryLocalState =
             connection
             (Some transaction)
             "UPDATE library_sync_health SET failure_message=NULL,failure_path=NULL,failure_operation_id=NULL,failure_next_step=NULL,failure_at_unix_ticks=NULL WHERE repository_id=$repository;"
-            [
-                "$repository", box (repositoryId.ToString("D"))
-            ]
+            [ "$repository", box (repositoryId.ToString("D")) ]
         |> ignore
 
         execute
@@ -1079,10 +1116,7 @@ module internal LibraryLocalState =
             (Some transaction)
             "INSERT INTO library_sync_health(repository_id,source,last_success_at_unix_ticks) VALUES($repository,'sync',$at)
              ON CONFLICT(repository_id,source) DO UPDATE SET last_success_at_unix_ticks=excluded.last_success_at_unix_ticks;"
-            [
-                "$repository", box (repositoryId.ToString("D"))
-                "$at", box atUnixTicks
-            ]
+            [ "$repository", box (repositoryId.ToString("D")); "$at", box atUnixTicks ]
         |> ignore
 
         transaction.Commit()

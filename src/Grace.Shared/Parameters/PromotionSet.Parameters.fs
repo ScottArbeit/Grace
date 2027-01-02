@@ -43,6 +43,15 @@ module PromotionSet =
         inherit PromotionSetParameters()
         member val public Reason = String.Empty with get, set
 
+    /// Inspect the current attempt without triggering recovery.
+    type RecomputeStatusParameters() =
+        inherit PromotionSetParameters()
+
+    /// Restart only the attempt returned by inspection.
+    type RestartRecomputeParameters() =
+        inherit PromotionSetParameters()
+        member val public ExpectedAttemptId = Guid.Empty with get, set
+
     /// Parameters for /promotion-set/apply.
     type ApplyPromotionSetParameters() =
         inherit PromotionSetParameters()
