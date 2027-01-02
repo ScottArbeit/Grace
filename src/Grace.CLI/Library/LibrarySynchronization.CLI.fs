@@ -1688,11 +1688,11 @@ module internal LibrarySynchronization =
     /// submit verified against the frozen request before storing it; it then edits the exact item and version accepted,
     /// a conflict copy included, without waiting for the predecessor to apply. A save chained on a create still waits
     /// until the create is terminal.
-    let internal editBase (operations: PendingOperation array) (operation: PendingOperation) =
+    let private editBaseWith (carrying: Guid -> PendingOperation option) (operation: PendingOperation) =
         // #1145: an expired predecessor that was replaced hands its place in the chain to its replacement, so the save
         // waits on, and edits what's produced by, the operation that now carries the predecessor's intent.
         let predecessor id =
-            let carrier = LibraryOperation.carrying operations id
+            let carrier = carrying id
 
             carrier |> Option.map (fun value -> value.OperationId) |> Option.defaultValue id, carrier
 
@@ -1714,6 +1714,9 @@ module internal LibrarySynchronization =
             | Some accepted -> Ok(Some accepted.Item)
             | None -> Error id
         | _ -> Ok operation.MaterializedBase
+
+    /// Resolves the edit base from a snapshot of the stored operations.
+    let internal editBase (operations: PendingOperation array) (operation: PendingOperation) = editBaseWith (LibraryOperation.carrying operations) operation
 
     /// Shapes the one request a local operation submits: an edit of `prior` with its exact content or namespace as the
     /// precondition, or a create at the operation's placement when there's nothing to edit.
@@ -1970,22 +1973,35 @@ module internal LibrarySynchronization =
         (pending: PendingOperation array)
         =
         task {
-            let mutable known = pending
+            let known = Collections.Generic.Dictionary<Guid, PendingOperation>()
+            let mutable indexed = false
             let mutable submitted = false
 
-            let record (received: PendingOperation) =
-                known <-
-                    if known |> Array.exists (fun value -> value.OperationId = received.OperationId) then
-                        known
-                        |> Array.map (fun value -> if value.OperationId = received.OperationId then received else value)
-                    else
-                        Array.append known [| received |]
+            /// Index the original rows only when a save needs a predecessor. TryAdd preserves replies already
+            /// received and takes the first captured row for every other ID, as Array.tryFind does.
+            let tryFind id =
+                if not indexed then
+                    known.EnsureCapacity(pending.Length) |> ignore
+
+                    for value in pending do
+                        known.TryAdd(value.OperationId, value) |> ignore
+
+                    indexed <- true
+
+                match known.TryGetValue id with
+                | true, value -> Some value
+                | _ -> None
+
+            let carrying = LibraryOperation.carryingWith tryFind
+
+            /// Later saves see the latest reply for each ID. The loop still visits every original operation.
+            let record (received: PendingOperation) = known[received.OperationId] <- received
 
             let ready (operation: PendingOperation) =
                 operation.Direction = "local"
                 && not operation.Terminal
                 && operation.Accepted.IsNone
-                && Result.isOk (editBase known operation)
+                && Result.isOk (editBaseWith carrying operation)
 
             for operation in pending do
                 cancellationToken.ThrowIfCancellationRequested()

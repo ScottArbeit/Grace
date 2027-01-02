@@ -185,12 +185,12 @@ module internal LibraryOperation =
     /// Compares only stored intent, allowing a baseline path to appear when installation is prepared.
     let sameIntent left right =
         match left.Work, right.Work with
-        | OperationWork.SavedFile (a, _), OperationWork.SavedFile (b, _) -> a = b
-        | OperationWork.DirectoryCreate (a, _), OperationWork.DirectoryCreate (b, _) -> a = b
-        | OperationWork.ExplicitRename (a, _), OperationWork.ExplicitRename (b, _) -> a = b
-        | OperationWork.Incoming (a, ap, ab, _), OperationWork.Incoming (b, bp, bb, _) -> a = b && ap = bp && ab = bb
-        | OperationWork.BaselineLive (a, _), OperationWork.BaselineLive (b, _)
-        | OperationWork.BaselineTombstone (a, _), OperationWork.BaselineTombstone (b, _) -> a = b
+        | OperationWork.SavedFile(a, _), OperationWork.SavedFile(b, _) -> a = b
+        | OperationWork.DirectoryCreate(a, _), OperationWork.DirectoryCreate(b, _) -> a = b
+        | OperationWork.ExplicitRename(a, _), OperationWork.ExplicitRename(b, _) -> a = b
+        | OperationWork.Incoming(a, ap, ab, _), OperationWork.Incoming(b, bp, bb, _) -> a = b && ap = bp && ab = bb
+        | OperationWork.BaselineLive(a, _), OperationWork.BaselineLive(b, _)
+        | OperationWork.BaselineTombstone(a, _), OperationWork.BaselineTombstone(b, _) -> a = b
         | _ -> false
 
     /// Converts the existing Library wire kind at the local domain boundary.
@@ -223,43 +223,46 @@ module internal LibraryOperation =
         | Some "directory" -> TargetObservation.DirectoryPresent
         | Some value ->
             let parts = value.Split(':')
-            if parts.Length <> 3 then invalidOp "Library target fingerprint is invalid."
+
+            if parts.Length <> 3 then
+                invalidOp "Library target fingerprint is invalid."
+
             TargetObservation.FilePresent { Blake3Hash = parts[0]; Sha256Hash = parts[1]; Size = Int64.Parse parts[2] }
 
     /// Reads application progress without manufacturing it for unsubmitted or baseline work.
     let application operation =
         match operation.Work with
-        | OperationWork.SavedFile (_, SavedFileProgress.Accepted (_, _, progress))
-        | OperationWork.DirectoryCreate (_, DirectoryProgress.Accepted (_, _, progress))
-        | OperationWork.ExplicitRename (_, RenameProgress.Accepted (_, _, progress))
-        | OperationWork.Incoming (_, _, _, progress) -> Some progress
+        | OperationWork.SavedFile(_, SavedFileProgress.Accepted(_, _, progress))
+        | OperationWork.DirectoryCreate(_, DirectoryProgress.Accepted(_, _, progress))
+        | OperationWork.ExplicitRename(_, RenameProgress.Accepted(_, _, progress))
+        | OperationWork.Incoming(_, _, _, progress) -> Some progress
         | _ -> None
 
     /// Reads only checkpoints that have actually been prepared or installed.
     let checkpoint operation =
         match operation.Work, application operation with
-        | OperationWork.BaselineLive (_, BaselineInstallation.Prepared value), _
-        | OperationWork.BaselineLive (_, BaselineInstallation.Installed value), _
-        | _, Some (ApplicationProgress.Prepared value)
-        | _, Some (ApplicationProgress.Completed value) -> Some value
+        | OperationWork.BaselineLive(_, BaselineInstallation.Prepared value), _
+        | OperationWork.BaselineLive(_, BaselineInstallation.Installed value), _
+        | _, Some(ApplicationProgress.Prepared value)
+        | _, Some(ApplicationProgress.Completed value) -> Some value
         | _ -> None
 
     /// Projects the one accepted receipt for local submitted work.
     let acceptance operation =
         match operation.Work with
-        | OperationWork.SavedFile (_, SavedFileProgress.Accepted (_, receipt, _))
-        | OperationWork.DirectoryCreate (_, DirectoryProgress.Accepted (_, receipt, _))
-        | OperationWork.ExplicitRename (_, RenameProgress.Accepted (_, receipt, _)) -> Some receipt
+        | OperationWork.SavedFile(_, SavedFileProgress.Accepted(_, receipt, _))
+        | OperationWork.DirectoryCreate(_, DirectoryProgress.Accepted(_, receipt, _))
+        | OperationWork.ExplicitRename(_, RenameProgress.Accepted(_, receipt, _)) -> Some receipt
         | _ -> None
 
     /// Projects retained rejection without inferring application or upload success.
     let rejection operation =
         match operation.Work with
-        | OperationWork.SavedFile (_, SavedFileProgress.Rejected (_, receipt))
-        | OperationWork.SavedFile (_, SavedFileProgress.Retired (_, receipt, _))
-        | OperationWork.DirectoryCreate (_, DirectoryProgress.Rejected (_, receipt))
-        | OperationWork.ExplicitRename (_, RenameProgress.Rejected (_, receipt))
-        | OperationWork.ExplicitRename (_, RenameProgress.Retired (_, receipt)) -> Some receipt
+        | OperationWork.SavedFile(_, SavedFileProgress.Rejected(_, receipt))
+        | OperationWork.SavedFile(_, SavedFileProgress.Retired(_, receipt, _))
+        | OperationWork.DirectoryCreate(_, DirectoryProgress.Rejected(_, receipt))
+        | OperationWork.ExplicitRename(_, RenameProgress.Rejected(_, receipt))
+        | OperationWork.ExplicitRename(_, RenameProgress.Retired(_, receipt)) -> Some receipt
         | _ -> None
 
     /// Reconstructs a wire receipt only at consumers that need its original contract shape.
@@ -315,17 +318,17 @@ module internal LibraryOperation =
         [<JsonIgnore>]
         member this.SourceObject =
             match this.Work with
-            | OperationWork.SavedFile (intent, _) -> Some intent.Object
+            | OperationWork.SavedFile(intent, _) -> Some intent.Object
             | _ -> None
 
         /// Reads the exact item used as edit or incoming-placement authority.
         [<JsonIgnore>]
         member this.MaterializedBase =
             match this.Work with
-            | OperationWork.SavedFile ({ Base = SavedBase.MaterializedItem item }, _)
-            | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (_, item) }, _)
-            | OperationWork.ExplicitRename ({ MaterializedItem = item }, _) -> Some item
-            | OperationWork.Incoming (_, _, previous, _) -> previous
+            | OperationWork.SavedFile({ Base = SavedBase.MaterializedItem item }, _)
+            | OperationWork.SavedFile({ Base = SavedBase.PendingSave(_, item) }, _)
+            | OperationWork.ExplicitRename({ MaterializedItem = item }, _) -> Some item
+            | OperationWork.Incoming(_, _, previous, _) -> previous
             | _ -> None
 
         /// The earlier local save or create a saved file chains on. The file submits only once that one is terminal, as
@@ -333,18 +336,16 @@ module internal LibraryOperation =
         [<JsonIgnore>]
         member this.PredecessorId =
             match this.Work with
-            | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _)
-            | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) -> Some id
+            | OperationWork.SavedFile({ Base = SavedBase.PendingCreate(id, _) }, _)
+            | OperationWork.SavedFile({ Base = SavedBase.PendingSave(id, _) }, _) -> Some id
             | _ -> None
 
         /// Projects the single genuine acceptance; baseline installation has none.
         [<JsonIgnore>]
         member this.Accepted =
             match this.Work with
-            | OperationWork.Incoming (change, _, _, _) -> Some change
-            | _ ->
-                acceptance this
-                |> Option.map (fun value -> value.Change)
+            | OperationWork.Incoming(change, _, _, _) -> Some change
+            | _ -> acceptance this |> Option.map (fun value -> value.Change)
 
         /// Reconstructs the unchanged wire receipt from typed retained metadata.
         [<JsonIgnore>]
@@ -354,18 +355,18 @@ module internal LibraryOperation =
         [<JsonIgnore>]
         member this.BaselineItem =
             match this.Work with
-            | OperationWork.BaselineLive (item, _)
-            | OperationWork.BaselineTombstone (item, _) -> Some item
+            | OperationWork.BaselineLive(item, _)
+            | OperationWork.BaselineTombstone(item, _) -> Some item
             | _ -> None
 
         /// Resolves the stored working source or the prepared baseline source.
         [<JsonIgnore>]
         member this.SourcePath =
             match this.Work with
-            | OperationWork.SavedFile (intent, _) -> intent.SourcePath
-            | OperationWork.DirectoryCreate (intent, _) -> intent.SourcePath
-            | OperationWork.ExplicitRename (intent, _) -> intent.SourcePath
-            | OperationWork.Incoming (_, path, _, _) -> path
+            | OperationWork.SavedFile(intent, _) -> intent.SourcePath
+            | OperationWork.DirectoryCreate(intent, _) -> intent.SourcePath
+            | OperationWork.ExplicitRename(intent, _) -> intent.SourcePath
+            | OperationWork.Incoming(_, path, _, _) -> path
             | _ ->
                 checkpoint this
                 |> Option.map (fun value -> value.SourcePath)
@@ -378,7 +379,7 @@ module internal LibraryOperation =
             |> Option.map (fun value -> value.TargetPath)
             |> Option.defaultWith (fun () ->
                 match this.Work with
-                | OperationWork.ExplicitRename (intent, _) -> intent.TargetPath
+                | OperationWork.ExplicitRename(intent, _) -> intent.TargetPath
                 | _ -> "")
 
 
@@ -408,47 +409,45 @@ module internal LibraryOperation =
 
         /// Derives Watch classification from the retained publication checkpoint.
         [<JsonIgnore>]
-        member this.EchoPending =
-            checkpoint this
-            |> Option.exists (fun value -> value.Echo = EchoState.Pending)
+        member this.EchoPending = checkpoint this |> Option.exists (fun value -> value.Echo = EchoState.Pending)
 
         /// Derives completed application or rejected-rename retirement from its typed stage.
         [<JsonIgnore>]
         member this.Terminal =
             match this.Work, application this with
-            | OperationWork.ExplicitRename (_, RenameProgress.Retired _), _
-            | OperationWork.SavedFile (_, SavedFileProgress.Retired _), _
-            | OperationWork.BaselineLive (_, BaselineInstallation.Installed _), _
-            | OperationWork.BaselineTombstone (_, TombstoneInstallation.Installed), _
-            | _, Some (ApplicationProgress.Completed _) -> true
+            | OperationWork.ExplicitRename(_, RenameProgress.Retired _), _
+            | OperationWork.SavedFile(_, SavedFileProgress.Retired _), _
+            | OperationWork.BaselineLive(_, BaselineInstallation.Installed _), _
+            | OperationWork.BaselineTombstone(_, TombstoneInstallation.Installed), _
+            | _, Some(ApplicationProgress.Completed _) -> true
             | _ -> false
 
         /// Reports saved-file manifest completion without inventing uploads for namespace work.
         [<JsonIgnore>]
         member this.Uploaded =
             match this.Work with
-            | OperationWork.SavedFile (_, SavedFileProgress.Uploaded _)
-            | OperationWork.SavedFile (_, SavedFileProgress.Rejected _)
-            | OperationWork.SavedFile (_, SavedFileProgress.Retired _)
-            | OperationWork.SavedFile (_, SavedFileProgress.Accepted _) -> true
+            | OperationWork.SavedFile(_, SavedFileProgress.Uploaded _)
+            | OperationWork.SavedFile(_, SavedFileProgress.Rejected _)
+            | OperationWork.SavedFile(_, SavedFileProgress.Retired _)
+            | OperationWork.SavedFile(_, SavedFileProgress.Accepted _) -> true
             | _ -> false
 
         /// Projects the one exact frozen request from submission progress.
         [<JsonIgnore>]
         member this.RequestJson =
             match this.Work with
-            | OperationWork.SavedFile (_, SavedFileProgress.RequestFrozen request)
-            | OperationWork.SavedFile (_, SavedFileProgress.Uploaded request)
-            | OperationWork.SavedFile (_, SavedFileProgress.Rejected (request, _))
-            | OperationWork.SavedFile (_, SavedFileProgress.Retired (request, _, _))
-            | OperationWork.SavedFile (_, SavedFileProgress.Accepted (request, _, _))
-            | OperationWork.DirectoryCreate (_, DirectoryProgress.RequestFrozen request)
-            | OperationWork.DirectoryCreate (_, DirectoryProgress.Rejected (request, _))
-            | OperationWork.DirectoryCreate (_, DirectoryProgress.Accepted (request, _, _))
-            | OperationWork.ExplicitRename (_, RenameProgress.RequestFrozen request)
-            | OperationWork.ExplicitRename (_, RenameProgress.Rejected (request, _))
-            | OperationWork.ExplicitRename (_, RenameProgress.Retired (request, _))
-            | OperationWork.ExplicitRename (_, RenameProgress.Accepted (request, _, _)) -> Some request
+            | OperationWork.SavedFile(_, SavedFileProgress.RequestFrozen request)
+            | OperationWork.SavedFile(_, SavedFileProgress.Uploaded request)
+            | OperationWork.SavedFile(_, SavedFileProgress.Rejected(request, _))
+            | OperationWork.SavedFile(_, SavedFileProgress.Retired(request, _, _))
+            | OperationWork.SavedFile(_, SavedFileProgress.Accepted(request, _, _))
+            | OperationWork.DirectoryCreate(_, DirectoryProgress.RequestFrozen request)
+            | OperationWork.DirectoryCreate(_, DirectoryProgress.Rejected(request, _))
+            | OperationWork.DirectoryCreate(_, DirectoryProgress.Accepted(request, _, _))
+            | OperationWork.ExplicitRename(_, RenameProgress.RequestFrozen request)
+            | OperationWork.ExplicitRename(_, RenameProgress.Rejected(request, _))
+            | OperationWork.ExplicitRename(_, RenameProgress.Retired(request, _))
+            | OperationWork.ExplicitRename(_, RenameProgress.Accepted(request, _, _)) -> Some request
             | _ -> None
 
         /// Maps operation intent to the shared payload-free file or directory domain.
@@ -458,30 +457,26 @@ module internal LibraryOperation =
             | OperationWork.SavedFile _
             | OperationWork.ExplicitRename _ -> Common.ItemKind.File
             | OperationWork.DirectoryCreate _ -> Common.ItemKind.Directory
-            | OperationWork.Incoming (change, _, _, _) -> kindFromWire change.Item.ItemKind
-            | OperationWork.BaselineLive (item, _)
-            | OperationWork.BaselineTombstone (item, _) -> kindFromWire item.ItemKind
+            | OperationWork.Incoming(change, _, _, _) -> kindFromWire change.Item.ItemKind
+            | OperationWork.BaselineLive(item, _)
+            | OperationWork.BaselineTombstone(item, _) -> kindFromWire item.ItemKind
 
         /// Resolves namespace request placement from the selected intent or item.
         [<JsonIgnore>]
         member this.Placement =
             match this.Work with
-            | OperationWork.SavedFile ({ Base = SavedBase.NewFile value | SavedBase.PendingCreate (_, value) }, _)
-            | OperationWork.DirectoryCreate ({ Placement = value }, _) -> value
+            | OperationWork.SavedFile({ Base = SavedBase.NewFile value | SavedBase.PendingCreate(_, value) }, _)
+            | OperationWork.DirectoryCreate({ Placement = value }, _) -> value
             | _ ->
                 let item =
                     this.MaterializedBase
-                    |> Option.orElseWith (fun () ->
-                        this.Accepted
-                        |> Option.map (fun value -> value.Item))
+                    |> Option.orElseWith (fun () -> this.Accepted |> Option.map (fun value -> value.Item))
                     |> Option.orElse this.BaselineItem
                     |> Option.get
 
                 let ns =
                     item.Namespace
-                    |> Option.orElseWith (fun () ->
-                        item.Tombstone
-                        |> Option.map (fun value -> value.LastNamespace))
+                    |> Option.orElseWith (fun () -> item.Tombstone |> Option.map (fun value -> value.LastNamespace))
                     |> Option.get
 
                 { Parent = ns.Parent; Name = if this.Rename then Path.GetFileName(this.TargetPath) else ns.Name }
@@ -490,10 +485,10 @@ module internal LibraryOperation =
     let freezeRequest request operation =
         let work =
             match operation.Work with
-            | OperationWork.SavedFile (intent, SavedFileProgress.Captured) -> OperationWork.SavedFile(intent, SavedFileProgress.RequestFrozen request)
-            | OperationWork.DirectoryCreate (intent, DirectoryProgress.Selected) ->
+            | OperationWork.SavedFile(intent, SavedFileProgress.Captured) -> OperationWork.SavedFile(intent, SavedFileProgress.RequestFrozen request)
+            | OperationWork.DirectoryCreate(intent, DirectoryProgress.Selected) ->
                 OperationWork.DirectoryCreate(intent, DirectoryProgress.RequestFrozen request)
-            | OperationWork.ExplicitRename (intent, RenameProgress.Selected) -> OperationWork.ExplicitRename(intent, RenameProgress.RequestFrozen request)
+            | OperationWork.ExplicitRename(intent, RenameProgress.Selected) -> OperationWork.ExplicitRename(intent, RenameProgress.RequestFrozen request)
             | _ -> invalidOp "Library request is already frozen or cannot be submitted."
 
         { operation with Work = work }
@@ -501,7 +496,7 @@ module internal LibraryOperation =
     /// Records manifest completion without changing the captured object or request.
     let uploaded operation =
         match operation.Work with
-        | OperationWork.SavedFile (intent, SavedFileProgress.RequestFrozen request) ->
+        | OperationWork.SavedFile(intent, SavedFileProgress.RequestFrozen request) ->
             { operation with Work = OperationWork.SavedFile(intent, SavedFileProgress.Uploaded request) }
         | _ -> invalidOp "Library file upload has no frozen request."
 
@@ -520,10 +515,8 @@ module internal LibraryOperation =
         let accepted, rejected =
             match receipt.Outcome, receipt.Change, receipt.ReasonCode with
             | outcome, Some change, None when
-                (outcome = OutcomeKind.Accepted
-                 && change.Conflict.IsNone
-                 || outcome = OutcomeKind.ConflictCopy
-                    && change.Conflict.IsSome)
+                (outcome = OutcomeKind.Accepted && change.Conflict.IsNone
+                 || outcome = OutcomeKind.ConflictCopy && change.Conflict.IsSome)
                 && change.OperationId = operation.OperationId
                 && receipt.CurrentLibraryCatalog.IsNone
                 ->
@@ -534,16 +527,16 @@ module internal LibraryOperation =
 
         let work =
             match operation.Work, accepted, rejected with
-            | OperationWork.SavedFile (intent, _), Some value, _ when operation.Uploaded ->
+            | OperationWork.SavedFile(intent, _), Some value, _ when operation.Uploaded ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))
-            | OperationWork.SavedFile (intent, _), _, Some value when operation.Uploaded || uploadExpired ->
+            | OperationWork.SavedFile(intent, _), _, Some value when operation.Uploaded || uploadExpired ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Rejected(request, value))
-            | OperationWork.DirectoryCreate (intent, _), Some value, _ ->
+            | OperationWork.DirectoryCreate(intent, _), Some value, _ ->
                 OperationWork.DirectoryCreate(intent, DirectoryProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))
-            | OperationWork.DirectoryCreate (intent, _), _, Some value -> OperationWork.DirectoryCreate(intent, DirectoryProgress.Rejected(request, value))
-            | OperationWork.ExplicitRename (intent, _), Some value, _ ->
+            | OperationWork.DirectoryCreate(intent, _), _, Some value -> OperationWork.DirectoryCreate(intent, DirectoryProgress.Rejected(request, value))
+            | OperationWork.ExplicitRename(intent, _), Some value, _ ->
                 OperationWork.ExplicitRename(intent, RenameProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))
-            | OperationWork.ExplicitRename (intent, _), _, Some value -> OperationWork.ExplicitRename(intent, RenameProgress.Rejected(request, value))
+            | OperationWork.ExplicitRename(intent, _), _, Some value -> OperationWork.ExplicitRename(intent, RenameProgress.Rejected(request, value))
             | _ -> invalidOp "Library receipt cannot replace this operation family."
 
         match operation.Receipt with
@@ -558,13 +551,13 @@ module internal LibraryOperation =
     let private mapApplication transform operation =
         let work =
             match operation.Work with
-            | OperationWork.SavedFile (intent, SavedFileProgress.Accepted (request, receipt, progress)) ->
+            | OperationWork.SavedFile(intent, SavedFileProgress.Accepted(request, receipt, progress)) ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Accepted(request, receipt, transform progress))
-            | OperationWork.DirectoryCreate (intent, DirectoryProgress.Accepted (request, receipt, progress)) ->
+            | OperationWork.DirectoryCreate(intent, DirectoryProgress.Accepted(request, receipt, progress)) ->
                 OperationWork.DirectoryCreate(intent, DirectoryProgress.Accepted(request, receipt, transform progress))
-            | OperationWork.ExplicitRename (intent, RenameProgress.Accepted (request, receipt, progress)) ->
+            | OperationWork.ExplicitRename(intent, RenameProgress.Accepted(request, receipt, progress)) ->
                 OperationWork.ExplicitRename(intent, RenameProgress.Accepted(request, receipt, transform progress))
-            | OperationWork.Incoming (change, path, previous, progress) -> OperationWork.Incoming(change, path, previous, transform progress)
+            | OperationWork.Incoming(change, path, previous, progress) -> OperationWork.Incoming(change, path, previous, transform progress)
             | _ -> invalidOp "Library operation has no accepted application."
 
         { operation with Work = work }
@@ -572,7 +565,7 @@ module internal LibraryOperation =
     /// Installs the first exact filesystem checkpoint, separately from baseline tombstone completion.
     let prepare checkpoint operation =
         match operation.Work with
-        | OperationWork.BaselineLive (item, BaselineInstallation.Selected) ->
+        | OperationWork.BaselineLive(item, BaselineInstallation.Selected) ->
             { operation with Work = OperationWork.BaselineLive(item, BaselineInstallation.Prepared checkpoint) }
         | _ ->
             mapApplication
@@ -595,9 +588,9 @@ module internal LibraryOperation =
         let update value = { value with Echo = if echo then EchoState.Pending else EchoState.Clear }
 
         match operation.Work with
-        | OperationWork.BaselineLive (item, BaselineInstallation.Prepared value) ->
+        | OperationWork.BaselineLive(item, BaselineInstallation.Prepared value) ->
             { operation with Work = OperationWork.BaselineLive(item, BaselineInstallation.Prepared(update value)) }
-        | OperationWork.BaselineLive (item, BaselineInstallation.Installed value) ->
+        | OperationWork.BaselineLive(item, BaselineInstallation.Installed value) ->
             { operation with Work = OperationWork.BaselineLive(item, BaselineInstallation.Installed(update value)) }
         | _ ->
             mapApplication
@@ -610,9 +603,9 @@ module internal LibraryOperation =
     /// Produces terminal application or no-file baseline progress for an exact completion transaction.
     let complete operation =
         match operation.Work with
-        | OperationWork.BaselineLive (item, BaselineInstallation.Prepared value) ->
+        | OperationWork.BaselineLive(item, BaselineInstallation.Prepared value) ->
             { operation with Work = OperationWork.BaselineLive(item, BaselineInstallation.Installed value) }
-        | OperationWork.BaselineTombstone (item, TombstoneInstallation.Selected) ->
+        | OperationWork.BaselineTombstone(item, TombstoneInstallation.Selected) ->
             { operation with Work = OperationWork.BaselineTombstone(item, TombstoneInstallation.Installed) }
         | _ ->
             mapApplication
@@ -624,7 +617,7 @@ module internal LibraryOperation =
     /// Retires a rejected explicit rename while retaining its exact request and typed receipt.
     let retireRename operation =
         match operation.Work with
-        | OperationWork.ExplicitRename (intent, RenameProgress.Rejected (request, receipt)) ->
+        | OperationWork.ExplicitRename(intent, RenameProgress.Rejected(request, receipt)) ->
             { operation with Work = OperationWork.ExplicitRename(intent, RenameProgress.Retired(request, receipt)) }
         | _ -> invalidOp "Only a rejected explicit rename can retire."
 
@@ -632,14 +625,14 @@ module internal LibraryOperation =
     /// object and base included, captured again under the replacement's id, keeping the save's place in capture order.
     let replacementFrom operation =
         match operation.Work with
-        | OperationWork.SavedFile (intent, SavedFileProgress.Retired (_, _, replacementId)) ->
+        | OperationWork.SavedFile(intent, SavedFileProgress.Retired(_, _, replacementId)) ->
             Some { OperationId = replacementId; CreatedAtTicks = operation.CreatedAtTicks; Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
         | _ -> None
 
     /// #1145: retires a save rejected as preparedContentExpired and returns it with its replacement (replacementFrom).
     let replaceExpired replacementId operation =
         match operation.Work with
-        | OperationWork.SavedFile (intent, SavedFileProgress.Rejected (request, ({ ReasonCode = RejectionCode.PreparedContentExpired } as receipt))) when
+        | OperationWork.SavedFile(intent, SavedFileProgress.Rejected(request, ({ ReasonCode = RejectionCode.PreparedContentExpired } as receipt))) when
             replacementId <> operation.OperationId
             ->
             let retired = { operation with Work = OperationWork.SavedFile(intent, SavedFileProgress.Retired(request, receipt, replacementId)) }
@@ -649,15 +642,13 @@ module internal LibraryOperation =
     /// The operation a retired expired save handed its intent to, if it was one.
     let replacementOf operation =
         match operation.Work with
-        | OperationWork.SavedFile (_, SavedFileProgress.Retired (_, _, replacement)) -> Some replacement
+        | OperationWork.SavedFile(_, SavedFileProgress.Retired(_, _, replacement)) -> Some replacement
         | _ -> None
 
-    /// The operation that now carries `id`'s intent, among `operations`: `id`'s own, or, when it was an expired save
-    /// that was replaced, its replacement's, followed through every replacement since (#1145).
-    let carrying (operations: Operation array) (id: Guid) =
+    /// Follows a save through every replacement since it expired, using the caller's operation lookup (#1145).
+    let carryingWith (tryFind: Guid -> Operation option) (id: Guid) =
         let rec follow seen id =
-            operations
-            |> Array.tryFind (fun value -> value.OperationId = id)
+            tryFind id
             |> Option.bind (fun operation ->
                 match replacementOf operation with
                 | Some next when not (Set.contains next seen) -> follow (Set.add next seen) next
@@ -665,6 +656,9 @@ module internal LibraryOperation =
                 | None -> Some operation)
 
         follow (Set.singleton id) id
+
+    /// Finds the operation that now carries `id`'s intent in capture order.
+    let carrying (operations: Operation array) (id: Guid) = carryingWith (fun key -> operations |> Array.tryFind (fun value -> value.OperationId = key)) id
 
     /// The ids that carry `id`'s intent among `operations`: `id`, then each replacement after it (#1145).
     let replacementChain (operations: Operation array) (id: Guid) =
