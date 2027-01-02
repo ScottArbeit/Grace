@@ -76,12 +76,7 @@ module Review =
             if exists then
                 let! promotionSet = actorProxy.Get correlationId
 
-                if promotionSet.PromotionSetId = PromotionSetId.Empty then
-                    return Option.None
-                else
-                    let! isObservable = Grace.Server.PromotionSet.canObservePromotionSet context promotionSet
-
-                    if isObservable then return Option.Some promotionSet else return Option.None
+                return! Grace.Server.PromotionSet.observableRequestedPromotionSet context graceIds.RepositoryId promotionSet
             else
                 return Option.None
         }
