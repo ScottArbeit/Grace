@@ -1,0 +1,245 @@
+namespace Grace.Server.Unit.Tests
+
+open Giraffe
+open Giraffe.EndpointRouting
+open Grace.Actors.Interfaces
+open Grace.Server
+open Grace.Server.Security
+open Grace.Shared
+open Grace.Shared.Parameters.Validation
+open Grace.Types
+open Grace.Types.Authorization
+open Grace.Types.Automation
+open Grace.Types.Common
+open Grace.Types.Validation
+open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Configuration
+open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging.Abstractions
+open NUnit.Framework
+open Orleans
+open Orleans.Runtime
+open System
+open System.IO
+open System.Net.Http
+open System.Reflection
+open System.Security.Claims
+open System.Text
+open System.Threading.Tasks
+
+/// Return the handler's response to HttpClient. ConnectCallback already consumed the SDK request.
+type private ValidationSetReply(bytes: byte array) =
+    inherit MemoryStream(bytes)
+    override _.Write(_, _, _) = ()
+    override _.WriteAsync(_, _) = ValueTask.CompletedTask
+
+/// Return only the recording actor for the exact ValidationSet requested by the test.
+type ValidationSetGrainFactory() =
+    inherit DispatchProxy()
+    member val Id = Guid.Empty with get, set
+    member val Actor: obj = null with get, set
+
+    override this.Invoke(methodInfo, arguments) =
+        if
+            methodInfo.Name = "GetGrain"
+            && methodInfo.IsGenericMethod
+            && methodInfo.GetGenericArguments()[0] = typeof<IValidationSetActor>
+            && arguments[0] = box this.Id
+        then
+            this.Actor
+        else
+            failwith $"Unexpected grain request {methodInfo.Name}."
+
+/// Exercise the public SDK and registered handlers in the isolated ValidationSet child process.
+module ValidationSetPositive =
+    /// Supply one permission at a time. Only the in-memory recorder receives commands.
+    let run () =
+        task {
+            ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
+            let owner, organization, repository, id, branch = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let snapshot = { ValidationSetDto.Default with RepositoryId = repository; ValidationSetId = id; TargetBranchId = Guid.NewGuid() }
+            let mutable grant = RepositoryRead
+            let checks = ResizeArray<Operation>()
+            let reads = ResizeArray<string>()
+            let commands = ResizeArray<ValidationSetCommand * string>()
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, operation, resource) =
+                        Assert.That(resource, Is.EqualTo(Resource.Repository(owner, organization, repository)))
+                        checks.Add operation
+
+                        let answer =
+                            if operation = grant then
+                                Allowed "synthetic grant"
+                            else
+                                Denied "other permission"
+
+                        Task.FromResult(Decided answer, EntityVisibility.Visible)
+
+                    member _.CheckAsync(_, _, _, _) = failwith "Unexpected permission lookup."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected visibility lookup."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected assignment lookup."
+                }
+
+            let recorder =
+                { new IValidationSetActor with
+                    member _.Get correlation =
+                        Assert.That(RequestContext.Get(nameof RepositoryId), Is.EqualTo repository)
+                        reads.Add correlation
+                        Task.FromResult(Some snapshot)
+
+                    member _.Handle command metadata =
+                        Assert.That(RequestContext.Get(nameof RepositoryId), Is.EqualTo repository)
+                        commands.Add((command, metadata.CorrelationId))
+                        Task.FromResult(Ok(GraceReturnValue.Create "recorded" metadata.CorrelationId))
+
+                    member _.GetEvents _ = failwith "Unexpected event read."
+                    member _.Exists _ = failwith "Unexpected existence read."
+                    member _.IsDeleted _ = failwith "Unexpected deletion read."
+                }
+
+            let factory = DispatchProxy.Create<IGrainFactory, ValidationSetGrainFactory>()
+            (factory :?> ValidationSetGrainFactory).Id <- id
+            (factory :?> ValidationSetGrainFactory).Actor <- recorder
+            Grace.Actors.Context.setOrleansClient factory
+
+            use services =
+                ServiceCollection()
+                    .AddLogging()
+                    .AddRouting()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                    .BuildServiceProvider()
+
+            let startup = Application.Startup(ConfigurationBuilder().Build())
+            let app = ApplicationBuilder(services)
+
+            app.UseRouting().UseEndpoints(fun routes -> routes.MapGiraffeEndpoints(startup.Endpoints))
+            |> ignore
+
+            let invoke = app.Build()
+
+            /// Supply the resolved request scope and principal normally populated before the route guard.
+            let connect (connection: SocketsHttpConnectionContext) cancellation =
+                task {
+                    let request = connection.InitialRequestMessage
+                    let! bytes = request.Content.ReadAsByteArrayAsync(cancellation)
+                    let correlation = request.Headers.GetValues("X-Correlation-Id") |> Seq.exactlyOne
+                    let context = DefaultHttpContext()
+                    context.RequestServices <- services
+                    context.Request.Method <- request.Method.Method
+                    context.Request.Path <- PathString request.RequestUri.AbsolutePath
+                    context.Request.ContentType <- "application/json"
+                    context.Request.Body <- new MemoryStream(bytes)
+                    use output = new MemoryStream()
+                    context.Response.Body <- output
+                    context.Items[Constants.CorrelationId] <- correlation
+
+                    context.Items[nameof GraceIds] <-
+                        { GraceIds.Default with
+                            OwnerId = owner
+                            OwnerIdString = string owner
+                            HasOwner = true
+                            OrganizationId = organization
+                            OrganizationIdString = string organization
+                            HasOrganization = true
+                            RepositoryId = repository
+                            RepositoryIdString = string repository
+                            HasRepository = true
+                            CorrelationId = correlation
+                        }
+
+                    context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "validation-set-test") ], "test"))
+                    do! invoke.Invoke context
+                    let body = Encoding.UTF8.GetString(output.ToArray())
+
+                    let response =
+                        $"HTTP/1.1 {context.Response.StatusCode} Reply\r\nContent-Type: application/json\r\nContent-Length: {output.Length}\r\nConnection: close\r\n\r\n{body}"
+
+                    return new ValidationSetReply(Encoding.UTF8.GetBytes response) :> Stream
+                }
+                |> ValueTask<Stream>
+
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, "http://127.0.0.1:32123")
+            use handler = Utilities.socketsHttpHandler
+            handler.UseProxy <- false
+            handler.ConnectCallback <- Func<_, _, _>(connect)
+
+            let! result =
+                Grace.SDK.ValidationSet.Get(GetValidationSetParameters(RepositoryId = string repository, ValidationSetId = string id, CorrelationId = "read"))
+
+            match result with
+            | Error error -> Assert.Fail error.Error
+            | Ok response ->
+                Assert.That(response.ReturnValue.ValidationSetId, Is.EqualTo id)
+                Assert.That(response.ReturnValue.RepositoryId, Is.EqualTo repository)
+                Assert.That(response.CorrelationId, Is.EqualTo "read")
+
+            Assert.That(checks.ToArray(), Is.EqualTo [| RepositoryRead |])
+            Assert.That(reads.ToArray(), Is.EqualTo [| "read" |])
+            Assert.That(commands, Is.Empty)
+
+            for permission in [ RepositoryWrite; RepositoryAdmin ] do
+                grant <- permission
+
+                let update =
+                    UpdateValidationSetParameters(
+                        RepositoryId = string repository,
+                        ValidationSetId = string id,
+                        TargetBranchId = string branch,
+                        CorrelationId = "update"
+                    )
+
+                update.Rules <-
+                    [
+                        { EventTypes = [ AutomationEventType.ValidationRequested ]; BranchNameGlob = "release/*" }
+                    ]
+
+                update.Validations <-
+                    [
+                        { Name = "compile"; Version = "2"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = false }
+                    ]
+
+                let expected = { snapshot with TargetBranchId = branch; Rules = update.Rules; Validations = update.Validations }
+
+                for isUpdate in [ true; false ] do
+                    checks.Clear()
+                    reads.Clear()
+                    commands.Clear()
+                    let correlation = if isUpdate then "update" else "delete"
+
+                    let! answer =
+                        if isUpdate then
+                            Grace.SDK.ValidationSet.Update update
+                        else
+                            Grace.SDK.ValidationSet.Delete(
+                                DeleteValidationSetParameters(
+                                    RepositoryId = string repository,
+                                    ValidationSetId = string id,
+                                    Force = true,
+                                    DeleteReason = "retired",
+                                    CorrelationId = correlation
+                                )
+                            )
+
+                    match answer with
+                    | Error error -> Assert.Fail error.Error
+                    | Ok response ->
+                        Assert.That(response.ReturnValue, Is.EqualTo "recorded")
+                        Assert.That(response.CorrelationId, Is.EqualTo correlation)
+
+                    Assert.That(checks, Does.Contain permission)
+                    Assert.That(checks |> Seq.forall (fun op -> op = RepositoryAdmin || op = RepositoryWrite), Is.True)
+                    let command, actualCorrelation = Seq.exactlyOne commands
+                    Assert.That(actualCorrelation, Is.EqualTo correlation)
+
+                    if isUpdate then
+                        Assert.That(reads.ToArray(), Is.EqualTo [| correlation |])
+                        Assert.That(command, Is.EqualTo(ValidationSetCommand.Update expected))
+                    else
+                        Assert.That(reads, Is.Empty)
+                        Assert.That(command, Is.EqualTo(ValidationSetCommand.DeleteLogical(true, "retired")))
+        }
