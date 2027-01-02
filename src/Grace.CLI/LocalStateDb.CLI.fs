@@ -3336,6 +3336,7 @@ module LocalStateDb =
 
     /// Coordinates local SQLite state for replace status snapshot, including Grace status, object cache, or watch metadata.
     let private replaceStatusSnapshotWithRevisionCore
+        (unchangedWatchRevision: int64 option)
         (dbPath: string)
         (graceStatus: GraceStatus)
         (boundary: ReferenceMaterializationBoundaryDto option)
@@ -3413,109 +3414,119 @@ module LocalStateDb =
                                     invalidOp "Local status changed after Grace Doctor captured its repair baseline."
                             | None -> ()
 
-                            let directoryTable, fileTable, switchIndex =
-                                match completion with
-                                | Some(_, _, BranchFinalization _)
-                                | Some(_, _, BranchDirectoryVersionFinalization _) ->
-                                    prepareSwitchStatus connection
-                                    "switch_directories", "switch_files", Some graceStatus.Index
-                                | _ ->
-                                    executeNonQuery connection "DELETE FROM status_directories;"
-                                    executeNonQuery connection "DELETE FROM status_files;"
-                                    "status_directories", "status_files", None
+                            // Same-root replay still needs a recoverable Watch receipt. It does not own a new
+                            // status snapshot. Check the sealed revision under the SQLite write lock instead.
+                            match unchangedWatchRevision, completion with
+                            | Some expected, Some(_, _, WatchFinalization _) ->
+                                if readLocalStatusRevisionInternal connection <> expected then
+                                    invalidOp "Local status changed before Watch could record the unchanged root."
 
-                            setStatusMeta connection graceStatus
+                                upsertObjectCacheRows connection objectCacheDirectories None
+                            | Some _, _ -> invalidOp "Only Watch may acknowledge an unchanged status."
+                            | None, _ ->
+                                let directoryTable, fileTable, switchIndex =
+                                    match completion with
+                                    | Some(_, _, BranchFinalization _)
+                                    | Some(_, _, BranchDirectoryVersionFinalization _) ->
+                                        prepareSwitchStatus connection
+                                        "switch_directories", "switch_files", Some graceStatus.Index
+                                    | _ ->
+                                        executeNonQuery connection "DELETE FROM status_directories;"
+                                        executeNonQuery connection "DELETE FROM status_files;"
+                                        "status_directories", "status_files", None
 
-                            use directoryCommand = connection.CreateCommand()
+                                setStatusMeta connection graceStatus
 
-                            directoryCommand.CommandText <-
-                                $"INSERT OR REPLACE INTO {directoryTable} (relative_path, parent_path, directory_version_id, sha256_hash, blake3_hash, size_bytes, created_at_unix_ticks, last_write_time_utc_ticks) VALUES ($relative_path, $parent_path, $directory_version_id, $sha256_hash, $blake3_hash, $size_bytes, $created_at, $last_write);"
+                                use directoryCommand = connection.CreateCommand()
 
-                            directoryCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
+                                directoryCommand.CommandText <-
+                                    $"INSERT OR REPLACE INTO {directoryTable} (relative_path, parent_path, directory_version_id, sha256_hash, blake3_hash, size_bytes, created_at_unix_ticks, last_write_time_utc_ticks) VALUES ($relative_path, $parent_path, $directory_version_id, $sha256_hash, $blake3_hash, $size_bytes, $created_at, $last_write);"
 
-                            directoryCommand.Parameters.Add("$parent_path", SqliteType.Text) |> ignore
+                                directoryCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
-                            directoryCommand.Parameters.Add("$directory_version_id", SqliteType.Text)
-                            |> ignore
+                                directoryCommand.Parameters.Add("$parent_path", SqliteType.Text) |> ignore
 
-                            directoryCommand.Parameters.Add("$sha256_hash", SqliteType.Text) |> ignore
+                                directoryCommand.Parameters.Add("$directory_version_id", SqliteType.Text)
+                                |> ignore
 
-                            directoryCommand.Parameters.Add("$blake3_hash", SqliteType.Text) |> ignore
+                                directoryCommand.Parameters.Add("$sha256_hash", SqliteType.Text) |> ignore
 
-                            directoryCommand.Parameters.Add("$size_bytes", SqliteType.Integer) |> ignore
+                                directoryCommand.Parameters.Add("$blake3_hash", SqliteType.Text) |> ignore
 
-                            directoryCommand.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
+                                directoryCommand.Parameters.Add("$size_bytes", SqliteType.Integer) |> ignore
 
-                            directoryCommand.Parameters.Add("$last_write", SqliteType.Integer) |> ignore
+                                directoryCommand.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
 
-                            use fileCommand = connection.CreateCommand()
+                                directoryCommand.Parameters.Add("$last_write", SqliteType.Integer) |> ignore
 
-                            fileCommand.CommandText <-
-                                $"INSERT OR REPLACE INTO {fileTable} (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference);"
+                                use fileCommand = connection.CreateCommand()
 
-                            fileCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
+                                fileCommand.CommandText <-
+                                    $"INSERT OR REPLACE INTO {fileTable} (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference);"
 
-                            fileCommand.Parameters.Add("$directory_path", SqliteType.Text) |> ignore
+                                fileCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$directory_version_id", SqliteType.Text) |> ignore
+                                fileCommand.Parameters.Add("$directory_path", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$sha256_hash", SqliteType.Text) |> ignore
+                                fileCommand.Parameters.Add("$directory_version_id", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$blake3_hash", SqliteType.Text) |> ignore
+                                fileCommand.Parameters.Add("$sha256_hash", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$is_binary", SqliteType.Integer) |> ignore
+                                fileCommand.Parameters.Add("$blake3_hash", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$size_bytes", SqliteType.Integer) |> ignore
+                                fileCommand.Parameters.Add("$is_binary", SqliteType.Integer) |> ignore
 
-                            fileCommand.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
+                                fileCommand.Parameters.Add("$size_bytes", SqliteType.Integer) |> ignore
 
-                            fileCommand.Parameters.Add("$reference", SqliteType.Text) |> ignore
+                                fileCommand.Parameters.Add("$created_at", SqliteType.Integer) |> ignore
 
-                            fileCommand.Parameters.Add("$uploaded", SqliteType.Integer) |> ignore
+                                fileCommand.Parameters.Add("$reference", SqliteType.Text) |> ignore
 
-                            fileCommand.Parameters.Add("$last_write", SqliteType.Integer) |> ignore
+                                fileCommand.Parameters.Add("$uploaded", SqliteType.Integer) |> ignore
 
-                            graceStatus.Index.Values
-                            |> Seq.iter (fun directory ->
-                                let parentPath =
-                                    match getParentPath directory.RelativePath with
-                                    | Some path -> path
-                                    | None -> String.Empty
+                                fileCommand.Parameters.Add("$last_write", SqliteType.Integer) |> ignore
 
-                                directoryCommand.Parameters["$relative_path"].Value <- directory.RelativePath
-                                directoryCommand.Parameters["$parent_path"].Value <- parentPath
-                                directoryCommand.Parameters["$directory_version_id"].Value <- directory.DirectoryVersionId.ToString()
-                                directoryCommand.Parameters["$sha256_hash"].Value <- directory.Sha256Hash
-                                directoryCommand.Parameters["$blake3_hash"].Value <- directory.Blake3Hash
-                                directoryCommand.Parameters["$size_bytes"].Value <- directory.Size
-                                directoryCommand.Parameters["$created_at"].Value <- directory.CreatedAt.ToUnixTimeTicks()
-                                directoryCommand.Parameters["$last_write"].Value <- directory.LastWriteTimeUtc.Ticks
-                                directoryCommand.ExecuteNonQuery() |> ignore
+                                graceStatus.Index.Values
+                                |> Seq.iter (fun directory ->
+                                    let parentPath =
+                                        match getParentPath directory.RelativePath with
+                                        | Some path -> path
+                                        | None -> String.Empty
 
-                                directory.Files
-                                |> Seq.iter (fun file ->
-                                    fileCommand.Parameters["$relative_path"].Value <- file.RelativePath
-                                    fileCommand.Parameters["$directory_path"].Value <- directory.RelativePath
-                                    fileCommand.Parameters["$directory_version_id"].Value <- directory.DirectoryVersionId.ToString()
-                                    fileCommand.Parameters["$sha256_hash"].Value <- file.Sha256Hash
-                                    fileCommand.Parameters["$blake3_hash"].Value <- file.Blake3Hash
-                                    fileCommand.Parameters["$is_binary"].Value <- if file.IsBinary then 1 else 0
-                                    fileCommand.Parameters["$size_bytes"].Value <- file.Size
-                                    fileCommand.Parameters["$created_at"].Value <- file.CreatedAt.ToUnixTimeTicks()
+                                    directoryCommand.Parameters["$relative_path"].Value <- directory.RelativePath
+                                    directoryCommand.Parameters["$parent_path"].Value <- parentPath
+                                    directoryCommand.Parameters["$directory_version_id"].Value <- directory.DirectoryVersionId.ToString()
+                                    directoryCommand.Parameters["$sha256_hash"].Value <- directory.Sha256Hash
+                                    directoryCommand.Parameters["$blake3_hash"].Value <- directory.Blake3Hash
+                                    directoryCommand.Parameters["$size_bytes"].Value <- directory.Size
+                                    directoryCommand.Parameters["$created_at"].Value <- directory.CreatedAt.ToUnixTimeTicks()
+                                    directoryCommand.Parameters["$last_write"].Value <- directory.LastWriteTimeUtc.Ticks
+                                    directoryCommand.ExecuteNonQuery() |> ignore
 
-                                    fileCommand.Parameters["$reference"].Value <-
-                                        file.SavedContentReference
-                                        |> Option.map box
-                                        |> Option.defaultValue (box DBNull.Value)
+                                    directory.Files
+                                    |> Seq.iter (fun file ->
+                                        fileCommand.Parameters["$relative_path"].Value <- file.RelativePath
+                                        fileCommand.Parameters["$directory_path"].Value <- directory.RelativePath
+                                        fileCommand.Parameters["$directory_version_id"].Value <- directory.DirectoryVersionId.ToString()
+                                        fileCommand.Parameters["$sha256_hash"].Value <- file.Sha256Hash
+                                        fileCommand.Parameters["$blake3_hash"].Value <- file.Blake3Hash
+                                        fileCommand.Parameters["$is_binary"].Value <- if file.IsBinary then 1 else 0
+                                        fileCommand.Parameters["$size_bytes"].Value <- file.Size
+                                        fileCommand.Parameters["$created_at"].Value <- file.CreatedAt.ToUnixTimeTicks()
 
-                                    fileCommand.Parameters["$uploaded"].Value <- if file.UploadedToObjectStorage then 1 else 0
-                                    fileCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
-                                    fileCommand.ExecuteNonQuery() |> ignore))
+                                        fileCommand.Parameters["$reference"].Value <-
+                                            file.SavedContentReference
+                                            |> Option.map box
+                                            |> Option.defaultValue (box DBNull.Value)
 
-                            if switchIndex.IsSome then
-                                applySwitchStatus connection
+                                        fileCommand.Parameters["$uploaded"].Value <- if file.UploadedToObjectStorage then 1 else 0
+                                        fileCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
+                                        fileCommand.ExecuteNonQuery() |> ignore))
 
-                            upsertObjectCacheRows connection objectCacheDirectories switchIndex
+                                if switchIndex.IsSome then
+                                    applySwitchStatus connection
+
+                                upsertObjectCacheRows connection objectCacheDirectories switchIndex
 
                             match boundary with
                             | Some boundary ->
@@ -3660,7 +3671,10 @@ module LocalStateDb =
                                     invalidOp "The existing Working Directory Update completion does not match the requested finalization state."
                             | None -> ()
 
-                            let committedRevision = incrementLocalStatusRevision connection
+                            let committedRevision =
+                                match unchangedWatchRevision with
+                                | Some revision -> revision
+                                | None -> incrementLocalStatusRevision connection
 
                             // Roll back the status and the Rebase step together if the commit fails.
                             match completion with
@@ -3701,7 +3715,7 @@ module LocalStateDb =
         (boundary: ReferenceMaterializationBoundaryDto)
         (cancellationToken: CancellationToken)
         =
-        replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) Array.empty None cancellationToken None ignore ignore
+        replaceStatusSnapshotWithRevisionCore None dbPath graceStatus (Some boundary) Array.empty None cancellationToken None ignore ignore
 
     /// Refuses exact local-state repair when another SQLite connection currently owns the write claim.
     let ensureNoActiveWriterForLocalStateRepair (dbPath: string) =
@@ -3738,7 +3752,7 @@ module LocalStateDb =
         (cancellationToken: CancellationToken)
         (beforeCommit: unit -> unit)
         =
-        replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) Array.empty None cancellationToken None ignore beforeCommit
+        replaceStatusSnapshotWithRevisionCore None dbPath graceStatus (Some boundary) Array.empty None cancellationToken None ignore beforeCommit
 
     /// Replaces exact repair status only if no writer changed or owns the captured local-state generation.
     let replaceStatusSnapshotWithRemoteReferenceBoundaryForLocalStateRepair
@@ -3748,7 +3762,7 @@ module LocalStateDb =
         (boundary: ReferenceMaterializationBoundaryDto)
         (cancellationToken: CancellationToken)
         =
-        replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) Array.empty None cancellationToken (Some baseline) ignore ignore
+        replaceStatusSnapshotWithRevisionCore None dbPath graceStatus (Some boundary) Array.empty None cancellationToken (Some baseline) ignore ignore
 
     /// Exposes the final repair write-claim seam so deterministic tests can race a real SQLite writer.
     let internal replaceStatusSnapshotWithRemoteReferenceBoundaryForLocalStateRepairWithBeforeWriteClaim
@@ -3759,11 +3773,11 @@ module LocalStateDb =
         (cancellationToken: CancellationToken)
         (beforeWriteClaim: unit -> unit)
         =
-        replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) Array.empty None cancellationToken (Some baseline) beforeWriteClaim ignore
+        replaceStatusSnapshotWithRevisionCore None dbPath graceStatus (Some boundary) Array.empty None cancellationToken (Some baseline) beforeWriteClaim ignore
 
     /// Replaces status without changing any branch-scoped remote Reference boundary.
     let replaceStatusSnapshotWithRevision (dbPath: string) (graceStatus: GraceStatus) =
-        replaceStatusSnapshotWithRevisionCore dbPath graceStatus None Array.empty None CancellationToken.None None ignore ignore
+        replaceStatusSnapshotWithRevisionCore None dbPath graceStatus None Array.empty None CancellationToken.None None ignore ignore
 
     /// Reads the boundary for one repository and branch without falling back to global metadata.
     let readRemoteReferenceBoundary (dbPath: string) repositoryId branchId =
@@ -4018,6 +4032,7 @@ module LocalStateDb =
                 objectCacheDirectories |> Seq.toArray
 
         replaceStatusSnapshotWithRevisionCore
+            None
             dbPath
             graceStatus
             None
@@ -4030,6 +4045,7 @@ module LocalStateDb =
 
     /// Commits exact caller-specific completion through an injected pre-commit seam used by deterministic rollback proof.
     let internal commitWorkingDirectoryUpdateCompletionWithBeforeCommit
+        (unchangedWatchRevision: int64 option)
         (dbPath: string)
         (graceStatus: GraceStatus)
         (objectCacheDirectories: IEnumerable<LocalDirectoryVersion>)
@@ -4045,6 +4061,7 @@ module LocalStateDb =
                 objectCacheDirectories |> Seq.toArray
 
         replaceStatusSnapshotWithRevisionCore
+            unchangedWatchRevision
             dbPath
             graceStatus
             None

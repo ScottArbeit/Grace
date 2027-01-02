@@ -24940,17 +24940,6 @@ module WatchTests =
 
                 expectRetry { clients with ProcessReference = changed }
 
-            // A Switch can publish the current root as a Save before applying its selected Reference.
-            // Watch must leave both the accepted revision and cursor untouched until Switch releases its lease.
-            do
-                let leasePath = Grace.CLI.Command.Branch.branchSwitchWorkflowLeaseFileName (Services.updateInProgressFileName ())
-                Directory.CreateDirectory(Path.GetDirectoryName(leasePath)) |> ignore
-                use lease = new FileStream(leasePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.DeleteOnClose)
-                let revision () = LocalStateDb.readLocalStatusRevisionReadOnly(current.GraceStatusFile).Result
-                let accepted = revision ()
-                expectRetry clients
-                Assert.That(revision (), Is.EqualTo accepted)
-
             if recoverCursor then
                 let before = (read ()).Result
 

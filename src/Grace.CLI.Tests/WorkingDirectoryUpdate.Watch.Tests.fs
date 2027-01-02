@@ -738,7 +738,7 @@ module WorkingDirectoryUpdateWatchTests =
             |> fun task -> task.GetAwaiter().GetResult()
             |> should equal WorkingDirectoryUpdateCoordination.MarkerInspection.ExactMatch)
 
-    /// Proves a newer cursor for the same accepted root records its own terminal completion without touching working bytes.
+    /// A same-root acknowledgement must leave the revision sealed by a concurrent Reference Switch usable.
     [<Test>]
     let ``Watch same root newer cursor completes without rewriting working files`` () =
         withRepo (fun root configuration ->
@@ -772,7 +772,11 @@ module WorkingDirectoryUpdateWatchTests =
                 |> fun task -> task.GetAwaiter().GetResult()
                 |> function
                     | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ -> ()
-                    | outcome -> Assert.Fail($"Expected same-root Watch completion, got {outcome}."))
+                    | outcome -> Assert.Fail($"Expected same-root Watch completion, got {outcome}.")
+
+                LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile
+                |> fun task -> task.GetAwaiter().GetResult()
+                |> should equal acceptedRevision)
 
             let finalCursor = "watch-cursor-same-root-2"
 
