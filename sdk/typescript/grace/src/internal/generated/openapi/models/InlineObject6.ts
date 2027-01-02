@@ -13,13 +13,13 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { WebhookDelivery } from './WebhookDelivery.js';
+import type { WebhookRule } from './WebhookRule.js';
 import {
-    WebhookDeliveryFromJSON,
-    WebhookDeliveryFromJSONTyped,
-    WebhookDeliveryToJSON,
-    WebhookDeliveryToJSONTyped,
-} from './WebhookDelivery.js';
+    WebhookRuleFromJSON,
+    WebhookRuleFromJSONTyped,
+    WebhookRuleToJSON,
+    WebhookRuleToJSONTyped,
+} from './WebhookRule.js';
 
 /**
  *
@@ -29,10 +29,10 @@ import {
 export interface InlineObject6 {
     /**
      *
-     * @type {WebhookDelivery}
+     * @type {WebhookRule}
      * @memberof InlineObject6
      */
-    ReturnValue?: WebhookDelivery;
+    ReturnValue?: WebhookRule;
     /**
      *
      * @type {Date}
@@ -70,7 +70,7 @@ export function InlineObject6FromJSONTyped(json: any, ignoreDiscriminator: boole
     }
     return {
 
-        'ReturnValue': json['ReturnValue'] == null ? undefined : WebhookDeliveryFromJSON(json['ReturnValue']),
+        'ReturnValue': json['ReturnValue'] == null ? undefined : WebhookRuleFromJSON(json['ReturnValue']),
         'EventTime': json['EventTime'] == null ? undefined : (new Date(json['EventTime'])),
         'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
         'Properties': json['Properties'] == null ? undefined : json['Properties'],
@@ -88,7 +88,7 @@ export function InlineObject6ToJSONTyped(value?: InlineObject6 | null, ignoreDis
 
     return {
 
-        'ReturnValue': WebhookDeliveryToJSON(value['ReturnValue']),
+        'ReturnValue': WebhookRuleToJSON(value['ReturnValue']),
         'EventTime': value['EventTime'] == null ? value['EventTime'] : value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],
         'Properties': value['Properties'],

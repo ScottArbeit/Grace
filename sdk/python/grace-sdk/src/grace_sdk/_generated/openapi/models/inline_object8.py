@@ -21,7 +21,7 @@ import json
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
-from grace_sdk._generated.openapi.models.artifact_deletion_result import ArtifactDeletionResult
+from grace_sdk._generated.openapi.models.webhook_delivery import WebhookDelivery
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -30,7 +30,7 @@ class InlineObject8(BaseModel):
     """
     InlineObject8
     """ # noqa: E501
-    return_value: Optional[ArtifactDeletionResult] = Field(default=None, alias="ReturnValue")
+    return_value: Optional[List[WebhookDelivery]] = Field(default=None, alias="ReturnValue")
     event_time: Optional[datetime] = Field(default=None, alias="EventTime")
     correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
     properties: Optional[Dict[str, StrictStr]] = Field(default=None, alias="Properties")
@@ -75,9 +75,13 @@ class InlineObject8(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
-        # override the default output from pydantic by calling `to_dict()` of return_value
+        # override the default output from pydantic by calling `to_dict()` of each item in return_value (list)
+        _items = []
         if self.return_value:
-            _dict['ReturnValue'] = self.return_value.to_dict()
+            for _item_return_value in self.return_value:
+                if _item_return_value:
+                    _items.append(_item_return_value.to_dict())
+            _dict['ReturnValue'] = _items
         return _dict
 
     @classmethod
@@ -90,7 +94,7 @@ class InlineObject8(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "ReturnValue": ArtifactDeletionResult.from_dict(obj["ReturnValue"]) if obj.get("ReturnValue") is not None else None,
+            "ReturnValue": [WebhookDelivery.from_dict(_item) for _item in obj["ReturnValue"]] if obj.get("ReturnValue") is not None else None,
             "EventTime": obj.get("EventTime"),
             "CorrelationId": obj.get("CorrelationId"),
             "Properties": obj.get("Properties")

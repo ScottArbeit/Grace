@@ -27,6 +27,7 @@ pub struct WebhookRule {
     pub scope: Option<Box<models::WebhookScope>>,
     #[serde(rename = "Url", skip_serializing_if = "Option::is_none")]
     pub url: Option<Box<models::ScopedOutboundUrl>>,
+    /// Public key identifier for this version. Never use it as the HMAC key.
     #[serde(rename = "SigningSecretVersion", skip_serializing_if = "Option::is_none")]
     pub signing_secret_version: Option<String>,
     #[serde(rename = "RetryPolicy", skip_serializing_if = "Option::is_none")]

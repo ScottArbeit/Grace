@@ -13,13 +13,13 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { WebhookRule } from './WebhookRule.js';
+import type { WebhookRuleSecret } from './WebhookRuleSecret.js';
 import {
-    WebhookRuleFromJSON,
-    WebhookRuleFromJSONTyped,
-    WebhookRuleToJSON,
-    WebhookRuleToJSONTyped,
-} from './WebhookRule.js';
+    WebhookRuleSecretFromJSON,
+    WebhookRuleSecretFromJSONTyped,
+    WebhookRuleSecretToJSON,
+    WebhookRuleSecretToJSONTyped,
+} from './WebhookRuleSecret.js';
 
 /**
  *
@@ -29,10 +29,10 @@ import {
 export interface InlineObject4 {
     /**
      *
-     * @type {WebhookRule}
+     * @type {WebhookRuleSecret}
      * @memberof InlineObject4
      */
-    ReturnValue?: WebhookRule;
+    ReturnValue?: WebhookRuleSecret;
     /**
      *
      * @type {Date}
@@ -70,7 +70,7 @@ export function InlineObject4FromJSONTyped(json: any, ignoreDiscriminator: boole
     }
     return {
 
-        'ReturnValue': json['ReturnValue'] == null ? undefined : WebhookRuleFromJSON(json['ReturnValue']),
+        'ReturnValue': json['ReturnValue'] == null ? undefined : WebhookRuleSecretFromJSON(json['ReturnValue']),
         'EventTime': json['EventTime'] == null ? undefined : (new Date(json['EventTime'])),
         'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
         'Properties': json['Properties'] == null ? undefined : json['Properties'],
@@ -88,7 +88,7 @@ export function InlineObject4ToJSONTyped(value?: InlineObject4 | null, ignoreDis
 
     return {
 
-        'ReturnValue': WebhookRuleToJSON(value['ReturnValue']),
+        'ReturnValue': WebhookRuleSecretToJSON(value['ReturnValue']),
         'EventTime': value['EventTime'] == null ? value['EventTime'] : value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],
         'Properties': value['Properties'],

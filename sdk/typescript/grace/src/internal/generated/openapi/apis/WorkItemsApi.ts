@@ -29,10 +29,10 @@ import {
     GraceErrorToJSON,
 } from '../models/GraceError.js';
 import {
-    type InlineObject8,
-    InlineObject8FromJSON,
-    InlineObject8ToJSON,
-} from '../models/InlineObject8.js';
+    type InlineObject10,
+    InlineObject10FromJSON,
+    InlineObject10ToJSON,
+} from '../models/InlineObject10.js';
 import {
     type InlineObject9,
     InlineObject9FromJSON,
@@ -111,18 +111,18 @@ export class WorkItemsApi extends runtime.BaseAPI {
      * Appends a new immutable empty description without deleting or exposing prior description history.
      * Clear a work-item description.
      */
-    async clearWorkItemDescriptionRaw(requestParameters: ClearWorkItemDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject9>> {
+    async clearWorkItemDescriptionRaw(requestParameters: ClearWorkItemDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject10>> {
         const requestOptions = await this.clearWorkItemDescriptionRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject9FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject10FromJSON(jsonValue));
     }
 
     /**
      * Appends a new immutable empty description without deleting or exposing prior description history.
      * Clear a work-item description.
      */
-    async clearWorkItemDescription(requestParameters: ClearWorkItemDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject9> {
+    async clearWorkItemDescription(requestParameters: ClearWorkItemDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject10> {
         const response = await this.clearWorkItemDescriptionRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -168,18 +168,18 @@ export class WorkItemsApi extends runtime.BaseAPI {
      * Retains the blob, artifact state, and owning link until the stored repository-retention deadline.
      * Logically delete one owned work-item attachment.
      */
-    async deleteWorkItemAttachmentRaw(requestParameters: DeleteWorkItemAttachmentRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject8>> {
+    async deleteWorkItemAttachmentRaw(requestParameters: DeleteWorkItemAttachmentRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject9>> {
         const requestOptions = await this.deleteWorkItemAttachmentRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject8FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject9FromJSON(jsonValue));
     }
 
     /**
      * Retains the blob, artifact state, and owning link until the stored repository-retention deadline.
      * Logically delete one owned work-item attachment.
      */
-    async deleteWorkItemAttachment(requestParameters: DeleteWorkItemAttachmentRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject8> {
+    async deleteWorkItemAttachment(requestParameters: DeleteWorkItemAttachmentRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject9> {
         const response = await this.deleteWorkItemAttachmentRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -225,18 +225,18 @@ export class WorkItemsApi extends runtime.BaseAPI {
      * Stores a new immutable UTF-8 description and makes it the current description in append order.
      * Replace a work-item description.
      */
-    async setWorkItemDescriptionRaw(requestParameters: SetWorkItemDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject9>> {
+    async setWorkItemDescriptionRaw(requestParameters: SetWorkItemDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject10>> {
         const requestOptions = await this.setWorkItemDescriptionRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject9FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject10FromJSON(jsonValue));
     }
 
     /**
      * Stores a new immutable UTF-8 description and makes it the current description in append order.
      * Replace a work-item description.
      */
-    async setWorkItemDescription(requestParameters: SetWorkItemDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject9> {
+    async setWorkItemDescription(requestParameters: SetWorkItemDescriptionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject10> {
         const response = await this.setWorkItemDescriptionRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -282,18 +282,18 @@ export class WorkItemsApi extends runtime.BaseAPI {
      * Restores the attachment before its immutable physical-cleanup deadline.
      * Recover one logically deleted work-item attachment.
      */
-    async undeleteWorkItemAttachmentRaw(requestParameters: UndeleteWorkItemAttachmentRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject9>> {
+    async undeleteWorkItemAttachmentRaw(requestParameters: UndeleteWorkItemAttachmentRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject10>> {
         const requestOptions = await this.undeleteWorkItemAttachmentRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject9FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject10FromJSON(jsonValue));
     }
 
     /**
      * Restores the attachment before its immutable physical-cleanup deadline.
      * Recover one logically deleted work-item attachment.
      */
-    async undeleteWorkItemAttachment(requestParameters: UndeleteWorkItemAttachmentRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject9> {
+    async undeleteWorkItemAttachment(requestParameters: UndeleteWorkItemAttachmentRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject10> {
         const response = await this.undeleteWorkItemAttachmentRaw(requestParameters, initOverrides);
         return await response.value();
     }

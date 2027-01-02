@@ -47,8 +47,6 @@ pub struct CreateWebhookRuleParameters {
     pub url_safety: Option<models::OutboundUrlSafety>,
     #[serde(rename = "AcknowledgeUnsafeLocalDevelopment", skip_serializing_if = "Option::is_none")]
     pub acknowledge_unsafe_local_development: Option<bool>,
-    #[serde(rename = "SigningSecretVersion", skip_serializing_if = "Option::is_none")]
-    pub signing_secret_version: Option<String>,
     #[serde(rename = "MaxAttempts", skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<i32>,
     #[serde(rename = "InitialDelaySeconds", skip_serializing_if = "Option::is_none")]
@@ -76,7 +74,6 @@ impl CreateWebhookRuleParameters {
             url: None,
             url_safety: None,
             acknowledge_unsafe_local_development: None,
-            signing_secret_version: None,
             max_attempts: None,
             initial_delay_seconds: None,
             max_delay_seconds: None,

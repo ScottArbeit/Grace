@@ -83,6 +83,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/webhook/rule/create" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/list" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/show" (Authorized(WebhookManage, Repository))
+            endpoint "POST" "/webhook/rule/rotateSecret" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/update" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/enable" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/disable" (Authorized(WebhookManage, Repository))

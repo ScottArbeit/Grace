@@ -44,6 +44,11 @@ import {
     InlineObject7ToJSON,
 } from '../models/InlineObject7.js';
 import {
+    type InlineObject8,
+    InlineObject8FromJSON,
+    InlineObject8ToJSON,
+} from '../models/InlineObject8.js';
+import {
     type ListWebhookDeliveriesParameters,
     ListWebhookDeliveriesParametersFromJSON,
     ListWebhookDeliveriesParametersToJSON,
@@ -91,6 +96,10 @@ export interface ListWebhookDeliveriesRequest {
 
 export interface ListWebhookRulesRequest {
     listWebhookRulesParameters: ListWebhookRulesParameters;
+}
+
+export interface RotateWebhookSecretRequest {
+    webhookRuleParameters: WebhookRuleParameters;
 }
 
 export interface ShowWebhookDeliveryRequest {
@@ -152,7 +161,7 @@ export class WebhooksApi extends runtime.BaseAPI {
     }
 
     /**
-     * Create a webhook rule.
+     * Create a webhook rule and return the signing secret once.
      */
     async createWebhookRuleRaw(requestParameters: CreateWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject4>> {
         const requestOptions = await this.createWebhookRuleRequestOpts(requestParameters);
@@ -162,7 +171,7 @@ export class WebhooksApi extends runtime.BaseAPI {
     }
 
     /**
-     * Create a webhook rule.
+     * Create a webhook rule and return the signing secret once.
      */
     async createWebhookRule(requestParameters: CreateWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject4> {
         const response = await this.createWebhookRuleRaw(requestParameters, initOverrides);
@@ -209,17 +218,17 @@ export class WebhooksApi extends runtime.BaseAPI {
     /**
      * Delete a webhook rule.
      */
-    async deleteWebhookRuleRaw(requestParameters: DeleteWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject4>> {
+    async deleteWebhookRuleRaw(requestParameters: DeleteWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject6>> {
         const requestOptions = await this.deleteWebhookRuleRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject4FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject6FromJSON(jsonValue));
     }
 
     /**
      * Delete a webhook rule.
      */
-    async deleteWebhookRule(requestParameters: DeleteWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject4> {
+    async deleteWebhookRule(requestParameters: DeleteWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject6> {
         const response = await this.deleteWebhookRuleRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -264,17 +273,17 @@ export class WebhooksApi extends runtime.BaseAPI {
     /**
      * Disable a webhook rule.
      */
-    async disableWebhookRuleRaw(requestParameters: DisableWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject4>> {
+    async disableWebhookRuleRaw(requestParameters: DisableWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject6>> {
         const requestOptions = await this.disableWebhookRuleRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject4FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject6FromJSON(jsonValue));
     }
 
     /**
      * Disable a webhook rule.
      */
-    async disableWebhookRule(requestParameters: DisableWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject4> {
+    async disableWebhookRule(requestParameters: DisableWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject6> {
         const response = await this.disableWebhookRuleRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -319,17 +328,17 @@ export class WebhooksApi extends runtime.BaseAPI {
     /**
      * Enable a webhook rule.
      */
-    async enableWebhookRuleRaw(requestParameters: EnableWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject4>> {
+    async enableWebhookRuleRaw(requestParameters: EnableWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject6>> {
         const requestOptions = await this.enableWebhookRuleRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject4FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject6FromJSON(jsonValue));
     }
 
     /**
      * Enable a webhook rule.
      */
-    async enableWebhookRule(requestParameters: EnableWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject4> {
+    async enableWebhookRule(requestParameters: EnableWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject6> {
         const response = await this.enableWebhookRuleRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -374,17 +383,17 @@ export class WebhooksApi extends runtime.BaseAPI {
     /**
      * List webhook deliveries.
      */
-    async listWebhookDeliveriesRaw(requestParameters: ListWebhookDeliveriesRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject7>> {
+    async listWebhookDeliveriesRaw(requestParameters: ListWebhookDeliveriesRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject8>> {
         const requestOptions = await this.listWebhookDeliveriesRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject7FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject8FromJSON(jsonValue));
     }
 
     /**
      * List webhook deliveries.
      */
-    async listWebhookDeliveries(requestParameters: ListWebhookDeliveriesRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject7> {
+    async listWebhookDeliveries(requestParameters: ListWebhookDeliveriesRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject8> {
         const response = await this.listWebhookDeliveriesRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -445,6 +454,61 @@ export class WebhooksApi extends runtime.BaseAPI {
     }
 
     /**
+     * Creates request options for rotateWebhookSecret without sending the request
+     */
+    async rotateWebhookSecretRequestOpts(requestParameters: RotateWebhookSecretRequest): Promise<runtime.RequestOpts> {
+        if (requestParameters['webhookRuleParameters'] == null) {
+            throw new runtime.RequiredError(
+                'webhookRuleParameters',
+                'Required parameter "webhookRuleParameters" was null or undefined when calling rotateWebhookSecret().'
+            );
+        }
+
+        const queryParameters: any = {};
+
+        const headerParameters: runtime.HTTPHeaders = {};
+
+        headerParameters['Content-Type'] = 'application/json';
+
+        if (this.configuration && this.configuration.accessToken) {
+            const token = this.configuration.accessToken;
+            const tokenString = await token("bearerAuth", []);
+
+            if (tokenString) {
+                headerParameters["Authorization"] = `Bearer ${tokenString}`;
+            }
+        }
+
+        let urlPath = `/webhook/rule/rotateSecret`;
+
+        return {
+            path: urlPath,
+            method: 'POST',
+            headers: headerParameters,
+            query: queryParameters,
+            body: WebhookRuleParametersToJSON(requestParameters['webhookRuleParameters']),
+        };
+    }
+
+    /**
+     * Replace the signing secret and return it once with the new public version.
+     */
+    async rotateWebhookSecretRaw(requestParameters: RotateWebhookSecretRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject4>> {
+        const requestOptions = await this.rotateWebhookSecretRequestOpts(requestParameters);
+        const response = await this.request(requestOptions, initOverrides);
+
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject4FromJSON(jsonValue));
+    }
+
+    /**
+     * Replace the signing secret and return it once with the new public version.
+     */
+    async rotateWebhookSecret(requestParameters: RotateWebhookSecretRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject4> {
+        const response = await this.rotateWebhookSecretRaw(requestParameters, initOverrides);
+        return await response.value();
+    }
+
+    /**
      * Creates request options for showWebhookDelivery without sending the request
      */
     async showWebhookDeliveryRequestOpts(requestParameters: ShowWebhookDeliveryRequest): Promise<runtime.RequestOpts> {
@@ -484,17 +548,17 @@ export class WebhooksApi extends runtime.BaseAPI {
     /**
      * Show a webhook delivery.
      */
-    async showWebhookDeliveryRaw(requestParameters: ShowWebhookDeliveryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject6>> {
+    async showWebhookDeliveryRaw(requestParameters: ShowWebhookDeliveryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject7>> {
         const requestOptions = await this.showWebhookDeliveryRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject6FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject7FromJSON(jsonValue));
     }
 
     /**
      * Show a webhook delivery.
      */
-    async showWebhookDelivery(requestParameters: ShowWebhookDeliveryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject6> {
+    async showWebhookDelivery(requestParameters: ShowWebhookDeliveryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject7> {
         const response = await this.showWebhookDeliveryRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -539,17 +603,17 @@ export class WebhooksApi extends runtime.BaseAPI {
     /**
      * Show a webhook rule.
      */
-    async showWebhookRuleRaw(requestParameters: ShowWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject4>> {
+    async showWebhookRuleRaw(requestParameters: ShowWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject6>> {
         const requestOptions = await this.showWebhookRuleRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject4FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject6FromJSON(jsonValue));
     }
 
     /**
      * Show a webhook rule.
      */
-    async showWebhookRule(requestParameters: ShowWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject4> {
+    async showWebhookRule(requestParameters: ShowWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject6> {
         const response = await this.showWebhookRuleRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -594,17 +658,17 @@ export class WebhooksApi extends runtime.BaseAPI {
     /**
      * Create a test webhook delivery.
      */
-    async testWebhookRuleRaw(requestParameters: TestWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject6>> {
+    async testWebhookRuleRaw(requestParameters: TestWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject7>> {
         const requestOptions = await this.testWebhookRuleRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject6FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject7FromJSON(jsonValue));
     }
 
     /**
      * Create a test webhook delivery.
      */
-    async testWebhookRule(requestParameters: TestWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject6> {
+    async testWebhookRule(requestParameters: TestWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject7> {
         const response = await this.testWebhookRuleRaw(requestParameters, initOverrides);
         return await response.value();
     }
@@ -647,19 +711,19 @@ export class WebhooksApi extends runtime.BaseAPI {
     }
 
     /**
-     * Update a webhook rule.
+     * Update a webhook rule without changing its signing secret or version.
      */
-    async updateWebhookRuleRaw(requestParameters: UpdateWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject4>> {
+    async updateWebhookRuleRaw(requestParameters: UpdateWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<InlineObject6>> {
         const requestOptions = await this.updateWebhookRuleRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject4FromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => InlineObject6FromJSON(jsonValue));
     }
 
     /**
-     * Update a webhook rule.
+     * Update a webhook rule without changing its signing secret or version.
      */
-    async updateWebhookRule(requestParameters: UpdateWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject4> {
+    async updateWebhookRule(requestParameters: UpdateWebhookRuleRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<InlineObject6> {
         const response = await this.updateWebhookRuleRaw(requestParameters, initOverrides);
         return await response.value();
     }

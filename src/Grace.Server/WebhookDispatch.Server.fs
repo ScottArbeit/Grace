@@ -48,8 +48,26 @@ module WebhookDispatch =
 
     /// Defines the contract for ioutbound webhook transport.
     type IOutboundWebhookTransport =
+        /// Sign with the rule's current secret without exposing key material to HTTP requests.
+        abstract member SignAsync: WebhookRule * byte array -> Task<string option>
         /// Defines the send async operation for implementers.
         abstract member SendAsync: OutboundWebhookRequest * CancellationToken -> Task<OutboundWebhookResult>
+
+    /// Use server-defined advice even when queued delivery history is discarded.
+    let private permanentFailureReason statusCode =
+        match statusCode with
+        | Some 301
+        | Some 308 -> "Permanent redirect. Update the webhook rule's URL."
+        | _ -> "Permanent failure"
+
+    /// A retry always uses the rule's URL. Grace never follows a redirect.
+    let internal redirectResult statusCode (failure: OutboundUrlSafety.ValidationFailure option) =
+        match statusCode, failure with
+        | (301 | 308), _ -> PermanentFailure(Some statusCode, permanentFailureReason (Some statusCode))
+        | (302 | 303 | 307), Some OutboundUrlSafety.HostLookupFailed ->
+            TransientFailure(Some statusCode, "The redirect hostname could not be resolved. Retries use the original URL.")
+        | _, Some reason -> PermanentFailure(Some statusCode, $"Redirect rejected: {reason}")
+        | _, None -> TransientFailure(Some statusCode, "Temporary redirect. Retries use the original URL.")
 
     /// Represents http outbound webhook transport used by Grace Server APIs and background services.
     type HttpOutboundWebhookTransport(configuration: IConfiguration, hostEnvironment: IHostEnvironment) =
@@ -81,6 +99,8 @@ module WebhookDispatch =
             member _.Dispose() = client.Dispose()
 
         interface IOutboundWebhookTransport with
+            member _.SignAsync(rule, material) = WebhookSecrets.signAsync configuration rule material
+
             /// Sends an outbound webhook request with the supplied content and cancellation token.
             member _.SendAsync(request, cancellationToken) =
                 task {
@@ -104,8 +124,9 @@ module WebhookDispatch =
                             }
 
                         match OutboundUrlSafety.validateRedirect hostEnvironment configuration original response.Headers.Location with
-                        | Error failure -> return PermanentFailure(Some statusCode, $"Redirect rejected: {failure}")
-                        | Ok _ -> return TransientFailure(Some statusCode, "Redirected delivery will be retried.")
+                        | Error failure -> return redirectResult statusCode (Some failure)
+                        | Ok _ -> return redirectResult statusCode None
+                    | (301 | 302 | 303 | 307 | 308) as code -> return redirectResult code None
                     | _ -> return classifyStatusCode response.StatusCode
                 }
 
@@ -366,29 +387,17 @@ module WebhookDispatch =
             | GraceEvent.ReferenceEvent referenceEvent -> tryCreatePromotionSetAppliedDispatchEventFromReveal referenceEvent
             | _ -> Option.None
 
-    /// Computes hmac sha256 hex data used by Grace Server.
-    let private hmacSha256Hex (key: string) (material: byte array) =
-        use hmac = new HMACSHA256(Encoding.UTF8.GetBytes key)
-
-        hmac.ComputeHash material
-        |> Array.map (fun value -> value.ToString("x2", CultureInfo.InvariantCulture))
-        |> String.concat String.Empty
-
-    /// Implements headers for delivery for the server request pipeline.
-    let private headersForDelivery (delivery: WebhookDelivery) (rule: WebhookRule) (payloadJson: string) (timestamp: string) =
-        let payload = Encoding.UTF8.GetBytes payloadJson
-        let signingInput = OutboundUrlSafety.Signing.createSigningInput $"{delivery.WebhookDeliveryId}" timestamp rule.SigningSecretVersion payload
-        let signature = hmacSha256Hex rule.SigningSecretVersion signingInput.SignedMaterial
-
+    /// Only the public version goes into the signed material and key ID header.
+    let private headersForDelivery (delivery: WebhookDelivery) (rule: WebhookRule) signature timestamp payloadHash =
         Dictionary<string, string>(
             dict
                 [
                     "x-grace-webhook-delivery-id", $"{delivery.WebhookDeliveryId}"
                     "x-grace-webhook-event-name", rule.EventName
                     "x-grace-webhook-event-version", $"{rule.EventVersion}"
-                    "x-grace-webhook-timestamp", signingInput.Timestamp
-                    "x-grace-webhook-signature-key-id", signingInput.KeyId
-                    "x-grace-webhook-payload-sha256", signingInput.PayloadSha256Hex
+                    "x-grace-webhook-timestamp", timestamp
+                    "x-grace-webhook-signature-key-id", rule.SigningSecretVersion
+                    "x-grace-webhook-payload-sha256", payloadHash
                     "x-grace-webhook-signature", $"sha256={signature}"
                 ]
         )
@@ -757,16 +766,52 @@ module WebhookDispatch =
 
         if sanitized.Length <= 256 then sanitized else sanitized.Substring(0, 256)
 
-    /// Validates validate delivery url inputs before server processing continues.
-    let private validateDeliveryUrl hostEnvironment configuration (rule: WebhookRule) =
-        OutboundUrlSafety.validate
-            hostEnvironment
-            configuration
-            {
-                Url = rule.Url.Url
-                RequestedSafety = rule.Url.Safety
-                AcknowledgeUnsafeLocalDevelopment = rule.Url.Safety = OutboundUrlSafety.LocalUnsafeDevOnly
-            }
+    /// Validate the destination before signing. A missing signature defers the delivery without an HTTP attempt.
+    let private prepareRequest
+        hostEnvironment
+        configuration
+        (transport: IOutboundWebhookTransport)
+        (rule: WebhookRule)
+        (delivery: WebhookDelivery)
+        (payloadJson: string)
+        timestamp
+        =
+        task {
+            let destination =
+                OutboundUrlSafety.validate
+                    hostEnvironment
+                    configuration
+                    {
+                        Url = rule.Url.Url
+                        RequestedSafety = rule.Url.Safety
+                        AcknowledgeUnsafeLocalDevelopment = rule.Url.Safety = OutboundUrlSafety.LocalUnsafeDevOnly
+                    }
+
+            match destination with
+            | Error failure -> return Error failure
+            | Ok url ->
+                let input =
+                    OutboundUrlSafety.Signing.createSigningInput
+                        $"{delivery.WebhookDeliveryId}"
+                        timestamp
+                        rule.SigningSecretVersion
+                        (Encoding.UTF8.GetBytes payloadJson)
+
+                let! signature = transport.SignAsync(rule, input.SignedMaterial)
+
+                return
+                    signature
+                    |> Option.map (fun digest ->
+                        {
+                            DeliveryId = delivery.WebhookDeliveryId
+                            Url = url.Uri
+                            UrlSafety = rule.Url.Safety
+                            RedactedUrl = OutboundUrlSafety.Redaction.redactUri rule.Url.Url
+                            Headers = headersForDelivery delivery rule digest input.Timestamp input.PayloadSha256Hex
+                            PayloadJson = payloadJson
+                        })
+                    |> Ok
+        }
 
     /// Implements terminal delivery status for the server request pipeline.
     let private terminalDeliveryStatus attempts (policy: WebhookRetryPolicy) result =
@@ -792,71 +837,36 @@ module WebhookDispatch =
             reason
         )
 
-    /// Record a rejected destination without logging any part of its URL.
-    let private recordValidationFailure (logger: ILogger) (delivery: WebhookDelivery) failure =
-        let rejected =
-            { delivery with
-                Status = WebhookDeliveryStatus.DeadLettered
-                LastAttemptAt = Option.Some(getCurrentInstant ())
-                LastError = Option.Some(trimError $"Outbound URL rejected: {failure}")
-            }
-
-        logAbandoned logger rejected "Destination rejected"
-        WebhookStore.upsertDelivery rejected |> ignore
-
-    /// Coordinates send delivery attempt processing for Grace Server.
+    /// Account for request construction and transport failures before advancing to the next delivery.
     let private sendDeliveryAttempt
+        prepare
         (logger: ILogger)
         (transport: IOutboundWebhookTransport)
         (rule: WebhookRule)
-        (validatedUrl: OutboundUrlSafety.ValidatedOutboundUrl)
         (payloadJson: string)
         (delivery: WebhookDelivery)
-        cancellationToken
+        (cancellationToken: CancellationToken)
         =
         task {
             let attempt = delivery.AttemptCount + 1
             let attemptAt = getCurrentInstant ()
-
             let timestamp = attemptAt.ToDateTimeUtc().ToString("O", CultureInfo.InvariantCulture)
 
-            let request =
-                {
-                    DeliveryId = delivery.WebhookDeliveryId
-                    Url = validatedUrl.Uri
-                    UrlSafety = rule.Url.Safety
-                    RedactedUrl = OutboundUrlSafety.Redaction.redactUri rule.Url.Url
-                    Headers = headersForDelivery delivery rule payloadJson timestamp
-                    PayloadJson = payloadJson
-                }
-
-            logger.LogInformation(
-                "Dispatching webhook delivery {WebhookDeliveryId} for rule {WebhookRuleId}, attempt {AttemptCount}.",
-                delivery.WebhookDeliveryId,
-                delivery.WebhookRuleId,
-                attempt
-            )
-
-            let! result =
+            let! prepared =
                 task {
                     try
-                        return! transport.SendAsync(request, cancellationToken)
+                        let! request = prepare transport rule delivery payloadJson timestamp
+                        cancellationToken.ThrowIfCancellationRequested()
+                        return Ok(request: Result<OutboundWebhookRequest option, OutboundUrlSafety.ValidationFailure>)
                     with
                     | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
-                    | :? OperationCanceledException as ex ->
-                        let message =
-                            if String.IsNullOrWhiteSpace ex.Message then
-                                "Outbound request timed out or was canceled before completion."
-                            else
-                                ex.Message
-
-                        return TransientFailure(Option.None, message)
-                    | ex -> return TransientFailure(Option.None, ex.Message)
+                    | _ -> return Error(TransientFailure(None, "Could not prepare the webhook request."))
                 }
 
-            let status, statusCode, error, nextAttemptAt = terminalDeliveryStatus attempt rule.RetryPolicy result
+            /// Apply the rule's attempt limit and delay to every attempted delivery.
+            let finish result =
+                let status, statusCode, error, nextAttemptAt = terminalDeliveryStatus attempt rule.RetryPolicy result
 
-            let updatedDelivery =
                 { delivery with
                     AttemptCount = attempt
                     LastAttemptAt = Some attemptAt
@@ -866,17 +876,62 @@ module WebhookDispatch =
                     Status = status
                 }
 
-            return updatedDelivery
+            match prepared with
+            | Ok(Error OutboundUrlSafety.HostLookupFailed) -> return finish (TransientFailure(None, "The webhook receiver's hostname could not be resolved."))
+            | Ok(Error failure) ->
+                return
+                    { delivery with
+                        Status = WebhookDeliveryStatus.DeadLettered
+                        LastAttemptAt = Some attemptAt
+                        NextAttemptAt = None
+                        LastError = Some(trimError $"Outbound URL rejected: {failure}")
+                    }
+            | Error failure -> return finish failure
+            | Ok(Ok None) ->
+                // The broker drops LastError from waiting messages. Keep the reason without logging key material.
+                logger.LogWarning(
+                    "Webhook signing secret unavailable. Scheduling delivery {WebhookDeliveryId} for rule {WebhookRuleId} for retry.",
+                    delivery.WebhookDeliveryId,
+                    rule.WebhookRuleId
+                )
+
+                let delay = retryDelaySeconds attempt rule.RetryPolicy
+
+                return
+                    { delivery with
+                        Status = WebhookDeliveryStatus.RetryScheduled
+                        NextAttemptAt = Some(attemptAt.Plus(Duration.FromSeconds(float delay)))
+                        LastError = Some "Webhook signing secret unavailable. Delivery scheduled for retry."
+                    }
+            | Ok(Ok(Some request)) ->
+                let! result =
+                    task {
+                        try
+                            logger.LogInformation(
+                                "Dispatching webhook delivery {WebhookDeliveryId} for rule {WebhookRuleId}, attempt {AttemptCount}.",
+                                delivery.WebhookDeliveryId,
+                                delivery.WebhookRuleId,
+                                attempt
+                            )
+
+                            return! transport.SendAsync(request, cancellationToken)
+                        with
+                        | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+                        | :? OperationCanceledException as ex when String.IsNullOrWhiteSpace ex.Message ->
+                            return TransientFailure(None, "Outbound request timed out or was canceled before completion.")
+                        | ex -> return TransientFailure(None, ex.Message)
+                    }
+
+                return finish result
         }
 
     /// Delivers one committed event to one enabled rule. The source is rechecked immediately before the delivery is
     /// claimed, so a source hidden or deleted after the event committed leaves no delivery record and sends nothing. A
     /// recheck that cannot run is not a missing source: the delivery is claimed and scheduled for retry without an attempt.
     let private deliverRule
+        prepare
         queue
         (logger: ILogger)
-        (configuration: IConfiguration)
-        (hostEnvironment: IHostEnvironment)
         (transport: IOutboundWebhookTransport)
         (recheckSource: DeliverySourceRecheck)
         (definition: ExternalWebhookEventDefinition)
@@ -959,28 +1014,23 @@ module WebhookDispatch =
                     do! publish waiting
                     return SourceCheckDeferred
                 | Ok _ ->
-                    match validateDeliveryUrl hostEnvironment configuration rule with
-                    | Error failure ->
-                        recordValidationFailure logger delivery failure
+                    let! currentDelivery = sendDeliveryAttempt prepare logger transport rule payloadJson delivery cancellationToken
+                    do! publish currentDelivery
+
+                    match currentDelivery.Status with
+                    | WebhookDeliveryStatus.Succeeded -> return AttemptSucceeded
+                    | WebhookDeliveryStatus.RetryScheduled -> return AttemptFailed
+                    | _ ->
+                        let reason =
+                            if currentDelivery.AttemptCount = 0 then
+                                "Destination rejected"
+                            elif currentDelivery.Status = WebhookDeliveryStatus.Failed then
+                                permanentFailureReason currentDelivery.LastStatusCode
+                            else
+                                "Attempts exhausted"
+
+                        logAbandoned logger currentDelivery reason
                         return AttemptFailed
-                    | Ok validatedUrl ->
-                        let! currentDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
-
-                        do! publish currentDelivery
-
-                        match currentDelivery.Status with
-                        | WebhookDeliveryStatus.Succeeded -> return AttemptSucceeded
-                        | WebhookDeliveryStatus.RetryScheduled -> return AttemptFailed
-                        | _ ->
-                            let reason =
-                                if currentDelivery.Status = WebhookDeliveryStatus.Failed then
-                                    "Permanent failure"
-                                else
-                                    "Attempts exhausted"
-
-                            logAbandoned logger currentDelivery reason
-
-                            return AttemptFailed
         }
 
     /// The number of due scheduled retries one retry pass selects, and so the most delivery source checks it makes, when
@@ -1002,10 +1052,9 @@ module WebhookDispatch =
 
     /// Check the rule and source for each attempt. A failed read leaves the attempt count unchanged.
     let private retryOne
+        prepare
         (readRules: RepositoryId -> CorrelationId -> Task<WebhookRule array>)
         (logger: ILogger)
-        configuration
-        hostEnvironment
         transport
         (recheckSource: DeliverySourceRecheck)
         (dueAt: Instant)
@@ -1066,9 +1115,12 @@ module WebhookDispatch =
                     return defer delay "The delivery source could not be checked; the delivery is scheduled for retry."
                 | Some false -> return stop "Retry stopped because the delivery source is no longer available."
                 | Some true ->
-                    match validateDeliveryUrl hostEnvironment configuration rule with
-                    | Error failure -> return stop (trimError $"Outbound URL rejected: {failure}")
-                    | Ok url -> return! sendDeliveryAttempt logger transport rule url retry.PayloadJson delivery token
+                    let! result = sendDeliveryAttempt prepare logger transport rule retry.PayloadJson delivery token
+
+                    match result.NextAttemptAt with
+                    | Some next when result.AttemptCount = delivery.AttemptCount && next <= dueAt ->
+                        return { result with NextAttemptAt = Some(dueAt.Plus(Duration.Epsilon)) }
+                    | _ -> return result
         }
 
     /// Report terminal failures without persisting a completed message.
@@ -1093,7 +1145,7 @@ module WebhookDispatch =
                     | Some "Webhook payload expired" -> "Webhook payload expired"
                     | _ -> "Destination rejected"
                 elif after.Status = WebhookDeliveryStatus.Failed then
-                    "Permanent failure"
+                    permanentFailureReason after.LastStatusCode
                 else
                     "Attempts exhausted"
 
@@ -1282,7 +1334,15 @@ module WebhookDispatch =
                                 return retry, stopped, cleanup, true
                             | None when attempted.Add retry.Delivery.WebhookDeliveryId ->
                                 let! outcome =
-                                    retryOne readRules logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) retry workToken
+                                    retryOne
+                                        (prepareRequest hostEnvironment configuration)
+                                        readRules
+                                        logger
+                                        transport
+                                        recheckSource
+                                        (getCurrentInstant ())
+                                        retry
+                                        workToken
 
                                 return retry, outcome, cleanup, true
                             | None -> return retry, retry.Delivery, cleanup, false
@@ -1340,11 +1400,10 @@ module WebhookDispatch =
     /// cannot run defers the retry past `dueAt` by its existing retry delay, without consuming an attempt or sending,
     /// so unavailable sources cannot hold every pass's batch and later due retries still proceed. Cancellation, including
     /// a recheck that fails after cancellation arrived, propagates without changing the retry.
-    let processScheduledRetriesAsync
+    let internal processScheduledRetriesWith
+        prepare
         readRules
         (logger: ILogger)
-        (configuration: IConfiguration)
-        (hostEnvironment: IHostEnvironment)
         (transport: IOutboundWebhookTransport)
         (recheckSource: DeliverySourceRecheck)
         dueAt
@@ -1371,7 +1430,7 @@ module WebhookDispatch =
                         with
                         | Some original, Some payloadJson ->
                             let retry = { Delivery = delivery; Scope = original.Scope; PayloadJson = payloadJson }
-                            let! updated = retryOne readRules logger configuration hostEnvironment transport recheckSource dueAt retry cancellationToken
+                            let! updated = retryOne prepare readRules logger transport recheckSource dueAt retry cancellationToken
                             WebhookStore.upsertDelivery updated |> ignore
                             result <- countRetry logger result delivery updated
                         | _ ->
@@ -1392,6 +1451,10 @@ module WebhookDispatch =
             return result
         }
 
+    /// Process local retries using the same request builder as queued retries.
+    let processScheduledRetriesAsync readRules logger configuration hostEnvironment transport =
+        processScheduledRetriesWith (prepareRequest hostEnvironment configuration) readRules logger transport
+
     /// Reads the saved webhook rules of the Repository an event belongs to. An event that sends no webhook reads nothing.
     /// A failed read raises, so the event is retried instead of being treated as having no rules.
     let readRulesForEvent
@@ -1408,11 +1471,10 @@ module WebhookDispatch =
 
     /// Dispatches a committed event to every enabled rule in `savedRules` that matches it. The event-level current-source
     /// read gates the whole dispatch, and `recheckSource` runs again for each rule just before its initial delivery.
-    let dispatchCommittedEventAsyncWithCurrentVisibility
+    let internal dispatchWith
+        prepare
         queue
         (logger: ILogger)
-        (configuration: IConfiguration)
-        (hostEnvironment: IHostEnvironment)
         (transport: IOutboundWebhookTransport)
         (recheckSource: DeliverySourceRecheck)
         currentSourceAllowsProjection
@@ -1435,19 +1497,7 @@ module WebhookDispatch =
                     while index < rules.Count do
                         cancellationToken.ThrowIfCancellationRequested()
 
-                        let! result =
-                            deliverRule
-                                queue
-                                logger
-                                configuration
-                                hostEnvironment
-                                transport
-                                recheckSource
-                                definition
-                                dedupeKey
-                                payloadJson
-                                rules[index]
-                                cancellationToken
+                        let! result = deliverRule prepare queue logger transport recheckSource definition dedupeKey payloadJson rules[index] cancellationToken
 
                         match result with
                         | AttemptSucceeded -> deliveredCount <- deliveredCount + 1
@@ -1472,6 +1522,10 @@ module WebhookDispatch =
                 logger.LogError("Webhook dispatch failed after source event commit ({ErrorType}).", ex.GetType().Name)
                 return DispatchResult.Empty
         }
+
+    /// Validate and prepare each matching rule independently.
+    let dispatchCommittedEventAsyncWithCurrentVisibility queue logger configuration hostEnvironment transport =
+        dispatchWith (prepareRequest hostEnvironment configuration) queue logger transport
 
     /// Runs one pass over scheduled retries that are due now, rechecking each delivery's source first.
     let drainScheduledRetriesOnceAsync

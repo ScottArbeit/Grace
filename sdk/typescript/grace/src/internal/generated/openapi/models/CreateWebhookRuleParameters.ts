@@ -125,12 +125,6 @@ export interface CreateWebhookRuleParameters {
     AcknowledgeUnsafeLocalDevelopment?: boolean;
     /**
      *
-     * @type {string}
-     * @memberof CreateWebhookRuleParameters
-     */
-    SigningSecretVersion?: string;
-    /**
-     *
      * @type {number}
      * @memberof CreateWebhookRuleParameters
      */
@@ -185,7 +179,6 @@ export function CreateWebhookRuleParametersFromJSONTyped(json: any, ignoreDiscri
         'Url': json['Url'] == null ? undefined : json['Url'],
         'UrlSafety': json['UrlSafety'] == null ? undefined : OutboundUrlSafetyFromJSON(json['UrlSafety']),
         'AcknowledgeUnsafeLocalDevelopment': json['AcknowledgeUnsafeLocalDevelopment'] == null ? undefined : json['AcknowledgeUnsafeLocalDevelopment'],
-        'SigningSecretVersion': json['SigningSecretVersion'] == null ? undefined : json['SigningSecretVersion'],
         'MaxAttempts': json['MaxAttempts'] == null ? undefined : json['MaxAttempts'],
         'InitialDelaySeconds': json['InitialDelaySeconds'] == null ? undefined : json['InitialDelaySeconds'],
         'MaxDelaySeconds': json['MaxDelaySeconds'] == null ? undefined : json['MaxDelaySeconds'],
@@ -219,7 +212,6 @@ export function CreateWebhookRuleParametersToJSONTyped(value?: CreateWebhookRule
         'Url': value['Url'],
         'UrlSafety': OutboundUrlSafetyToJSON(value['UrlSafety']),
         'AcknowledgeUnsafeLocalDevelopment': value['AcknowledgeUnsafeLocalDevelopment'],
-        'SigningSecretVersion': value['SigningSecretVersion'],
         'MaxAttempts': value['MaxAttempts'],
         'InitialDelaySeconds': value['InitialDelaySeconds'],
         'MaxDelaySeconds': value['MaxDelaySeconds'],

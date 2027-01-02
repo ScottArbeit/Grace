@@ -26,9 +26,7 @@ module private WebhookTestHelpers =
     let readEnvelope<'T> (response: HttpResponseMessage) (responseText: string) =
         let envelope = deserialize<GraceReturnValue<'T>> responseText
 
-        let echoedCorrelationId =
-            response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
-            |> Seq.exactlyOne
+        let echoedCorrelationId = response.Headers.GetValues(Constants.CorrelationIdHeaderKey) |> Seq.exactlyOne
 
         Assert.That(envelope.CorrelationId, Is.Not.Empty, responseText)
         Assert.That(envelope.CorrelationId, Is.EqualTo(echoedCorrelationId), responseText)
@@ -86,7 +84,6 @@ module private WebhookTestHelpers =
         parameters.EventName <- ExternalWebhookEventRegistry.PromotionSetAppliedName
         parameters.EventVersion <- 1
         parameters.Url <- "https://example.com/grace-webhook"
-        parameters.SigningSecretVersion <- "test-secret-v1"
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
@@ -149,7 +146,8 @@ module private WebhookTestHelpers =
             let! createResponse = client.PostAsync("/webhook/rule/create", createJsonContent (ruleParameters repositoryId branchId))
 
             Assert.That(createResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
-            return! readEnvelopeAsync<WebhookRule> createResponse
+            let! issued = readEnvelopeAsync<WebhookRuleSecret> createResponse
+            return issued.Rule
         }
 
     /// Asserts rule matches scope for integration responses.
@@ -161,7 +159,7 @@ module private WebhookTestHelpers =
         Assert.That(rule.Scope.TargetBranchId, Is.EqualTo(Some(Guid.Parse(branchId))))
         Assert.That(rule.EventName, Is.EqualTo(ExternalWebhookEventRegistry.PromotionSetAppliedName))
         Assert.That(rule.EventVersion, Is.EqualTo(1))
-        Assert.That(rule.SigningSecretVersion, Is.EqualTo("test-secret-v1"))
+        Assert.That(rule.SigningSecretVersion, Is.Not.Empty)
 
 /// Covers webhook API scenarios.
 [<Parallelizable(ParallelScope.Self)>]
@@ -247,11 +245,7 @@ type WebhookApiIntegrationTests() =
             Assert.That(listResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! deliveries = WebhookTestHelpers.readEnvelopeAsync<WebhookDelivery array> listResponse
 
-            Assert.That(
-                deliveries
-                |> Array.map (fun delivery -> delivery.WebhookDeliveryId),
-                Is.EquivalentTo([| testDelivery.WebhookDeliveryId |])
-            )
+            Assert.That(deliveries |> Array.map (fun delivery -> delivery.WebhookDeliveryId), Is.EquivalentTo([| testDelivery.WebhookDeliveryId |]))
 
             let! showDeliveryResponse =
                 adminClient.PostAsync(
@@ -302,7 +296,7 @@ type WebhookApiIntegrationTests() =
 
                         let createParameters = WebhookTestHelpers.ruleParameters repositoryId branchId
                         let! createResult = Grace.SDK.WebhookRule.Create createParameters
-                        let created = WebhookTestHelpers.requireSdkValue "WebhookRule.Create" createParameters.CorrelationId createResult
+                        let created = (WebhookTestHelpers.requireSdkValue "WebhookRule.Create" createParameters.CorrelationId createResult).Rule
                         Assert.That(created.Name, Is.EqualTo(createParameters.Name))
                         Assert.That(created.Status, Is.EqualTo(WebhookRuleStatus.Disabled))
                         WebhookTestHelpers.assertRuleMatchesScope repositoryId branchId created
@@ -325,7 +319,6 @@ type WebhookApiIntegrationTests() =
                         updateParameters.EventName <- ExternalWebhookEventRegistry.PromotionSetAppliedName
                         updateParameters.EventVersion <- 1
                         updateParameters.Url <- "https://example.com/grace-webhook"
-                        updateParameters.SigningSecretVersion <- "test-secret-v1"
                         let! updateResult = Grace.SDK.WebhookRule.Update updateParameters
                         let updated = WebhookTestHelpers.requireSdkValue "WebhookRule.Update" updateParameters.CorrelationId updateResult
                         Assert.That(updated.WebhookRuleId, Is.EqualTo(created.WebhookRuleId))
@@ -350,13 +343,10 @@ type WebhookApiIntegrationTests() =
 
                         let deliveries = WebhookTestHelpers.requireSdkValue "WebhookDelivery.List" deliveryListParameters.CorrelationId deliveryListResult
 
-                        Assert.That(
-                            deliveries
-                            |> Seq.map (fun delivery -> delivery.WebhookDeliveryId),
-                            Is.EquivalentTo([| testDelivery.WebhookDeliveryId |])
-                        )
+                        Assert.That(deliveries |> Seq.map (fun delivery -> delivery.WebhookDeliveryId), Is.EquivalentTo([| testDelivery.WebhookDeliveryId |]))
 
-                        let deliveryShowParameters = WebhookTestHelpers.showDeliveryParameters repositoryId branchId (testDelivery.WebhookDeliveryId.ToString())
+                        let deliveryShowParameters =
+                            WebhookTestHelpers.showDeliveryParameters repositoryId branchId (testDelivery.WebhookDeliveryId.ToString())
 
                         let! deliveryShowResult = Grace.SDK.WebhookDelivery.Show deliveryShowParameters
 
@@ -420,17 +410,9 @@ type WebhookApiIntegrationTests() =
             Assert.That(listResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! rules = WebhookTestHelpers.readEnvelopeAsync<WebhookRule array> listResponse
 
-            Assert.That(
-                rules
-                |> Array.map (fun rule -> rule.WebhookRuleId),
-                Is.EquivalentTo([| allowedRule.WebhookRuleId |])
-            )
+            Assert.That(rules |> Array.map (fun rule -> rule.WebhookRuleId), Is.EquivalentTo([| allowedRule.WebhookRuleId |]))
 
-            Assert.That(
-                rules
-                |> Array.exists (fun rule -> rule.WebhookRuleId = otherRule.WebhookRuleId),
-                Is.False
-            )
+            Assert.That(rules |> Array.exists (fun rule -> rule.WebhookRuleId = otherRule.WebhookRuleId), Is.False)
         }
 
     /// Verifies the stored scope blocks body scope spoofing for rule and delivery show scenario.
@@ -540,11 +522,7 @@ module internal WebhookRestartScenario =
                 Assert.That(deliveriesBeforeRestart.StatusCode, Is.EqualTo(HttpStatusCode.OK))
                 let! listedBeforeRestart = WebhookTestHelpers.readEnvelopeAsync<WebhookDelivery array> deliveriesBeforeRestart
 
-                Assert.That(
-                    listedBeforeRestart
-                    |> Array.map (fun delivery -> delivery.WebhookDeliveryId),
-                    Does.Contain(createdDelivery.WebhookDeliveryId)
-                )
+                Assert.That(listedBeforeRestart |> Array.map (fun delivery -> delivery.WebhookDeliveryId), Does.Contain(createdDelivery.WebhookDeliveryId))
 
                 return
                     {
@@ -554,8 +532,8 @@ module internal WebhookRestartScenario =
                         WebhookRuleId = created.WebhookRuleId
                         WebhookDeliveryId = createdDelivery.WebhookDeliveryId
                     }
-            with
-            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart Webhook preparation failed.", ex))
+            with ex ->
+                return raise (InvalidOperationException("Shared Grace.Server restart Webhook preparation failed.", ex))
         }
 
     /// Confirms the prepared Webhook rule is still enabled, and its delivery is gone, after the shared Grace.Server restart.

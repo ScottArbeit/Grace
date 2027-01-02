@@ -41,6 +41,7 @@ module WebhookApprovalCommandParsingTests =
 
     /// Verifies that webhook command parses required verbs.
     [<TestCase("create")>]
+    [<TestCase("rotate-secret")>]
     [<TestCase("list")>]
     [<TestCase("show")>]
     [<TestCase("update")>]
@@ -83,6 +84,25 @@ module WebhookApprovalCommandParsingTests =
             | other -> [| "webhook"; other; "--webhook"; webhookId |]
 
         assertParses args
+
+    /// Validate selectors before a command can issue a secret that its caller cannot retrieve again.
+    [<Test>]
+    let ``webhook selectors follow the one-time response and ordinary rule reads`` () =
+        let allows command path =
+            let entry =
+                CommandOutputContract.entries
+                |> List.find (fun item -> item.Identity.CommandId = command)
+
+            CommandOutputContract.returnValueAllowsPath entry path
+
+        for command in [ "webhook.create"; "webhook.rotate-secret" ] do
+            Assert.That(allows command [ "SigningSecret" ], Is.True, command)
+            Assert.That(allows command [ "Rule"; "WebhookRuleId" ], Is.True, command)
+            Assert.That(allows command [ "WebhookRuleId" ], Is.False, command)
+
+        for command in [ "webhook.show"; "webhook.update" ] do
+            Assert.That(allows command [ "SigningSecret" ], Is.False, command)
+            Assert.That(allows command [ "SigningSecretVersion" ], Is.True, command)
 
     /// Verifies that webhook delivery show parses.
     [<Test>]

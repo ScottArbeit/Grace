@@ -31,7 +31,9 @@ module StartupSource =
                     blockDepth <- blockDepth - 1
                     index <- index + 2
                 else
-                    if text[index] = '\n' then result.Append('\n') |> ignore
+                    if text[index] = '\n' then
+                        result.Append('\n') |> ignore
+
                     index <- index + 1
             elif startsWithAt "\"\"\"" index then
                 let closing = text.IndexOf("\"\"\"", index + 3, StringComparison.Ordinal)
@@ -43,13 +45,14 @@ module StartupSource =
                 index <- index + 1
 
                 while index < text.Length && text[index] <> '"' do
-                    if text[index] = '\\' then index <- index + 1
+                    if text[index] = '\\' then
+                        index <- index + 1
+
                     index <- index + 1
 
                 index <- min text.Length (index + 1)
 
-                result.Append(text, start, index - start)
-                |> ignore
+                result.Append(text, start, index - start) |> ignore
             elif startsWithAt "(*)" index then
                 // The multiplication operator section, not a comment.
                 result.Append("(*)") |> ignore
@@ -113,15 +116,12 @@ module StartupSource =
                 let mutable dollars = 0
                 let mutable verbatim = false
 
-                while start < text.Length
-                      && (text[start] = '$' || text[start] = '@') do
+                while start < text.Length && (text[start] = '$' || text[start] = '@') do
                     if text[start] = '@' then verbatim <- true else dollars <- dollars + 1
 
                     start <- start + 1
 
-                if start >= text.Length
-                   || text[start] <> '"'
-                   || (dollars > 0 && not interpolation) then
+                if start >= text.Length || text[start] <> '"' || (dollars > 0 && not interpolation) then
                     None
                 else
                     // In a verbatim string `""` is an escaped quote, so `@"""` opens a verbatim string, not a triple one.
@@ -142,21 +142,16 @@ module StartupSource =
 
                             finish <- Some close
                         elif not triple && text[position] = '"' then
-                            if verbatim
-                               && position + 1 < text.Length
-                               && text[position + 1] = '"' then
+                            if verbatim && position + 1 < text.Length && text[position + 1] = '"' then
                                 position <- position + 2
                             else
                                 finish <- Some(position + 1)
-                        elif not triple
-                             && not verbatim
-                             && text[position] = '\\' then
+                        elif not triple && not verbatim && text[position] = '\\' then
                             position <- position + 2
                         elif dollars > 0 && text[position] = '{' then
                             let mutable run = 0
 
-                            while position + run < text.Length
-                                  && text[position + run] = '{' do
+                            while position + run < text.Length && text[position + run] = '{' do
                                 run <- run + 1
 
                             // With one `$`, `{{` is a literal brace and an odd run opens a hole after its pairs. With
@@ -209,7 +204,8 @@ module StartupSource =
             let mutable depth = 1
 
             while depth > 0 do
-                if position >= text.Length then invalidOp "Unterminated block comment."
+                if position >= text.Length then
+                    invalidOp "Unterminated block comment."
 
                 if at position "(*)" then
                     position <- position + 3
@@ -253,7 +249,8 @@ module StartupSource =
                 code.Append(if isString && position = from then '\u0002' else '\u0001')
                 |> ignore
 
-            if isString then stringSpans.Add((from, until))
+            if isString then
+                stringSpans.Add((from, until))
 
         let mutable index = 0
 
@@ -306,9 +303,7 @@ module StartupSource =
         // Only the text after the table is dropped, so an offset here is the same offset in `source`.
         let text = code.Substring(0, table.Index + table.Length)
 
-        let matches =
-            tokenRegex.Matches(text, table.Index)
-            |> Seq.toArray
+        let matches = tokenRegex.Matches(text, table.Index) |> Seq.toArray
 
         /// Tracks current Prefix changes so this scenario can assert the resulting side effect explicitly.
         let mutable currentPrefix = String.Empty
@@ -381,16 +376,13 @@ type EndpointAuthorizationManifestTests() =
     let parseStartupRoutes () =
         StartupSource.parseStartupRouteRegistrations ()
         |> List.map (fun (method_, path, _, _) -> method_, path)
-        |> List.append [ ("GET", "/metrics")
-                         ("GET", "/notifications") ]
+        |> List.append [ ("GET", "/metrics"); ("GET", "/notifications") ]
 
     /// Asserts route security.
     let assertRouteSecurity method_ path (expectedSecurity: EndpointSecurity) =
         let matchingDefinitions =
             definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
+            |> List.filter (fun definition -> definition.Method = method_ && definition.Path = path)
 
         match matchingDefinitions with
         | [ definition ] ->
@@ -412,18 +404,14 @@ type EndpointAuthorizationManifestTests() =
         actualSecurity = expectedSecurity
         || match actualSecurity with
            | AnyOf requirements
-           | AllOf requirements ->
-               requirements
-               |> List.exists (includesSecurity expectedSecurity)
+           | AllOf requirements -> requirements |> List.exists (includesSecurity expectedSecurity)
            | _ -> false
 
     /// Asserts route requires security.
     let assertRouteRequiresSecurity method_ path (expectedSecurity: EndpointSecurity) =
         let matchingDefinitions =
             definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
+            |> List.filter (fun definition -> definition.Method = method_ && definition.Path = path)
 
         match matchingDefinitions with
         | [ definition ] ->
@@ -439,9 +427,7 @@ type EndpointAuthorizationManifestTests() =
     let assertRouteDoesNotRequireSecurity method_ path (unexpectedSecurity: EndpointSecurity) =
         let matchingDefinitions =
             definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
+            |> List.filter (fun definition -> definition.Method = method_ && definition.Path = path)
 
         match matchingDefinitions with
         | [ definition ] ->
@@ -455,13 +441,16 @@ type EndpointAuthorizationManifestTests() =
 
     /// Exercises write or admin coverage for the authorization endpoint Authorization Manifest contract.
     let writeOrAdmin adminOperation writeOperation resourceKind =
-        AnyOf [ Authorized(adminOperation, resourceKind)
-                Authorized(writeOperation, resourceKind) ]
+        AnyOf
+            [
+                Authorized(adminOperation, resourceKind)
+                Authorized(writeOperation, resourceKind)
+            ]
 
     /// Exercises operations in security coverage for the authorization endpoint Authorization Manifest contract.
     let rec operationsInSecurity security =
         match security with
-        | Authorized (operation, _) -> [ operation ]
+        | Authorized(operation, _) -> [ operation ]
         | AnyOf requirements
         | AllOf requirements -> requirements |> List.collect operationsInSecurity
         | AllowAnonymous
@@ -471,29 +460,18 @@ type EndpointAuthorizationManifestTests() =
     let assertRouteUsesCanonicalOperationNames method_ path (expectedOperationNames: string list) =
         let matchingDefinitions =
             definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
+            |> List.filter (fun definition -> definition.Method = method_ && definition.Path = path)
 
         match matchingDefinitions with
         | [ definition ] ->
-            let actualOperationNames =
-                definition.Security
-                |> operationsInSecurity
-                |> List.map string
-                |> List.toArray
+            let actualOperationNames = definition.Security |> operationsInSecurity |> List.map string |> List.toArray
 
             Assert.That(actualOperationNames, Is.EquivalentTo(expectedOperationNames), $"{method_} {path} must use canonical full operation names.")
 
             let abbreviatedNames =
                 actualOperationNames
                 |> Array.filter (fun operationName ->
-                    [
-                        "OrgAdmin"
-                        "OrgWrite"
-                        "RepoAdmin"
-                        "RepoWrite"
-                    ]
+                    [ "OrgAdmin"; "OrgWrite"; "RepoAdmin"; "RepoWrite" ]
                     |> List.contains operationName)
 
             Assert.That(abbreviatedNames, Is.Empty, $"{method_} {path} must not use stale abbreviated operation names.")
@@ -503,9 +481,7 @@ type EndpointAuthorizationManifestTests() =
     /// Reads the manifest entry for one route.
     let manifestSecurity method_ path =
         definitions
-        |> List.find (fun definition ->
-            definition.Method = method_
-            && definition.Path = path)
+        |> List.find (fun definition -> definition.Method = method_ && definition.Path = path)
         |> fun definition -> definition.Security
 
     /// Parses an `Operation` case name as written in Startup.Server.fs.
@@ -533,9 +509,7 @@ type EndpointAuthorizationManifestTests() =
         |> Seq.map (fun guard ->
             let operations =
                 if guard.Groups["op"].Success then
-                    [
-                        parseOperation guard.Groups["op"].Value
-                    ]
+                    [ parseOperation guard.Groups["op"].Value ]
                 else
                     Regex.Matches(guard.Groups["ops"].Value, "Operation\\.(\\w+)")
                     |> Seq.map (fun operation -> parseOperation operation.Groups[1].Value)
@@ -566,8 +540,7 @@ type EndpointAuthorizationManifestTests() =
         let mutable index = 0
 
         while index < content.Length do
-            if content[index] <> '\\'
-               || index + 1 >= content.Length then
+            if content[index] <> '\\' || index + 1 >= content.Length then
                 value.Append(content[index]) |> ignore
                 index <- index + 1
             else
@@ -576,11 +549,7 @@ type EndpointAuthorizationManifestTests() =
                     index <- index + length
 
                 match content[index + 1] with
-                | digit when
-                    Char.IsAsciiDigit digit
-                    && digitsAt (index + 1) 3 Char.IsAsciiDigit
-                    ->
-                    escaped (char (int (content.Substring(index + 1, 3)))) 4
+                | digit when Char.IsAsciiDigit digit && digitsAt (index + 1) 3 Char.IsAsciiDigit -> escaped (char (int (content.Substring(index + 1, 3)))) 4
                 | 'n' -> escaped '\n' 2
                 | 't' -> escaped '\t' 2
                 | 'b' -> escaped '\b' 2
@@ -603,15 +572,16 @@ type EndpointAuthorizationManifestTests() =
                 | '\n' ->
                     index <-
                         index
-                        + (if content[index + 1] = '\r'
-                              && index + 2 < content.Length
-                              && content[index + 2] = '\n' then
+                        + (if
+                               content[index + 1] = '\r'
+                               && index + 2 < content.Length
+                               && content[index + 2] = '\n'
+                           then
                                3
                            else
                                2)
 
-                    while index < content.Length
-                          && (content[index] = ' ' || content[index] = '\t') do
+                    while index < content.Length && (content[index] = ' ' || content[index] = '\t') do
                         index <- index + 1
                 | _ ->
                     value.Append('\\') |> ignore
@@ -656,10 +626,8 @@ type EndpointAuthorizationManifestTests() =
         let subRoutes = keywordWithString "subRoute"
 
         let blockStart =
-            match subRoutes
-                  |> List.tryFind (fun (_, _, content) -> content = "/branch")
-                with
-            | Some (start, _, _) -> start
+            match subRoutes |> List.tryFind (fun (_, _, content) -> content = "/branch") with
+            | Some(start, _, _) -> start
             | None -> invalidOp "The source has no active /branch subRoute."
 
         let blockEnd =
@@ -685,11 +653,7 @@ type EndpointAuthorizationManifestTests() =
                 else
                     let handlerLength = min 80 (active.Length - handlerStart)
 
-                    Error(
-                        active
-                            .Substring(handlerStart, handlerLength)
-                            .Trim()
-                    )
+                    Error(active.Substring(handlerStart, handlerLength).Trim())
 
             $"/branch{path}", handler)
         |> List.groupBy fst
@@ -791,16 +755,10 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.LibraryRead, ResourceKind.Repository))
 
-        [
-            "POST", "/libraries/changes/submit"
-            "POST", "/libraries/content/prepare"
-        ]
+        [ "POST", "/libraries/changes/submit"; "POST", "/libraries/content/prepare" ]
         |> assertRoutesUseSecurity (Authorized(Operation.LibraryWrite, ResourceKind.Repository))
 
-        [
-            "POST", "/libraries/add"
-            "POST", "/libraries/remove"
-        ]
+        [ "POST", "/libraries/add"; "POST", "/libraries/remove" ]
         |> assertRoutesUseSecurity (Authorized(Operation.RepositoryAdmin, ResourceKind.Repository))
 
         assertRouteSecurity "GET" "/libraries/content/%s" AllowAnonymous
@@ -830,10 +788,7 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.ApprovalRequestRead, ResourceKind.Repository))
 
-        [
-            "POST", "/approval/request/approve"
-            "POST", "/approval/request/reject"
-        ]
+        [ "POST", "/approval/request/approve"; "POST", "/approval/request/reject" ]
         |> assertRoutesUseSecurity (Authorized(Operation.ApprovalRequestRespond, ResourceKind.Repository))
 
         assertRouteSecurity "POST" "/approval/request/_seedGenerated" Authenticated
@@ -845,6 +800,7 @@ type EndpointAuthorizationManifestTests() =
             "POST", "/webhook/rule/create"
             "POST", "/webhook/rule/list"
             "POST", "/webhook/rule/show"
+            "POST", "/webhook/rule/rotateSecret"
             "POST", "/webhook/rule/update"
             "POST", "/webhook/rule/enable"
             "POST", "/webhook/rule/disable"
@@ -853,10 +809,7 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.WebhookManage, ResourceKind.Repository))
 
-        [
-            "POST", "/webhook/delivery/list"
-            "POST", "/webhook/delivery/show"
-        ]
+        [ "POST", "/webhook/delivery/list"; "POST", "/webhook/delivery/show" ]
         |> assertRoutesUseSecurity (Authorized(Operation.WebhookDeliveryRead, ResourceKind.Repository))
 
     /// Verifies that storage routes use expected path and repository policies.
@@ -868,9 +821,7 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.PathRead, ResourceKind.Path))
 
-        [
-            "POST", "/storage/discoverContentBlocks"
-        ]
+        [ "POST", "/storage/discoverContentBlocks" ]
         |> assertRoutesUseSecurity (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
 
         [
@@ -885,10 +836,19 @@ type EndpointAuthorizationManifestTests() =
             "POST", "/storage/startManifestUploadSession"
         ]
         |> assertRoutesUseSecurity (
-            AllOf [ Authorized(Operation.PathWrite, ResourceKind.Path)
-                    AnyOf [ Authorized(Operation.PathWrite, ResourceKind.Repository)
-                            AllOf [ Authorized(Operation.RepositoryRead, ResourceKind.Repository)
-                                    Authorized(Operation.BranchWrite, ResourceKind.Branch) ] ] ]
+            AllOf
+                [
+                    Authorized(Operation.PathWrite, ResourceKind.Path)
+                    AnyOf
+                        [
+                            Authorized(Operation.PathWrite, ResourceKind.Repository)
+                            AllOf
+                                [
+                                    Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+                                    Authorized(Operation.BranchWrite, ResourceKind.Branch)
+                                ]
+                        ]
+                ]
         )
 
     /// Verifies RepositoryRead for the batch Reference lookup, all Diff routes and the DirectoryVersion reads in the
@@ -914,11 +874,7 @@ type EndpointAuthorizationManifestTests() =
 
         Assert.That(
             registeredHandlers,
-            Is.EqualTo(
-                [
-                    $"(composeHandlers requireRepositoryRead {handler})"
-                ]
-            ),
+            Is.EqualTo([ $"(composeHandlers requireRepositoryRead {handler})" ]),
             $"Startup.Server.fs must register POST {path} once, guarded with requireRepositoryRead."
         )
 
@@ -941,27 +897,10 @@ type EndpointAuthorizationManifestTests() =
         [
             "POST", "/owner/create", [ "SystemAdmin"; "SystemOperate" ]
             "POST", "/organization/create", [ "OwnerAdmin"; "OwnerWrite" ]
-            "POST",
-            "/repository/create",
-            [
-                "OrganizationAdmin"
-                "OrganizationWrite"
-            ]
+            "POST", "/repository/create", [ "OrganizationAdmin"; "OrganizationWrite" ]
             "POST", "/branch/create", [ "RepositoryAdmin"; "RepositoryWrite" ]
-            "POST",
-            "/directory/create",
-            [
-                "RepositoryRead"
-                "BranchWrite"
-                "PathWrite"
-            ]
-            "POST",
-            "/directory/saveDirectoryVersions",
-            [
-                "RepositoryRead"
-                "BranchWrite"
-                "PathWrite"
-            ]
+            "POST", "/directory/create", [ "RepositoryRead"; "BranchWrite"; "PathWrite" ]
+            "POST", "/directory/saveDirectoryVersions", [ "RepositoryRead"; "BranchWrite"; "PathWrite" ]
         ]
         |> List.iter (fun (method_, path, expectedOperationNames) -> assertRouteUsesCanonicalOperationNames method_ path expectedOperationNames)
 
@@ -986,7 +925,7 @@ type EndpointAuthorizationManifestTests() =
     [<Test>]
     member _.BranchDeleteAndSettingsRoutesRequireBranchAdmin() =
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 [
                     "POST", "/branch/delete"
                     "POST", "/branch/enableAssign"
@@ -1015,12 +954,12 @@ type EndpointAuthorizationManifestTests() =
         let registrations = parseBranchRouteGuards ()
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for path in branchCommandRoutes do
                     match singleBranchRouteGuard registrations path with
                     | Error problem -> Assert.Fail(problem)
                     | Ok None -> Assert.Fail($"POST {path} is registered with no permission guard.")
-                    | Ok (Some guardName) ->
+                    | Ok(Some guardName) ->
                         match guards |> Map.tryFind guardName with
                         | None -> Assert.Fail($"POST {path} uses {guardName}, which is not a Branch permission guard.")
                         | Some guard ->
@@ -1054,7 +993,7 @@ type EndpointAuthorizationManifestTests() =
         let active = blankComments source
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(active.Length, Is.EqualTo(source.Length))
 
                 for kept in
@@ -1081,9 +1020,7 @@ type EndpointAuthorizationManifestTests() =
                     Assert.That(active, Does.Not.Contain(blanked)))
         )
 
-        Assert.Throws<InvalidOperationException> (fun () ->
-            blankComments "let a = 1 (* open (* nested *)"
-            |> ignore)
+        Assert.Throws<InvalidOperationException>(fun () -> blankComments "let a = 1 (* open (* nested *)" |> ignore)
         |> ignore
 
         Assert.Throws<InvalidOperationException>(fun () -> blankComments "let a = \"open" |> ignore)
@@ -1106,7 +1043,7 @@ type EndpointAuthorizationManifestTests() =
         let active = blankComments source
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(active.Length, Is.EqualTo(source.Length))
 
                 for kept in
@@ -1117,11 +1054,7 @@ type EndpointAuthorizationManifestTests() =
                     ] do
                     Assert.That(active, Does.Contain(kept))
 
-                for blanked in
-                    [
-                        "still comment one"
-                        "still comment two"
-                    ] do
+                for blanked in [ "still comment one"; "still comment two" ] do
                     Assert.That(active, Does.Not.Contain(blanked)))
         )
 
@@ -1214,56 +1147,66 @@ type EndpointAuthorizationManifestTests() =
                 "            ["
             ]
             @ inner
-              @ [
-                  "            ]"
-                  "        subRoute \"/next\" []"
-                  "    ]"
-              ]
+            @ [ "            ]"; "        subRoute \"/next\" []"; "    ]" ]
             |> String.concat "\n"
 
         let realRoute = "                POST [ route \"/real\" (composeHandlers requireBranchAdmin Branch.Real) ]"
 
         let cases =
             [
-                "a string ending in `route ` before the registration",
-                branchBlock [ "                let label = \"route \""
-                              realRoute ]
+                "a string ending in `route ` before the registration", branchBlock [ "                let label = \"route \""; realRoute ]
                 "a commented-out route after `\"\"\"` in a `//` comment inside an interpolation hole",
-                branchBlock [ "                let note = $\"\"\"{ 1 // \"\"\" route \"/real\" (Branch.Real) \"\"\""
-                              "                               }\"\"\""
-                              realRoute ]
+                branchBlock
+                    [
+                        "                let note = $\"\"\"{ 1 // \"\"\" route \"/real\" (Branch.Real) \"\"\""
+                        "                               }\"\"\""
+                        realRoute
+                    ]
                 "a registration after `\"\"\"` in a `//` comment inside an interpolation hole",
-                branchBlock [ "                let note = $\"\"\"{ 1 // \"\"\""
-                              "                               }\"\"\""
-                              realRoute ]
+                branchBlock
+                    [
+                        "                let note = $\"\"\"{ 1 // \"\"\""
+                        "                               }\"\"\""
+                        realRoute
+                    ]
                 + "\n// \"\"\""
                 "a registration after a `//` comment ended by a bare CR", branchBlock [ "                // note\r" + realRoute ]
                 "a verbatim string that opens with an escaped quote, before an empty triple-quoted string",
-                branchBlock [ "                let quoted = @\"\"\"quoted\""
-                              realRoute
-                              "                let empty = \"\"\"\"\"\""
-                              "                POST [ empty ]" ]
-                "the same verbatim string inside an interpolation hole",
-                branchBlock [ "                let held = $\"\"\"{ @\"\"\"q\" }\"\"\""
-                              realRoute ]
+                branchBlock
+                    [
+                        "                let quoted = @\"\"\"quoted\""
+                        realRoute
+                        "                let empty = \"\"\"\"\"\""
+                        "                POST [ empty ]"
+                    ]
+                "the same verbatim string inside an interpolation hole", branchBlock [ "                let held = $\"\"\"{ @\"\"\"q\" }\"\"\""; realRoute ]
                 "a registration with no space before its path",
-                branchBlock [ "                POST [ route\"/real\" (composeHandlers requireBranchAdmin Branch.Real) ]" ]
+                branchBlock
+                    [
+                        "                POST [ route\"/real\" (composeHandlers requireBranchAdmin Branch.Real) ]"
+                    ]
                 "an identifier ending in `'route` before the registration",
-                branchBlock [ "                let x'route (path: string) (handler: string) = path"
-                              "                POST [ x'route \"/real\" (Branch.Real) ]"
-                              realRoute ]
+                branchBlock
+                    [
+                        "                let x'route (path: string) (handler: string) = path"
+                        "                POST [ x'route \"/real\" (Branch.Real) ]"
+                        realRoute
+                    ]
                 "a path written with escapes that compile to `/real`",
-                branchBlock [ "                POST [ route \"/r\\101\\x61l\" (composeHandlers requireBranchAdmin Branch.Real) ]" ]
+                branchBlock
+                    [
+                        "                POST [ route \"/r\\101\\x61l\" (composeHandlers requireBranchAdmin Branch.Real) ]"
+                    ]
             ]
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for name, source in cases do
                     let guard =
                         try
                             singleBranchRouteGuard (parseBranchRouteGuardsIn source) "/branch/real"
-                        with
-                        | ex -> Error $"{ex.GetType().Name}: {ex.Message}"
+                        with ex ->
+                            Error $"{ex.GetType().Name}: {ex.Message}"
 
                     Assert.That(
                         guard,
@@ -1281,7 +1224,7 @@ type EndpointAuthorizationManifestTests() =
         task {
             let guardName =
                 match singleBranchRouteGuard (parseBranchRouteGuards ()) "/branch/rebase" with
-                | Ok (Some guardName) -> guardName
+                | Ok(Some guardName) -> guardName
                 | Ok None -> failwith "POST /branch/rebase is registered with no permission guard."
                 | Error problem -> failwith problem
 
@@ -1295,7 +1238,7 @@ type EndpointAuthorizationManifestTests() =
 
             let branchScope =
                 match branch with
-                | Resource.Branch (ownerId, organizationId, repositoryId, branchId) -> Scope.Branch(ownerId, organizationId, repositoryId, branchId)
+                | Resource.Branch(ownerId, organizationId, repositoryId, branchId) -> Scope.Branch(ownerId, organizationId, repositoryId, branchId)
                 | _ -> failwith "Expected a Branch resource."
 
             for roleId in [ "BranchWriter"; "BranchAdmin" ] do
@@ -1304,18 +1247,20 @@ type EndpointAuthorizationManifestTests() =
                 let reached = ref false
 
                 let loadAssignments (scope: Scope, _correlationId: string) =
-                    System.Threading.Interlocked.Increment(&assignmentReads.contents)
-                    |> ignore
+                    System.Threading.Interlocked.Increment(&assignmentReads.contents) |> ignore
 
                     if scope = branchScope then
-                        Task.FromResult [ {
-                                              Principal = principal
-                                              Scope = scope
-                                              RoleId = roleId
-                                              Source = "test"
-                                              SourceDetail = None
-                                              CreatedAt = Grace.Shared.Utilities.getCurrentInstant ()
-                                          } ]
+                        Task.FromResult
+                            [
+                                {
+                                    Principal = principal
+                                    Scope = scope
+                                    RoleId = roleId
+                                    Source = "test"
+                                    SourceDetail = None
+                                    CreatedAt = Grace.Shared.Utilities.getCurrentInstant ()
+                                }
+                            ]
                     else
                         Task.FromResult []
 
@@ -1326,20 +1271,17 @@ type EndpointAuthorizationManifestTests() =
                 let countingEvaluator =
                     { new Grace.Server.Security.IGracePermissionEvaluator with
                         member _.CheckAsync(principals, claims, operation, resource) =
-                            System.Threading.Interlocked.Increment(&evaluations.contents)
-                            |> ignore
+                            System.Threading.Interlocked.Increment(&evaluations.contents) |> ignore
 
                             realEvaluator.CheckAsync(principals, claims, operation, resource)
 
                         member _.CheckForRouteAsync(principals, claims, operation, resource) =
-                            System.Threading.Interlocked.Increment(&evaluations.contents)
-                            |> ignore
+                            System.Threading.Interlocked.Increment(&evaluations.contents) |> ignore
 
                             realEvaluator.CheckForRouteAsync(principals, claims, operation, resource)
 
                         member _.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals) =
-                            System.Threading.Interlocked.Increment(&evaluations.contents)
-                            |> ignore
+                            System.Threading.Interlocked.Increment(&evaluations.contents) |> ignore
 
                             realEvaluator.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals)
 
@@ -1392,10 +1334,7 @@ type EndpointAuthorizationManifestTests() =
 
                 Assert.That(
                     assignmentReads.Value,
-                    Is.EqualTo(
-                        Grace.Shared.Authorization.scopesForResource branch
-                        |> List.length
-                    ),
+                    Is.EqualTo(Grace.Shared.Authorization.scopesForResource branch |> List.length),
                     $"The rebase guard {guardName} made {assignmentReads.Value} assignment reads for a {roleId} caller."
                 )
         }
@@ -1455,11 +1394,7 @@ type EndpointAuthorizationManifestTests() =
             |> List.filter (fun definition -> definition.OpenWhenRepositoryDeleted)
             |> List.map (fun definition -> definition.Method, definition.Path)
 
-        Assert.That(
-            openRoutes,
-            Is.EquivalentTo [ "POST", "/repository/get"
-                              "POST", "/repository/undelete" ]
-        )
+        Assert.That(openRoutes, Is.EquivalentTo [ "POST", "/repository/get"; "POST", "/repository/undelete" ])
 
         for method_, path in openRoutes do
             Assert.That(isOpenWhenRepositoryDeleted method_ path, Is.True, $"{method_} {path}")

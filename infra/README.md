@@ -52,6 +52,22 @@ Topic's own Subscription. Using one client and the received partition key, sched
 original in one transaction. Verify that commit delivers only the replacement at its due time. Repeat with rollback
 and verify that only the original returns. Check lock renewal during a slow attempt and recovery after restart.
 
+## Deployment hold for webhook signing
+
+Decision 1668R1A requires a dedicated encryption key in an existing Azure Key Vault. Before deployment, verify that
+the Grace Server managed identity can read the approved secret and that it contains the Base64 encoding of 32 random
+bytes. Set `webhookEncryptionKeySecretUrl` to the HTTPS secret identifier. Use a versioned identifier to keep the
+key stable. Never pass the key itself as a template argument.
+
+The production template uses that identity to resolve the Container Apps secret `webhook-encryption-key` and
+injects it as `Grace__Webhooks__EncryptionKey` on each replica. The template creates no vault and grants no vault access.
+If you publish through Aspire instead, bind its secret parameter `webhook-encryption-key` to the same vault secret
+in your deployment system. Grace reads the in-process configuration and makes no Key Vault call per delivery.
+
+Keep the encryption key separate from the Repository document and from the development key. Replacing it prevents
+Grace from reading previously encrypted signing secrets. See [webhook signing secrets](../src/docs/ENVIRONMENT.md#webhook-signing-secrets)
+for the effect on deliveries and receivers.
+
 ## Build and deploy Grace Server
 
 The production container listens for HTTP on port 5000. Container Apps terminates public HTTPS and forwards requests to
@@ -94,6 +110,7 @@ $registryName = "grace$($environmentName.Replace('-', ''))$($deploymentSuffix.Re
 $oidcAuthority = '<oidc-authority>'
 $oidcAudience = '<oidc-audience>'
 $oidcCliClientId = '<oidc-cli-client-id>'
+$webhookEncryptionKeySecretUrl = 'https://<vault-name>.vault.azure.net/secrets/<secret-name>/<version>'
 $bootstrapSystemAdminUsers = '<grace-user-id>'
 
 az account set --subscription $subscriptionId
@@ -109,7 +126,14 @@ $principalId = az identity show `
     --name $identityName `
     --query principalId `
     --output tsv
+```
 
+**Stop here on the first deployment.** Have the vault owner verify that the identity identified by `$principalId`
+can read the secret at `$webhookEncryptionKeySecretUrl` and that the vault's network rules allow access from the
+Container Apps environment this deployment will create.
+Continue in the same PowerShell session only after both checks pass.
+
+```powershell
 az deployment group create `
     --resource-group $resourceGroupName `
     --name grace-container-registry `
@@ -144,6 +168,7 @@ $deployment = az deployment group create `
         cosmosProvisionedThroughput=1000 `
         redisSkuName='<managed-redis-sku>' `
         graceServerImage=$image `
+        webhookEncryptionKeySecretUrl=$webhookEncryptionKeySecretUrl `
         oidcAuthority=$oidcAuthority `
         oidcAudience=$oidcAudience `
         oidcCliClientId=$oidcCliClientId `

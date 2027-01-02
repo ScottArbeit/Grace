@@ -851,11 +851,12 @@ module Common =
     let private redactScopedOutboundUrl (url: ScopedOutboundUrl) = { url with Url = redactedValue }
 
     /// Centralizes shared CLI redact webhook rule behavior used across command modules.
-    let private redactWebhookRule (rule: WebhookRule) = { rule with Url = redactScopedOutboundUrl rule.Url; SigningSecretVersion = redactedValue }
+    let private redactWebhookRule (rule: WebhookRule) = { rule with Url = redactScopedOutboundUrl rule.Url }
 
     /// Centralizes shared CLI redact json return value behavior used across command modules.
     let private redactJsonReturnValue<'T> (returnValue: 'T) =
         match box returnValue with
+        | :? WebhookRuleSecret as issued -> box { issued with Rule = redactWebhookRule issued.Rule }
         | :? WebhookRule as rule -> box (redactWebhookRule rule)
         | :? (WebhookRule array) as rules -> box (rules |> Array.map redactWebhookRule)
         | :? (IEnumerable<WebhookRule>) as rules -> box (rules |> Seq.map redactWebhookRule |> Seq.toArray)
